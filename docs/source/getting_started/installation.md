@@ -6,8 +6,11 @@ supported install paths — a one-command first-time setup and a fast rebuild in
 existing environment — how the native `scorch_ops` extension and its OpenMP
 runtime are linked on each platform, and how to verify the result.
 
-Scorch runs on **Linux** and **macOS** (Apple Silicon and Intel). It is a **CPU
-library — there is no CUDA build**; Windows is not supported.
+Scorch is tested on **Linux** and **macOS** (Apple Silicon and Intel). It is a **CPU
+library — there is no CUDA build**. Windows is untested: a native build would need
+MSVC equivalents of the GCC/Clang flags in `pyproject.toml` and of the flags used to
+compile generated kernels. WSL2 provides a Linux environment where the Linux steps
+below should apply, but that is untested too.
 
 ## Prerequisites
 

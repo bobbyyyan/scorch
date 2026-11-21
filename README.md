@@ -57,8 +57,8 @@ Y = scorch.einsum("ij,jk->ik", A, X, format="dd")    # first call compiles a DCS
   dense operand and to a sparse operand that requires grad.
 
 > [!NOTE]
-> Scorch is research software (version 0.0.1). Its kernels run on the CPU, on Linux
-> and macOS. See [Current scope](#current-scope).
+> Scorch is research software (version 0.0.1). Its kernels run on the CPU and are
+> tested on Linux and macOS. See [Current scope](#current-scope).
 
 ## Installation
 
@@ -275,7 +275,10 @@ The benchmark harnesses for these workloads are in [`bench/`](bench);
 
 ## Current scope
 
-- Kernels run on the CPU: x86-64 and ARM64, Linux and macOS. Windows is not supported.
+- Kernels run on the CPU (x86-64 and ARM64) and are tested on Linux and macOS.
+  Windows is untested. A native Windows build would need MSVC equivalents of the
+  GCC/Clang flags Scorch compiles with. WSL2 provides a Linux environment where the
+  Linux install should apply, but that is untested too.
 - `import scorch as torch` replaces `torch.matmul` and `torch.einsum` only.
   `torch.mm`, `torch.sparse.mm` and the `@` operator run PyTorch's kernels.
 - `STensor` defines no `@` operator; call `scorch.matmul`.
