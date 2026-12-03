@@ -1,6 +1,7 @@
 from dataclasses import dataclass, replace
 from typing import (
     TYPE_CHECKING,
+    Any,
     Dict,
     FrozenSet,
     Iterable,
@@ -2534,17 +2535,24 @@ class CINLowerer:
         """
 
         candidates = []
-        for owner, table in (
+        # The two maps are declared None in __init__ and set before lowering.
+        tables: Tuple[Tuple[str, Any], ...] = (
             ("result", self.index_var_to_result_tensor_level_type),
             ("input", self.index_var_to_rhs_tensor_level_type),
-        ):
+        )
+        for owner, table in tables:
             for tensor_var, level, level_type in table.get(index_var, ()):
                 if isinstance(tensor_var, Workspace):
                     continue
                 if owner == "result" and tensor_var is not self.final_result_tensor_var:
                     continue
                 candidates.append(
-                    (level_type != LevelType.DENSE, owner != "result", tensor_var, level)
+                    (
+                        level_type != LevelType.DENSE,
+                        owner != "result",
+                        tensor_var,
+                        level,
+                    )
                 )
         if not candidates:
             diagnostic = CINDiagnostic(

@@ -36,8 +36,6 @@ from .cin import (
     Where,
 )
 from ..format import LevelType
-from .cin_analysis import CINDiagnostic
-from .diagnostics import UnsupportedFeature
 from .iterator import ModeIterator
 from ...exceptions import ScorchAssertionError, ScorchNotImplementedError
 
@@ -1381,9 +1379,7 @@ class IterationLattice:
                         # constant addend alone (``get_simplified_cin`` keeps an
                         # access without the loop's variable).
                         left_lattice_points = left_lattice_points or [LatticePoint()]
-                        right_lattice_points = right_lattice_points or [
-                            LatticePoint()
-                        ]
+                        right_lattice_points = right_lattice_points or [LatticePoint()]
                     return union_lattice_points(
                         left_lattice_points, right_lattice_points
                     )
