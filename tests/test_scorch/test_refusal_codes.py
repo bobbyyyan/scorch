@@ -169,9 +169,14 @@ def _matrix(shape=(2, 3)):
     ("call", "error_type", "code"),
     [
         (
-            lambda: scorch.einsum("ij", _matrix()),
+            lambda: scorch.einsum("i..j->ij", _matrix()),
             CompileSpecError,
-            "einsum_implicit_output_unsupported",
+            "einsum_ellipsis_invalid",
+        ),
+        (
+            lambda: scorch.einsum(_matrix(), [0, 52]),
+            CompileSpecError,
+            "einsum_sublist_invalid",
         ),
         (
             lambda: scorch.einsum("ij,jk->ik", _matrix()),
@@ -199,7 +204,15 @@ def _matrix(shape=(2, 3)):
             "unsupported_mixed_coordinate_hierarchy",
         ),
     ],
-    ids=["implicit-output", "operand-count", "unknown-label", "rank", "extent", "so-layout"],
+    ids=[
+        "ellipsis",
+        "sublist",
+        "operand-count",
+        "unknown-label",
+        "rank",
+        "extent",
+        "so-layout",
+    ],
 )
 def test_public_refusals_name_their_cause(call, error_type, code):
     with pytest.raises(error_type) as raised:

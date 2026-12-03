@@ -407,7 +407,9 @@ def test_the_cells_exercise_their_loop_forms():
 # stores column ``j`` in every row of a sparse result.  The new compiler
 # computes the dense-result forms and the CSR-like forms whose term is dense
 # (a dense loop or a DENSE_UNION visits every coordinate the term covers) and
-# refuses the others; the shipped compiler refuses all of them.
+# refuses the others.  The shipped compiler computes all of them: the term's side
+# of the merge lattice is the full domain of the index it lacks, so the loop over
+# that index runs over its whole extent.
 INVARIANT_TERM_CELLS: Tuple[Tuple[str, Tuple[str, ...], str], ...] = (
     ("ij,j->ij", ("ss", "s"), "ss"),
     ("ij,j->ij", ("ds", "d"), "ds"),
@@ -547,11 +549,10 @@ SPARSE_REFUSED_NEW: Dict[str, str] = {
     )
 }
 # ken's 0029 (2026-10-12): the shipped compiler dropped the term (its body
-# became ``C = A``) and now refuses every sum with such a term.
-SPARSE_REFUSED_SHIPPED: Dict[str, str] = {
-    _sparse_cell_id(cell): "unsupported_sum_addend_without_loop_variable"
-    for cell in INVARIANT_TERM_CELLS
-}
+# became ``C = A``), and then refused every sum with such a term
+# (``unsupported_sum_addend_without_loop_variable``) until the merge lattice gave
+# the term's side the full domain of the index it lacks.  It computes every cell.
+SPARSE_REFUSED_SHIPPED: Dict[str, str] = {}
 
 # Cells the shipped compiler fails on without a refusal, each with its cause, as
 # strict expected failures: a cell that starts passing must leave the table.

@@ -537,6 +537,46 @@ class EinsumOperandCountError(CompileSpecError, RuntimeError):
     code = "einsum_operand_count_mismatch"
 
 
+class EinsumFormError(CompileSpecError, RuntimeError):
+    """An einsum expression or sublist that no form of ``torch.einsum`` reads.
+
+    ``scorch.einsum`` takes each form ``torch.einsum`` takes (``scorch.broadcasting``)
+    and refuses what torch refuses, with the subclass that names the cause.  PyTorch
+    raises ``RuntimeError`` for each.
+    """
+
+
+class EinsumExpressionError(EinsumFormError):
+    """An einsum expression with more than one ``"->"``."""
+
+    code = "einsum_expression_invalid"
+
+
+class EinsumEllipsisError(EinsumFormError):
+    """An einsum term with a ``"."`` that is not one ellipsis ``"..."``."""
+
+    code = "einsum_ellipsis_invalid"
+
+
+class EinsumSublistError(EinsumFormError):
+    """An einsum sublist that is not a list of integers in ``[0, 52)`` and
+    ``Ellipsis``."""
+
+    code = "einsum_sublist_invalid"
+
+
+class EinsumLabelSpaceError(CompileSpecError, RuntimeError):
+    """An einsum needs more labels than the 52 ASCII letters.
+
+    The compiler names every mode by a letter.  An ellipsis mode, and a broadcast mode
+    that keeps a label of its own, each take a letter no term uses
+    (``scorch.broadcasting``); an expression that already uses most of the 52 can leave
+    too few.
+    """
+
+    code = "einsum_label_space_exhausted"
+
+
 class EinsumResultLabelError(CompileSpecError, RuntimeError):
     """An einsum result names a label that no operand's term has.
 

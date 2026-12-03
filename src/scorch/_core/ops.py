@@ -160,6 +160,7 @@ from .stensor import (
 # own line so the suppression covers this name only.
 from .stensor import _finalize_generated_mode_indices  # noqa: F401 - re-export
 from . import autograd as _autograd
+from . import broadcasting as _broadcasting
 from . import einsum_grad as _einsum_grad
 from .result_bound import EntryBound, entry_bound, level_totals_in_source
 from .utils import (
@@ -5730,6 +5731,23 @@ def _dense_einsum(
             STensor.from_torch(item) if isinstance(item, torch.Tensor) else item
             for item in operands
         )
+        try:
+            checked = _validated_einsum_request(expression, stensors, kwargs)
+        except (CompileSpecError, TensorTypeError):
+            # torch.einsum computes every form and every broadcast; the keywords are
+            # checked against the call written in the compiler's form, as the compiler
+            # path checks them (``_einsum_compiled``).
+            normalized = _broadcasting.normalized_call(expression, tensors)
+            if normalized is None:
+                raise
+            checked = _validated_einsum_request(
+                normalized[0],
+                tuple(
+                    STensor.from_torch(item) if isinstance(item, torch.Tensor) else item
+                    for item in normalized[1]
+                ),
+                kwargs,
+            )
     (
         _input_groups,
         _result_expression,
@@ -5738,7 +5756,7 @@ def _dense_einsum(
         _requested_output_format,
         output_mode_order,
         _logical_index_sizes,
-    ) = _validated_einsum_request(expression, stensors, kwargs)
+    ) = checked
     start_time = time.time()
     result = torch.einsum(*arguments)
     if "time_dict" in kwargs:
@@ -5917,6 +5935,11 @@ def _einsum_compiled(
                 _einsum_operands(expression, tensors) if operands is None else operands
             )
         if grad_wanted:
+            # The derivative reads the program it records (einsum_grad), so it gets
+            # the call in the compiler's form: explicit, its labels broadcasting none.
+            normalized = _broadcasting.normalized_call(expression, tensors)
+            if normalized is not None:
+                expression, tensors = normalized
             return _einsum_recorded(expression, tensors, kwargs)
     # ``_deferred_options``: the options holder of a call this one runs inside
     # (``matmul``), made from the same keyword arguments, so the two make at most one
@@ -5929,11 +5952,40 @@ def _einsum_compiled(
             "_deferred_options must be a _DeferredOptions instance",
             code="deferred_options_type_invalid",
         )
+    if "_compilation_context" in kwargs:
+        # A context handed in begins its frontend stage when the call's compilation is
+        # made, so the call is put in the compiler's form before that, not retried.
+        normalized = _broadcasting.normalized_call(expression, tensors)
+        if normalized is not None:
+            expression, tensors = normalized
     compilation = _DeferredCompilation(kwargs, options)
     try:
         return _einsum_owned(
             expression,
             *tensors,
+            compile_only=compile_only,
+            options=options,
+            compilation=compilation,
+            **kwargs,
+        )
+    except (CompileSpecError, TensorTypeError):
+        compilation.fail_frontend_if_active()
+        # The checks that read a call in the compiler's form refused it.  A call in
+        # another form torch.einsum takes -- whitespace, an ellipsis, an implicit
+        # result, the sublist or list form, or labels that broadcast -- is written in
+        # the compiler's form (``broadcasting``) and computed; any other call is
+        # refused as it was.  A call these checks pass costs nothing here.
+        normalized = _broadcasting.normalized_call(expression, tensors)
+        if normalized is None:
+            raise
+    except Exception:
+        compilation.fail_frontend_if_active()
+        raise
+    compilation = _DeferredCompilation(kwargs, options)
+    try:
+        return _einsum_owned(
+            normalized[0],
+            *normalized[1],
             compile_only=compile_only,
             options=options,
             compilation=compilation,

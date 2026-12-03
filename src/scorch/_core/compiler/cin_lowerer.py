@@ -457,6 +457,11 @@ class CINLowerer:
         # Dense result level -> the bound variable of the dense loop over it,
         # when a dense loop drives it (set by the lattice that emits the loop).
         self.result_dense_level_bound_names: Dict[int, str] = {}
+        # ``<tensor><level>_size`` of a sparse level that a loop over the whole
+        # extent of its variable is bounded by (``declare_level_size``): name ->
+        # declaration, emitted beside the result's level sizes.  A dense level's
+        # size is declared by the input prologue or with the result's sizes.
+        self._level_size_declarations: Dict[str, llir.VarInit] = {}
         self._outermost_loop_name: Optional[str] = None
         # The ForAlls whose bodies are being lowered right now, outermost first.
         # ``defined_index_vars`` is not this: it only grows, so it also holds
@@ -2516,6 +2521,84 @@ class CINLowerer:
             (op.kind, op.tensor_name if op.kind in BINARY_POST_OPS else None)
             for op in self.post_ops.ops
         )
+
+    def extent_source(self, index_var: IndexVar) -> Tuple[TensorVar, int]:
+        """A tensor and level of the kernel whose extent is ``index_var``'s.
+
+        For a loop over the whole extent of a variable when no point of its lattice
+        locates a dense level: the full domain of an addend without the variable
+        (``A[i,j] + x[j]`` with ``A`` compressed along ``i``).  Every tensor that the
+        statement indexes by the variable has its extent, so the choice only decides
+        which declaration the bound reads: a dense level's size, which is declared
+        already, before a sparse level's, the result's before an input's.
+        """
+
+        candidates = []
+        for owner, table in (
+            ("result", self.index_var_to_result_tensor_level_type),
+            ("input", self.index_var_to_rhs_tensor_level_type),
+        ):
+            for tensor_var, level, level_type in table.get(index_var, ()):
+                if isinstance(tensor_var, Workspace):
+                    continue
+                if owner == "result" and tensor_var is not self.final_result_tensor_var:
+                    continue
+                candidates.append(
+                    (level_type != LevelType.DENSE, owner != "result", tensor_var, level)
+                )
+        if not candidates:
+            diagnostic = CINDiagnostic(
+                code="unsupported_full_extent_loop_without_tensor",
+                message=(
+                    f"the loop over {index_var.name!r} runs over its whole extent, "
+                    "and neither the result nor an input of the kernel is indexed "
+                    "by it"
+                ),
+                path=("root",),
+                stage="legacy_cin_lowering",
+                pass_name="gen_lattice_points",
+            )
+            raise UnsupportedFeature(
+                "stage=legacy CIN lowering: "
+                "unsupported_full_extent_loop_without_tensor "
+                f"(loop {index_var.name!r})",
+                diagnostics=(diagnostic,),
+            )
+        _, _, tensor_var, level = min(candidates, key=lambda c: (c[0], c[1]))
+        return tensor_var, level
+
+    def declare_level_size(self, tensor_var: TensorVar, level: int) -> str:
+        """The name of ``tensor_var``'s level ``level`` size, declared in the kernel.
+
+        A dense level's ``<tensor><level>_size`` is declared by the input prologue (an
+        input) or with the result's level sizes.  A sparse level's is declared here,
+        from the shape the kernel is called with, when a loop is bounded by it.
+        """
+
+        name = f"{tensor_var.get_name()}{level}_size"
+        if tensor_var.get_level_types()[level] == LevelType.DENSE:
+            return name
+        if name in self._level_size_declarations:
+            return name
+        if tensor_var is self.final_result_tensor_var:
+            shape = "result_shape"
+        elif isinstance(tensor_var, Workspace):
+            raise CompilerInvariantError(
+                f"stage=CIN lowering: a loop is bounded by level {level} of "
+                f"workspace {tensor_var.get_name()!r}, which is sparse and has no "
+                "declared size",
+                code="cin_workspace_level_size_undeclared",
+            )
+        else:
+            shape = f"{tensor_var.get_name()}_shape"
+        self._level_size_declarations[name] = llir.VarInit(
+            var=llir.Var(name=name, type=llir.DataType.INT64),
+            value=llir.ArrayAccess(
+                array=llir.Var(name=shape, type=llir.DataType.STD_VECTOR_INT),
+                index=llir.Literal(value=level, data_type=llir.DataType.INT64),
+            ),
+        )
+        return name
 
     def _refuse_post_ops_the_result_cannot_take(self) -> None:
         """Refuse a post-op that would change the zeros a sparse result omits.
@@ -5185,6 +5268,7 @@ class CINLowerer:
                         [
                             *abi_entry_stmts,
                             *result_tensor_level_sizes,
+                            *self._level_size_declarations.values(),
                             *tensor_level_array_assign_stmts,
                             llir.BlankLine(),
                             *tile_size_vars_init_stmts,
@@ -5198,6 +5282,7 @@ class CINLowerer:
                         [
                             *abi_entry_stmts,
                             *result_tensor_level_sizes,
+                            *self._level_size_declarations.values(),
                             *tensor_level_array_assign_stmts,
                             llir.BlankLine(),
                             *known_nnz_init_stmts,

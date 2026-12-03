@@ -651,8 +651,18 @@ class LatticePoint:
                 or cin in self.get_dense_tensor_accesses()
             ):
                 return cin
-            else:
-                return None
+            loop_var = self.index_var
+            if loop_var is not None and loop_var.has_parent:
+                loop_var = loop_var.parent
+            if loop_var is not None and not cin.has_index_var(loop_var):
+                # Constant along this loop, so defined at every point of its
+                # lattice: never run out of values here.  Dropping it dropped a
+                # broadcast addend (``A[i,j] + x[j]`` returned ``A`` where ``A``
+                # stores nothing) and zeroed a product with a broadcast factor
+                # (``A[i,j] * x[j] + B[i,j]`` lost ``A * x`` where ``B`` stores
+                # nothing).
+                return cin
+            return None
 
         elif isinstance(cin, BinaryOp):
             left_new = self.get_simplified_cin(cin.left)
@@ -1358,34 +1368,22 @@ class IterationLattice:
                     )
                 elif op == Operation.ADD:
                     if bool(left_lattice_points) != bool(right_lattice_points):
-                        # One addend has this loop's variable and the other
-                        # has no access with it.  The addend without it is
-                        # defined at every coordinate of the loop, so the sum
-                        # is too, but the union below would visit only what
-                        # the other addend stores, and ``get_simplified_cin``
-                        # would then drop the addend from the body as one that
-                        # had run out of values: ``A[i,j] + x[j]`` returned
-                        # ``A``.  A loop over the whole extent for such an
-                        # addend is not written.
-                        diagnostic = CINDiagnostic(
-                            code="unsupported_sum_addend_without_loop_variable",
-                            message=(
-                                "one side of a sum has no tensor indexed by "
-                                f"{parsed_index_var.name!r} and the other side "
-                                "has; the sum is defined over the whole extent "
-                                f"of {parsed_index_var.name!r}, which this "
-                                "lowering does not iterate"
-                            ),
-                            path=("root",),
-                            stage="legacy_cin_lowering",
-                            pass_name="gen_lattice_points",
-                        )
-                        raise UnsupportedFeature(
-                            "stage=legacy CIN lowering: "
-                            "unsupported_sum_addend_without_loop_variable "
-                            f"(loop {parsed_index_var.name!r})",
-                            diagnostics=(diagnostic,),
-                        )
+                        # One addend has this loop's variable and the other has
+                        # no access with it.  The addend without it is constant
+                        # along the loop -- a broadcast operand, ``A[i,j] +
+                        # x[j]`` -- so it is defined at every coordinate of the
+                        # loop and the sum is too.  Its side is the full domain:
+                        # one point with no iterator, which TACO's merge lattice
+                        # builds from the dimension iterator for the same case.
+                        # The union below then runs the loop over the whole
+                        # extent, merging the other side's iterators, and the
+                        # point where they hold no coordinate computes the
+                        # constant addend alone (``get_simplified_cin`` keeps an
+                        # access without the loop's variable).
+                        left_lattice_points = left_lattice_points or [LatticePoint()]
+                        right_lattice_points = right_lattice_points or [
+                            LatticePoint()
+                        ]
                     return union_lattice_points(
                         left_lattice_points, right_lattice_points
                     )
@@ -1459,24 +1457,30 @@ class IterationLattice:
             dense_lattice_point = next(
                 lp for lp in lattice_points if not lp.sparse_tensor_accesses
             )
-            # then pick any of the dense tensor accesses in the lattice point
-            # to get the end variable
-            first_dense_tensor_access = dense_lattice_point.get_dense_tensor_accesses()[
-                0
-            ]
-            first_dense_tensor_var = first_dense_tensor_access.get_tensor()
-            level_of_current_index_var = first_dense_tensor_access.level_of_index_var(
-                parsed_index_var
-            )
-            # end var is the <tensor_var_name><_level>_size, type is int
             if curr_index_var.tile_size_var and curr_index_var.is_inner:
                 self.dense_index_var_end_var_llir = llir.Var(
                     name=curr_index_var.tile_size_var.name,
                     type=llir.DataType.INT,
                 )
             else:
+                # end var is the <tensor_var_name><_level>_size, type is int: a
+                # dense access of the point when it has one, else (the full
+                # domain of a broadcast addend) a tensor that the statement
+                # indexes by this variable.
+                dense_accesses = dense_lattice_point.get_dense_tensor_accesses()
+                if dense_accesses:
+                    extent_tensor = dense_accesses[0].get_tensor()
+                    extent_level = dense_accesses[0].level_of_index_var(
+                        parsed_index_var
+                    )
+                else:
+                    extent_tensor, extent_level = self.cin_lowerer.extent_source(
+                        parsed_index_var
+                    )
                 self.dense_index_var_end_var_llir = llir.Var(
-                    name=f"{first_dense_tensor_var.name}{level_of_current_index_var}_size",
+                    name=self.cin_lowerer.declare_level_size(
+                        extent_tensor, extent_level
+                    ),
                     type=llir.DataType.INT,
                 )
 
