@@ -168,9 +168,11 @@ def test_the_public_entries_refuse_another_rank_before_the_bound(no_build):
     with pytest.raises(TensorValidationError) as caught:
         small.change_mode_order([1, 0, 2])
     assert defect_code(caught.value) == "mode_order_not_permutation"
+    # A vector of the matrix's column extent broadcasts (torch's rule); one of another
+    # extent does not.
     with pytest.raises(TensorValidationError) as caught:
-        small + _sparse_vector(4, 2, seed=3)
-    assert defect_code(caught.value) == "add_shape_mismatch"
+        small + _sparse_vector(3, 2, seed=3)
+    assert defect_code(caught.value) == "broadcast_shapes_incompatible"
 
 
 def test_outer_product_bound_is_the_product_of_stored_counts():
@@ -373,6 +375,29 @@ def test_addition_is_bounded_by_both_operands_stored_entries(bound_1000, monkeyp
         c + d
     assert_capacity_error(caught.value)
     assert "addition: result level 1 (compressed) may hold 1200 entries" in str(
+        caught.value
+    )
+
+
+def test_a_broadcast_addend_is_counted_once_per_row_it_is_broadcast_along(
+    bound_1000, monkeypatch
+):
+    # A vector added to each row of a matrix: its stored entries times the 100 rows.
+    a = _ss(100, 400, seed=16)
+    v = _sparse_vector(100, 6, seed=17)
+    total = a + v  # at most 400 + 6 * 100 = 1000 entries: at the limit, accepted
+    assert str(total.format) == "s,s"
+    expected = a.copy().to_dense().values.reshape(100, 100) + v.copy().to_dense().values
+    assert torch.equal(total.to_dense().values.reshape(100, 100), expected)
+    monkeypatch.setattr(
+        stensor,
+        "_generated_kernel",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("built")),
+    )
+    with pytest.raises(IndexCapacityError) as caught:
+        a + _sparse_vector(100, 7, seed=18)
+    assert_capacity_error(caught.value)
+    assert "addition: result level 1 (compressed) may hold 1100 entries" in str(
         caught.value
     )
 

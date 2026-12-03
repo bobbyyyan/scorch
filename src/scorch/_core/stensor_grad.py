@@ -51,6 +51,15 @@ def history(tensor: Any) -> Optional[torch.Tensor]:
     return cast(Optional[torch.Tensor], tensor.__dict__.get(AUTOGRAD_VALUES))
 
 
+def values_of(tensor: Any) -> torch.Tensor:
+    """``tensor``'s values as autograd sees them: the tensor it tracks for them when they
+    have history, else the stored values."""
+
+    return cast(
+        torch.Tensor, tensor.__dict__.get(AUTOGRAD_VALUES, tensor._storage._value)
+    )
+
+
 def attach(tensor: Any, values: torch.Tensor) -> None:
     """Give ``tensor`` the history ``values`` (which requires grad), and the flag."""
 
@@ -294,51 +303,6 @@ class _MovedValues(torch.autograd.Function):
         return _scatter(source_tangent, found, at, ctx.counts[1])
 
 
-class _SummedValues(torch.autograd.Function):
-    """``values`` (the stored values of ``a + b``) as a function of the operands'
-    histories, either of which may be None."""
-
-    @staticmethod
-    def forward(  # type: ignore[override]
-        ctx: Any,
-        values: torch.Tensor,
-        a: Optional[torch.Tensor],
-        b: Optional[torch.Tensor],
-        structures: Tuple[Any, Any, Any],
-    ) -> torch.Tensor:
-        ctx.structures = structures
-        ctx.count = values.numel()
-        ctx.present = (a is not None, b is not None)
-        return values.detach()  # not ``values`` itself: see the module docstring
-
-    @staticmethod
-    def backward(ctx: Any, grad: torch.Tensor) -> Tuple[Any, ...]:  # type: ignore[override]
-        a_structure, b_structure, structure = ctx.structures
-        grads: List[Optional[torch.Tensor]] = []
-        for present, operand in zip(ctx.present, (a_structure, b_structure)):
-            if not present:
-                grads.append(None)
-                continue
-            found, at = _positions(structure, operand)
-            grads.append(_gather(grad, found, at))
-        return None, grads[0], grads[1], None
-
-    @staticmethod
-    def jvp(  # type: ignore[override]
-        ctx: Any, values_tangent: Any, a_tangent: Any, b_tangent: Any, *_: Any
-    ) -> torch.Tensor:
-        a_structure, b_structure, structure = ctx.structures
-        total: Optional[torch.Tensor] = None
-        for tangent, operand in ((a_tangent, a_structure), (b_tangent, b_structure)):
-            if tangent is None:
-                continue
-            found, at = _positions(structure, operand)
-            part = _scatter(tangent, found, at, ctx.count)
-            total = part if total is None else total + part
-        assert total is not None
-        return total
-
-
 class _CopiedValues(torch.autograd.Function):
     """``values``, a contiguous flat copy of ``source`` made outside autograd (scorch's
     native transpose), as a function of ``source``."""
@@ -467,38 +431,6 @@ def converted(
     attach(result, moved)
     if result is tensor and root is not None:
         state[AUTOGRAD_ROOT] = root
-    return result
-
-
-def summed(a: Any, b: Any, method: Callable[..., Any], args: Tuple[Any, ...]) -> Any:
-    """``a + b`` (``method``) with both operands' histories set aside, and the result's
-    values as a function of both in grad mode."""
-
-    a_values = a.__dict__.pop(AUTOGRAD_VALUES, None)
-    a_root = a.__dict__.pop(AUTOGRAD_ROOT, None)
-    b_values = b.__dict__.pop(AUTOGRAD_VALUES, None) if b is not a else None
-    b_root = b.__dict__.pop(AUTOGRAD_ROOT, None) if b is not a else None
-    structures = (_Structure.of(a), _Structure.of(b))
-    try:
-        result = method(a, b, *args)
-    finally:
-        for operand, values, root in ((a, a_values, a_root), (b, b_values, b_root)):
-            if values is not None:
-                operand.__dict__[AUTOGRAD_VALUES] = values
-            if root is not None:
-                operand.__dict__[AUTOGRAD_ROOT] = root
-    if b is a:
-        b_values = a_values
-    drop(result)
-    if not torch.is_grad_enabled() or (a_values is None and b_values is None):
-        return result
-    summed_values = _SummedValues.apply(
-        result._storage._value,
-        a_values,
-        b_values,
-        (structures[0], structures[1], _Structure.of(result)),
-    )
-    attach(result, summed_values)
     return result
 
 

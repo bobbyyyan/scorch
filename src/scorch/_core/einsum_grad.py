@@ -59,7 +59,8 @@ from ..exceptions import (
     EinsumDerivativeError,
     ScorchAssertionError,
     ScorchError,
-    ScorchNotImplementedError,
+    STensorForwardTangentError,
+    TorchSparseForwardTangentError,
 )
 from .format import LevelType
 from .stensor import STensor
@@ -664,11 +665,10 @@ def recorded(
     tracked = _EinsumValues.apply(result._storage._value, program, *inputs)
     if torch_result is not None:
         if _tangent_of(tracked):
-            raise ScorchNotImplementedError(
+            raise TorchSparseForwardTangentError(
                 "scorch.matmul returns the product of two torch sparse operands as a "
                 "torch sparse tensor, and carries no forward-mode tangent through it: "
-                'ask for a dense result (format="dd")',
-                code="torch_sparse_forward_tangent_unsupported",
+                'ask for a dense result (format="dd")'
             )
         if tracked.requires_grad:
             return _torch_result_over(torch_result, tracked)
@@ -676,10 +676,9 @@ def recorded(
     if tracked.requires_grad:
         attach(result, tracked)
     elif _tangent_of(tracked):
-        raise ScorchNotImplementedError(
+        raise STensorForwardTangentError(
             "scorch.einsum's result is an STensor, which carries a forward-mode "
             "tangent only with the history of its values: make an operand require "
-            "grad as well, or ask for a dense torch result",
-            code="stensor_forward_tangent_unsupported",
+            "grad as well, or ask for a dense torch result"
         )
     return result

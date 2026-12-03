@@ -355,7 +355,7 @@ SUMS = [
 @pytest.mark.parametrize("rank,pattern,dtype", SUMS)
 def test_a_sum_that_cancels_or_whose_patterns_do_not_meet(rank, pattern, dtype):
     """``a + (-a)`` ("negated": the same entries, values that cancel exactly) and
-    ``a + b``, through ``stensor_grad._SummedValues``: the value and the gradients
+    ``a + b``, through ``elementwise._SumValues``: the value and the gradients
     against torch's, exactly zero where torch's are.  The sum stores the union of
     the operands' coordinates (asserted: a sum that dropped a cancelled entry would
     store fewer), so its backward gathers each operand's entries from a target that

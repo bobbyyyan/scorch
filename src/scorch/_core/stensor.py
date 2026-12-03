@@ -60,7 +60,6 @@ from .layout import (
     TensorLayout,
     TensorMetadata,
     _normalize_shape,
-    common_value_dtype,
 )
 
 # Names only -- plan.py imports torch and the native extension, nothing from this
@@ -961,6 +960,25 @@ def _bound_of_result(
 _CHECK_GENERATED_KERNEL_HITS = [
     os.environ.get("SCORCH_CHECK_KERNEL_CACHE_HITS", "0") not in ("0", "false", "False")
 ]
+
+
+def _elementwise() -> Any:
+    """``scorch._core.elementwise``, read at call time: it imports this module."""
+
+    from . import elementwise
+
+    return elementwise
+
+
+def _maps_values(other: Any) -> bool:
+    """Whether ``self * other`` maps ``self``'s stored values: ``other`` a number or a
+    tensor of rank 0."""
+
+    if isinstance(other, (bool, int, float)):
+        return True
+    if isinstance(other, STensor):
+        return other.dim() == 0
+    return isinstance(other, torch.Tensor) and other.dim() == 0
 
 
 def _ops_module() -> Any:
@@ -2084,29 +2102,22 @@ class STensor:
         # ``len(self.shape)``, read as ``shape`` reads it, so one frame and not three.
         return len(self._metadata.layout.physical_shape)
 
+    # -- element-wise arithmetic (scorch._core.elementwise) -----------------------------
+    #
+    # Each operator is the scorch function of its name, with torch's broadcasting, dtype
+    # promotion and result types (``elementwise``'s module note).  ``other`` is an
+    # STensor, a torch tensor (strided, COO, CSR or CSC) or a Python number; anything
+    # else is refused with ``elementwise_operand_type_invalid``.
+
     def __add__(self, other) -> STensor:
-        """Element-wise addition of two tensors (``self + other``).
+        """``self + other``, as ``torch.add``: element-wise, with broadcasting.
 
-        JIT-compiles and runs a codegen kernel that adds the two operands
-        element-wise. ``other`` is first relaid out (via
-        :meth:`change_mode_order`) to match ``self``'s ``mode_order``. The
-        output takes ``self``'s format.
-
-        Parameters
-        ----------
-        other : STensor
-            The right-hand operand. Must have the same shape as ``self``.
-
-        Returns
-        -------
-        STensor
-            A new tensor holding the element-wise sum.
-
-        Notes
-        -----
-        No broadcasting is performed and the output format is not inferred from
-        the inputs (it is fixed to ``self.format``). The first call incurs a C++
-        compile; compiled kernels are cached.
+        For two STensors of one shape the result is stored in ``self``'s format and mode
+        order (``other`` is read in that mode order, relaid out when it is stored in
+        another), by one generated kernel that stores the union of the two structures.
+        Operands of different shapes broadcast as torch's do, a number or 0-d tensor is
+        added at every coordinate, and the value dtype is torch's promotion.  The first
+        call of a kind compiles a C++ kernel; compiled kernels are cached.
 
         Examples
         --------
@@ -2118,149 +2129,129 @@ class STensor:
         >>> torch.allclose(C.to_torch(), A.to_torch() + B.to_torch(), atol=1e-3)
         True
         """
-        if not isinstance(other, STensor):
-            raise TensorTypeError(
-                "STensor addition requires another STensor",
-                code="add_operand_type_invalid",
-            )
-        if _AUTOGRAD_VALUES in self.__dict__ or _AUTOGRAD_VALUES in other.__dict__:
-            return _grad.summed(self, other, STensor.__add__, ())
-        if self.logical_shape != other.logical_shape:
-            raise TensorLayoutError(
-                f"addition requires equal logical shapes, got "
-                f"{self.logical_shape} and {other.logical_shape}",
-                code="add_shape_mismatch",
-            )
-        options = _call_options(None, None, None)
-        compilation_context: Optional[CompilationContext] = None
+        return _elementwise().add(self, other)
 
-        # Scheduling must not mutate the caller's right-hand operand.
-        if self.storage.index.mode_order != other.storage.index.mode_order:
-            other = other.copy()
-            if options.requested_schedule is not None:
-                # As before: the relayout and the sum share one context, and the
-                # schedule reaches both lowerings, which refuse it.
-                compilation_context = CompilationContext(
-                    compile_options=options.options()
-                )
-            other.change_mode_order(
-                self.storage.index.mode_order,
-                **_nested_conversion_options(options, compilation_context),
-            )
-        compilation = _call_compilation(options, compilation_context)
+    def __radd__(self, other) -> STensor:
+        """``other + self``, as ``torch.add``."""
+        return _elementwise().add(other, self)
 
-        # TODO: output format inferred from input formats
-        output_format = self.format
-        result_shape = self.shape
-        # What the lowering reads: both layouts (``other``'s after the relayout above)
-        # and both value dtypes.  The value dtype of the sum is a function of the two.
-        key = (
-            "add",
-            self.layout,
-            other.layout,
-            self.dtype,
-            other.dtype,
-            self.device,
-            other.device,
-            options.reuse_key,
-        )
+    def __sub__(self, other) -> STensor:
+        """``self - other``, as ``torch.sub``."""
+        return _elementwise().sub(self, other)
 
-        def build_cin() -> IndexStmt:
-            # Perform element-wise addition
-            # TODO: support broadcasting
-            index_vars = [IndexVar(f"i{i}") for i in range(len(self.shape))]
-            ordered_index_vars = [index_vars[i] for i in self.storage.index.mode_order]
-
-            A = TensorVar(
-                name="A",
-                fmt=output_format,
-                shape=result_shape,
-                # Not ``self.dtype``: an int64 ``self`` plus a float64 ``other``
-                # would store each sum truncated to an integer.
-                dtype=common_value_dtype(self.dtype, other.dtype, operation="addition"),
-                mode_order=self.storage.index.mode_order,
-            )
-            B = TensorVar(
-                name="B",
-                fmt=self.format,
-                shape=self.shape,
-                dtype=self.dtype,
-                mode_order=self.storage.index.mode_order,
-            )
-            C = TensorVar(
-                name="C",
-                fmt=other.format,
-                shape=other.shape,
-                dtype=other.dtype,
-                mode_order=other.storage.index.mode_order,
-            )
-
-            access_key = index_vars[0] if len(index_vars) == 1 else tuple(index_vars)
-            rhs_expr = B[access_key] + C[access_key]
-            lhs_access = A[access_key]
-            cin_stmt: IndexStmt = TensorAssign(lhs_access, rhs_expr)
-            for index_var in reversed(ordered_index_vars):
-                cin_stmt = ForAll(index_var, cin_stmt)
-            return cin_stmt
-
-        # Refused before the kernel is built or run when a level of the sum may pass the
-        # position bound: at most every stored entry of both operands.
-        if math.prod(result_shape) >= result_bound.MAX_INDEX_POSITION:
-            bound = _bound_of_result(key, "addition", result_shape, output_format, 2)
-            if bound is not None:
-                bound.refuse_past_limit(
-                    [self.storage.value.numel(), other.storage.value.numel()]
-                )
-        module = _generated_kernel(
-            key, options, compilation, build_cin, _compile_with_default_filter
-        )
-
-        try:
-            result_cpp = module.evaluate(
-                result_shape,
-                self.shape,
-                self._native_mode_indices(),
-                self.storage.value,
-                other.shape,
-                other._native_mode_indices(),
-                other.storage.value,
-            )
-        except RuntimeError as error:
-            raise_if_native_coded(error)
-            raise
-
-        result = STensor._from_parts(
-            None,
-            result_shape,
-            output_format,
-            _finalize_generated_mode_indices(
-                output_format, result_cpp.storage.index.mode_indices
-            ),
-            result_cpp.storage.value,
-            mode_order=self.storage.index.mode_order,
-        )
-
-        return result
+    def __rsub__(self, other) -> STensor:
+        """``other - self``, as ``torch.sub``."""
+        return _elementwise().sub(other, self)
 
     def __mul__(self, other) -> STensor:
-        """Element-wise multiplication of two tensors (``self * other``).
+        """``self * other``, as ``torch.mul``: element-wise, with broadcasting; the
+        result stores the intersection of the structures, and a number or 0-d factor
+        scales the stored values."""
+        return _elementwise().mul(self, other)
 
-        Parameters
-        ----------
-        other : STensor
-            The right-hand operand.
+    def __rmul__(self, other) -> STensor:
+        """``other * self``, as ``torch.mul``."""
+        return _elementwise().mul(other, self)
 
-        Raises
-        ------
-        NotImplementedError
-            Always. Element-wise multiply is not yet implemented; only
-            :meth:`__add__` is available among the element-wise operators.
+    def __truediv__(self, other) -> STensor:
+        """``self / other``, as ``torch.div``: by a number or a 0-d tensor."""
+        return _elementwise().div(self, other)
 
-        See Also
-        --------
-        __add__ : Element-wise addition (implemented).
-        """
-        raise ScorchNotImplementedError(code="stensor_multiply_unsupported")
+    def __rtruediv__(self, other) -> STensor:
+        """``other / self``, as ``torch.div``, which refuses a sparse divisor."""
+        return _elementwise().div(other, self)
+
+    def __floordiv__(self, other) -> STensor:
+        """``self // other``, as ``torch.floor_divide``."""
+        return _elementwise().floor_divide(self, other)
+
+    def __rfloordiv__(self, other) -> STensor:
+        """``other // self``, as ``torch.floor_divide``."""
+        return _elementwise().floor_divide(other, self)
+
+    def __neg__(self) -> STensor:
+        """``-self``: the stored values negated, the structure kept."""
+        return _elementwise().neg(self)
+
+    def __pos__(self) -> STensor:
+        """``+self``: ``self``, as torch's unary plus returns its operand."""
+        return self
+
+    def add(self, other, *, alpha=1, **kwargs) -> STensor:
+        """``self + alpha * other``, as ``torch.add``."""
+        return _elementwise().add(self, other, alpha=alpha, **kwargs)
+
+    def sub(self, other, *, alpha=1, **kwargs) -> STensor:
+        """``self - alpha * other``, as ``torch.sub``."""
+        return _elementwise().sub(self, other, alpha=alpha, **kwargs)
+
+    subtract = sub
+
+    def mul(self, other, **kwargs) -> STensor:
+        """``self * other``, as ``torch.mul``."""
+        return _elementwise().mul(self, other, **kwargs)
+
+    multiply = mul
+
+    def div(self, other, *, rounding_mode=None) -> STensor:
+        """``self / other``, as ``torch.div``."""
+        return _elementwise().div(self, other, rounding_mode=rounding_mode)
+
+    divide = div
+
+    def add_(self, other, *, alpha=1) -> STensor:
+        """``self + alpha * other`` written into ``self``, stored in its own format and
+        mode order (``elementwise.in_place``)."""
+        module = _elementwise()
+        return module.in_place(self, module.add, other, {"alpha": alpha}, False)
+
+    def sub_(self, other, *, alpha=1) -> STensor:
+        """``self - alpha * other`` written into ``self`` (``elementwise.in_place``)."""
+        module = _elementwise()
+        return module.in_place(self, module.sub, other, {"alpha": alpha}, False)
+
+    def mul_(self, other) -> STensor:
+        """``self * other`` written into ``self`` (``elementwise.in_place``)."""
+        module = _elementwise()
+        return module.in_place(self, module.mul, other, {}, _maps_values(other))
+
+    def div_(self, other, *, rounding_mode=None) -> STensor:
+        """``self / other`` written into ``self``: by a number or a 0-d tensor."""
+        module = _elementwise()
+        return module.in_place(
+            self, module.div, other, {"rounding_mode": rounding_mode}, True
+        )
+
+    # -- shapes (scorch._core.elementwise, scorch._core.broadcasting) -------------------------------
+
+    def squeeze(self, dim=None) -> STensor:
+        """``self`` without its modes of extent 1 (every one, or those ``dim`` names), as
+        ``torch.squeeze``: no value moves, and the values keep their history."""
+        return _elementwise().squeeze(self, dim)
+
+    def unsqueeze(self, dim: int) -> STensor:
+        """``self`` with a mode of extent 1 at ``dim``, as ``torch.unsqueeze``: no
+        value moves, and the values keep their history."""
+        return _elementwise().unsqueeze(self, dim)
+
+    def broadcast_to(self, size, **kwargs) -> STensor:
+        """``self`` broadcast to ``size``, as ``torch.broadcast_to``: a new STensor
+        that stores each entry once per coordinate it is broadcast along."""
+        return _elementwise().broadcast_to(self, size, **kwargs)
+
+    def expand(self, *sizes) -> STensor:
+        """``self`` broadcast to ``sizes`` (integers, or one sequence of them; ``-1``
+        keeps an extent), as torch's ``expand``: :meth:`broadcast_to`, which computes a
+        new tensor, since no sparse format repeats an entry without storing it."""
+        if len(sizes) == 1 and isinstance(sizes[0], (tuple, list, torch.Size)):
+            sizes = tuple(sizes[0])
+        return _elementwise().broadcast_to(self, sizes)
+
+    def expand_as(self, other) -> STensor:
+        """``self`` broadcast to ``other``'s shape, as torch's ``expand_as``."""
+        if isinstance(other, STensor):
+            return _elementwise().broadcast_to(self, tuple(other.logical_shape))
+        return _elementwise().broadcast_to(self, tuple(other.shape))
 
     def copy(self) -> STensor:
         """Return a copy that shares no arrays with this tensor.

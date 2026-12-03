@@ -772,7 +772,7 @@ def _case_summed():
     ta = _layout(_dense((4, 5), seed=71), "ds")
     tb = _layout(_dense((4, 5), seed=72), "ds")
     return (
-        "_SummedValuesBackward",
+        "_SumValuesBackward",
         [_signed(ta), _signed(tb)],
         lambda va, vb: _over(ta, va) + _over(tb, vb),
         lambda va, vb: _logical(ta, va) + _logical(tb, vb),
@@ -830,7 +830,7 @@ def _case_fast_transpose():
 # float64 reference as a function of the same leaves).
 WRITE_CASES = {
     "_MovedValues": _case_moved,
-    "_SummedValues": _case_summed,
+    "_SumValues": _case_summed,
     "_CopiedValues": _case_copied,
     "_EinsumValues": _case_einsum,
     "_SparseLinearFM": _case_linear_fm,

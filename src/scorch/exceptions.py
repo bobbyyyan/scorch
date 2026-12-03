@@ -537,10 +537,127 @@ class EinsumOperandCountError(CompileSpecError, RuntimeError):
     code = "einsum_operand_count_mismatch"
 
 
+class BroadcastShapeError(TensorLayoutError, RuntimeError):
+    """Operands' shapes that torch's broadcasting rule does not join: aligned at the
+    right, a pair of extents that differ with neither of them 1.  A ``RuntimeError``, as
+    torch raises for the same shapes."""
+
+    code = "broadcast_shapes_incompatible"
+
+
+class ExpandSizeError(TensorLayoutError, RuntimeError):
+    """Sizes ``expand`` and ``broadcast_to`` refuse, as torch refuses them: fewer sizes
+    than the tensor has modes, ``-1`` for a leading mode the tensor lacks, or another
+    negative size.  A size that differs from an extent other than 1 is a
+    ``BroadcastShapeError``."""
+
+    code = "expand_size_invalid"
+
+
+class DimensionOutOfRangeError(ScorchError, IndexError):
+    """A mode index outside the range torch accepts for the tensor's rank (``squeeze``,
+    ``unsqueeze``); an ``IndexError``, as torch raises."""
+
+    code = "dimension_out_of_range"
+
+
+class DimensionRepeatedError(ScorchRuntimeError):
+    """A mode named twice in one ``squeeze``, which torch refuses too."""
+
+    code = "dimension_repeated"
+
+
+class DimensionTypeError(TensorTypeError):
+    """A mode index or a size that is not an integer."""
+
+    code = "dimension_type_invalid"
+
+
+class ElementwiseOperandTypeError(TensorTypeError):
+    """An operand of an element-wise operation that is neither a tensor (an STensor, or a
+    torch tensor) nor a Python number."""
+
+    code = "elementwise_operand_type_invalid"
+
+
+class ElementwiseLayoutError(TensorTypeError):
+    """A torch sparse operand of an element-wise operation in a layout Scorch does not
+    read: BSR, BSC, or a batched (rank 3 or more) CSR or CSC tensor."""
+
+    code = "elementwise_operand_layout_unsupported"
+
+
+class ElementwiseDeviceError(TensorDeviceError):
+    """A torch operand off the CPU in an element-wise operation Scorch computes (one with
+    an STensor operand), whose kernels run on the CPU."""
+
+    code = "elementwise_operand_device_unsupported"
+
+
+class ElementwiseAlphaError(ScorchRuntimeError):
+    """An ``alpha`` that torch refuses for the result's dtype: a floating one for an
+    integral result, a complex one for a result that is not complex, or a bool one for a
+    result that is not bool."""
+
+    code = "elementwise_alpha_invalid"
+
+
+class ElementwiseOutError(ScorchNotImplementedError):
+    """``out=`` given to an element-wise operation that Scorch computes: its result is
+    returned, not written into a tensor given."""
+
+    code = "elementwise_out_unsupported"
+
+
+class DivisorNotScalarError(ScorchNotImplementedError):
+    """A sparse tensor divided by a tensor of rank one or more: the quotient is not zero
+    where the dividend's implicit zeros meet a zero of the divisor, so it is not the
+    dividend's structure, and torch refuses it too."""
+
+    code = "elementwise_divisor_not_scalar"
+
+
+class SparseDivisorError(ScorchNotImplementedError):
+    """A division by a sparse tensor: every implicit zero of the divisor makes the
+    quotient infinite or undefined there."""
+
+    code = "elementwise_sparse_divisor"
+
+
+class InplaceLeafError(ScorchRuntimeError):
+    """An in-place operation on an STensor whose values are a leaf that requires grad,
+    in grad mode, which torch refuses for a leaf too."""
+
+    code = "stensor_inplace_leaf_requires_grad"
+
+
+class InplaceDtypeError(ScorchRuntimeError):
+    """An in-place operation whose result dtype cannot be cast to the dtype of the
+    tensor it writes (``torch.can_cast``), which torch refuses too."""
+
+    code = "stensor_inplace_result_dtype_uncastable"
+
+
+class TorchSparseForwardTangentError(ScorchNotImplementedError):
+    """A forward-mode tangent through a result returned as a torch sparse tensor (a
+    product of two torch sparse operands, an element-wise result of torch operands):
+    torch's sparse constructors carry none."""
+
+    code = "torch_sparse_forward_tangent_unsupported"
+
+
+class STensorForwardTangentError(ScorchNotImplementedError):
+    """A forward-mode tangent through an STensor result whose values have no history:
+    an STensor carries a tangent only with the history of its values, so an operand
+    must require grad as well (``einsum_grad``, ``elementwise``)."""
+
+    code = "stensor_forward_tangent_unsupported"
+
+
 class EinsumFormError(CompileSpecError, RuntimeError):
     """An einsum expression or sublist that no form of ``torch.einsum`` reads.
 
-    ``scorch.einsum`` takes each form ``torch.einsum`` takes (``scorch.broadcasting``)
+    ``scorch.einsum`` takes each form ``torch.einsum`` takes (``scorch._core.broadcasting``)
     and refuses what torch refuses, with the subclass that names the cause.  PyTorch
     raises ``RuntimeError`` for each.
     """
@@ -570,7 +687,7 @@ class EinsumLabelSpaceError(CompileSpecError, RuntimeError):
 
     The compiler names every mode by a letter.  An ellipsis mode, and a broadcast mode
     that keeps a label of its own, each take a letter no term uses
-    (``scorch.broadcasting``); an expression that already uses most of the 52 can leave
+    (``scorch._core.broadcasting``); an expression that already uses most of the 52 can leave
     too few.
     """
 

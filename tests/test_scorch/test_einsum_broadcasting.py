@@ -1,9 +1,9 @@
 """``scorch.einsum`` takes every form ``torch.einsum`` takes and broadcasts as it does.
 
 ``scorch._core.broadcasting`` writes a call in the compiler's form: an explicit expression of
-letters whose labels do not broadcast.  A broadcast mode is squeezed where that moves no
-value (a strided or COO torch tensor, an STensor mode at a dense level or at a level of a
-leading coordinate run that keeps another level) and otherwise takes a label of its own.
+letters whose labels do not broadcast.  An operand broadcast along a mode is squeezed: it
+loses the mode, and its term loses the label, without moving a value (the level merge is
+tested on its own in ``test_broadcast_squeeze.py``).
 
 The first part checks the rewrite without building a kernel, each form against
 ``torch.einsum`` on the same tensors.  The second computes, with sparse operands of every
@@ -42,8 +42,9 @@ def _random(shape: Sequence[int], density: float = 0.5, seed: int = 0) -> torch.
 
 
 def _as_kind(dense: torch.Tensor, kind: str, name: str = "T") -> Any:
-    """``dense`` as an operand of ``kind``: "torch" (strided), "coo" / "csr" (torch
-    sparse), or an STensor format, optionally ``"fmt@order"`` with a mode order."""
+    """``dense`` as an operand of ``kind``: "torch" (strided), "coo" / "csr" / "csc"
+    (torch sparse), or an STensor format, optionally ``"fmt@order"`` with a mode
+    order."""
 
     if kind == "torch":
         return dense.clone()
@@ -51,6 +52,8 @@ def _as_kind(dense: torch.Tensor, kind: str, name: str = "T") -> Any:
         return dense.to_sparse()
     if kind == "csr":
         return dense.to_sparse_csr()
+    if kind == "csc":
+        return dense.to_sparse_csc()
     fmt, _, order = kind.partition("@")
     mode_order = [int(c) for c in order] if order else None
     return stored(dense, fmt.replace(",", ""), name, mode_order)
@@ -138,23 +141,22 @@ def test_an_ellipsis_longer_than_the_operand_is_refused():
 @pytest.mark.parametrize(
     ("kind", "shape", "written", "squeezed_shape"),
     [
-        # Squeezed: no value moves.
         ("torch", (1, 6), "ij,j->ij", (6,)),
         ("coo", (1, 6), "ij,j->ij", (6,)),
+        ("csr", (1, 6), "ij,j->ij", (6,)),
+        ("csr", (5, 1), "ij,i->ij", (5,)),
         ("d,s", (1, 6), "ij,j->ij", (6,)),
+        ("d,s", (5, 1), "ij,i->ij", (5,)),
+        ("s,s", (1, 6), "ij,j->ij", (6,)),
         ("o,o", (1, 6), "ij,j->ij", (6,)),
         ("o,o", (5, 1), "ij,i->ij", (5,)),
         ("d,d", (5, 1), "ij,i->ij", (5,)),
-        # A label of its own: squeezing would move values.
-        ("csr", (1, 6), "ij,Aj->ij", (1, 6)),
-        ("d,s", (5, 1), "ij,iA->ij", (5, 1)),
-        ("s,s", (1, 6), "ij,Aj->ij", (1, 6)),
         # Mode order [1, 0]: the broadcast mode 1 is stored at level 0.
         ("d,s@10", (5, 1), "ij,i->ij", (5,)),
-        ("s,d@10", (5, 1), "ij,iA->ij", (5, 1)),
+        ("s,d@10", (5, 1), "ij,i->ij", (5,)),
     ],
 )
-def test_a_broadcast_mode_is_squeezed_only_where_no_value_moves(
+def test_a_broadcast_mode_is_squeezed_in_every_kind_of_operand(
     kind, shape, written, squeezed_shape
 ):
     operand = _as_kind(_random(shape, 1.0), kind)
@@ -165,14 +167,12 @@ def test_a_broadcast_mode_is_squeezed_only_where_no_value_moves(
     assert tuple(shape_of) == squeezed_shape
 
 
-def test_a_coordinate_run_keeps_one_level():
+def test_an_operand_broadcast_along_every_mode_is_squeezed_to_rank_0():
     operand = _as_kind(_random((1, 1), 1.0), "o,o")
     a = _as_kind(_random((5, 6)), "d,s")
     expression, (_, second) = broadcasting.broadcast("ij,ij->ij", (a, operand))
-    # Mode 0's level is dropped; mode 1 keeps the run's last level, under a label of
-    # its own.
-    assert expression == "ij,A->ij"
-    assert tuple(second.logical_shape) == (1,) and str(second.format) == "o"
+    assert expression == "ij,->ij"
+    assert tuple(second.logical_shape) == () and str(second.format) == ""
 
 
 def test_a_compile_only_spec_is_squeezed_as_its_stensor_is():
@@ -189,17 +189,12 @@ def test_extents_that_do_not_broadcast_are_left_for_the_checks_to_refuse():
     assert broadcasting.broadcast("ij,ij->ij", (a, b)) == ("ij,ij->ij", (a, b))
 
 
-def test_too_few_unused_letters_is_refused_with_a_code():
-    # "ab" broadcasts in a torch CSR operand, which needs a label of its own; the third
-    # operand's 50 modes of extent 1 use every other letter.
-    rest = "".join(c for c in broadcasting.SUBSCRIPTS if c not in "ab")
-    operands = (
-        _as_kind(_random((5, 6)), "d,s"),
-        _as_kind(_random((1, 6), 1.0), "csr"),
-        torch.ones((1,) * len(rest), dtype=F64),
-    )
+def test_too_few_unused_letters_for_an_ellipsis_is_refused_with_a_code():
+    # The ellipsis of a rank-53 operand stands for 3 modes, and its term names 50 of the
+    # 52 letters, which leaves 2.
+    named = broadcasting.SUBSCRIPTS[:50]
     with pytest.raises(EinsumLabelSpaceError) as caught:
-        broadcasting.broadcast(f"ab,ab,{rest}->ab", operands)
+        broadcasting.explicit_expression(f"...{named}->...{named}", [53])
     assert defect_code(caught.value) == "einsum_label_space_exhausted"
 
 
@@ -292,12 +287,14 @@ def _loss(result: Any, weights: torch.Tensor) -> torch.Tensor:
     return (result * weights).sum()
 
 
-@pytest.mark.parametrize("kind", ["torch", "coo", "csr", "d,d", "d,s", "o,o"])
+@pytest.mark.parametrize(
+    "kind", ["torch", "coo", "csr", "csc", "d,d", "d,s", "s,s", "o,o", "s,d@10"]
+)
 @pytest.mark.parametrize("shape", [(1, 6), (5, 1)])
 def test_the_gradient_of_a_broadcast_operand_sums_over_its_broadcast_modes(kind, shape):
-    """Each route (a view, a squeezed COO tensor, a squeezed STensor, a label of its
-    own) gives the gradient the operand gets from torch on dense copies: everywhere for
-    a torch operand and a dense STensor, at the stored coordinates for a sparse STensor.
+    """Each kind of squeeze (a view, a squeezed COO or CSR tensor, a squeezed STensor)
+    gives the gradient the operand gets from torch on dense copies: everywhere for a
+    torch operand and a dense STensor, at the stored coordinates for a sparse STensor.
     The result is dense, so a torch sparse operand's gradient is its whole gradient."""
 
     a = _random((5, 6), 0.6)
