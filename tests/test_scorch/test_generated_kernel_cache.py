@@ -40,6 +40,7 @@ import torch
 import scorch
 import scorch._core.ops as ops  # type: ignore[import-untyped]
 import scorch._core.stensor as stensor_module  # type: ignore[import-untyped]
+from scorch._core import elementwise  # type: ignore[import-untyped]
 from scorch import STensor  # type: ignore[import-untyped]
 from scorch._core.compiler.cin_analysis import (  # type: ignore[import-untyped]
     full_cin_verification,
@@ -506,9 +507,11 @@ def _negative_control(
 # -- the rows ---------------------------------------------------------------------------
 #
 # Each row is (name, what call 2 changes, the key positions it changes, verdict).  The
-# positions are those of the keys built in stensor.py and ops.py; the layout (position 1,
-# and 2 for the second operand of __add__ and spmv) holds format, mode order, rank,
-# extents and index dtype.  The device is keyed too and has no row: a tensor off the CPU
+# positions are those of the keys built in stensor.py, ops.py and elementwise.py; the
+# layout (position 1, and 2 for the second operand of spmv) holds format, mode order,
+# rank, extents and index dtype.  A sum's key (elementwise._sum_kernel) holds the
+# result's format, mode order, physical shape and dtype at 1-4, and each addend's
+# layout, dtype, device, modes and scale dtype at 5.  The device is keyed too and has no row: a tensor off the CPU
 # is refused when it is made (storage.py, TensorDeviceError).  ``to_dense`` and
 # ``to_sparse`` key whether the source has an index (their build_cin branches on it) and
 # have no row for it either: every storage on this tree has one
@@ -642,8 +645,12 @@ _CHANGE_MODE_ORDER_ROWS = (
 
 
 def _add(
-    left: Optional[Dict[str, Any]] = None, right: Optional[Dict[str, Any]] = None
+    left: Optional[Dict[str, Any]] = None,
+    right: Optional[Dict[str, Any]] = None,
+    result: Optional[str] = None,
 ) -> Case:
+    """``A + B``, or ``elementwise.add(A, B, format=result)`` when ``result`` is given."""
+
     left_spec = {"seed": 1, **(left or {})}
     right_spec = {"seed": 2, "name": "B", **(right or {})}
 
@@ -651,7 +658,10 @@ def _add(
         a, a_logical = _tensor(**left_spec)
         b, b_logical = _tensor(**right_spec)
         dtype = torch.promote_types(a.dtype, b.dtype)
-        return a + b, a_logical.to(dtype) + b_logical.to(dtype)
+        expected = a_logical.to(dtype) + b_logical.to(dtype)
+        if result is not None:
+            return elementwise.add(a, b, format=result), expected
+        return a + b, expected
 
     return run
 
@@ -660,14 +670,20 @@ def _both(**spec: Any) -> Dict[str, Any]:
     return {"left": dict(spec), "right": dict(spec)}
 
 
+# The result takes the left operand's format (elementwise._default_layout), so the left
+# format enters the result's position too.
 _ADD_ROWS = (
-    ("left format", {"left": {"fmt": "ss"}}, (1,), CHANGES_KERNEL),
-    ("right format", {"right": {"fmt": "ss"}}, (2,), CHANGES_KERNEL),
-    ("left value dtype", {"left": {"dtype": F32}}, (3,), CHANGES_KERNEL),
-    ("right value dtype", {"right": {"dtype": F32}}, (4,), CHANGES_KERNEL),
-    ("index dtype", _both(index_dtype=I64), (1, 2), SAME_KERNEL),
-    ("rank", _both(shape=(4, 3, 5), fmt="sss"), (1, 2), CHANGES_KERNEL),
-    ("first extent", _both(shape=(7, 5)), (1, 2), SAME_KERNEL),
+    ("left format", {"left": {"fmt": "ss"}}, (1, 5), CHANGES_KERNEL),
+    ("right format", {"right": {"fmt": "ss"}}, (5,), CHANGES_KERNEL),
+    ("result format", {"result": "ss"}, (1,), CHANGES_KERNEL),
+    ("left value dtype", {"left": {"dtype": F32}}, (5,), CHANGES_KERNEL),
+    ("right value dtype", {"right": {"dtype": F32}}, (5,), CHANGES_KERNEL),
+    ("both value dtypes", _both(dtype=F32), (4, 5), CHANGES_KERNEL),
+    ("index dtype", _both(index_dtype=I64), (5,), SAME_KERNEL),
+    ("rank", _both(shape=(4, 3, 5), fmt="sss"), (1, 2, 3, 5), CHANGES_KERNEL),
+    ("first extent", _both(shape=(7, 5)), (3, 5), SAME_KERNEL),
+    # A right operand of extent 1 along the rows is read without the row index.
+    ("broadcast right", {"right": {"shape": (1, 5)}}, (5,), CHANGES_KERNEL),
 )
 
 
@@ -704,7 +720,7 @@ _ENTRIES: Dict[str, Tuple[Callable[..., Case], tuple, str, int, Dict[str, str]]]
         7,
         {},
     ),
-    "__add__": (_add, _ADD_ROWS, "add", 7, {}),
+    "__add__": (_add, _ADD_ROWS, "elementwise_sum", 6, {}),
     # spmv refuses a requested schedule before it builds its key.  Full CIN verification
     # accepts spmv's CIN (test_where_scoped_workspace_reduction.py), so its row is the
     # one every entry has.
@@ -1018,7 +1034,10 @@ def test_addition_moves_its_right_operand_under_its_own_options(seen: _Seen) -> 
     )
     seen.reset()
     _warm_call_hits_its_conversions(case, seen)
-    assert {key[0] for key, _ in _kept().lookups} == {"change_mode_order", "add"}
+    assert {key[0] for key, _ in _kept().lookups} == {
+        "change_mode_order",
+        "elementwise_sum",
+    }
 
 
 def _spmv_branch() -> Tuple[Any, Any]:

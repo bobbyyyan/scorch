@@ -121,7 +121,7 @@ from ..exceptions import (
     raise_if_native_coded,
 )
 from .format import LevelFormat, LevelType, TensorFormat, parse_format
-from .layout import SUPPORTED_VALUE_DTYPES, TensorMetadata
+from .layout import SUPPORTED_VALUE_DTYPES, TensorMetadata, common_value_dtype
 
 # Read through their modules at call time: tests lower the position bound
 # (``result_bound.MAX_INDEX_POSITION``), empty the caches (``stensor._RESULT_BOUNDS``) and
@@ -133,8 +133,8 @@ from .stensor import (
     STensor,
     _call_compilation,
     _call_options,
-    _finalize_generated_mode_indices,
     _nested_conversion_options,
+    _wrap_generated_result,
 )
 from .stensor_grad import drop as _drop
 from .stensor_grad import history as _history
@@ -255,21 +255,45 @@ def _on_cpu(operands: Sequence[_Operand], entry: str) -> None:
 
 
 def _broadcast_shape(operands: Sequence[_Operand], entry: str) -> Tuple[int, ...]:
+    """torch's broadcast shape of the operands: aligned at the right, each pair of
+    extents equal or one of them 1 (an extent 0 broadcasts only against 1).  Written
+    out rather than ``torch.broadcast_shapes``, whose symbolic-shape checks cost more
+    than a small sum's kernel; the shapes here are concrete integers."""
+
     shapes = [operand.shape for operand in operands]
-    try:
-        return tuple(int(n) for n in torch.broadcast_shapes(*shapes))
-    except RuntimeError:
-        raise BroadcastShapeError(
-            f"{entry}(): shapes {', '.join(str(list(s)) for s in shapes)} do not "
-            "broadcast: aligned at the right, each pair of extents must be equal or "
-            "have a 1"
-        ) from None
+    result = list(shapes[0])
+    for shape in shapes[1:]:
+        if shape == tuple(result):
+            continue
+        if len(shape) > len(result):
+            result = [1] * (len(shape) - len(result)) + result
+        lead = len(result) - len(shape)
+        for mode, extent in enumerate(shape):
+            have = result[lead + mode]
+            if extent == have or extent == 1:
+                continue
+            if have != 1:
+                raise BroadcastShapeError(
+                    f"{entry}(): shapes {', '.join(str(list(s)) for s in shapes)} do "
+                    "not broadcast: aligned at the right, each pair of extents must be "
+                    "equal or have a 1"
+                )
+            result[lead + mode] = extent
+    return tuple(result)
 
 
 def _result_dtype(operands: Sequence[_Operand], entry: str) -> torch.dtype:
     """torch.result_type of the operands; refused when Scorch does not store it."""
 
     a, b = operands
+    if a.shape and b.shape:
+        # Two tensors of rank one or more: torch.result_type is promote_types, which
+        # common_value_dtype applies and refuses as the other sums do.
+        return common_value_dtype(
+            cast(torch.dtype, a.dtype),
+            cast(torch.dtype, b.dtype),
+            operation=f"{entry}()",
+        )
     if a.kind == _NUMBER and b.kind == _NUMBER:
         dtype = torch.result_type(torch.tensor(a.given), b.given)
     else:
@@ -278,7 +302,7 @@ def _result_dtype(operands: Sequence[_Operand], entry: str) -> torch.dtype:
         raise UnsupportedDtypePromotionError(
             f"{entry}() of operands with dtypes "
             f"{', '.join(str(op.dtype or type(op.given).__name__) for op in operands)} "
-            f"gives {dtype}, which Scorch does not store"
+            f"needs {dtype}, which Scorch does not store"
         )
     return dtype
 
@@ -286,6 +310,9 @@ def _result_dtype(operands: Sequence[_Operand], entry: str) -> torch.dtype:
 def _checked_alpha(alpha: Any, dtype: torch.dtype, entry: str) -> Any:
     """``alpha`` as a Python number, refused as torch refuses it for ``dtype``."""
 
+    if type(alpha) is int:
+        # Not a bool, real and integral: every check below passes.
+        return alpha
     if isinstance(alpha, torch.Tensor) and alpha.dim() == 0:
         alpha = alpha.item()
     if not isinstance(alpha, numbers.Number):
@@ -349,7 +376,11 @@ def _default_layout(
         tensors = [op for op in tensors if not _is_dense_format(op)] or tensors
     if not tensors:
         return TensorFormat([LevelFormat(LevelType.DENSE)] * rank), list(range(rank))
-    pick = next((op for op in tensors if op.shape == shape), None)
+    pick = None
+    for op in tensors:
+        if op.shape == shape:
+            pick = op
+            break
     if pick is None:
         pick = next((op for op in tensors if len(op.shape) == rank), tensors[0])
     tensor_format, order = _own_layout(pick)
@@ -379,6 +410,8 @@ def _requested_layout(
     :func:`_default_layout`."""
 
     tensor_format, order = _default_layout(operands, shape, product)
+    if not kwargs:
+        return tensor_format, order
     requested = _ops._require_output_format_rank(
         kwargs.get("format"), len(shape), entry
     )
@@ -587,11 +620,19 @@ def _rank_zero(value: Any, dtype: torch.dtype) -> STensor:
 
 
 def _term(
-    operand: _Operand, coefficient: Any, shape: Tuple[int, ...], dtype: torch.dtype
+    operand: _Operand,
+    coefficient: Any,
+    shape: Tuple[int, ...],
+    dtype: torch.dtype,
+    recorded: bool = True,
 ) -> _Term:
     """``coefficient * operand`` as an addend of a result of ``shape``: a number or 0-d
     tensor folded into one rank-0 operand; any other operand squeezed along the modes it
-    is broadcast along, with a rank-0 scale when ``coefficient`` is not 1."""
+    is broadcast along, with a rank-0 scale when ``coefficient`` is not 1.
+
+    ``recorded``: the call is recorded for autograd, so the term is the operand detached
+    (its derivative reads that snapshot, which a later in-place write to the operand does
+    not reach).  An unrecorded call reads an STensor without history as it is."""
 
     if operand.kind == _NUMBER:
         return _Term(_rank_zero(operand.given * coefficient, dtype), (), None, ())
@@ -603,21 +644,26 @@ def _term(
         if coefficient != 1:
             value = value * coefficient
         return _Term(_rank_zero(value, dtype), (), None, ())
-    given = operand.given.detach()
-    lead = len(shape) - len(operand.shape)
-    broadcast = tuple(
-        mode
-        for mode, extent in enumerate(operand.shape)
-        if extent == 1 and shape[lead + mode] != 1
-    )
-    if broadcast:
+    given = operand.given
+    if recorded or not isinstance(given, STensor) or _history(given) is not None:
+        # No squeeze below records history of its own.
+        given = given.detach()
+    own = operand.shape
+    lead = len(shape) - len(own)
+    broadcast: Tuple[int, ...] = ()
+    if own == shape[lead:]:
+        modes = tuple(range(lead, len(shape)))
+    else:
+        broadcast = tuple(
+            mode
+            for mode, extent in enumerate(own)
+            if extent == 1 and shape[lead + mode] != 1
+        )
         given = _broadcasting.squeeze(given, broadcast)
+        modes = tuple(lead + mode for mode in range(len(own)) if mode not in broadcast)
     tensor = given if isinstance(given, STensor) else STensor.from_torch(given)
-    modes = tuple(
-        lead + mode for mode in range(len(operand.shape)) if mode not in broadcast
-    )
     scale = None if coefficient == 1 else _rank_zero(coefficient, dtype)
-    return _Term(cast(STensor, tensor), modes, scale, broadcast)
+    return _Term(tensor, modes, scale, broadcast)
 
 
 def _access_key(index_vars: Sequence[IndexVar]) -> Any:
@@ -664,8 +710,8 @@ def _sum_kernel(
 
     rank = len(shape)
     order = list(order)
-    physical = tuple(shape[mode] for mode in order)
-    loop_position = {mode: at for at, mode in enumerate(order)}
+    physical = tuple([shape[mode] for mode in order])
+    loop_position = dict(zip(order, range(rank)))
     options = _call_options(None, None, None)
     compilation_context: Optional[CompilationContext] = None
     if options.requested_schedule is not None:
@@ -685,7 +731,8 @@ def _sum_kernel(
             tensor.change_mode_order(
                 wanted, **_nested_conversion_options(options, compilation_context)
             )
-        read.append(_Term(tensor, term.modes, term.scale, term.squeezed))
+            term = _Term(tensor, term.modes, term.scale, term.squeezed)
+        read.append(term)
     compilation = _call_compilation(options, compilation_context)
     key = (
         "elementwise_sum",
@@ -694,14 +741,16 @@ def _sum_kernel(
         physical,
         dtype,
         tuple(
-            (
-                term.tensor.layout,
-                term.tensor.dtype,
-                term.tensor.device,
-                term.modes,
-                None if term.scale is None else term.scale.dtype,
-            )
-            for term in read
+            [
+                (
+                    term.tensor.layout,
+                    term.tensor.dtype,
+                    term.tensor.device,
+                    term.modes,
+                    None if term.scale is None else term.scale.dtype,
+                )
+                for term in read
+            ]
         ),
         options.reuse_key,
     )
@@ -748,34 +797,26 @@ def _sum_kernel(
     module = _stensor._generated_kernel(
         key, options, compilation, build_cin, _stensor._compile_with_default_filter
     )
+    # The stored values tensors themselves, as ops hands them to native code: not
+    # ``storage.value``, a new detached alias per read (``STensor._raw_values``).
     arguments: List[Any] = [physical]
     for term in read:
         if term.scale is not None:
             arguments += [
                 (),
                 term.scale._native_mode_indices(),
-                term.scale.storage.value,
+                term.scale._raw_values,
             ]
         tensor = term.tensor
-        arguments += [tensor.shape, tensor._native_mode_indices(), tensor.storage.value]
+        arguments += [tensor.shape, tensor._native_mode_indices(), tensor._raw_values]
     try:
         computed = module.evaluate(*arguments)
     except RuntimeError as error:
         raise_if_native_coded(error)
         raise
-    return cast(
-        STensor,
-        STensor._from_parts(
-            None,
-            physical,
-            tensor_format,
-            _finalize_generated_mode_indices(
-                tensor_format, computed.storage.index.mode_indices
-            ),
-            computed.storage.value,
-            mode_order=order,
-        ),
-    )
+    # As every generated kernel's result: the arrays the kernel just allocated are
+    # adopted, a dense result's fixed parts are shared (``_wrap_generated_result``).
+    return _wrap_generated_result(physical, tensor_format, computed, mode_order=order)
 
 
 # --------------------------------------------------------------------------- #
@@ -1138,7 +1179,8 @@ def _sum(
     alpha = _checked_alpha(alpha, dtype, entry)
     coefficients = (1, -alpha if negate else alpha)
     stensor_result = (
-        any(op.kind == _STENSOR for op in operands)
+        operands[0].kind == _STENSOR
+        or operands[1].kind == _STENSOR
         or "format" in kwargs
         or "output_mode_order" in kwargs
     )
@@ -1166,9 +1208,12 @@ def _summed(
         tensor_format, order = _requested_layout(kwargs, operands, shape, False, entry)
     else:
         tensor_format, order = _storage_for(layout, len(shape))
-    terms = [_term(op, c, shape, dtype) for op, c in zip(operands, coefficients)]
+    recorded = _gradient_wanted(operands[0].given, operands[-1].given)
+    terms = [
+        _term(op, c, shape, dtype, recorded) for op, c in zip(operands, coefficients)
+    ]
     result = _sum_kernel(terms, shape, tensor_format, order, dtype)
-    if _gradient_wanted(operands[0].given, operands[-1].given):
+    if recorded:
         records = [
             _TermRecord(op, term, c)
             for op, term, c in zip(operands, terms, coefficients)

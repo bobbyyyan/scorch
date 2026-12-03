@@ -962,11 +962,19 @@ _CHECK_GENERATED_KERNEL_HITS = [
 ]
 
 
+# ``scorch._core.elementwise`` once imported: an import statement per operator call costs
+# more than the call's shape and type checks.
+_ELEMENTWISE_MODULE: List[Any] = []
+
+
 def _elementwise() -> Any:
     """``scorch._core.elementwise``, read at call time: it imports this module."""
 
+    if _ELEMENTWISE_MODULE:
+        return _ELEMENTWISE_MODULE[0]
     from . import elementwise
 
+    _ELEMENTWISE_MODULE.append(elementwise)
     return elementwise
 
 

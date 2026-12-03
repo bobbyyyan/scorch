@@ -135,7 +135,11 @@ _SUMS: List[Tuple[Tuple[int, ...], str, Tuple[int, ...], str]] = [
     ((5, 6), "d,s", (3, 5, 6), "o,o,o"),
     ((3, 1, 6), "s,s,s", (5, 1), "d,s"),
 ]
-_FORMATS = {1: ["d", "s"], 2: ["d,d", "d,s", "s,s", "o,o"], 3: ["d,d,d", "d,s,s", "o,o,o"]}
+_FORMATS = {
+    1: ["d", "s"],
+    2: ["d,d", "d,s", "s,s", "o,o"],
+    3: ["d,d,d", "d,s,s", "o,o,o"],
+}
 
 
 def _sum_ids(case):
@@ -195,11 +199,49 @@ def test_augmented_assignment_rebinds_to_a_new_tensor():
     torch.testing.assert_close(_dense(a), da + db, **EXACT)
 
 
+def _index_buffers(tensor: STensor) -> set:
+    """Every distinct storage an STensor's index arrays sit in."""
+
+    return {
+        array.untyped_storage().data_ptr()
+        for level in tensor._storage._mode_indices
+        for array in level
+    }
+
+
+@pytest.mark.parametrize("case", ["same shape", "row", "broadcast_to", "alpha"])
+@pytest.mark.parametrize("fmt", ["d,s", "s,s", "o,o", "s,d"])
+def test_a_sums_index_arrays_are_its_own(fmt, case):
+    """A sum's result adopts the index arrays its generated kernel allocated
+    (``_wrap_generated_result``), which is sound only while none of them is an
+    operand's: a write through one would reach the other."""
+
+    a = _operand(_random((5, 6), 0.4, 11), fmt)
+    b = _operand(_random((5, 6), 0.4, 12), fmt)
+    row = _operand(_random((1, 6), 0.6, 13), fmt)
+    if case == "same shape":
+        result = a + b
+    elif case == "row":
+        result = a - row
+    elif case == "broadcast_to":
+        result = elementwise.broadcast_to(row, (5, 6))
+    else:
+        result = elementwise.add(a, b, alpha=2)
+    assert isinstance(result, STensor)
+    operands = _index_buffers(a) | _index_buffers(b) | _index_buffers(row)
+    assert not _index_buffers(result) & operands
+
+
 @pytest.mark.parametrize("kind", ["d,s", "s,s", "o,o", "d,d", "d,s@10"])
 def test_a_number_or_a_0d_tensor_is_added_at_every_coordinate(kind):
     d = _random((5, 6), 0.5, 4)
     a = _operand(d, kind, "A")
-    for other in (2.5, 3, torch.tensor(1.5, dtype=F64), scorch.from_torch(torch.tensor(0.25, dtype=F64))):
+    for other in (
+        2.5,
+        3,
+        torch.tensor(1.5, dtype=F64),
+        scorch.from_torch(torch.tensor(0.25, dtype=F64)),
+    ):
         value = float(other) if not isinstance(other, STensor) else 0.25
         torch.testing.assert_close(_dense(a + other), d + value, **EXACT)
         torch.testing.assert_close(_dense(other + a), d + value, **EXACT)
@@ -272,7 +314,9 @@ _PRODUCTS = [
 ]
 
 
-@pytest.mark.parametrize("case", _PRODUCTS, ids=[_sum_ids(c).replace("+", "*") for c in _PRODUCTS])
+@pytest.mark.parametrize(
+    "case", _PRODUCTS, ids=[_sum_ids(c).replace("+", "*") for c in _PRODUCTS]
+)
 def test_a_product_broadcasts_as_torch_does_into_each_result_format(case):
     shape_a, kind_a, shape_b, kind_b = case
     da, db = _random(shape_a, 0.5, 1), _random(shape_b, 0.5, 2)
@@ -315,7 +359,10 @@ def test_a_number_factor_or_divisor_maps_the_stored_values(kind):
         (a / 4, d / 4),
         (a // 0.5, d // 0.5),
         (elementwise.true_divide(a, 2), d / 2),
-        (elementwise.div(a, 3, rounding_mode="trunc"), torch.div(d, 3, rounding_mode="trunc")),
+        (
+            elementwise.div(a, 3, rounding_mode="trunc"),
+            torch.div(d, 3, rounding_mode="trunc"),
+        ),
         (-a, -d),
         (elementwise.neg(a), -d),
         (elementwise.negative(a), -d),
@@ -534,7 +581,9 @@ def test_sums_and_products_pass_gradcheck_and_gradgradcheck(
 
 @pytest.mark.parametrize("kind", ["coo", "csr", "csc"])
 @pytest.mark.parametrize("other_shape", [(5, 6), (6,), (5, 1), ()])
-def test_a_torch_sum_with_a_dense_result_passes_gradcheck_in_forward_mode(kind, other_shape):
+def test_a_torch_sum_with_a_dense_result_passes_gradcheck_in_forward_mode(
+    kind, other_shape
+):
     constant = _operand(_random((5, 6), 0.5, 1), kind)
     x = _random(other_shape, 1.0, 2).requires_grad_(True)
     for function in (
@@ -581,7 +630,9 @@ def test_a_tangent_without_history_through_an_stensor_result_is_refused():
             with pytest.raises(STensorForwardTangentError) as caught:
                 call()
             assert defect_code(caught.value) == "stensor_forward_tangent_unsupported"
-        factor = fwad.make_dual(torch.tensor(2.0, dtype=F64), torch.tensor(1.0, dtype=F64))
+        factor = fwad.make_dual(
+            torch.tensor(2.0, dtype=F64), torch.tensor(1.0, dtype=F64)
+        )
         with pytest.raises(STensorForwardTangentError):
             base * factor
 
@@ -658,9 +709,7 @@ def test_in_place_refusals():
     assert tuple(row.logical_shape) == (1, 6)
     grown = _operand(d, "d,s", "G")
     grown.add_(_operand(_random((1, 6), 0.5, 3), "s,s", "S"))
-    torch.testing.assert_close(
-        _dense(grown), d + _random((1, 6), 0.5, 3), **EXACT
-    )
+    torch.testing.assert_close(_dense(grown), d + _random((1, 6), 0.5, 3), **EXACT)
 
 
 def test_an_in_place_result_of_a_wider_dtype_is_cast_back():
@@ -686,39 +735,100 @@ def _sparse(shape=(5, 6)):
 @pytest.mark.parametrize(
     ("call", "error", "code"),
     [
-        (lambda: _sparse() + _sparse((5, 4)), BroadcastShapeError, "broadcast_shapes_incompatible"),
-        (lambda: _sparse() * _sparse((4,)), BroadcastShapeError, "broadcast_shapes_incompatible"),
-        (lambda: _sparse() + "x", ElementwiseOperandTypeError, "elementwise_operand_type_invalid"),
-        (lambda: elementwise.add(_sparse(), [1.0]), ElementwiseOperandTypeError, "elementwise_operand_type_invalid"),
+        (
+            lambda: _sparse() + _sparse((5, 4)),
+            BroadcastShapeError,
+            "broadcast_shapes_incompatible",
+        ),
+        (
+            lambda: _sparse() * _sparse((4,)),
+            BroadcastShapeError,
+            "broadcast_shapes_incompatible",
+        ),
+        (
+            lambda: _sparse() + "x",
+            ElementwiseOperandTypeError,
+            "elementwise_operand_type_invalid",
+        ),
+        (
+            lambda: elementwise.add(_sparse(), [1.0]),
+            ElementwiseOperandTypeError,
+            "elementwise_operand_type_invalid",
+        ),
         (
             lambda: _sparse() + torch.ones(4, 6, dtype=F64).to_sparse_bsr((2, 2)),
             ElementwiseLayoutError,
             "elementwise_operand_layout_unsupported",
         ),
-        (lambda: elementwise.add(_sparse(), _sparse(), alpha=True), ElementwiseAlphaError, "elementwise_alpha_invalid"),
-        (lambda: elementwise.add(_sparse(), _sparse(), alpha=1j), ElementwiseAlphaError, "elementwise_alpha_invalid"),
         (
-            lambda: scorch.from_torch(torch.ones(2, 2, dtype=torch.int64)).to_sparse("ds").add(
-                scorch.from_torch(torch.ones(2, 2, dtype=torch.int64)).to_sparse("ds"), alpha=0.5
+            lambda: elementwise.add(_sparse(), _sparse(), alpha=True),
+            ElementwiseAlphaError,
+            "elementwise_alpha_invalid",
+        ),
+        (
+            lambda: elementwise.add(_sparse(), _sparse(), alpha=1j),
+            ElementwiseAlphaError,
+            "elementwise_alpha_invalid",
+        ),
+        (
+            lambda: scorch.from_torch(torch.ones(2, 2, dtype=torch.int64))
+            .to_sparse("ds")
+            .add(
+                scorch.from_torch(torch.ones(2, 2, dtype=torch.int64)).to_sparse("ds"),
+                alpha=0.5,
             ),
             ElementwiseAlphaError,
             "elementwise_alpha_invalid",
         ),
-        (lambda: elementwise.add(_sparse(), 1.0, out=torch.empty(5, 6)), ElementwiseOutError, "elementwise_out_unsupported"),
-        (lambda: elementwise.mul(_sparse(), 2.0, out=torch.empty(5, 6)), ElementwiseOutError, "elementwise_out_unsupported"),
-        (lambda: _sparse() / torch.ones(6, dtype=F64), DivisorNotScalarError, "elementwise_divisor_not_scalar"),
-        (lambda: torch.ones(5, 6, dtype=F64) / _sparse(), SparseDivisorError, "elementwise_sparse_divisor"),
-        (lambda: 1.0 / _sparse(), SparseDivisorError, "elementwise_sparse_divisor"),
-        (lambda: _sparse() // _sparse(), SparseDivisorError, "elementwise_sparse_divisor"),
         (
-            lambda: scorch.from_torch(torch.ones(2, 2, dtype=torch.int8)).to_sparse("ds")
+            lambda: elementwise.add(_sparse(), 1.0, out=torch.empty(5, 6)),
+            ElementwiseOutError,
+            "elementwise_out_unsupported",
+        ),
+        (
+            lambda: elementwise.mul(_sparse(), 2.0, out=torch.empty(5, 6)),
+            ElementwiseOutError,
+            "elementwise_out_unsupported",
+        ),
+        (
+            lambda: _sparse() / torch.ones(6, dtype=F64),
+            DivisorNotScalarError,
+            "elementwise_divisor_not_scalar",
+        ),
+        (
+            lambda: torch.ones(5, 6, dtype=F64) / _sparse(),
+            SparseDivisorError,
+            "elementwise_sparse_divisor",
+        ),
+        (lambda: 1.0 / _sparse(), SparseDivisorError, "elementwise_sparse_divisor"),
+        (
+            lambda: _sparse() // _sparse(),
+            SparseDivisorError,
+            "elementwise_sparse_divisor",
+        ),
+        (
+            lambda: scorch.from_torch(torch.ones(2, 2, dtype=torch.int8)).to_sparse(
+                "ds"
+            )
             + scorch.from_torch(torch.ones(2, 2, dtype=torch.uint8)).to_sparse("ds"),
             UnsupportedDtypePromotionError,
             "unsupported_dtype_promotion",
         ),
-        (lambda: _sparse() + 1j, UnsupportedDtypePromotionError, "unsupported_dtype_promotion"),
-        (lambda: elementwise.add(_sparse(), _sparse(), schedule=1), KeywordArgumentError, "unknown_keyword_argument"),
-        (lambda: elementwise.add(_sparse(), _sparse(), format="s"), TensorValidationError, "einsum_output_format_rank_mismatch"),
+        (
+            lambda: _sparse() + 1j,
+            UnsupportedDtypePromotionError,
+            "unsupported_dtype_promotion",
+        ),
+        (
+            lambda: elementwise.add(_sparse(), _sparse(), schedule=1),
+            KeywordArgumentError,
+            "unknown_keyword_argument",
+        ),
+        (
+            lambda: elementwise.add(_sparse(), _sparse(), format="s"),
+            TensorValidationError,
+            "einsum_output_format_rank_mismatch",
+        ),
         (
             lambda: elementwise.add(_sparse(), _sparse(), output_mode_order=[0, 0]),
             TensorValidationError,
