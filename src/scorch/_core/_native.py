@@ -94,6 +94,21 @@ class NativeExtension:
 
 SCORCH_OPS = NativeExtension(EXTENSION_NAME, SOURCES, EXTRA_COMPILE_ARGS)
 
+# Scorch's kernels for torch's own + and - of sparse tensors and its COO to_dense
+# (torch_operators.py), which replace torch's for its sparse CPU dispatch keys. A module
+# of its own, so scorch_ops's code, and where its kernels sit in memory, is unchanged.
+TORCH_SPARSE = NativeExtension(
+    "scorch_torch_sparse",
+    ("torch_sparse_operators.cpp",),
+    (
+        # No -ffast-math: the merge returns torch's values bit for bit, signed zeros
+        # included (torch_sparse_operators.cpp, Arithmetic).
+        "-O3",
+        "-march=native",
+        "-funroll-loops",
+    ),
+)
+
 # Files under scorch/csrc that a build copies and its identity covers: every source and
 # header, not only the ones a translation unit names today, so a header added later
 # can never be left out of the identity.
@@ -170,6 +185,10 @@ _CHILD_PROGRAM = (
 # A compiled scorch_ops to load in place of the cache's; see ``load``.
 LIBRARY_VARIABLE = "SCORCH_OPS_LIBRARY"
 
+# A compiled scorch_torch_sparse to load in place of the cache's; see
+# ``load_torch_sparse``.
+TORCH_SPARSE_LIBRARY_VARIABLE = "SCORCH_TORCH_SPARSE_LIBRARY"
+
 # Where the build looks for Homebrew's OpenMP header on macOS (``_native_build.py``).
 _HOMEBREW_OPENMP = ("/opt/homebrew/opt/libomp", "/usr/local/opt/libomp")
 
@@ -199,6 +218,9 @@ _KNOWN_FAILURES: Tuple[Tuple[str, str], ...] = (
 
 # The module ``load`` returned, once it has.
 _module: Optional[ModuleType] = None
+
+# The module ``load_torch_sparse`` returned, once it has.
+_torch_sparse: Optional[ModuleType] = None
 
 
 def _say(text: str) -> None:
@@ -808,26 +830,59 @@ def load() -> ModuleType:
         # anew) puts the same module back.
         sys.modules[EXTENSION_NAME] = _module
         return _module
-    library = library_override()
-    if library is not None:
-        if not os.path.isfile(library):
-            raise ScorchImportError(
-                f"{LIBRARY_VARIABLE} names {library}, which is not a file",
-                code="native_extension_load_failed",
-            )
-    else:
-        files = native_files()
-        identity = build_identity(files)
-        directory = os.path.join(
-            cache_directory(), "native", build_directory_name(identity)
-        )
-        library = os.path.join(directory, SCORCH_OPS.library_name())
-        if not os.path.isfile(library):
-            compile_extension(SCORCH_OPS, directory, files, identity)
+    library = _compiled_library(SCORCH_OPS, LIBRARY_VARIABLE)
     module = load_extension_file(EXTENSION_NAME, library)
     sys.modules[EXTENSION_NAME] = module
     _module = module
     return module
+
+
+def _compiled_library(extension: NativeExtension, variable: str) -> str:
+    """The file to load ``extension`` from: ``$<variable>`` if it is set, else the
+    cache's build for this identity, compiled first if it is not there yet."""
+
+    override = os.environ.get(variable)
+    if override:
+        library = os.path.abspath(override)
+        if not os.path.isfile(library):
+            raise ScorchImportError(
+                f"{variable} names {library}, which is not a file",
+                code="native_extension_load_failed",
+            )
+        return library
+    files = native_files(extension)
+    identity = build_identity(files, extension)
+    directory = os.path.join(
+        cache_directory(), "native", build_directory_name(identity)
+    )
+    library = os.path.join(directory, extension.library_name())
+    if not os.path.isfile(library):
+        compile_extension(extension, directory, files, identity)
+    return library
+
+
+def load_torch_sparse() -> ModuleType:
+    """The scorch_torch_sparse module for this installation, compiled first if it has
+    to be.
+
+    It is loaded the first time ``torch_operators`` needs it, so with
+    ``SCORCH_TORCH_OPERATORS=0`` at import nothing compiles it, and it is not put in
+    ``sys.modules``: nothing imports it by name. With ``$SCORCH_TORCH_SPARSE_LIBRARY``
+    set, it is loaded from that file and nothing is compiled, as ``load`` does with
+    ``$SCORCH_OPS_LIBRARY``.
+    """
+
+    global _torch_sparse
+    if _torch_sparse is None:
+        library = _compiled_library(TORCH_SPARSE, TORCH_SPARSE_LIBRARY_VARIABLE)
+        _torch_sparse = load_extension_file(TORCH_SPARSE.name, library)
+    return _torch_sparse
+
+
+def loaded_torch_sparse() -> Optional[ModuleType]:
+    """The module ``load_torch_sparse`` returned, or None before it has been called."""
+
+    return _torch_sparse
 
 
 def ensure_loaded() -> None:

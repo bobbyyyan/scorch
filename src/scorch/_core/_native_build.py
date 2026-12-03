@@ -30,6 +30,11 @@ from typing import Any, Iterable, Optional
 import torch
 from torch.utils.cpp_extension import BuildExtension, include_paths, library_paths
 
+# The extension modules Scorch compiles (scorch._core._native), each linked against torch
+# and its OpenMP runtime: scorch_ops, and scorch_torch_sparse (whose at::parallel_for is
+# OpenMP in torch's headers, so it needs -fopenmp and torch's runtime as well).
+_TORCH_EXTENSIONS = frozenset({"scorch_ops", "scorch_torch_sparse"})
+
 
 def _extend_unique(target: Any, attribute: str, values: Iterable[str]) -> None:
     current = list(getattr(target, attribute, None) or [])
@@ -78,7 +83,7 @@ class ScorchBuildExtension(BuildExtension):
         rebuild silently needed and that failed as soon as the recorded path changed.
         """
         super().build_extension(ext)
-        if platform.system() != "Darwin" or ext.name != "scorch_ops":
+        if platform.system() != "Darwin" or ext.name not in _TORCH_EXTENSIONS:
             return
         torch_omp = os.path.join(os.path.dirname(torch.__file__), "lib", "libomp.dylib")
         if not os.path.exists(torch_omp):
@@ -104,7 +109,7 @@ class ScorchBuildExtension(BuildExtension):
 
     def build_extensions(self) -> None:
         for extension in self.extensions:
-            if extension.name != "scorch_ops":
+            if extension.name not in _TORCH_EXTENSIONS:
                 continue
 
             _extend_unique(extension, "include_dirs", include_paths())

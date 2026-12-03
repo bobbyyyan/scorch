@@ -43,6 +43,7 @@ from ._core.tiling import (
 # scorch.sparse is torch.sparse's namespace with the calls Scorch answers itself;
 # without this import the module __getattr__ below would return torch.sparse.
 from . import sparse  # noqa: F401
+from ._core import torch_operators as _torch_operators
 
 # The import of _native is for its side effect, and torch has a _native of its own.
 del _native
@@ -74,6 +75,11 @@ def _keep_pre_core_module_names():
 
 _keep_pre_core_module_names()
 del _keep_pre_core_module_names
+
+# torch's own + and - of sparse tensors run Scorch's kernels from here on
+# (_core/torch_operators.py, module note); SCORCH_TORCH_OPERATORS=0 keeps torch's.
+_torch_operators.install_from_environment()
+del _torch_operators
 
 from_torch = STensor.from_torch
 from_coo = STensor.from_coo

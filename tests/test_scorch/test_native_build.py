@@ -36,6 +36,7 @@ CSRC = Path(_native.native_source_directory())
 # The variable that names a compiled scorch_ops to load instead of compiling one (the
 # documented name, spelled out so a rename breaks these tests).
 LIBRARY_VARIABLE = "SCORCH_OPS_LIBRARY"
+TORCH_SPARSE_LIBRARY_VARIABLE = "SCORCH_TORCH_SPARSE_LIBRARY"
 # The directory holding both the scorch package and scorch_ops.py.
 PACKAGE_ROOT = Path(scorch.__file__).resolve().parents[1]
 
@@ -128,6 +129,71 @@ def test_scorch_ops_is_the_build_its_identity_names() -> None:
         assert (directory / "src" / name).read_bytes() == contents
 
 
+def test_scorch_torch_sparse_is_the_build_its_identity_names() -> None:
+    module = _native.load_torch_sparse()
+    override = os.environ.get(TORCH_SPARSE_LIBRARY_VARIABLE)
+    if override and not os.path.samefile(override, module.__file__):
+        pytest.skip(f"{TORCH_SPARSE_LIBRARY_VARIABLE} names another build")
+    assert module is _native.load_torch_sparse() is _native.loaded_torch_sparse()
+    files = _native.native_files(_native.TORCH_SPARSE)
+    identity = _native.build_identity(files, _native.TORCH_SPARSE)
+    directory = (
+        Path(_native.cache_directory())
+        / "native"
+        / _native.build_directory_name(identity)
+    )
+    if override and Path(override) != directory / _native.TORCH_SPARSE.library_name():
+        pytest.skip(f"{TORCH_SPARSE_LIBRARY_VARIABLE} names a build outside the cache")
+    recorded = json.loads((directory / "build.json").read_text(encoding="utf-8"))
+    assert recorded == json.loads(json.dumps(identity))
+    assert recorded["extension"] == "scorch_torch_sparse"
+    assert "-ffast-math" not in recorded["extra_compile_args"]
+
+
+def test_scorch_torch_sparse_is_not_compiled_when_torch_keeps_its_kernels(
+    tmp_path: Path,
+) -> None:
+    """With ``SCORCH_TORCH_OPERATORS=0`` at import nothing needs the module, so a cache
+    without it stays without it."""
+
+    environment = _python_environment()
+    environment[LIBRARY_VARIABLE] = scorch_ops.__file__
+    environment.pop(TORCH_SPARSE_LIBRARY_VARIABLE, None)
+    environment["SCORCH_CACHE_DIR"] = str(tmp_path / "cache")
+    environment["SCORCH_TORCH_OPERATORS"] = "0"
+    program = (
+        "import scorch\n"
+        "from scorch._core import _native, torch_operators\n"
+        "assert _native.loaded_torch_sparse() is None\n"
+        "assert not torch_operators.installed()\n"
+        "torch_operators.uninstall()\n"
+        "assert _native.loaded_torch_sparse() is None\n"
+        "print('ok')\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", program],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.stdout.strip() == "ok", completed.stderr
+    assert "compiling" not in completed.stderr
+    assert not (tmp_path / "cache").exists()
+
+
+def test_a_scorch_torch_sparse_library_that_is_not_a_file_is_refused(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(_native, "_torch_sparse", None)
+    monkeypatch.setenv(TORCH_SPARSE_LIBRARY_VARIABLE, str(tmp_path / "missing.so"))
+    with pytest.raises(ScorchImportError) as raised:
+        _native.load_torch_sparse()
+    assert defect_code(raised.value) == "native_extension_load_failed"
+    assert TORCH_SPARSE_LIBRARY_VARIABLE in str(raised.value)
+
+
 def test_every_source_and_header_is_part_of_the_identity() -> None:
     on_disk = {
         path.name
@@ -135,10 +201,13 @@ def test_every_source_and_header_is_part_of_the_identity() -> None:
         if path.is_file() and path.suffix in {".h", ".hpp", ".cpp", ".cc", ".inc"}
     }
     assert {name for name, _ in _native.native_files()} == on_disk
-    # Each translation unit in csrc is one of scorch_ops' but the legacy pybind.cpp,
-    # so a new one cannot be left out of the extension.
+    # Each translation unit in csrc is one of scorch_ops' or scorch_torch_sparse's but
+    # the legacy pybind.cpp, so a new one cannot be left out of an extension.
     units = {name for name in on_disk if name.endswith((".cpp", ".cc"))}
-    assert units - {"pybind.cpp"} == set(_native.SOURCES)
+    assert units - {"pybind.cpp"} == set(_native.SOURCES) | set(
+        _native.TORCH_SPARSE.sources
+    )
+    assert not set(_native.SOURCES) & set(_native.TORCH_SPARSE.sources)
 
 
 @pytest.mark.parametrize("first", ["scorch", "scorch_ops"])

@@ -29,6 +29,22 @@ def _children_load_this_scorch_ops():
 
 
 @pytest.fixture(scope="session", autouse=True)
+def _children_load_this_scorch_torch_sparse(_children_load_this_scorch_ops):
+    """The same for scorch_torch_sparse, the module of Scorch's kernels for torch's own
+    sparse operators, which ``import scorch`` loads (and compiles, the first time)."""
+    if os.environ.get("SCORCH_TORCH_SPARSE_LIBRARY"):
+        yield
+        return
+    from scorch._core._native import load_torch_sparse
+
+    os.environ["SCORCH_TORCH_SPARSE_LIBRARY"] = load_torch_sparse().__file__
+    try:
+        yield
+    finally:
+        os.environ.pop("SCORCH_TORCH_SPARSE_LIBRARY", None)
+
+
+@pytest.fixture(scope="session", autouse=True)
 def _set_torch_extensions_dir(tmp_path_factory):
     old_value = os.environ.get("TORCH_EXTENSIONS_DIR")
     ext_dir = tmp_path_factory.mktemp("torch_extensions")
