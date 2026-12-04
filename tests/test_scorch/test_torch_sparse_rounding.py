@@ -250,6 +250,21 @@ CASES = {
         ),
         "add",
     ),
+    "csc + csc": (
+        lambda d: (
+            _compressed("csc", SMALL, 0.3, d, 1),
+            _compressed("csc", SMALL, 0.3, d, 2),
+        ),
+        "add add_",
+    ),
+    "csc + csc first empty": (
+        lambda d: (
+            _compressed("csc", SMALL, 0.0, d, 1),
+            _compressed("csc", SMALL, 0.3, d, 2),
+        ),
+        "add",
+    ),
+    "csc + itself": (lambda d: (_compressed("csc", SMALL, 0.3, d, 1),) * 2, "add"),
     "csr + itself": (lambda d: (_compressed("csr", SMALL, 0.3, d, 1),) * 2, "add add_"),
 }
 
@@ -310,10 +325,12 @@ def _left_to_torch(case, op, dtype, alpha):
     complex_alpha = isinstance(alpha, complex) and alpha.imag != 0
     if "values not contiguous" in case:
         return True
-    if case == "csr + itself":
+    if case in ("csr + itself", "csc + itself"):
         return True
-    if case.startswith("csr + csr"):
-        return dtype.is_complex and torch.backends.mkl.is_available() and alpha != 1
+    if case.startswith(("csr + csr", "csc + csc")):
+        if not (dtype.is_complex and torch.backends.mkl.is_available() and alpha != 1):
+            return False
+        return case.startswith("csr") or "empty" in case
     if not (dtype.is_complex and complex_alpha):
         return False
     if case.startswith("coo + coo"):
@@ -344,7 +361,7 @@ def test_values_are_torchs(case, op, dtype, alpha):
 
     def run():
         a = first.clone() if in_place else first
-        b = a if case == "csr + itself" else second
+        b = a if case.endswith("itself") else second
         return _call(op, a, b, alpha)
 
     try:

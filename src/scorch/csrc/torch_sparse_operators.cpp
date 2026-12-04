@@ -42,6 +42,7 @@
 
 #include <torch/extension.h>
 
+#include <ATen/Config.h>
 #include <ATen/Context.h>
 #include <ATen/Dispatch.h>
 #include <ATen/OpMathType.h>
@@ -1148,14 +1149,25 @@ bool strided_sum_left_to_torch(const at::Tensor& sparse, at::ScalarType dtype,
          (blas_rounds_alpha(dtype, alpha) && scatters_by_axpy(sparse));
 }
 
-// CSR + CSR (CSC + CSC) added, which torch's kernel computes where it has MKL: a matrix added
-// to itself it computes as a strided sum of the values, and complex values with alpha other
-// than one it leaves to MKL's sparse add. (Subtraction torch's kernel refuses.)
+// CSR + CSR (CSC + CSC) added, in the calls torch's kernel computes (it refuses subtraction):
+// a matrix added to itself, which it computes as a strided sum of the values on every host;
+// and, where torch is built with MKL (AT_MKL_ENABLED, torch's condition for its MKL sparse
+// add), complex values with alpha other than one when an operand stores nothing (a copy, or
+// the values times alpha) or both operands are CSR matrices of one dtype (MKL's sparse add).
+// Other complex sums torch's kernel refuses (CSC matrices that both store values, or two
+// dtypes), and Scorch's merge computes them.
 bool compressed_add_left_to_torch(const at::Tensor& self, const at::Tensor& other,
                                   const c10::Scalar& alpha) {
   if (self.is_same(other)) return true;
-  return at::isComplexType(at::promoteTypes(self.scalar_type(), other.scalar_type())) &&
-         at::hasMKL() && !is_one(alpha);
+#if AT_MKL_ENABLED()
+  if (!at::isComplexType(at::promoteTypes(self.scalar_type(), other.scalar_type())) ||
+      is_one(alpha))
+    return false;
+  if (self._nnz() == 0 || other._nnz() == 0) return true;
+  return self.layout() == c10::kSparseCsr && self.scalar_type() == other.scalar_type();
+#else
+  return false;
+#endif
 }
 
 // Scorch's native result for self + alpha * other when there is one (an undefined tensor

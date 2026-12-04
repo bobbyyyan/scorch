@@ -397,6 +397,15 @@ def test_a_compressed_sum(layout, index_dtype, dtype, op, shape, density):
         )
 
     (a, da), (b, db) = make(19), make(20)
+    # Complex values with alpha other than one, where torch has MKL: torch's kernel computes
+    # the sum (MKL's rounding of a complex product, which Scorch does not reproduce), so the
+    # result is torch's and is compared with torch's (test_torch_sparse_rounding.py too).
+    left_to_torch = (
+        op == "add alpha"
+        and dtype.is_complex
+        and torch.backends.mkl.is_available()
+        and layout is torch.sparse_csr
+    )
     T.reset_counts()
     if op == "+":
         ours, expected = a + b, da + db
@@ -405,12 +414,17 @@ def test_a_compressed_sum(layout, index_dtype, dtype, op, shape, density):
     else:
         T.reset_counts()
         # torch's dense sum with alpha, which (like the merge, and torch's COO kernel) rounds
-        # t + 3 * s once where the host fuses a multiply and an add.
+        # t + 3 * s once for float and double values.
         ours, expected = torch.add(a, b, alpha=3), torch.add(da, db, alpha=3)
-    assert T.counts()["native"] == 1
+    assert T.counts()["torch" if left_to_torch else "native"] == 1
     assert ours.layout is layout
     assert ours.dtype == dtype
-    assert torch.equal(ours.to_dense(), expected)
+    if left_to_torch:
+        theirs = torch_answer(lambda: torch.add(a, b, alpha=3))
+        assert torch.equal(ours.to_dense(), theirs.to_dense())
+        assert torch.allclose(ours.to_dense(), expected)
+    else:
+        assert torch.equal(ours.to_dense(), expected)
     compressed, plain = (
         (ours.crow_indices(), ours.col_indices())
         if layout is torch.sparse_csr
