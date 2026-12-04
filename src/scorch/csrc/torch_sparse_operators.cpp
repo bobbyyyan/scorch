@@ -19,13 +19,18 @@
 //     computes those with the same arithmetic. torch's kernel calls a BLAS axpy once per
 //     stored value and compares coordinates through
 //     tensor accessors; the merge compares coordinates in registers (specialized for one and
-//     two sparse modes) and merges coalesced operands in parallel above kParallelEntries. A
-//     strided tensor and a sparse one, in either order, and in place into a strided tensor:
-//     the sparse operand's values added into a copy of the strided one (accumulate), the copy
-//     and the additions fused block by block when the entries are ordered by their first
-//     coordinate (fill_and_accumulate).
+//     two sparse modes) and merges coalesced operands in parallel above kParallelEntries. For
+//     two CSR (CSC) matrices the result is MKL's sparse add as torch calls it where torch has
+//     MKL (elsewhere torch refuses the sum). A strided tensor and a sparse one, in either
+//     order, and in place into a strided tensor: the sparse operand's values added into a copy
+//     of the strided one (accumulate), the copy and the additions fused block by block when
+//     the entries are ordered by their first coordinate (fill_and_accumulate). Each value is
+//     rounded where torch's kernel rounds it on this architecture ("Values" below).
 //  2. torch's own kernel (at::native::add_sparse and the rest, called directly, not through
-//     the dispatcher), for every other call: its result and its errors are torch's.
+//     the dispatcher), for every other call: its result and its errors are torch's. That
+//     includes the calls whose result in torch depends on a path or a rounding Scorch does not
+//     reproduce: COO values that are not contiguous, a complex alpha handed to a BLAS, a CSR
+//     matrix added to itself (coo_merge_left_to_torch and the two functions after it).
 //  3. Scorch's element-wise sum (scorch._core.elementwise, through the Python route), for a call
 //     torch's kernel refuses and Scorch computes: operands that broadcast, a sparse operand
 //     plus a number, operands of two sparse layouts. When Scorch does not compute it either,
@@ -37,6 +42,7 @@
 
 #include <torch/extension.h>
 
+#include <ATen/Context.h>
 #include <ATen/Dispatch.h>
 #include <ATen/OpMathType.h>
 #include <ATen/Parallel.h>
@@ -55,6 +61,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <cstdint>
 #include <limits>
@@ -108,19 +115,98 @@ constexpr int64_t kScatterChunk = int64_t{1} << 12;
 // --------------------------------------------------------------------------------------------
 // Values: torch's arithmetic
 // --------------------------------------------------------------------------------------------
+//
+// torch computes y + a * x in three kinds of places, and rounds float and double values
+// differently in each (torch 2.13; test_torch_sparse_rounding.py compares every place with
+// torch's own kernel on each host the tests run on):
+//  - cpublas::axpy, which hands float, double and complex values to a BLAS axpy: the COO + COO
+//    merge, and a strided sum with a COO operand that has dense modes or is not coalesced.
+//    a * x + y is rounded once (MKL on x86-64; arm64).
+//  - torch's own loop `r[index] += cast_value * value`: a strided sum with a coalesced COO
+//    operand without dense modes, or with a CSR or CSC operand. It is compiled for torch's
+//    baseline instruction set, so it is rounded once on arm64, whose baseline has a fused
+//    multiply-add that compilers contract the loop into, and twice (a * x, then the sum) on
+//    x86-64, whose baseline has none.
+//  - MKL's sparse add (two CSR matrices, where torch has MKL): a * x + y rounded once; an entry
+//    only x stores is a * x, and one only y stores is y itself.
+// The file is compiled with -ffp-contract=off, so the compiler fuses nothing: each fused
+// multiply-add below is a std::fma. c10::Half and c10::BFloat16 need none of this: every torch
+// place rounds a * x to the value type before adding (an implicit conversion of the float
+// product), as the same expressions below do.
+//
+// A complex product a * x is c10::complex's, (ar*xr - ai*xi, ar*xi + ai*xr), with the first
+// product of each part fused into the subtraction or addition where torch's loop is contracted
+// (arm64). Where torch passes complex values to a BLAS (axpy, MKL's sparse add), how the
+// library rounds a product with a complex alpha depends on the library, the vector length and
+// the processor, so those calls go to torch's kernel (blas_rounds_alpha). With a real alpha
+// (no imaginary part, or a zero one) every one of these roundings gives the same bits.
 
-// The value of a result entry as torch's kernel computes it. torch zero-fills the result's
-// values, then adds each operand's into them with its axpy loop (cpublas axpy: y += a * x with
-// a of at::opmath_type<scalar_t>; y |= a & x for bool), t with a = 1 and s with a = alpha. So
-// an entry only t has is 0 + 1 * t, one only s has is 0 + alpha * s, and one both have is
-// (0 + 1 * t) + alpha * s, written below as the same C++ expressions on the same types, so
-// c10::Half and c10::BFloat16 round where torch's do. The zero matters for a stored -0, which
-// becomes +0 in torch's result and so in this one (the file is compiled without -ffast-math,
-// which would drop it). Unit (alpha is 1): a real value times one is the value itself, so the
-// multiply is skipped; a complex value is still multiplied, as torch does, since 1 * x is not
-// x when a part of x is infinite. Where torch calls a BLAS axpy instead of its loop (float,
-// double and complex when built with BLAS), whether alpha * x + y is fused is that library's
-// choice: test_alpha_is_torchs compares the two on each host.
+#if defined(__aarch64__) || defined(_M_ARM64)
+constexpr bool kTorchLoopFuses = true;
+#else
+constexpr bool kTorchLoopFuses = false;
+#endif
+
+template <typename T>
+constexpr bool kRealFloating = std::is_same_v<T, float> || std::is_same_v<T, double>;
+
+// a * x for complex values, as c10::complex computes it, its first products fused when Fused.
+template <bool Fused, typename R>
+SCORCH_TS_INLINE c10::complex<R> complex_product(c10::complex<R> a, c10::complex<R> x) {
+  if constexpr (Fused) {
+    return {std::fma(a.real(), x.real(), -(a.imag() * x.imag())),
+            std::fma(a.real(), x.imag(), a.imag() * x.real())};
+  } else {
+    return {a.real() * x.real() - a.imag() * x.imag(),
+            a.real() * x.imag() + a.imag() * x.real()};
+  }
+}
+
+// y + c * x as torch's own loop computes it, c being alpha converted to scalar_t.
+template <typename scalar_t>
+SCORCH_TS_INLINE void loop_add(scalar_t& y, scalar_t c, scalar_t x) {
+  if constexpr (kRealFloating<scalar_t>) {
+    if constexpr (kTorchLoopFuses)
+      y = std::fma(c, x, y);
+    else
+      y += c * x;
+  } else if constexpr (c10::is_complex<scalar_t>::value) {
+    y += complex_product<kTorchLoopFuses>(c, x);
+  } else {
+    y += c * x;
+  }
+}
+
+// y + a * x as torch's cpublas::axpy computes it, a being alpha converted to scalar_t and then
+// to at::opmath_type<scalar_t>; for bool, y | (a & x). A complex alpha here has no imaginary
+// part (blas_rounds_alpha).
+template <typename scalar_t>
+SCORCH_TS_INLINE void axpy_add(scalar_t& y, at::opmath_type<scalar_t> a, scalar_t x) {
+  if constexpr (kRealFloating<scalar_t>) {
+    y = std::fma(a, x, y);
+  } else if constexpr (c10::is_complex<scalar_t>::value) {
+    y += complex_product<kTorchLoopFuses>(a, x);
+  } else if constexpr (std::is_same_v<scalar_t, bool>) {
+    y |= a & x;
+  } else {
+    y += a * x;
+  }
+}
+
+// Whether torch hands the values to a BLAS whose rounding of y + alpha * x Scorch does not
+// reproduce: complex values with an alpha that has a nonzero imaginary part.
+bool blas_rounds_alpha(at::ScalarType dtype, const c10::Scalar& alpha) {
+  return at::isComplexType(dtype) && alpha.isComplex() && alpha.toComplexDouble().imag() != 0;
+}
+
+// The value of a COO merge's result entry as torch's kernel computes it. torch zero-fills the
+// result's values, then adds each operand's into them with cpublas::axpy, t with a = 1 and s
+// with a = alpha. So an entry only t has is 0 + 1 * t, one only s has is 0 + alpha * s, and
+// one both have is (0 + 1 * t) + alpha * s. The zero matters for a stored -0, which becomes +0
+// in torch's result and so in this one (the file is compiled without -ffast-math, which would
+// drop it). Unit (alpha is 1): a real value times one is the value itself, so the multiply is
+// skipped; a complex value is still multiplied, as torch does, since 1 * x is not x when a part
+// of x is infinite.
 template <typename scalar_t, bool Unit>
 struct Arithmetic {
   using opmath_t = at::opmath_type<scalar_t>;
@@ -132,7 +218,7 @@ struct Arithmetic {
     if constexpr (std::is_same_v<scalar_t, bool>) {
       y |= x;
     } else if constexpr (c10::is_complex<scalar_t>::value) {
-      y += opmath_t(1) * x;
+      axpy_add(y, opmath_t(1), x);
     } else {
       y += x;
     }
@@ -142,11 +228,8 @@ struct Arithmetic {
   SCORCH_TS_INLINE scalar_t add_scaled(scalar_t y, scalar_t x) const {
     if constexpr (kSkipMultiply) {
       return add_once(y, x);
-    } else if constexpr (std::is_same_v<scalar_t, bool>) {
-      y |= alpha & x;
-      return y;
     } else {
-      y += alpha * x;
+      axpy_add(y, alpha, x);
       return y;
     }
   }
@@ -154,6 +237,51 @@ struct Arithmetic {
   SCORCH_TS_INLINE scalar_t only_s(scalar_t s) const { return add_scaled(scalar_t(0), s); }
   SCORCH_TS_INLINE scalar_t both(scalar_t t, scalar_t s) const {
     return add_scaled(add_once(scalar_t(0), t), s);
+  }
+};
+
+// The value of a CSR (CSC) merge's result entry: MKL's sparse add as torch calls it, so the
+// result is torch's where torch has MKL (elsewhere torch refuses the sum): an entry only t has
+// is t, one only s has is alpha * s, one both have is alpha * s + t rounded once (float,
+// double). For a complex value with alpha other than one torch's kernel computes the sum where
+// it has MKL (compressed_add); elsewhere, and for the value dtypes MKL's add is not built for,
+// the same expressions on the value type.
+template <typename scalar_t, bool Unit>
+struct MklArithmetic {
+  using opmath_t = at::opmath_type<scalar_t>;
+  static constexpr bool kSkipMultiply = Unit && !c10::is_complex<scalar_t>::value;
+  opmath_t alpha;
+
+  SCORCH_TS_INLINE scalar_t scaled(scalar_t s) const {
+    if constexpr (kSkipMultiply) {
+      return s;
+    } else if constexpr (kRealFloating<scalar_t>) {
+      return alpha * s;
+    } else if constexpr (c10::is_complex<scalar_t>::value) {
+      return complex_product<kTorchLoopFuses>(alpha, s);
+    } else if constexpr (std::is_same_v<scalar_t, bool>) {
+      return alpha && s;
+    } else {
+      return static_cast<scalar_t>(alpha * s);
+    }
+  }
+  SCORCH_TS_INLINE scalar_t only_t(scalar_t t) const { return t; }
+  SCORCH_TS_INLINE scalar_t only_s(scalar_t s) const { return scaled(s); }
+  SCORCH_TS_INLINE scalar_t both(scalar_t t, scalar_t s) const {
+    if constexpr (kSkipMultiply) {
+      if constexpr (std::is_same_v<scalar_t, bool>)
+        return t || s;
+      else
+        return t + s;
+    } else if constexpr (kRealFloating<scalar_t>) {
+      return std::fma(alpha, s, t);
+    } else if constexpr (std::is_same_v<scalar_t, bool>) {
+      return t || (alpha && s);
+    } else {
+      scalar_t y = t;
+      y += scaled(s);
+      return y;
+    }
   }
 };
 
@@ -499,11 +627,10 @@ SCORCH_TS_INLINE int64_t row_count(const index_t* tc, int64_t i, int64_t i_end, 
   return n + (i_end - i) + (j_end - j);
 }
 
-template <typename index_t, typename scalar_t, bool Unit>
+template <typename index_t, typename scalar_t, typename Op>
 SCORCH_TS_INLINE void row_merge(const index_t* tc, const scalar_t* tv, int64_t i, int64_t i_end,
                                 const index_t* sc, const scalar_t* sv, int64_t j, int64_t j_end,
-                                const Arithmetic<scalar_t, Unit>& op, index_t* rc, scalar_t* rv,
-                                int64_t r) {
+                                const Op& op, index_t* rc, scalar_t* rv, int64_t r) {
   while (i < i_end && j < j_end) {
     const index_t x = tc[i], y = sc[j];
     if (x < y) {
@@ -530,14 +657,18 @@ SCORCH_TS_INLINE void row_merge(const index_t* tc, const scalar_t* tv, int64_t i
 
 // t + alpha * s for two CSR (two CSC) matrices of one shape (compressed_merge_applies): a
 // count of each compressed row's union, its prefix sum, then the rows merged, in parallel
-// over rows. The result has the operands' layout and index dtype and torch's result dtype.
+// over rows. The result has the operands' layout, torch's result dtype and self's index dtype
+// (torch's MKL kernel writes its result into a tensor shaped like self). The values are MKL's
+// (MklArithmetic).
 at::Tensor compressed_sum(const at::Tensor& self, const at::Tensor& other,
                           const c10::Scalar& alpha) {
   const at::ScalarType dtype = at::promoteTypes(self.scalar_type(), other.scalar_type());
   at::native::alpha_check(dtype, alpha);
   const auto [tp_, tc_] = compressed_arrays(self);
   const auto [sp_, sc_] = compressed_arrays(other);
-  // One index dtype for both operands and the result: theirs, or int64 when they differ.
+  // The merge reads both operands in one index dtype: theirs, or int64 when they differ, the
+  // result then converted to self's.
+  const at::ScalarType self_index_dtype = tp_.scalar_type();
   const at::ScalarType index_dtype =
       tp_.scalar_type() == sp_.scalar_type() ? tp_.scalar_type() : at::kLong;
   const at::Tensor tp = tp_.to(index_dtype).contiguous(), tc = tc_.to(index_dtype).contiguous();
@@ -567,13 +698,16 @@ at::Tensor compressed_sum(const at::Tensor& self, const at::Tensor& other,
       at::parallel_for(0, outer, grain, count_rows);
     else
       count_rows(0, outer);
-    // The prefix sum in int64, so a result past index_t's range is refused, not wrapped.
+    // The prefix sum in int64, so a result past the range of its index dtype (self's) is
+    // refused, not wrapped.
+    const int64_t index_max = self_index_dtype == at::kInt
+                                  ? int64_t{std::numeric_limits<int32_t>::max()}
+                                  : std::numeric_limits<int64_t>::max();
     int64_t running = 0;
     for (int64_t r = 0; r < outer; ++r) {
       running += static_cast<int64_t>(rpp[r + 1]);
-      TORCH_CHECK(running <= std::numeric_limits<index_t>::max(),
-                  "add: the sum has more entries than its index dtype ", tp.scalar_type(),
-                  " holds");
+      TORCH_CHECK(running <= index_max, "add: the sum has more entries than its index dtype ",
+                  self_index_dtype, " holds");
       rpp[r + 1] = static_cast<index_t>(running);
     }
     rc = at::empty({running}, tc.options());
@@ -583,14 +717,14 @@ at::Tensor compressed_sum(const at::Tensor& self, const at::Tensor& other,
       constexpr bool Unit = decltype(unit_tag)::value;
       AT_DISPATCH_ALL_TYPES_AND_COMPLEX_AND3(
           at::kHalf, at::kBFloat16, at::kBool, dtype, "scorch_compressed_sum", [&] {
-            const Arithmetic<scalar_t, Unit> op{torch_alpha<scalar_t>(alpha)};
+            const MklArithmetic<scalar_t, Unit> op{torch_alpha<scalar_t>(alpha)};
             const scalar_t* tv = t_values.data_ptr<scalar_t>();
             const scalar_t* sv = s_values.data_ptr<scalar_t>();
             scalar_t* rvp = rv.data_ptr<scalar_t>();
             auto merge_rows = [&](int64_t begin, int64_t end) {
               for (int64_t r = begin; r < end; ++r)
-                row_merge<index_t, scalar_t, Unit>(tcp, tv, tpp[r], tpp[r + 1], scp, sv, spp[r],
-                                                   spp[r + 1], op, rcp, rvp, rpp[r]);
+                row_merge(tcp, tv, tpp[r], tpp[r + 1], scp, sv, spp[r], spp[r + 1], op, rcp, rvp,
+                          rpp[r]);
             };
             if (total >= kParallelEntries)
               at::parallel_for(0, outer, grain, merge_rows);
@@ -600,6 +734,10 @@ at::Tensor compressed_sum(const at::Tensor& self, const at::Tensor& other,
     };
     unit ? merge(std::true_type{}) : merge(std::false_type{});
   });
+  if (index_dtype != self_index_dtype) {
+    rp = rp.to(self_index_dtype);
+    rc = rc.to(self_index_dtype);
+  }
   return at::_sparse_compressed_tensor_unsafe(rp, rc, rv, self.sizes(),
                                               rv.options().layout(self.layout()));
 }
@@ -623,15 +761,24 @@ bool dense_sparse_applies(const at::Tensor& dense, const at::Tensor& sparse) {
 }
 
 // Adds cast_value * the values of COO entries [begin, end) into rp, a contiguous result of the
-// operand's shape: r[index] += cast_value * v, as torch's dense-sparse kernels write it (with
-// cast_value of scalar_t). D: the number of sparse modes when 1 or 2 (0: any). Hybrid: each
-// entry holds a block of values (dense modes), contiguous in the result.
-template <typename scalar_t, int D, bool Hybrid>
+// operand's shape, as torch's strided-sparse kernel adds them (cast_value: alpha converted to
+// scalar_t): with its own loop (loop_add) for a coalesced operand without dense modes, with
+// cpublas::axpy (axpy_add) when the operand has dense modes or is not coalesced (Axpy; see
+// scatters_by_axpy). D: the number of sparse modes when 1 or 2 (0: any). Hybrid: each entry
+// holds a block of values (dense modes), contiguous in the result.
+template <typename scalar_t, int D, bool Hybrid, bool Axpy>
 void coo_scatter(scalar_t* rp, const int64_t* ip, int64_t nnz, const int64_t* strides,
                  int64_t sparse_dim, int64_t block, const scalar_t* vp, scalar_t cast_value,
                  int64_t begin, int64_t end) {
   const int64_t s0 = sparse_dim > 0 ? strides[0] : 0;
   const int64_t s1 = sparse_dim > 1 ? strides[1] : 0;
+  const at::opmath_type<scalar_t> a = static_cast<at::opmath_type<scalar_t>>(cast_value);
+  auto add = [&](scalar_t& y, scalar_t x) {
+    if constexpr (Axpy)
+      axpy_add(y, a, x);
+    else
+      loop_add(y, cast_value, x);
+  };
   for (int64_t k = begin; k < end; ++k) {
     int64_t index;
     if constexpr (D == 1) {
@@ -643,11 +790,18 @@ void coo_scatter(scalar_t* rp, const int64_t* ip, int64_t nnz, const int64_t* st
       for (int64_t d = 0; d < sparse_dim; ++d) index += strides[d] * ip[d * nnz + k];
     }
     if constexpr (Hybrid) {
-      for (int64_t e = 0; e < block; ++e) rp[index + e] += cast_value * vp[k * block + e];
+      for (int64_t e = 0; e < block; ++e) add(rp[index + e], vp[k * block + e]);
     } else {
-      rp[index] += cast_value * vp[k];
+      add(rp[index], vp[k]);
     }
   }
+}
+
+// Whether torch's strided-sparse kernel adds a COO operand's values with cpublas::axpy rather
+// than its own loop: when the operand has dense modes, or is not coalesced and stores more than
+// one entry (add_out_dense_sparse_cpu, torch 2.13).
+bool scatters_by_axpy(const at::Tensor& sparse) {
+  return sparse.dense_dim() > 0 || (!sparse.is_coalesced() && sparse._nnz() > 1);
 }
 
 // Runs body(begin, end) over [0, n) in chunks of `chunk`, the chunks handed out to the threads
@@ -691,9 +845,9 @@ void compressed_scatter(scalar_t* rp, const index_t* pp, const index_t* cp, int6
     scalar_t* row = ByRow ? rp + r * columns : rp + r;
     for (int64_t k = pp[r]; k < pp[r + 1]; ++k) {
       if constexpr (ByRow)
-        row[cp[k]] += cast_value * vp[k];
+        loop_add(row[cp[k]], cast_value, vp[k]);
       else
-        row[int64_t{cp[k]} * columns] += cast_value * vp[k];
+        loop_add(row[int64_t{cp[k]} * columns], cast_value, vp[k]);
     }
   }
 }
@@ -716,6 +870,7 @@ void accumulate(at::Tensor& result, const at::Tensor& sparse, const c10::Scalar&
     for (int64_t d = 0; d < sparse_dim; ++d) strides[d] = result.stride(d);
     const int64_t* ip = indices.data_ptr<int64_t>();
     const bool parallel = sparse.is_coalesced() && nnz * block >= kParallelEntries;
+    const bool by_axpy = scatters_by_axpy(sparse);
     AT_DISPATCH_ALL_TYPES_AND_COMPLEX_AND3(
         at::kHalf, at::kBFloat16, at::kBool, dtype, "scorch_dense_coo_sum", [&] {
           const scalar_t cast_value = scale.to<scalar_t>();
@@ -724,14 +879,21 @@ void accumulate(at::Tensor& result, const at::Tensor& sparse, const c10::Scalar&
           with_coo_kind(sparse_dim, sparse.dense_dim(), [&](auto d_tag, auto hybrid_tag) {
             constexpr int D = decltype(d_tag)::value;
             constexpr bool Hybrid = decltype(hybrid_tag)::value;
-            auto add = [&](int64_t begin, int64_t end) {
-              coo_scatter<scalar_t, D, Hybrid>(rp, ip, nnz, strides.data(), sparse_dim, block,
-                                               vp, cast_value, begin, end);
+            auto scatter = [&](auto axpy_tag) {
+              constexpr bool Axpy = decltype(axpy_tag)::value;
+              auto add = [&](int64_t begin, int64_t end) {
+                coo_scatter<scalar_t, D, Hybrid, Axpy>(rp, ip, nnz, strides.data(), sparse_dim,
+                                                       block, vp, cast_value, begin, end);
+              };
+              if (parallel)
+                parallel_chunks(nnz, std::max<int64_t>(1, kScatterChunk / block), add);
+              else
+                add(0, nnz);
             };
-            if (parallel)
-              parallel_chunks(nnz, std::max<int64_t>(1, kScatterChunk / block), add);
+            if (by_axpy)
+              scatter(std::true_type{});
             else
-              add(0, nnz);
+              scatter(std::false_type{});
           });
         });
     return;
@@ -842,8 +1004,9 @@ void fill_and_accumulate(at::Tensor& result, const at::Tensor* dense, const at::
                 // The entries whose first coordinate is in [r0, r1): ip[0, nnz) is sorted.
                 const int64_t k0 = std::lower_bound(ip, ip + nnz, r0) - ip;
                 const int64_t k1 = std::lower_bound(ip + k0, ip + nnz, r1) - ip;
-                coo_scatter<scalar_t, D, Hybrid>(rp, ip, nnz, strides.data(), sparse_dim, block,
-                                                 vp, cast_value, k0, k1);
+                // Coalesced: torch's loop, or axpy for an operand with dense modes.
+                coo_scatter<scalar_t, D, Hybrid, Hybrid>(rp, ip, nnz, strides.data(), sparse_dim,
+                                                         block, vp, cast_value, k0, k1);
               }
             });
           });
@@ -963,16 +1126,57 @@ at::Tensor torch_or_routed(const char* name, const at::Tensor& self, const at::T
 // --------------------------------------------------------------------------------------------
 
 
+// Calls Scorch's kernels could compute but leave to torch's, because torch computes them in a
+// way the result's structure or rounding depends on and Scorch does not reproduce (see "Values").
+
+// COO + COO with both operands storing values: torch's kernel concatenates operands whose values
+// are not contiguous instead of merging them, and adds complex values with a BLAS axpy.
+bool coo_merge_left_to_torch(const at::Tensor& self, const at::Tensor& other,
+                             const c10::Scalar& alpha) {
+  if (self._nnz() == 0 || other._nnz() == 0) return false;
+  return !self._values().is_contiguous() || !other._values().is_contiguous() ||
+         blas_rounds_alpha(at::promoteTypes(self.scalar_type(), other.scalar_type()), alpha);
+}
+
+// A strided tensor plus a COO one (or += it): torch's kernel coalesces an operand whose values
+// are not contiguous and adds each entry with a strided add_, and adds complex values with a
+// BLAS axpy when scatters_by_axpy.
+bool strided_sum_left_to_torch(const at::Tensor& sparse, at::ScalarType dtype,
+                               const c10::Scalar& alpha) {
+  if (sparse.layout() != c10::kSparse || sparse._nnz() == 0) return false;
+  return !sparse._values().is_contiguous() ||
+         (blas_rounds_alpha(dtype, alpha) && scatters_by_axpy(sparse));
+}
+
+// CSR + CSR (CSC + CSC) added, which torch's kernel computes where it has MKL: a matrix added
+// to itself it computes as a strided sum of the values, and complex values with alpha other
+// than one it leaves to MKL's sparse add. (Subtraction torch's kernel refuses.)
+bool compressed_add_left_to_torch(const at::Tensor& self, const at::Tensor& other,
+                                  const c10::Scalar& alpha) {
+  if (self.is_same(other)) return true;
+  return at::isComplexType(at::promoteTypes(self.scalar_type(), other.scalar_type())) &&
+         at::hasMKL() && !is_one(alpha);
+}
+
 // Scorch's native result for self + alpha * other when there is one (an undefined tensor
 // otherwise): a merge of two sparse operands of one layout, or a strided operand and a sparse
-// one.
-at::Tensor native_sum(const at::Tensor& self, const at::Tensor& other, const c10::Scalar& alpha) {
+// one. compressed_add: the call is an addition of compressed operands (whose merge
+// compressed_add_left_to_torch may leave to torch).
+at::Tensor native_sum(const at::Tensor& self, const at::Tensor& other, const c10::Scalar& alpha,
+                      bool compressed_add = false) {
   at::Tensor result;
   if (coo_merge_applies(self, other)) {
+    if (coo_merge_left_to_torch(self, other, alpha)) return result;
     result = coo_sum(self, other, alpha);
   } else if (compressed_merge_applies(self, other)) {
+    if (compressed_add && compressed_add_left_to_torch(self, other, alpha)) return result;
     result = compressed_sum(self, other, alpha);
-  } else if (dense_sparse_applies(self, other) || dense_sparse_applies(other, self)) {
+  } else if (dense_sparse_applies(self, other)) {
+    if (strided_sum_left_to_torch(other, at::result_type(self, other), alpha)) return result;
+    result = dense_sparse_sum(self, other, alpha);
+  } else if (dense_sparse_applies(other, self)) {
+    // torch's kernel refuses a COO operand first, and multiplies the wrong operand by alpha
+    // when a CSR or CSC one is first: Scorch's result, whatever torch's rounding.
     result = dense_sparse_sum(self, other, alpha);
   } else {
     return result;
@@ -998,7 +1202,7 @@ at::Tensor coo_sub(const at::Tensor& self, const at::Tensor& other, const c10::S
 
 at::Tensor compressed_add(const at::Tensor& self, const at::Tensor& other,
                           const c10::Scalar& alpha) {
-  at::Tensor result = native_sum(self, other, alpha);
+  at::Tensor result = native_sum(self, other, alpha, /*compressed_add=*/true);
   if (result.defined()) return result;
   return torch_or_routed("add", self, other, alpha,
                          [&] { return at::native::add_sparse_csr(self, other, alpha); });
@@ -1075,7 +1279,10 @@ template <typename Torch>
 at::Tensor& inplace(at::Tensor& self, const at::Tensor& other, const c10::Scalar& alpha,
                     bool negate, Torch&& torch_kernel) {
   const c10::Scalar scale = negate ? -alpha : alpha;
-  const bool merge = coo_merge_applies(self, other) || compressed_merge_applies(self, other);
+  const bool merge =
+      (coo_merge_applies(self, other) && !coo_merge_left_to_torch(self, other, scale)) ||
+      (compressed_merge_applies(self, other) &&
+       (negate || !compressed_add_left_to_torch(self, other, alpha)));
   if (merge && at::promoteTypes(self.scalar_type(), other.scalar_type()) == self.scalar_type()) {
     counts.native.fetch_add(1, std::memory_order_relaxed);
     if (self.layout() == c10::kSparse && other._nnz() == 0) {
@@ -1085,7 +1292,8 @@ at::Tensor& inplace(at::Tensor& self, const at::Tensor& other, const c10::Scalar
     return adopt(self, self.layout() == c10::kSparse ? coo_sum(self, other, scale)
                                                      : compressed_sum(self, other, scale));
   }
-  if (dense_accumulate_applies(self, other)) {
+  if (dense_accumulate_applies(self, other) &&
+      !strided_sum_left_to_torch(other, self.scalar_type(), scale)) {
     at::native::alpha_check(self.scalar_type(), alpha);
     counts.native.fetch_add(1, std::memory_order_relaxed);
     accumulate(self, other, scale);

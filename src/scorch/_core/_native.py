@@ -101,11 +101,14 @@ TORCH_SPARSE = NativeExtension(
     "scorch_torch_sparse",
     ("torch_sparse_operators.cpp",),
     (
-        # No -ffast-math: the merge returns torch's values bit for bit, signed zeros
-        # included (torch_sparse_operators.cpp, Arithmetic).
+        # No -ffast-math: the kernels return torch's values bit for bit, signed zeros
+        # included. -ffp-contract=off: the compiler fuses no multiply and add, so each
+        # value is rounded where torch rounds it on this architecture
+        # (torch_sparse_operators.cpp, "Values").
         "-O3",
         "-march=native",
         "-funroll-loops",
+        "-ffp-contract=off",
     ),
 )
 

@@ -4,8 +4,9 @@
 The merge must return torch's result exactly -- coordinates in torch's order, values bit
 for bit (signed zeros included), dtype, coalesced flag, nnz -- so most tests compute each
 call twice, with Scorch's kernels and inside ``torch_operators.torch_kernels()``, and compare.
-CSR and CSC sums are compared with a dense reference, since torch computes them only when
-built with MKL."""
+CSR and CSC sums are compared with a dense reference here, since torch computes them only when
+built with MKL; test_torch_sparse_rounding.py compares them with torch's kernel where it does,
+and every rounding of ``y + alpha * x`` with values that are not integers."""
 
 import pytest
 import torch

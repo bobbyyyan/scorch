@@ -14,7 +14,10 @@ operators runs Scorch's kernels without a change.  A call takes one of three pat
   into a strided tensor.  Where torch's kernel computes the call, the result is torch's -- for
   two COO tensors its coordinates in torch's order, its values, dtype, coalesced flag and nnz.
 - **torch's own kernel**, for every other call, called directly: its result and its errors
-  are torch's.
+  are torch's. That includes the few calls whose result in torch depends on how a BLAS rounds
+  or on a path Scorch's kernels do not take: COO values that are not contiguous, complex values
+  with an alpha that has an imaginary part (handed to a BLAS axpy), a CSR matrix added to
+  itself, and complex CSR + CSR with alpha other than one where torch has MKL.
 - **Scorch's element-wise sum** (``elementwise.add`` and ``sub``), for a call
   torch's kernel refuses and Scorch computes: operands that broadcast, a sparse operand plus
   a number, operands of two sparse layouts (:func:`_route`).  When Scorch does not compute
