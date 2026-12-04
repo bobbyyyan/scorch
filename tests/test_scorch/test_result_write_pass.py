@@ -1141,10 +1141,13 @@ def test_malformed_rvalue_assignment_target_fails_at_result_write_boundary() -> 
 # statement "is this a result write I recognize", so it can only refuse a shape
 # somebody anticipated, while this asks of the output "did a reference to the
 # removed storage survive", which is a question about names rather than about
-# statement shapes.  The two tests named ``..._f_weak_...`` are the pair that
-# separates the two versions of the postcondition described in
-# ``COMPILER_IR_RESULT_WRITE_GUARD_OPTIONS.md``: both shapes are invisible to
-# an enumeration of known write forms and both are caught here.
+# statement shapes.  A weaker version of this postcondition would enumerate the
+# write forms it knows (append by name, ``scorch_vector_set`` by argument,
+# indexed assignment, pointer increment).  The version here refuses any bare
+# result-array name that survives in the output.  One ``scorch_concat_chunks``
+# call separates the two: the enumeration misses it
+# (``test_argument_shaped_result_write_is_invisible_to_f_weak``) and this check
+# refuses it (``test_free_function_taking_a_result_array_as_an_argument_is_refused``).
 
 
 def _residue_diagnostic(

@@ -2,11 +2,11 @@
 
 ``A[i, i]`` reads A only where its two coordinates are equal (its diagonal).  The shipped
 compiler has no lowering for that: its value read resolves at the first occurrence's
-level, so ``B[i] = A[i, i]`` read ``A_val[pA0]`` with ``pA0 = i`` (COMPILER_IR_REFACTOR_
-PHASE4_REVIEW.md section 4, item 2).  On the shipped line before the merge (864745d) an
-unrelated failure later in ``lower_and_exec_cin`` raised before those values reached the
-caller; once that failure was fixed they came back silently (probe jobs 83947/83948,
-2026-10-14).  ``B[i, j] = A[i, i, j]`` stored dense was wrong on both.
+level, so ``B[i] = A[i, i]`` read ``A_val[pA0]`` with ``pA0 = i``.  On the shipped line
+before the merge (864745d) an unrelated failure later in ``lower_and_exec_cin`` raised
+before those values reached the caller; once that failure was fixed they came back
+silently (probe jobs 83947/83948, 2026-10-14).  ``B[i, j] = A[i, i, j]`` stored dense
+was wrong on both.
 
 The structural check that every compiler entry runs on its CIN, in release mode too
 (``cin_analysis.verify_cin_structure``, called by ``normalize_cin``), now refuses such an

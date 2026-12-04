@@ -3806,8 +3806,8 @@ static inline bool scorch_spmm_gen_ready(scorch_spmm_gen_cursor& c, uint64_t cal
 // general loop's run merge; storing empty rows one by one cost 7.1 -> 13.1 us on bips07_1693_B,
 // 13275 rows and 4 nonzeros). Output bits can still differ from the general loop's by a rounding:
 // under -ffast-math GCC may associate a kernel's final accumulator adds (plain vector `+` in the
-// intrinsics) differently in each place it is inlined. Both stay inside the usual bound;
-// harnesses/screen/output_error.py measures it.
+// intrinsics) differently in each place it is inlined. Both stay inside the usual error bound
+// for a reassociated floating-point sum.
 
 // One past the last row of the run of empty rows that starts at `i` (A1_pos[i] == A1_pos[i + 1]),
 // bounded by `end`, the chunk's last row. A run of empty rows leaves the position array flat.
@@ -4712,8 +4712,7 @@ torch::Tensor spmm_csr_v2_core(
     // 1.0002 floor (float32) and 0.9925 against 0.9996 (float64), large-A corpus 1.0004
     // against 0.9999 and 0.9973 against 0.9972 -- with the harmed tail rising 11 -> 19
     // cells on the float64 general corpus. The cost it removes is real and too small to
-    // find; the nonzeros it moves between workers are not free. See
-    // SPMM_BEAT_MKL_RESULTS.md.
+    // find; the nonzeros it moves between workers are not free.
     for (int w = 0; w < nsplit; ++w)
       cursors[w].v.store(row_split[w], std::memory_order_relaxed);
   }
@@ -6496,8 +6495,7 @@ torch::Tensor spmm_csr_v2_core(
 // good the inner loop is. That is the measured cause of three of the seven cells still below MKL
 // after a perfect per-cell thread oracle: nw14, connectus and lp_osa_14, whose twelve cells read
 // 0.9065 from doubling workers 12 -> 24 where their ceiling permits exactly 1.0000. The full
-// argument and the numbers are in scorch_spmm_row_imbalance's comment and in
-// SPMM_BEAT_MKL_RESULTS.md.
+// argument and the numbers are in scorch_spmm_row_imbalance's comment.
 //
 // This splits every row wider than one segment into separate rows of a CSR matrix that shares
 // A1_crd and A_val untouched -- same column indices, same values, same order, only a different

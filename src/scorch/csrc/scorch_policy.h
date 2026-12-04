@@ -526,7 +526,7 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // t +4.04 over 2316 observations. A threshold has been considered three times and refused three
 // times for three different reasons; the current one is that the resolver has the work and the
 // effect follows the time, so a work threshold cuts on the wrong axis and made float32 worse when
-// synthesised. See SPMM_BEAT_MKL_RESULTS.md.
+// synthesised.
 //
 // -2 is the caller's pool -- the override when the caller passed one, otherwise what the
 // framework configured. Deliberately not omp_get_num_procs(), which is the defect being
@@ -1374,10 +1374,10 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // latencies per output vector, per row. That is the real cost this gate avoids. It is smaller
 // than the one the earlier comment claimed, and it is still a cost.
 //
-// WHY THE PROBE'S CROSSING IS A LOWER BOUND AND A GUARD NEEDS AN UPPER ONE. The degree sweep in
-// harnesses/portbound ran the probe's four-chain arm against its two-chain arm over a ladder of
-// row lengths. The probe's arms step 2 (two chains) and 4 (four chains) in source, so at a ladder
-// point that is a multiple of eight -- a multiple of every arm's step -- NO arm has a leftover
+// WHY THE PROBE'S CROSSING IS A LOWER BOUND AND A GUARD NEEDS AN UPPER ONE. A degree sweep ran
+// the probe's four-chain arm against its two-chain arm over a ladder of row lengths. The probe's
+// arms step 2 (two chains) and 4 (four chains) in source, so at a ladder point that is a
+// multiple of eight -- a multiple of every arm's step -- NO arm has a leftover
 // nonzero and the remainder is out of the comparison entirely. Ratios of four chains over two,
 // with each point's distance from its own A/A floor:
 //
@@ -1470,12 +1470,11 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // A row-length minimum does not address any of this. Every candidate still standing is paid per
 // nonzero or per row, not per row-length band, and the one cost that is measured -- the spill --
 // is paid per body and so is paid on long rows too, which is where the chain lever was supposed
-// to pay best. See harnesses/portbound/WHY_THE_CHAINS_DID_NOT_TRANSFER.md and the registered
-// predictions in PREREG_c211_residual.md; the full 3820-key board is what settles it.
+// to pay best. A measurement over all 3820 DLMC matrices is what settles it.
 //
 // WHAT THE THRESHOLD WOULD ACT ON, for when it has a value. Measured over all 3846 DLMC matrices
-// from their CSR row pointers (harnesses/an_rowdist.py, verified against an independent copy of
-// the collection): 28.2% of rows are shorter than 32 and they hold 2.60% of the collection's
+// from their CSR row pointers, and checked against an independent copy of the collection: 28.2%
+// of rows are shorter than 32 and they hold 2.60% of the collection's
 // nonzeros.
 //
 // Read the ROW distribution and not a per-matrix mean degree, and NAME THE ROW POPULATION,
@@ -2804,7 +2803,7 @@ inline int scorch_spmm_v2_workers(long nnz, long empty_rows, long width, long ou
 // exceeds nnz/12, so C(12) = C(24) and doubling the workers must buy exactly nothing -- was made
 // from indptr before any timing was read and then measured: those twelve cells read 0.9065 from 12
 // -> 24 workers where the 1176 cells with a rising ceiling read 1.0298. They are three of the seven
-// cells still below MKL after a perfect per-cell thread oracle. See SPMM_BEAT_MKL_RESULTS.md.
+// cells still below MKL after a perfect per-cell thread oracle.
 //
 // scorch_spmm_row_imbalance answers "does one row exceed its fair share, and by how much" in
 // O(N log rows) and WITHOUT a pass over the degrees. The identity it uses: cut the nonzeros into N

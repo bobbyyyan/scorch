@@ -34,7 +34,7 @@ Design (the CLAUDE.md no-regression gate, by construction):
      tile-ijk is provably NEUTRAL on everything current and only ever a WIN on the
      general-library wide-B case the probe actually measures a speedup for.
 
-Autotune levels (the user-facing knob; see autotune-levels/00-design.md):
+Autotune levels (the user-facing knob):
   A compiler-style -O ladder over this selector, trading dispatch overhead for
   execution speed. The GATE (below) is preserved and byte-neutral at EVERY level;
   only the decision made for an already-eligible shape changes.
@@ -1043,10 +1043,10 @@ def _ijk_beats_tilej_bytes(N, M, J, nnz, Jc_tj, Nc, C):
 # ---------------------------------------------------------------------------
 # Learned level (Phase 2): an offline-trained gradient-boosted cost model predicts
 # each candidate's runtime in O(1); we argmin over the SAME probe candidate set with
-# a v2 floor. Falls back to analytic when no per-machine model is present. See
-# autotune-levels/01-phase2-learned-design.md. The featurize + tree walker here are
-# the CANONICAL definitions; bench/train_autotune_model.py IMPORTS them, so training
-# and inference are byte-identical (no train/serve drift possible).
+# a v2 floor. Falls back to analytic when no per-machine model is present. The
+# featurize + tree walker here are the CANONICAL definitions;
+# bench/train_autotune_model.py IMPORTS them, so training and inference are
+# byte-identical (no train/serve drift possible).
 # ---------------------------------------------------------------------------
 
 # Feature vector order (a candidate row). All quantities are cheap / inference-
@@ -1390,7 +1390,9 @@ def _interleaved_times(fns, rounds: int = 2) -> list:
     a settled machine and the rotated order came out clean -- 0.979-1.013 on cells
     running provably identical code, against 1.001-1.051 shuffled. So the property is
     real but its cost here was below the floor, and a rotation is not what voided that
-    grid. See the levers section of SPMM_BEAT_MKL_RESULTS.md for what did.
+    grid. The machine did: that grid started seconds after a 24-thread test suite
+    finished, and the same code on a settled machine read 1.023-1.041 on the cells
+    that had read 2.26-3.90.
 
     Results are deliberately not returned. Retaining one output per candidate
     would multiply peak memory by the candidate count, and at a wide free

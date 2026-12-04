@@ -7,7 +7,7 @@ candidate the production probe would consider — {v2, tile-j@Jc-sweep, tile-ijk
 
     (cheap structural features)  ->  measured median time / GFLOP/s  (the label)
 
-The learned level (see autotune-levels/01-phase2-learned-design.md) trains a cost model
+The learned level (SCORCH_AUTOTUNE=learned, src/scorch/tiling.py) trains a cost model
 on these rows to PREDICT each candidate's time in O(1) and argmin — matching the
 balanced/max probe's QUALITY at analytic COST. So the labels here MUST be the SHIPPED
 kernels (scorch_ops.spmm_csr_float_{v2,tilej,tileijk}) invoked exactly as ops.py /

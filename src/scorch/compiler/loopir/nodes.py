@@ -1,7 +1,6 @@
 """Frozen production LoopIR nodes for the dense and sparse vertical slices.
 
-The dense subset was frozen by Phase 4 (see
-``COMPILER_IR_REFACTOR_PHASE4_REVIEW.md``).  Phase 5 extends it deliberately
+The dense subset was frozen by Phase 4.  Phase 5 extends it deliberately
 with the sparse concepts the migrated level-based families exercise —
 compressed position iteration, parent-position-linked cursors, coordinate
 and leaf-value access, structured UNION/INTERSECTION merging, and ordered
