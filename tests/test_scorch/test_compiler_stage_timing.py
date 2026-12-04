@@ -2711,7 +2711,9 @@ def test_frontend_failure_records_nothing_and_never_enters_normalization(
             _compile_options=options,
             _compilation_context=context,
         )
-    assert type(failure.value).__name__ == "CompileSpecError"
+    # "invalid" has no '->', so its result is implicit (as torch's einsum takes it) and it
+    # names one operand while the call passes two: a CompileSpecError of the operand count.
+    assert type(failure.value).__name__ == "EinsumOperandCountError"
     assert context.stage_run_records == ()
     assert context.llir_pass_run_records == ()
     assert normalization_calls == []

@@ -107,6 +107,7 @@ def test_direct_string_encoded_var_expression_budget_is_explicit() -> None:
         "pointer_name",
         "prefix_extent",
         "reserve_hint_var",
+        "shape",
         "size_var",
         "sparse_pos",
         "spec.extent",
@@ -171,7 +172,11 @@ def test_direct_string_encoded_var_expression_budget_is_explicit() -> None:
         # name became array accesses, a conditional, a difference and a sum: the
         # eight such Vars go and 15 Vars of the arrays and indices they read come
         # in, under plain identifiers.
-        "cin_lowerer.py": 216,
+        # 218 after a loop over the whole extent of a variable that no point of
+        # its lattice locates on a dense level is bounded by a sparse level's
+        # size (``declare_level_size``): that size and the shape array it is
+        # read from (2), plain identifiers.
+        "cin_lowerer.py": 218,
         # 31 after the SpGEMM work estimate reads each operand's stored count in
         # bounds: the chain helper's one position-array Var per level replaces the
         # estimate's two fixed ones, under the same plain identifiers.
@@ -227,12 +232,13 @@ def test_direct_string_encoded_var_expression_budget_is_explicit() -> None:
         # with their lengths ``<X><l>_<pos|crd>_length``.  Plain identifiers.
         "torch_cpp_abi.py": 73,
     }
-    assert sum(constructor_counts.values()) == 542
+    assert sum(constructor_counts.values()) == 544
     assert unclassified_counts == {
         "cin.py": 9,
         # 206: item 5's 11, as in constructor_counts above.  201 as a kernel
-        # library, as there.
-        "cin_lowerer.py": 216,
+        # library, as there; 218: a sparse level's size bounding a whole-extent
+        # loop, as in constructor_counts above.
+        "cin_lowerer.py": 218,
         # 31: the work estimate's chain helper, as in constructor_counts above.
         "compressed_where_openmp_pass.py": 31,
         "dense_pointer_hoist_pass.py": 7,
@@ -252,10 +258,13 @@ def test_direct_string_encoded_var_expression_budget_is_explicit() -> None:
         # 89, then 73: as in constructor_counts above.
         "torch_cpp_abi.py": 73,
     }
-    assert sum(unclassified_counts.values()) == 542
+    assert sum(unclassified_counts.values()) == 544
     assert known_indirect == {
         ("cin_lowerer.py", "actual_size"): 2,
         ("cin_lowerer.py", "expr.name.replace(old, new)"): 1,
+        # declare_level_size: the level size's name and the shape array it reads.
+        ("cin_lowerer.py", "name"): 1,
+        ("cin_lowerer.py", "shape"): 1,
         ("cin_lowerer.py", "outer_end_bound.name"): 1,
         # 4: the group count's condition reads the coordinate run's end too.
         ("cin_lowerer.py", "outer_end_var"): 4,
@@ -292,8 +301,9 @@ def test_direct_string_encoded_var_expression_budget_is_explicit() -> None:
         ("torch_cpp_abi.py", "bound_name"): 1,
     }
     # 53 as a kernel library: ``sparse_values_tensor``, the torch tensor a
-    # where-statement temporary's values were moved into, is gone.
-    assert sum(known_indirect.values()) == 54
+    # where-statement temporary's values were moved into, is gone.  56 with
+    # declare_level_size's two.
+    assert sum(known_indirect.values()) == 56
 
     # None left: a name written as an expression is text that the renaming of C++
     # variables cannot reach (codegen._NameAnalysis), so an index inside it kept a
