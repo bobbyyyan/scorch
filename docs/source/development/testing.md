@@ -219,8 +219,9 @@ Four GitHub Actions workflows run on pull requests to `main`:
   UndefinedBehaviorSanitizer and runs the tests in `tests/sanitizers/`. It runs
   when a change touches `src/scorch/csrc/`, `src/scorch/_core/compiler/`,
   `src/scorch/_core/utils.py`, the build files or the sanitizer tests.
-- `docs` builds this documentation when a change touches `docs/` or
-  `src/scorch/`.
+- `website` builds the landing page and this documentation when a change touches
+  `website/`, `docs/source/` or `src/scorch/`, and deploys them on pushes to
+  `main`.
 
 No workflow runs Black, mypy or Flake8. Run `bash pre-commit.sh` before you push;
 see {doc}`/development/contributing`.

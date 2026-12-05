@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en" data-root="./" data-page="home">
+<head>
+<!--HEAD-->
+<title>Scorch: a sparse tensor compiler for PyTorch</title>
+<meta name="description" content="Scorch is a sparse tensor compiler for PyTorch. We’re building it to speed up any PyTorch workload that can take advantage of sparsity. Try it by changing one import: import scorch as torch.">
+<link rel="stylesheet" href="assets/css/landing.css">
+</head>
+<body class="landing">
+<!--NAV-->
+<main id="main">
+
+<section class="hero" aria-labelledby="hero-title">
+  <div class="hero-grid">
+    <div class="hero-copy">
+      <h1 class="display hero-title" id="hero-title">A sparse tensor compiler for PyTorch</h1>
+      <p class="hero-lede">We’re building Scorch to speed up any PyTorch workload that can take advantage of sparsity. Try it by changing one import: <code>import scorch as torch</code>.</p>
+      <div class="hero-cta">
+        <a class="btn btn-primary" href="docs/getting_started/index.html">Get started</a>
+        <a class="btn btn-quiet" href="https://github.com/bobbyyyan/scorch">
+          <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+          Source on GitHub</a>
+      </div>
+      <div class="code on-char hero-install" data-copy="pip install scorchpy">
+<pre><span class="prompt">$ </span>pip install scorchpy</pre>
+      </div>
+      <p class="hero-meta">Version 0.1.0, research software. Kernels run on the CPU (x86-64 and ARM64) and are tested on Linux and macOS.</p>
+    </div>
+
+    <figure class="hero-figure" aria-labelledby="spy-src">
+      <div class="spy-frame" id="spy">
+        <div class="spy-axis spy-axis-top" aria-hidden="true"><span>0</span><span style="left:36.93%">1,000</span><span style="left:73.86%">2,000</span><span style="left:100%">2,707</span></div>
+        <div class="spy-axis spy-axis-left" aria-hidden="true"><span>0</span><span style="top:36.93%">1,000</span><span style="top:73.86%">2,000</span><span style="top:100%">2,707</span></div>
+        <div class="spy">
+          <canvas role="img" aria-label="Spy plot of the Cora adjacency matrix: 10,556 nonzeros in a 2,708 by 2,708 matrix, concentrated in a band around the diagonal."></canvas>
+        </div>
+      </div>
+      <figcaption class="spy-caption">
+        <table class="spy-table">
+          <tr id="spy-row-dense"><td>Dense</td><td>7,333,264 values</td><td>29.3 MB</td></tr>
+          <tr id="spy-row-csr"><td>CSR</td><td>10,556 values, 10,556 crd, 2,709 pos</td><td>95.3 kB</td></tr>
+        </table>
+        <p class="spy-readout" id="spy-readout" aria-live="polite" data-idle="Point at a row to list its nonzeros.">Point at a row to list its nonzeros.</p>
+        <p class="spy-src" id="spy-src">Adjacency matrix of the Cora citation graph, 2,708 × 2,708, with rows and columns in reverse Cuthill–McKee order. 10,556 of its 7,333,264 entries are nonzero (0.14%). Sizes assume float32 values and 32-bit indices.</p>
+        <div class="spy-tools">
+          <button class="link-btn" id="spy-replay" type="button"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M2.5 8a5.5 5.5 0 1 0 1.7-4"/><path d="M2.5 2.5v3h3"/></svg>Replay</button>
+        </div>
+      </figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="sec" id="drop-in" aria-labelledby="dropin-title">
+  <div class="wrap">
+    <div class="sec-head">
+      <h2 class="display" id="dropin-title">Change one import</h2>
+      <div>
+        <p><code>import scorch as torch</code> replaces <code>torch.matmul</code> and <code>torch.einsum</code> with Scorch’s, along with <code>torch.set_num_threads</code>, which also sets the thread count of Scorch’s kernels, and <code>torch.sparse.spsolve</code>. Every other attribute is read from PyTorch, so the rest of the program is unchanged.</p>
+        <p>Operands stay <code>torch.Tensor</code>s, sparse or dense, and a dense result comes back as a <code>torch.Tensor</code>.</p>
+      </div>
+    </div>
+    <div class="dropin">
+      <div>
+        <div class="tabbar" role="tablist" data-tabs aria-label="Examples">
+          <button role="tab" id="t-dropin" aria-controls="p-dropin" aria-selected="true">Drop-in</button>
+          <button role="tab" id="t-formats" aria-controls="p-formats" aria-selected="false" tabindex="-1">Storage formats</button>
+          <button role="tab" id="t-grad" aria-controls="p-grad" aria-selected="false" tabindex="-1">Autograd</button>
+        </div>
+        <div class="tabpanel" role="tabpanel" id="p-dropin" aria-labelledby="t-dropin">
+          <div class="code"><pre class="hl-src" data-lang="python">import scorch as torch                    # torch.matmul and torch.einsum now run on Scorch
+
+dense = torch.rand(4096, 4096)
+A = torch.where(dense &lt; 0.01, dense, 0.0).to_sparse_csr()   # a PyTorch CSR tensor, 1% nonzero
+X = torch.rand(4096, 256)
+
+Y = torch.matmul(A, X)                    # SpMM on Scorch
+y = torch.matmul(A, X[:, 0])              # SpMV
+C = torch.matmul(A, A)                    # SpGEMM, returns a sparse CSR tensor</pre></div>
+          <p><code>torch.mm</code>, <code>torch.sparse.mm</code> and the <code>@</code> operator are not replaced; they run PyTorch’s own kernels.</p>
+        </div>
+        <div class="tabpanel" role="tabpanel" id="p-formats" aria-labelledby="t-formats" hidden>
+          <div class="code"><pre class="hl-src" data-lang="python">import torch
+import scorch
+
+dense = torch.where(torch.rand(4096, 4096) &lt; 0.01, torch.rand(4096, 4096), 0.0)
+X = torch.rand(4096, 256)
+
+A = scorch.from_torch(dense, "A").to_sparse("ss")     # DCSR
+print(A.format)                                       # s,s
+
+Y = scorch.einsum("ij,jk-&gt;ik", A, X, format="dd")    # STensor with format d,d
+assert torch.allclose(Y.to_torch(), dense @ X, atol=1e-3, rtol=1e-3)</pre></div>
+          <p>The first call compiles the kernel. On an Apple M5 Max this script compiled two kernels (the conversion to DCSR and the product) in 21 s with an empty cache; run again, it took 1.0 s in total, because both kernels load from the on-disk cache.</p>
+        </div>
+        <div class="tabpanel" role="tabpanel" id="p-grad" aria-labelledby="t-grad" hidden>
+          <div class="code"><pre class="hl-src" data-lang="python">import scorch as torch
+
+A = torch.where(torch.rand(4096, 4096) &lt; 0.01, torch.rand(4096, 4096), 0.0).to_sparse_csr()
+X = torch.rand(4096, 256, requires_grad=True)
+
+loss = torch.matmul(A, X).square().sum()
+loss.backward()                           # X.grad = 2 Aᵀ(A X), computed with Scorch's kernels</pre></div>
+          <p>Gradients flow through <code>matmul</code> for sparse × dense products, to the dense operand and to a sparse operand that requires grad.</p>
+        </div>
+      </div>
+
+      <div class="routes">
+        <h3>Where each call runs under <code>import scorch as torch</code></h3>
+        <dl>
+          <div class="route"><dt>torch.matmul(A, X)</dt><dd class="to-scorch">Scorch</dd>
+            <dd class="why">A sparse operand. CSR × dense, CSR × vector and CSR × CSR run hand-written kernels, as do COO × dense and COO × COO in float32; other combinations run a compiled kernel.</dd></div>
+          <div class="route"><dt>torch.einsum("ij,jk-&gt;ik", A, X)</dt><dd class="to-scorch">Scorch</dd>
+            <dd class="why">Any supported combination of formats. Needs an explicit output (<code>-&gt;</code>) and returns an <code>STensor</code>.</dd></div>
+          <div class="route"><dt>torch.matmul(W, X)</dt><dd>PyTorch</dd>
+            <dd class="why">Both operands dense: <code>torch.matmul</code>, unchanged.</dd></div>
+          <div class="route"><dt>torch.mm, torch.sparse.mm, @</dt><dd>PyTorch</dd>
+            <dd class="why">Not replaced; PyTorch’s own kernels run.</dd></div>
+          <div class="route"><dt>torch.relu, torch.nn, …</dt><dd>PyTorch</dd>
+            <dd class="why">Every other name is read from PyTorch.</dd></div>
+        </dl>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="sec" id="formats" aria-labelledby="formats-title">
+  <div class="wrap">
+    <div class="sec-head">
+      <h2 class="display" id="formats-title">Storage formats are part of the program</h2>
+      <div>
+        <p>A format gives one level type per tensor mode, outermost first. A dense level stores nothing but its size. A compressed level stores, for each position of the level above it, the range of its children (<code>pos</code>) and their coordinates (<code>crd</code>). A coordinate level stores one coordinate per stored entry.</p>
+        <p>Scorch compiles a kernel for the combination of formats it is given, so operands of one call can have different formats.</p>
+      </div>
+    </div>
+
+    <div class="fx" id="fx">
+      <div>
+        <div class="fx-tabs" role="tablist" aria-label="Storage format">
+          <button class="fx-tab" role="tab" data-fmt="ds" aria-selected="true">CSR <code>"ds"</code></button>
+          <button class="fx-tab" role="tab" data-fmt="ss" aria-selected="false">DCSR <code>"ss"</code></button>
+          <button class="fx-tab" role="tab" data-fmt="oo" aria-selected="false">COO <code>"oo"</code></button>
+          <button class="fx-tab" role="tab" data-fmt="dd" aria-selected="false">Dense <code>"dd"</code></button>
+        </div>
+        <div class="fx-matrix" aria-label="Matrix A, 4 rows by 6 columns"></div>
+        <p class="fx-note" data-touch="Tap a cell to add or remove a nonzero. Tap an array entry to see the entries it points to.">Select a cell to add or remove a nonzero. Point at a cell or an array entry to see where the entry is stored.</p>
+        <div class="fx-foot">
+          <button class="btn btn-quiet btn-small fx-reset" type="button">Reset matrix</button>
+        </div>
+        <div class="legend" aria-label="Level types">
+          <span><i style="background:var(--lv-dense)"></i>dense level</span>
+          <span><i style="background:var(--lv-compressed)"></i>compressed level</span>
+          <span><i style="background:var(--lv-coordinate)"></i>coordinate level</span>
+        </div>
+      </div>
+      <div>
+        <div class="fx-levels" aria-live="polite"></div>
+        <p class="fx-summary"></p>
+        <div class="code fx-code hl"><pre><code class="fx-src"></code></pre></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="sec" id="compiler" aria-labelledby="compiler-title">
+  <div class="wrap">
+    <div class="sec-head">
+      <h2 class="display" id="compiler-title">How Scorch compiles an operation</h2>
+      <div>
+        <p>Generic operations are lowered from concrete index notation through iteration lattices to C++ with OpenMP. Loop order, tiling and parallelization are chosen automatically, as described in the CGO 2026 paper.</p>
+      </div>
+    </div>
+
+    <ol class="pipeline">
+      <li><h3>Dispatch</h3><p>A product of two dense tensors goes to <code>torch.matmul</code>. A <code>matmul</code> whose formats and dtype match a hand-written kernel runs that kernel. Everything else goes to the compiler.</p></li>
+      <li><h3>Concrete index notation</h3><p>The operation becomes a statement of <code>forall</code> loops, <code>where</code> statements and workspaces (<a href="https://doi.org/10.1109/CGO.2019.8661185">Kjolstad et al., CGO 2019</a>).</p></li>
+      <li><h3>Scheduling</h3><p>Loop order, tiling, parallelization, vectorization and the output format are chosen by heuristics that take milliseconds instead of a search over schedules.</p></li>
+      <li><h3>Lowering</h3><p>Iteration lattices (<a href="https://doi.org/10.1145/3133901">Kjolstad et al., OOPSLA 2017</a>) merge the coordinates of the sparse operands into loops and conditionals.</p></li>
+      <li><h3>Code generation and caching</h3><p>The loops are emitted as C++ with OpenMP, compiled with <code>-O3 -march=native</code> and cached in memory and on disk, so a later call with the same formats and dtypes does not compile again.</p></li>
+    </ol>
+
+    <div class="kx" id="kx">
+      <div class="kx-panel on-char">
+        <div class="kx-bar"><code>C = scorch.einsum("ij,j-&gt;i", A, B, format="d")</code><span>with A in</span><span class="kx-fmt">CSR</span></div>
+        <div class="kx-code hl" aria-label="Generated loop nest"></div>
+        <div class="kx-controls">
+          <button class="kx-play" type="button" aria-pressed="false">Play</button>
+          <button class="kx-back" type="button">Back</button>
+          <button class="kx-step" type="button">Step</button>
+          <button class="kx-reset" type="button">Reset</button>
+          <span class="kx-count" aria-hidden="true"></span>
+        </div>
+        <p class="kx-status" aria-live="polite"></p>
+        <p class="kx-dense" hidden>Select CSR, DCSR or COO above to step through the loop nest Scorch generates for that format.</p>
+      </div>
+      <div class="kx-side">
+        <div class="kx-vectors">
+          <div><h4>A</h4><div class="kx-matrix"></div></div>
+          <div><h4><code>B</code></h4><div class="vec kx-b"></div></div>
+          <div><h4><code>C</code></h4><div class="vec kx-c"></div></div>
+        </div>
+        <div><h4>Arrays of A</h4><div class="kx-arrays"></div></div>
+      </div>
+    </div>
+    <p class="kx-caption">The loop nests are the ones Scorch generated for the 4 × 6 matrix above in CSR, DCSR and COO, with the generated comments, argument checks and setup code removed. The format buttons above switch between them. Edit the matrix and the step-through runs the same loop nest on your arrays.</p>
+  </div>
+</section>
+
+<section class="sec" id="operations" aria-labelledby="ops-title">
+  <div class="wrap">
+    <div class="sec-head">
+      <h2 class="display" id="ops-title">Operations</h2>
+      <div><p>Products and contractions go through <code>matmul</code> and <code>einsum</code>. The fused kernels below serve layers of sparse neural networks. The <a href="docs/api/index.html">API reference</a> lists every public name.</p></div>
+    </div>
+    <table class="ops">
+      <thead><tr><th scope="col">Call</th><th scope="col">Computes</th><th scope="col">Notes</th></tr></thead>
+      <tbody>
+        <tr><td><code>scorch.matmul(a, b)</code></td><td>SpMV, SpMM, SpGEMM, batched products</td><td><code>torch.matmul</code> under the drop-in import. Returns a <code>torch.Tensor</code> for a dense result.</td></tr>
+        <tr><td><code>scorch.einsum(expr, *operands, format=…)</code></td><td>Contractions, elementwise products, SDDMM (<code>"ij,ik,kj-&gt;ij"</code>)</td><td><code>torch.einsum</code> under the drop-in import. Needs an explicit output (<code>-&gt;</code>); returns an <code>STensor</code>.</td></tr>
+        <tr><td><code>scorch.sparse_linear(x, weight, bias, activation)</code></td><td><code>F.linear</code> with a sparse weight</td><td>Bias and activation fused into the product.</td></tr>
+        <tr><td><code>scorch.sparse_attention(crow, col, Q, K, V, scale)</code></td><td>Multi-head attention masked by a CSR pattern</td><td>Fused; the mask is shared by all heads.</td></tr>
+        <tr><td><code>scorch.sparse_softmax_csr(crow, values, scale)</code></td><td>Row-wise softmax over the nonzeros of a CSR matrix</td><td></td></tr>
+        <tr><td><code>@scorch.fuse</code></td><td>Traces a function with <code>torch.fx</code></td><td>Fuses a sparse product with the elementwise operations after it. <code>scorch.compile</code> is PyTorch’s <code>torch.compile</code>.</td></tr>
+        <tr><td><code>scorch.set_autotune(level)</code></td><td>Tiling selection for CSR × dense SpMM</td><td>Levels <code>off</code>, <code>analytic</code> (default), <code>balanced</code>, <code>max</code>, <code>learned</code>.</td></tr>
+        <tr><td><code>scorch.set_num_threads(n)</code></td><td>Thread count</td><td><code>torch.set_num_threads</code> under the drop-in import. Applies to PyTorch and to every Scorch kernel.</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="sec" id="performance" aria-labelledby="perf-title">
+  <div class="wrap">
+    <div class="sec-head">
+      <h2 class="display" id="perf-title">Results in the CGO 2026 paper</h2>
+      <div>
+        <p>The paper measured inference with its version of Scorch on an Apple M1 Ultra (ARM) and an Intel Core i9-14900K (x86). A speedup is PyTorch’s time divided by Scorch’s time, with PyTorch running its sparse CPU kernels.</p>
+      </div>
+    </div>
+    <div class="results-grid">
+      <div>
+        <table class="results results-main">
+          <thead><tr><th scope="col">Workload</th><th scope="col">Datasets or inputs</th><th scope="col">Reported result</th><th scope="col">Paper</th></tr></thead>
+          <tbody>
+            <tr><td>Graph convolutional network, 2 layers</td><td>Cora, CiteSeer, PubMed, ogbn-arxiv</td><td><span class="num">2.1×</span> mean speedup on the M1 Ultra. PyG and DGL are faster than Scorch on CiteSeer and Cora.</td><td class="src">Fig. 9</td></tr>
+            <tr><td>Sparse autoencoder</td><td>MNIST, CIFAR-10, CIFAR-100, CelebA</td><td><span class="num">1.39–5.80×</span> on the M1 Ultra. On par with PyTorch, which uses Intel MKL, on the i9-14900K.</td><td class="src">Fig. 10</td></tr>
+            <tr><td>Sparse transformer, BigBird attention</td><td>IMDB, AG News, Yahoo Answers</td><td><span class="num">1.01–1.40×</span> on both CPUs.</td><td class="src">Fig. 11</td></tr>
+            <tr><td>SpMV and SpMSpM kernels</td><td>Matrices of several sizes and sparsity patterns</td><td>On par with PyTorch on both CPUs.</td><td class="src">Fig. 6</td></tr>
+            <tr><td>SDDMM kernel</td><td>Same matrices</td><td>More than <span class="num">10×</span> on the larger problems on the M1 Ultra. PyTorch computes a dense product and then a sparse elementwise product; Scorch generates one fused kernel.</td><td class="src">Fig. 6</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="results-side">
+        <table class="results">
+          <caption>Time to schedule and lower one kernel, M1 Ultra</caption>
+          <thead><tr><th scope="col">Kernel</th><th scope="col">Scorch</th><th scope="col">Pigeon search</th></tr></thead>
+          <tbody>
+            <tr><td>SpMV</td><td class="num">1.39 ms</td><td class="num">6.09 s</td></tr>
+            <tr><td>SpMSpM</td><td class="num">1.74 ms</td><td class="num">2.44 s</td></tr>
+            <tr><td>SpMM</td><td class="num">2.17 ms</td><td>not reported</td></tr>
+            <tr><td>SDDMM</td><td class="num">2.22 ms</td><td>not reported</td></tr>
+          </tbody>
+        </table>
+        <div>
+          <p class="results-note">Scorch’s time is concrete index notation lowering, scheduling and LLIR lowering (paper, Table I). It excludes compiling the generated C++, which takes seconds on the first call and is then cached. Pigeon chooses schedules by exhaustive search.</p>
+          <p class="results-note">Results with the current version and on other machines will differ. The harnesses for these workloads are in <a href="https://github.com/bobbyyyan/scorch/tree/main/bench"><code>bench/</code></a>; <a href="docs/performance/benchmarks.html">Benchmarks</a> lists them.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="sec" id="examples" aria-labelledby="examples-title">
+  <div class="wrap">
+    <div class="sec-head">
+      <h2 class="display" id="examples-title">Examples</h2>
+      <div><p>Each example has a PyTorch version and a Scorch version of the same model, so the two can be timed against each other.</p></div>
+    </div>
+    <div class="examples">
+      <article class="example"><h3><a href="https://github.com/bobbyyyan/scorch/tree/main/examples/kernels">Kernels</a></h3><p>SpMV, SpMM, SpGEMM and SDDMM on SuiteSparse matrices.</p><p class="data"><a href="docs/tutorials/index.html">Tutorials</a></p></article>
+      <article class="example"><h3><a href="https://github.com/bobbyyyan/scorch/tree/main/examples/gcn">Graph convolutional network</a></h3><p>GCN training and inference, with PyTorch, PyG and DGL versions for comparison.</p><p class="data">Cora, Citeseer, PubMed, ogbn-arxiv</p></article>
+      <article class="example"><h3><a href="https://github.com/bobbyyyan/scorch/tree/main/examples/sparse_autoencoder">Sparse autoencoder</a></h3><p>Autoencoders with sparse weights.</p><p class="data">MNIST, CIFAR-10, CIFAR-100, CelebA</p></article>
+      <article class="example"><h3><a href="https://github.com/bobbyyyan/scorch/tree/main/examples/sparse_transformer">Sparse transformer</a></h3><p>BigBird-style sparse attention for text classification.</p><p class="data">IMDB, AG News, Yahoo Answers</p></article>
+    </div>
+  </div>
+</section>
+
+<section class="sec" id="citation" aria-labelledby="cite-title">
+  <div class="wrap cite">
+    <div>
+      <h2 class="display" id="cite-title" style="margin:0 0 20px;font-size:clamp(2.2rem,4.4vw,3.9rem);line-height:.96">Citation</h2>
+      <blockquote>Bobby Yan, Alexander J. Root, Trevor Gale, David Broman, and Fredrik Kjolstad. Fast Autoscheduling for Sparse ML Frameworks. In <em>2026 IEEE/ACM International Symposium on Code Generation and Optimization (CGO)</em>, <span class="nowrap">pages 28–43</span>, 2026.</blockquote>
+      <div class="links">
+        <a class="btn btn-quiet btn-small" href="https://fredrikbk.com/publications/scorch.pdf">Paper (PDF)</a>
+        <a class="btn btn-quiet btn-small" href="https://doi.org/10.1109/CGO68049.2026.11394842">DOI</a>
+      </div>
+    </div>
+    <div class="code"><pre class="hl-src" data-lang="bibtex">@inproceedings{yan2026fast,
+  author    = {Yan, Bobby and Root, Alexander J. and Gale, Trevor and Broman, David and Kjolstad, Fredrik},
+  title     = {Fast Autoscheduling for Sparse {ML} Frameworks},
+  booktitle = {2026 IEEE/ACM International Symposium on Code Generation and Optimization (CGO)},
+  pages     = {28--43},
+  year      = {2026},
+  doi       = {10.1109/CGO68049.2026.11394842}
+}</pre></div>
+  </div>
+</section>
+</main>
+<!--FOOTER-->
+<!--SEARCH-->
+<script src="assets/js/site.js"></script>
+<script src="assets/js/cora-data.js"></script>
+<script src="assets/js/kernels.js"></script>
+<script src="assets/js/hero.js"></script>
+<script src="assets/js/formats.js"></script>
+</body>
+</html>

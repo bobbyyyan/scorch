@@ -1,70 +1,42 @@
 # Scorch documentation
 
-The source for the official Scorch documentation site, built with
-[Sphinx](https://www.sphinx-doc.org/) and the
-[PyData Sphinx Theme](https://pydata-sphinx-theme.readthedocs.io/). Pages are
-authored in [MyST Markdown](https://myst-parser.readthedocs.io/); the API
-reference is generated from the docstrings in `src/scorch/` via `autodoc`.
+This directory holds the source of the Scorch documentation: MyST Markdown pages in
+`source/`. `website/build.py` renders them, together with the API reference from the
+docstrings in `src/scorch/`, into the documentation part of the Scorch website. See
+`website/README.md` for building, previewing and deploying the site.
 
 ## Building locally
 
-From the repository's `scorch` conda environment (which already has `torch` and
-the compiled extension), everything you need is one install away:
+From the repository root, with scorch installed (`pip install -e .`):
 
 ```bash
-cd docs
-pip install -r requirements.txt
-make html
-open build/html/index.html   # or: xdg-open build/html/index.html
+pip install -r website/requirements.txt
+cd website && npm ci && cd ..
+python website/build.py
+cd website && npx wrangler dev     # http://localhost:8787
 ```
 
-The build is configured to treat warnings as errors (`-W --keep-going -n`), so a
-clean `make html` means the site is publishable.
+The build stops with an error on a directive or role it does not render, on a
+`{ref}` to a missing target, on an API object it cannot import, and on a page that
+contains a path from a maintainer's machine.
 
-### Live preview
+## Writing pages
 
-For an auto-rebuilding preview while you edit:
+- The sidebar follows the `toctree` directives in `source/index.md` and the section
+  index pages; a new page needs an entry in one of them.
+- Markdown: CommonMark with tables, strikethrough, front matter, `:::` fences,
+  definition lists and `$...$` / `$$...$$` math.
+- Directives: the admonitions (`note`, `tip`, `warning`, `important`, `caution`,
+  `seealso`, `attention`, `danger`, `hint`, `error`, `admonition`), `toctree`,
+  `mermaid`, `code-block`, `math`, `glossary`, `contents`, `grid` and
+  `grid-item-card`, and `eval-rst` holding `autofunction`, `autoclass`, `automethod`
+  or `autodata` (with `:members:`, `:special-members:` and `:undoc-members:`).
+- Roles: `func`, `class`, `meth`, `attr`, `mod`, `data`, `obj`, `exc`, `doc`, `term`,
+  `ref` and `math`. A `(name)=` line before a heading makes a target for `{ref}`.
+- Docstrings are NumPy style (Parameters, Returns, Raises, See Also, Notes, Examples).
+  To document a new public object, add an `autofunction` or `autoclass` entry to the
+  matching page in `source/api/`.
+- Make every code example runnable, and check sparse results against a PyTorch
+  reference with `torch.allclose(..., atol=1e-3, rtol=1e-3)`, as the tests do.
 
-```bash
-pip install sphinx-autobuild
-make livehtml   # serves http://127.0.0.1:8000 and reloads on save
-```
-
-### Other targets
-
-```bash
-make linkcheck   # validate external links
-make clean       # remove build/
-```
-
-## How the build works
-
-- **Import-free of C++.** `conf.py` adds `../../src` to `sys.path` and mocks the
-  native `scorch_ops` extension (`autodoc_mock_imports`), so the docs build on
-  any machine with `torch` + the doc requirements — no C++ toolchain, no
-  `pip install -e .`, no recompilation.
-- **Content lives in `source/`.** Narrative pages are `.md` (MyST); the API
-  reference under `source/api/` uses `autosummary` tables that generate one stub
-  page per public object from its docstring.
-- **Brand assets** (logo, favicon) and custom styling live in
-  `source/_static/`.
-
-## Deployment
-
-- **GitHub Pages** — `.github/workflows/docs.yml` builds and publishes on every
-  push to `main`.
-- **ReadTheDocs** — `.readthedocs.yaml` at the repo root configures the RTD
-  build.
-
-Both install a CPU-only `torch` wheel so `autodoc` can import `scorch`.
-
-## Writing docs
-
-- Prose pages are MyST Markdown. Useful extensions are enabled in `conf.py`
-  (`colon_fence`, `dollarmath`, `deflist`, `sphinx-design` cards/grids/tabs,
-  `sphinx-copybutton`).
-- Keep code examples runnable and verify sparse results against a PyTorch
-  reference, matching the project's testing convention.
-- To add a new public API object to the reference, add it to the appropriate
-  `autosummary` block under `source/api/` — the stub page is generated
-  automatically from its docstring.
+`source/_static/img/` holds the logo that the repository README shows.

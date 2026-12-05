@@ -1,0 +1,1220 @@
+"""Build the Scorch website into website/dist/.
+
+    python website/build.py
+
+Inputs: website/src/ (landing page, CSS, JS, images, fonts), docs/source/ (the
+documentation, MyST Markdown), the docstrings of the objects that docs/source/api/*.md
+documents (read by website/api.py, which imports scorch from src/), and KaTeX and
+mermaid from website/node_modules (`npm ci` in website/).
+"""
+from __future__ import annotations
+
+import html
+import json
+import os
+import re
+import shutil
+import sys
+import textwrap
+from pathlib import Path
+
+from markdown_it import MarkdownIt
+from markdown_it.token import Token
+from mdit_py_plugins.colon_fence import colon_fence_plugin
+from mdit_py_plugins.deflist import deflist_plugin
+from mdit_py_plugins.dollarmath import dollarmath_plugin
+from mdit_py_plugins.front_matter import front_matter_plugin
+from pygments import highlight
+from pygments.formatters import HtmlFormatter
+from pygments.lexers import get_lexer_by_name
+from pygments.util import ClassNotFound
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent
+SRC = HERE / "src"
+OUT = HERE / "dist"
+DOCS = REPO / "docs" / "source"
+NODE = HERE / "node_modules"
+API: dict = {}
+REPO_URL = "https://github.com/bobbyyyan/scorch"
+PAPER_DOI = "https://doi.org/10.1109/CGO68049.2026.11394842"
+# The address the site is served at, for canonical links, social previews and the
+# sitemap (for example https://scorch.example.org). Empty: those are left out.
+SITE_URL = os.environ.get("SITE_URL", "").rstrip("/")
+
+esc = html.escape
+CUR = ' aria-current="page"'
+
+
+# ---------------------------------------------------------------------------
+# Shared page chrome
+# ---------------------------------------------------------------------------
+
+INIT_JS = (
+    "(function(){var d=document.documentElement,t=null;"
+    "try{t=localStorage.getItem('scorch-theme')}catch(e){}"
+    "if(t!=='dark'&&t!=='light')t=matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light';"
+    "d.dataset.theme=t;})();"
+)
+
+
+def page_url(docname: str) -> str:
+    """The URL path Cloudflare serves a docs page at, without the leading slash."""
+    if docname == "index":
+        return "docs/"
+    if docname.endswith("/index"):
+        return "docs/" + docname[: -len("index")]
+    return "docs/" + docname
+
+
+def head(root: str, url: str | None = None) -> str:
+    """Shared <head> content. ``url`` is the page's path below the site root, or None
+    for a page without a canonical address (the 404 page)."""
+    image = f"{SITE_URL}/assets/img/social-preview.png" if SITE_URL else f"{root}assets/img/social-preview.png"
+    canonical = ""
+    if SITE_URL and url is not None:
+        canonical = f'\n<link rel="canonical" href="{SITE_URL}/{url}">\n<meta property="og:url" content="{SITE_URL}/{url}">'
+    return f"""<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script>{INIT_JS}</script>
+<meta name="theme-color" content="#f3f3f0" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#16110d" media="(prefers-color-scheme: dark)">
+<link rel="icon" href="{root}assets/img/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="{root}assets/img/favicon.ico" sizes="any">
+<link rel="apple-touch-icon" href="{root}assets/img/apple-touch-icon.png">
+<link rel="preload" href="{root}assets/fonts/InstrumentSans.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="{root}assets/css/site.css">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Scorch">
+<meta property="og:title" content="Scorch">
+<meta property="og:description" content="A sparse tensor compiler for PyTorch">
+<meta property="og:image" content="{image}">
+<meta name="twitter:card" content="summary_large_image">{canonical}"""
+
+
+ICON_SEARCH = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5"/><path d="m13 13 4 4"/></svg>'
+ICON_SUN = '<svg class="sun" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="10" cy="10" r="3.6"/><path d="M10 1.8v2M10 16.2v2M1.8 10h2M16.2 10h2M4.2 4.2l1.4 1.4M14.4 14.4l1.4 1.4M4.2 15.8l1.4-1.4M14.4 5.6l1.4-1.4"/></svg>'
+ICON_MOON = '<svg class="moon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M16.5 12.4A7 7 0 0 1 7.6 3.5a7 7 0 1 0 8.9 8.9Z"/></svg>'
+ICON_GH = '<svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>'
+ICON_MENU = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3 6h14M3 10h14M3 14h14"/></svg>'
+
+NAV_LINKS = [
+    ("Get started", "docs/getting_started/index.html", "getting_started"),
+    ("Guide", "docs/user_guide/index.html", "user_guide"),
+    ("Tutorials", "docs/tutorials/index.html", "tutorials"),
+    ("Compiler", "docs/compiler/index.html", "compiler"),
+    ("API", "docs/api/index.html", "api"),
+]
+
+
+def nav(root: str, current: str = "") -> str:
+    links = "".join(
+        f'<li><a href="{root}{href}"{CUR if key and current.startswith(key) else ""}>{label}</a></li>'
+        for label, href, key in NAV_LINKS
+    )
+    links += f'<li><a href="{PAPER_DOI}">Paper</a></li>'
+    return f"""<a class="skip-link" href="#main">Skip to content</a>
+<header class="nav">
+  <div class="nav-inner">
+    <a class="brand" href="{root}index.html" aria-label="Scorch home">
+      <img class="brand-light" src="{root}assets/img/scorch-horizontal.svg" alt="Scorch" height="26">
+      <img class="brand-dark" src="{root}assets/img/scorch-horizontal-dark.svg" alt="Scorch" height="26">
+    </a>
+    <ul class="nav-links">{links}</ul>
+    <span class="nav-spacer"></span>
+    <div class="nav-actions">
+      <button class="search-trigger" type="button" data-search-open aria-label="Search the documentation">{ICON_SEARCH}<span class="label">Search</span><span class="kbd">⌘K</span></button>
+      <button class="icon-btn theme-toggle" type="button" aria-label="Switch between light and dark theme">{ICON_SUN}{ICON_MOON}</button>
+      <a class="icon-btn" href="{REPO_URL}" aria-label="Scorch on GitHub">{ICON_GH}</a>
+      <button class="icon-btn nav-menu-btn" type="button" aria-expanded="false" aria-label="Menu">{ICON_MENU}</button>
+    </div>
+  </div>
+</header>"""
+
+
+def footer(root: str) -> str:
+    return f"""<footer class="footer">
+  <div class="footer-inner">
+    <div>
+      <img class="brand-light" src="{root}assets/img/scorch-horizontal.svg" alt="Scorch" height="26">
+      <img class="brand-dark" src="{root}assets/img/scorch-horizontal-dark.svg" alt="Scorch" height="26">
+      <p class="fine">A sparse tensor compiler for PyTorch. Research software, released under the MIT License.</p>
+    </div>
+    <div><h2>Documentation</h2><ul>
+      <li><a href="{root}docs/getting_started/index.html">Get started</a></li>
+      <li><a href="{root}docs/user_guide/index.html">User guide</a></li>
+      <li><a href="{root}docs/compiler/index.html">Compiler</a></li>
+      <li><a href="{root}docs/api/index.html">API reference</a></li></ul></div>
+    <div><h2>Project</h2><ul>
+      <li><a href="{REPO_URL}">GitHub</a></li>
+      <li><a href="{REPO_URL}/issues">Issues</a></li>
+      <li><a href="{root}docs/changelog.html">Changelog</a></li>
+      <li><a href="{REPO_URL}/blob/main/LICENSE">License</a></li></ul></div>
+    <div><h2>Paper</h2><ul>
+      <li><a href="{PAPER_DOI}">CGO 2026 (DOI)</a></li>
+      <li><a href="https://fredrikbk.com/publications/scorch.pdf">PDF</a></li>
+      <li><a href="{root}docs/citation.html">Citation</a></li></ul></div>
+  </div>
+</footer>"""
+
+
+SEARCH_DIALOG = f"""<dialog class="search-dialog" id="search" aria-label="Search the documentation">
+  <div class="search-head">{ICON_SEARCH}<input type="search" placeholder="Search the documentation" aria-label="Search the documentation" autocomplete="off" spellcheck="false"><span class="kbd">esc</span></div>
+  <ul class="search-results" role="listbox"></ul>
+  <div class="search-foot"><span>↑ ↓ move</span><span>↵ open</span><span>esc close</span></div>
+</dialog>"""
+
+
+# ---------------------------------------------------------------------------
+# Highlighting
+# ---------------------------------------------------------------------------
+
+FMT = HtmlFormatter(nowrap=True)
+LANG_ALIAS = {"": "text", "shell": "bash", "sh": "bash", "console": "console", "py": "python", "python3": "python",
+              "pycon": "pycon", "c++": "cpp", "cxx": "cpp", "text": "text", "none": "text", "toml": "toml",
+              "yaml": "yaml", "json": "json", "ini": "ini", "bibtex": "bibtex", "bib": "bibtex", "default": "python",
+              "ipython": "python", "rst": "rst", "make": "make", "diff": "diff"}
+
+
+def hl(code: str, lang: str) -> str:
+    lang = (lang or "").strip().lower()
+    lang = LANG_ALIAS.get(lang, lang)
+    if lang in ("python", "text") and code.lstrip().startswith(">>>"):
+        lang = "pycon"
+    try:
+        lexer = get_lexer_by_name(lang)
+    except ClassNotFound:
+        lexer = get_lexer_by_name("text")
+    return highlight(code, lexer, FMT)
+
+
+# A BibTeX field that wraps continues under its value: the column after "= {" (or
+# '= "'). Other lines continue under their own indentation.
+_BIB_FIELD = re.compile(r'\s*[\w-]+\s*=\s*[{"]?')
+
+
+def _hang(raw: str) -> int:
+    """Characters a wrapped continuation of ``raw`` is indented by."""
+    m = _BIB_FIELD.match(raw)
+    return len(m.group(0)) if m else len(raw) - len(raw.lstrip())
+
+
+def _keep_together(line: str, n: int) -> str:
+    """``line`` (HTML) with the spaces among its first ``n`` characters of text made
+    no-break, so a line breaks only inside its value."""
+    out, left = [], n
+    for part in re.split(r"(<[^>]+>)", line):
+        if left > 0 and part and not part.startswith("<"):
+            out.append(part[:left].replace(" ", "&nbsp;") + part[left:])
+            left -= len(part)
+        else:
+            out.append(part)
+    return "".join(out)
+
+
+def hanging_lines(code: str, highlighted: str) -> str:
+    """Wrap each line of ``highlighted`` (Pygments HTML of ``code``) in a block whose
+    wrapped continuation lines hang under the line's value, so ``white-space:
+    pre-wrap`` can wrap a long field without losing the alignment. A token span open
+    at a line break is closed before it and reopened after it. The text up to the
+    value does not break; the copy button copies the original ``code``."""
+    raw_lines = code.rstrip("\n").split("\n")
+    out, open_spans, k, line, pos = [], [], 0, "", 0
+    for m in re.finditer(r"<span[^>]*>|</span>|\n", highlighted):
+        line += highlighted[pos:m.start()]
+        pos = m.end()
+        tok = m.group(0)
+        if tok == "\n":
+            hang = _hang(raw_lines[k]) if k < len(raw_lines) else 0
+            body = _keep_together(line + "</span>" * len(open_spans), hang)
+            out.append(f'<span class="ln" style="--hang:{hang}ch">{body}\n</span>')
+            k += 1
+            line = "".join(open_spans)
+        elif tok == "</span>":
+            open_spans.pop()
+            line += tok
+        else:
+            open_spans.append(tok)
+            line += tok
+    line += highlighted[pos:]
+    if line.strip():
+        out.append(f'<span class="ln" style="--hang:0ch">{line}</span>')
+    return "".join(out)
+
+
+def bibtex_pre(code: str) -> str:
+    """A BibTeX block: wrapped lines hang under their values, and the copy button
+    copies ``code`` exactly."""
+    code = code.rstrip("\n") + "\n"
+    return (f'<pre class="lines" data-copy="{esc(code.rstrip(chr(10)))}">'
+            f"{hanging_lines(code, hl(code, 'bibtex'))}</pre>")
+
+
+def code_block(code: str, lang: str) -> str:
+    if LANG_ALIAS.get((lang or "").strip().lower(), (lang or "").strip().lower()) == "bibtex":
+        return f'<div class="code hl">{bibtex_pre(code)}</div>'
+    code = code.rstrip("\n") + "\n"
+    copy = ""
+    if (lang or "").lower() in ("pycon",) or code.lstrip().startswith(">>>"):
+        stripped = "\n".join(l[4:] for l in code.splitlines() if l.startswith((">>> ", "... ")))
+        copy = f' data-copy="{esc(stripped)}"'
+    return f'<div class="code hl"{copy}><pre>{hl(code, lang)}</pre></div>'
+
+
+# ---------------------------------------------------------------------------
+# Docs discovery
+# ---------------------------------------------------------------------------
+
+TOCTREE_RE = re.compile(r"```\{toctree\}\n(.*?)```", re.S)
+
+
+def parse_toctree(block: str):
+    caption, hidden, entries = None, False, []
+    for ln in block.splitlines():
+        s = ln.strip()
+        if not s:
+            continue
+        m = re.match(r":(\w+):\s*(.*)", s)
+        if m:
+            if m.group(1) == "caption":
+                caption = m.group(2)
+            if m.group(1) == "hidden":
+                hidden = True
+            continue
+        m = re.match(r"(.*?)\s*<(.+)>$", s)
+        entries.append((m.group(1), m.group(2)) if m else (None, s))
+    return caption, hidden, entries
+
+
+def doc_title(path: str) -> str:
+    text = (DOCS / f"{path}.md").read_text()
+    text = re.sub(r"^---\n.*?\n---\n", "", text, flags=re.S)
+    m = re.search(r"^# (.+)$", text, re.M)
+    return m.group(1).strip() if m else path
+
+
+def title_text(t: str) -> str:
+    return re.sub(r"`([^`]*)`", r"\1", t)
+
+
+def title_html(t: str) -> str:
+    return re.sub(r"`([^`]*)`", lambda m: f"<code>{esc(m.group(1))}</code>", esc(t, quote=False).replace("&#x27;", "'"))
+
+
+def resolve_doc(base: str, target: str) -> str:
+    target = target.strip()
+    if target.startswith("/"):
+        return target[1:].removesuffix(".md")
+    parts = base.split("/")[:-1] + target.removesuffix(".md").split("/")
+    out = []
+    for p in parts:
+        if p == "..":
+            out.pop()
+        elif p and p != ".":
+            out.append(p)
+    return "/".join(out)
+
+
+def build_nav():
+    """Sections from the root toctrees; each section is (caption, [paths])."""
+    root_text = (DOCS / "index.md").read_text()
+    sections = []
+    for block in TOCTREE_RE.findall(root_text):
+        caption, _, entries = parse_toctree(block)
+        paths = []
+        for _, target in entries:
+            p = resolve_doc("index", target)
+            paths.append(p)
+            sub = DOCS / f"{p}.md"
+            if sub.exists() and p.endswith("/index"):
+                for b2 in TOCTREE_RE.findall(sub.read_text()):
+                    _, _, e2 = parse_toctree(b2)
+                    for _, t2 in e2:
+                        q = resolve_doc(p, t2)
+                        if q not in paths and (DOCS / f"{q}.md").exists():
+                            paths.append(q)
+        sections.append((caption or "", paths))
+    return sections
+
+
+# ---------------------------------------------------------------------------
+# Markdown rendering
+# ---------------------------------------------------------------------------
+
+def slugify(s: str) -> str:
+    s = re.sub(r"<[^>]+>", "", s)
+    s = html.unescape(s).lower()
+    s = re.sub(r"[^\w\s-]", "", s)
+    return re.sub(r"[\s_]+", "-", s).strip("-") or "section"
+
+
+API_PAGE = {}   # object name -> (page path, anchor)
+LABELS = {}     # MyST target "(name)=" -> (page path, heading text of the element after it)
+_TARGET = re.compile(r"^\(([\w.:-]+)\)=\s*$")
+
+
+def collect_labels(pages):
+    """Record each MyST target and the heading that follows it, as Sphinx does for
+    {ref}; a target before anything other than a heading gets the page title."""
+    for page in pages:
+        lines = (DOCS / f"{page}.md").read_text().splitlines()
+        for k, line in enumerate(lines):
+            m = _TARGET.match(line)
+            if not m:
+                continue
+            nxt = next((x for x in lines[k + 1:] if x.strip()), "")
+            h = re.match(r"#+\s+(.*)", nxt)
+            LABELS[m.group(1)] = (page, h.group(1).strip() if h else TITLES.get(page, page))
+
+
+def _target_rule(state, start, end, silent):
+    line = state.src[state.bMarks[start] + state.tShift[start]:state.eMarks[start]]
+    m = _TARGET.match(line)
+    if not m:
+        return False
+    if not silent:
+        tok = state.push("myst_target", "", 0)
+        tok.meta = {"label": m.group(1)}
+        tok.map = [start, start + 1]
+    state.line = start + 1
+    return True
+
+
+
+def api_index():
+    for name, obj in API.items():
+        page = obj.get("page", "api/index.md").removesuffix(".md")
+        API_PAGE[name] = (page, name)
+        short = name.split(".")[-1]
+        API_PAGE.setdefault(f"scorch.{short}", (page, name))
+        API_PAGE.setdefault(short, (page, name))
+        for m in obj.get("members", []):
+            full = f"{name}.{m['name']}"
+            API_PAGE[full] = (page, full)
+            API_PAGE.setdefault(f"scorch.{short}.{m['name']}", (page, full))
+            API_PAGE.setdefault(f"{short}.{m['name']}", (page, full))
+
+
+def rel(from_page: str, to_page: str, anchor: str = "") -> str:
+    depth = from_page.count("/")
+    return "../" * depth + f"{to_page}.html" + (f"#{anchor}" if anchor else "")
+
+
+class Renderer:
+    def __init__(self, page: str, titles: dict):
+        self.page = page
+        self.titles = titles
+        self.headings = []      # (level, id, text)
+        self.ids = set()
+        self.has_math = False
+        self.has_mermaid = False
+        self.md = (
+            MarkdownIt("commonmark", {"html": True, "typographer": False})
+            .enable("table")
+            .enable("strikethrough")
+            .use(front_matter_plugin)
+            .use(colon_fence_plugin)
+            .use(deflist_plugin)
+            .use(dollarmath_plugin, double_inline=True)
+        )
+        self.md.block.ruler.before("paragraph", "myst_target", _target_rule)
+        self.md.core.ruler.push("roles", self.roles_rule)
+        r = self.md.renderer.rules
+        r["fence"] = self.r_fence
+        r["colon_fence"] = self.r_fence
+        r["code_block"] = lambda t, i, o, e: code_block(t[i].content, "python")
+        r["heading_open"] = self.r_heading_open
+        r["heading_close"] = self.r_heading_close
+        r["math_inline"] = self.r_math_inline
+        r["math_inline_double"] = self.r_math_block
+        r["math_block"] = self.r_math_block
+        r["link_open"] = self.r_link_open
+        r["table_open"] = lambda t, i, o, e: '<div class="table-wrap"><table>\n'
+        r["table_close"] = lambda t, i, o, e: "</table></div>\n"
+        r["front_matter"] = lambda t, i, o, e: ""
+        r["myst_target"] = lambda t, i, o, e: f'<span class="target" id="{esc(t[i].meta["label"])}"></span>\n'
+
+    # ---- inline roles: text "{role}" followed by code_inline ----
+    def roles_rule(self, state):
+        for tok in state.tokens:
+            if tok.type != "inline" or not tok.children:
+                continue
+            ch = tok.children
+            out = []
+            k = 0
+            while k < len(ch):
+                c = ch[k]
+                if c.type == "text" and k + 1 < len(ch) and ch[k + 1].type == "code_inline":
+                    m = re.search(r"\{([\w:-]+)\}$", c.content)
+                    if m:
+                        role, target = m.group(1), ch[k + 1].content
+                        c.content = c.content[: m.start()]
+                        out.append(c)
+                        h = Token("html_inline", "", 0)
+                        h.content = self.role_html(role, target)
+                        out.append(h)
+                        k += 2
+                        continue
+                out.append(c)
+                k += 1
+            tok.children = out
+
+    def role_html(self, role: str, target: str) -> str:
+        if role == "octicon":
+            return ""
+        if role in ("func", "class", "meth", "attr", "mod", "data", "obj", "exc", "py:func", "py:class"):
+            short = target.startswith("~")
+            t = target.lstrip("~")
+            m = re.match(r"(.*?)\s*<(.+)>$", t)
+            label = None
+            if m:
+                label, t = m.group(1), m.group(2)
+            disp = label or (t.split(".")[-1] if short else t)
+            if role in ("func", "meth") and not disp.endswith(")"):
+                disp += "()"
+            hit = API_PAGE.get(t) or API_PAGE.get(f"scorch.{t}")
+            if hit:
+                return f'<a class="xref" href="{rel(self.page, hit[0], hit[1])}"><code>{esc(disp)}</code></a>'
+            return f"<code>{esc(disp)}</code>"
+        if role == "doc":
+            m = re.match(r"(.*?)\s*<(.+)>$", target)
+            label, t = (m.group(1), m.group(2)) if m else (None, target)
+            path = resolve_doc(self.page, t)
+            label = label or title_text(self.titles.get(path, path))
+            return f'<a href="{rel(self.page, path)}">{esc(label)}</a>'
+        if role == "term":
+            m = re.match(r"(.*?)\s*<(.+)>$", target)
+            label, t = (m.group(1), m.group(2)) if m else (target, target)
+            return f'<a class="term" href="{rel(self.page, "glossary", "term-" + slugify(t))}">{esc(label)}</a>'
+        if role == "math":
+            self.has_math = True
+            return f'<span class="math" data-tex="{esc(target)}">{esc(target)}</span>'
+        if role == "ref":
+            m = re.match(r"(.*?)\s*<(.+)>$", target)
+            label, t = (m.group(1), m.group(2)) if m else (None, target)
+            if t not in LABELS:
+                raise SystemExit(f"{self.page}: {{ref}} to unknown target {t!r}")
+            page, heading = LABELS[t]
+            text = label or title_text(heading)
+            href = f"#{t}" if page == self.page else rel(self.page, page, t)
+            return f'<a href="{href}">{esc(text)}</a>'
+        raise SystemExit(f"{self.page}: unknown role {{{role}}}; website/build.py renders the roles listed in docs/README.md")
+
+    # ---- headings ----
+    def r_heading_open(self, tokens, idx, options, env):
+        tok = tokens[idx]
+        level = int(tok.tag[1])
+        text = tokens[idx + 1].content
+        hid = slugify(text)
+        base, n = hid, 2
+        while hid in self.ids:
+            hid = f"{base}-{n}"
+            n += 1
+        self.ids.add(hid)
+        tok.attrSet("id", hid)
+        if level in (2, 3):
+            self.headings.append((level, hid, self.md.renderInline(text)))
+        return f'<{tok.tag} id="{hid}">'
+
+    def r_heading_close(self, tokens, idx, options, env):
+        tok = tokens[idx]
+        open_tok = tokens[idx - 2]
+        hid = open_tok.attrGet("id")
+        if tok.tag == "h1":
+            return f"</{tok.tag}>\n"
+        return f'<a class="anchor" href="#{hid}" aria-label="Link to this section">#</a></{tok.tag}>\n'
+
+    # ---- math ----
+    def r_math_inline(self, tokens, idx, options, env):
+        self.has_math = True
+        return f'<span class="math" data-tex="{esc(tokens[idx].content)}">{esc(tokens[idx].content)}</span>'
+
+    def r_math_block(self, tokens, idx, options, env):
+        self.has_math = True
+        return f'<div class="math math-display" data-tex="{esc(tokens[idx].content)}">{esc(tokens[idx].content)}</div>\n'
+
+    # ---- links ----
+    def r_link_open(self, tokens, idx, options, env):
+        tok = tokens[idx]
+        href = tok.attrGet("href") or ""
+        if not re.match(r"^[a-z]+:|^#|^/", href):
+            m = re.match(r"(.*?\.md)(#.*)?$", href)
+            if m:
+                path = resolve_doc(self.page, m.group(1))
+                if (DOCS / f"{path}.md").exists():
+                    href = rel(self.page, path) + (m.group(2) or "")
+                else:
+                    href = f"{REPO_URL}/blob/main/docs/source/{path}.md"
+            elif not href.startswith("_static"):
+                # a repo path (examples/, bench/) relative to docs/source
+                target = resolve_doc(self.page, href)
+                if not (DOCS / target).exists():
+                    stripped = re.sub(r"^(\.\./)+", "", href)
+                    href = f"{REPO_URL}/tree/main/{stripped}"
+        attrs = f' href="{esc(href)}"'
+        if href.startswith("http"):
+            attrs += ' rel="noopener"'
+        return f"<a{attrs}>"
+
+    # ---- fences and directives ----
+    def r_fence(self, tokens, idx, options, env):
+        tok = tokens[idx]
+        info = tok.info.strip()
+        m = re.match(r"^\{([\w:-]+)\}\s*(.*)$", info)
+        if not m:
+            lang = info.split()[0] if info else ""
+            return code_block(tok.content, lang)
+        name, arg = m.group(1), m.group(2)
+        body, opts = self.split_options(tok.content)
+        return self.directive(name, arg, body, opts)
+
+    @staticmethod
+    def split_options(content: str):
+        lines = content.split("\n")
+        opts = {}
+        k = 0
+        while k < len(lines) and re.match(r"^:[\w-]+:", lines[k].strip()):
+            om = re.match(r"^:([\w-]+):\s*(.*)$", lines[k].strip())
+            opts[om.group(1)] = om.group(2)
+            k += 1
+        return "\n".join(lines[k:]).strip("\n"), opts
+
+    def sub(self, text: str) -> str:
+        r = Renderer(self.page, self.titles)
+        r.ids = self.ids
+        out = r.md.render(text)
+        self.headings += r.headings
+        self.has_math |= r.has_math
+        self.has_mermaid |= r.has_mermaid
+        return out
+
+    ADMON = {"note": "Note", "tip": "Tip", "warning": "Warning", "important": "Important", "caution": "Caution",
+             "seealso": "See also", "attention": "Attention", "danger": "Danger", "hint": "Hint", "error": "Error"}
+
+    def directive(self, name, arg, body, opts):
+        if name in self.ADMON or name == "admonition":
+            title = arg if name == "admonition" else self.ADMON[name]
+            kind = name if name != "admonition" else (opts.get("class", "note").split()[0] if opts.get("class") else "note")
+            return (f'<aside class="admonition admonition-{esc(kind)}"><p class="admonition-title">{self.md.renderInline(title)}</p>'
+                    f"{self.sub(body)}</aside>\n")
+        if name == "toctree":
+            if "hidden" in opts:
+                return ""
+            _, _, entries = parse_toctree(body)
+            items = "".join(
+                f'<li><a href="{rel(self.page, resolve_doc(self.page, t))}">{esc(lab or self.titles.get(resolve_doc(self.page, t), t))}</a></li>'
+                for lab, t in entries)
+            return f'<ul class="toctree">{items}</ul>\n'
+        if name == "mermaid":
+            self.has_mermaid = True
+            return f'<figure class="diagram"><pre class="mermaid">{esc(body)}</pre></figure>\n'
+        if name in ("code-block", "code", "sourcecode"):
+            return code_block(body, arg or "python")
+        if name == "eval-rst":
+            return self.eval_rst(body)
+        if name == "grid":
+            return f'<div class="card-grid">{self.sub(body)}</div>\n'
+        if name == "grid-item-card":
+            title = re.sub(r"\{octicon\}`[^`]*`\s*", "", arg).strip()
+            return f'<div class="card"><p class="card-title">{self.md.renderInline(title)}</p>{self.sub(body)}</div>\n'
+        if name == "glossary":
+            return self.glossary(body)
+        if name == "contents":
+            return ""
+        if name == "math":
+            self.has_math = True
+            return f'<div class="math math-display" data-tex="{esc(body)}">{esc(body)}</div>\n'
+        raise SystemExit(f"{self.page}: unknown directive {{{name}}}; website/build.py renders the directives listed in docs/README.md")
+
+    def glossary(self, body):
+        """A glossary in either form Sphinx accepts: ``term`` then ``: definition``
+        (continuation lines indented), or ``term`` then an indented definition."""
+        out, term, defn = [], None, []
+
+        def flush():
+            if term is None:
+                return
+            first, rest = (defn[0], defn[1:]) if defn else ("", [])
+            text = first + ("\n" + textwrap.dedent("\n".join(rest)) if rest else "")
+            tid = "term-" + slugify(term)
+            out.append(f'<dt id="{tid}">{esc(term)}<a class="anchor" href="#{tid}" aria-label="Link to this term">#</a></dt>'
+                       f'<dd>{self.sub(textwrap.dedent(text).strip())}</dd>')
+
+        for ln in body.splitlines():
+            if ln.startswith(": ") and term is not None and not defn:
+                defn.append(ln[2:])
+            elif ln.strip() and not ln.startswith((" ", "\t")):
+                flush()
+                term, defn = ln.strip(), []
+            else:
+                defn.append(ln)
+        flush()
+        return f'<dl class="glossary">{"".join(out)}</dl>\n'
+
+    # ---- API reference from docstrings ----
+    def eval_rst(self, body):
+        parts = []
+        for m in re.finditer(r"^\.\.\s+(autofunction|autoclass|automethod|autodata)::\s+(\S+)", body, re.M):
+            obj = API.get(m.group(2))
+            if not obj:
+                parts.append(f'<p class="api-missing">No docstring found for <code>{esc(m.group(2))}</code>.</p>')
+                continue
+            parts.append(self.api_obj(obj))
+        return "\n".join(parts)
+
+    def api_obj(self, obj):
+        name = obj["name"]
+        mod, _, short = name.rpartition(".")
+        kind = obj["kind"]
+        self.headings.append((3, name, f"<code>{esc(short)}</code>"))
+        sig = format_sig(obj.get("signature", ""), len(name))
+        bases = ""
+        if obj.get("bases"):
+            bases = f'<p class="api-bases">Bases: {", ".join(f"<code>{esc(b)}</code>" for b in obj["bases"])}</p>'
+        mem = ""
+        for m in obj.get("members", []):
+            mid = f"{name}.{m['name']}"
+            msig = format_sig(m.get("signature", ""), len(m["name"])) if m["kind"] in ("method", "staticmethod", "classmethod") else ""
+            label = {"property": "property", "attribute": "attribute", "staticmethod": "static method", "classmethod": "class method"}.get(m["kind"], "method")
+            mem += (f'<section class="api-member" id="{esc(mid)}"><div class="api-sig api-sig-member"><span class="api-kind">{label}</span>'
+                    f'<code><span class="api-name">{esc(m["name"])}</span>{msig}</code><a class="anchor" href="#{esc(mid)}" aria-label="Link to {esc(m["name"])}">#</a></div>'
+                    f'<div class="api-doc">{render_docstring(m.get("doc", ""), self.page)}</div></section>')
+        return (f'<section class="api-obj" id="{esc(name)}"><div class="api-sig"><span class="api-kind">{"class" if kind == "class" else "function"}</span>'
+                f'<code><span class="api-mod">{esc(mod)}.</span><span class="api-name">{esc(short)}</span>{sig}</code>'
+                f'<a class="anchor" href="#{esc(name)}" aria-label="Link to {esc(short)}">#</a></div>{bases}'
+                f'<div class="api-doc">{render_docstring(obj.get("doc", ""), self.page)}</div>{mem}</section>')
+
+
+def split_top(s: str):
+    out, depth, cur, q = [], 0, "", None
+    for ch in s:
+        if q:
+            cur += ch
+            if ch == q:
+                q = None
+            continue
+        if ch in "'\"":
+            q = ch
+        if ch in "([{":
+            depth += 1
+        if ch in ")]}":
+            depth -= 1
+        if ch == "," and depth == 0:
+            out.append(cur.strip())
+            cur = ""
+        else:
+            cur += ch
+    if cur.strip():
+        out.append(cur.strip())
+    return out
+
+
+def format_sig(sig: str, name_len: int) -> str:
+    if not sig:
+        return ""
+    sig = re.sub(r"'([^']*)'", r"\1", sig)
+    m = re.match(r"^\((.*)\)(\s*->\s*(.*))?$", sig, re.S)
+    if not m:
+        return f'<span class="api-params">{esc(sig)}</span>'
+    params, ret = m.group(1), m.group(3)
+    ps = split_top(params) if params.strip() else []
+
+    def p_html(p):
+        pm = re.match(r"^(\*{0,2}[\w/]+|\*|/)(\s*:\s*([^=]+?))?(\s*=\s*(.+))?$", p)
+        if not pm:
+            return f'<span class="p">{esc(p)}</span>'
+        out = f'<span class="pn">{esc(pm.group(1))}</span>'
+        if pm.group(3):
+            out += f'<span class="pt">: {esc(pm.group(3).strip())}</span>'
+        if pm.group(5):
+            out += f'<span class="pd"> = {esc(pm.group(5).strip())}</span>'
+        return out
+
+    flat = len(params) + name_len + (len(ret) if ret else 0) > 72
+    if flat and ps:
+        inner = "".join(f'\n    {p_html(p)},' for p in ps) + "\n"
+    else:
+        inner = ", ".join(p_html(p) for p in ps)
+    r = f'<span class="pr"> → {esc(ret)}</span>' if ret else ""
+    return f'<span class="api-params">({inner})</span>{r}'
+
+
+# ---------------------------------------------------------------------------
+# NumPy docstrings
+# ---------------------------------------------------------------------------
+
+SECTIONS = {"Parameters", "Returns", "Yields", "Raises", "Warns", "Attributes", "Other Parameters", "Examples",
+            "Example", "Notes", "See Also", "References", "Methods", "Warnings", "Keyword Arguments", "Note"}
+PARAM_SECTIONS = {"Parameters", "Returns", "Yields", "Raises", "Warns", "Attributes", "Other Parameters", "Keyword Arguments"}
+
+
+def rst_inline(text: str, page: str) -> str:
+    s = esc(text, quote=False)
+    codes = []
+
+    def keep(h):
+        codes.append(h)
+        return f"\x00{len(codes) - 1}\x00"
+
+    def role(m):
+        r, t = m.group(1), html.unescape(m.group(2))
+        short = t.startswith("~")
+        t = t.lstrip("~")
+        lm = re.match(r"(.*?)\s*<(.+)>$", t)
+        label = None
+        if lm:
+            label, t = lm.group(1), lm.group(2)
+        disp = label or (t.split(".")[-1] if short else t)
+        if r in ("func", "meth") and not disp.endswith(")"):
+            disp += "()"
+        hit = API_PAGE.get(t) or API_PAGE.get(f"scorch.{t}")
+        if hit:
+            return keep(f'<a class="xref" href="{rel(page, hit[0], hit[1])}"><code>{esc(disp)}</code></a>')
+        return keep(f"<code>{esc(disp)}</code>")
+
+    s = re.sub(r"``(.+?)``", lambda m: keep(f"<code>{m.group(1)}</code>"), s)
+    s = re.sub(r":(?:py:)?(func|meth|class|attr|mod|data|obj|exc|term|ref|doc):`([^`]+)`", role, s)
+    s = re.sub(r"`([^`<]+?)\s*&lt;(https?://[^&]+)&gt;`_+", lambda m: keep(f'<a href="{m.group(2)}">{m.group(1)}</a>'), s)
+    s = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", s)
+    s = re.sub(r"(?<![\w*])\*(?!\s)([^*]+?)(?<!\s)\*(?![\w*])", r"<em>\1</em>", s)
+    s = re.sub(r"`([^`]+)`", lambda m: keep(f"<code>{m.group(1)}</code>"), s)
+    s = re.sub(r"\x00(\d+)\x00", lambda m: codes[int(m.group(1))], s)
+    return s
+
+
+def dedent(lines):
+    ind = min((len(l) - len(l.lstrip()) for l in lines if l.strip()), default=0)
+    return [l[ind:] for l in lines]
+
+
+def rst_blocks(lines, page: str) -> str:
+    out = []
+    lines = dedent(lines)
+    k = 0
+    while k < len(lines):
+        ln = lines[k]
+        if not ln.strip():
+            k += 1
+            continue
+        if ln.lstrip().startswith(">>>"):
+            blk = []
+            while k < len(lines) and lines[k].strip():
+                blk.append(lines[k])
+                k += 1
+            out.append(code_block("\n".join(dedent(blk)), "pycon"))
+            continue
+        m = re.match(r"^\.\.\s+(code-block|code|sourcecode)::\s*(\w*)", ln.strip())
+        if m:
+            k += 1
+            blk = []
+            while k < len(lines) and (not lines[k].strip() or lines[k].startswith((" ", "\t"))):
+                if not re.match(r"^\s+:\w+:", lines[k]):
+                    blk.append(lines[k])
+                k += 1
+            out.append(code_block("\n".join(dedent(blk)).strip("\n"), m.group(2) or "python"))
+            continue
+        m = re.match(r"^\.\.\s+(note|warning|tip|important|seealso)::\s*(.*)$", ln.strip())
+        if m:
+            k += 1
+            blk = [m.group(2)] if m.group(2) else []
+            while k < len(lines) and (not lines[k].strip() or lines[k].startswith((" ", "\t"))):
+                blk.append(lines[k])
+                k += 1
+            title = Renderer.ADMON.get(m.group(1), m.group(1).title())
+            out.append(f'<aside class="admonition admonition-{m.group(1)}"><p class="admonition-title">{title}</p>{rst_blocks(blk, page)}</aside>')
+            continue
+        if re.match(r"^(\d+\.|[-*•])\s+", ln):
+            ordered = bool(re.match(r"^\d+\.", ln))
+            items = []
+            while k < len(lines) and lines[k].strip():
+                if re.match(r"^(\d+\.|[-*•])\s+", lines[k]):
+                    items.append([re.sub(r"^(\d+\.|[-*•])\s+", "", lines[k])])
+                elif items:
+                    items[-1].append(lines[k].strip())
+                k += 1
+            tag = "ol" if ordered else "ul"
+            out.append(f"<{tag}>" + "".join(f"<li>{rst_inline(' '.join(it), page)}</li>" for it in items) + f"</{tag}>")
+            continue
+        para = []
+        while k < len(lines) and lines[k].strip() and not lines[k].lstrip().startswith(">>>"):
+            if para and re.match(r"^(\d+\.|[-*•])\s+", lines[k]) and not lines[k].startswith(" "):
+                break
+            if lines[k].startswith((" ", "\t")) and para and para[-1].rstrip().endswith("::"):
+                break
+            para.append(lines[k])
+            k += 1
+        text = " ".join(p.strip() for p in para)
+        literal = text.endswith("::")
+        if literal:
+            text = text[:-1] if not text.endswith(" ::") else text[:-3]
+        if text.strip():
+            out.append(f"<p>{rst_inline(text, page)}</p>")
+        if literal:
+            while k < len(lines) and not lines[k].strip():
+                k += 1
+            blk = []
+            while k < len(lines) and (not lines[k].strip() or lines[k].startswith((" ", "\t"))):
+                blk.append(lines[k])
+                k += 1
+            if blk:
+                out.append(code_block("\n".join(dedent(blk)).strip("\n"), "python"))
+    return "\n".join(out)
+
+
+def param_entries(lines):
+    """Split a parameter section into (head, [description lines]) at zero indent."""
+    lines = dedent(lines)
+    out = []
+    for ln in lines:
+        if ln.strip() and not ln.startswith((" ", "\t")):
+            out.append((ln.strip(), []))
+        elif out:
+            out[-1][1].append(ln)
+    return out
+
+
+def render_params(lines, page, returns=False) -> str:
+    items = []
+    for head, desc in param_entries(lines):
+        m = re.match(r"^(.+?)\s+:\s+(.+)$", head)
+        if m:
+            name, typ = m.group(1), m.group(2)
+        elif returns:
+            name, typ = "", head
+        else:
+            name, typ = head, ""
+        # nested "name : type" entries inside a description (as under **kwargs)
+        d = dedent(desc)
+        nested_idx = [i for i, l in enumerate(d) if l and not l.startswith(" ") and re.match(r"^[\w*][\w, *]*\s+:\s+\S", l)]
+        if nested_idx and any(l.startswith("    ") for l in d):
+            first = nested_idx[0]
+            body = rst_blocks(d[:first], page) + f'<dl class="params params-nested">{render_params(d[first:], page)}</dl>'
+        else:
+            body = rst_blocks(desc, page)
+        dt = ""
+        if name:
+            dt += f'<code class="pn">{esc(name)}</code>'
+        if typ:
+            dt += f'<span class="pt">{rst_inline(typ, page)}</span>'
+        items.append(f"<dt>{dt}</dt><dd>{body}</dd>")
+    return "".join(items)
+
+
+def render_docstring(doc: str, page: str) -> str:
+    if not doc:
+        return ""
+    lines = doc.splitlines()
+    secs = [("", [])]
+    k = 0
+    while k < len(lines):
+        if k + 1 < len(lines) and lines[k].strip() in SECTIONS and re.fullmatch(r"-{3,}", lines[k + 1].strip()):
+            secs.append((lines[k].strip(), []))
+            k += 2
+            continue
+        secs[-1][1].append(lines[k])
+        k += 1
+    out = []
+    for title, body in secs:
+        if not any(l.strip() for l in body):
+            continue
+        if title == "":
+            out.append(rst_blocks(body, page))
+        elif title in PARAM_SECTIONS:
+            out.append(f'<div class="api-section"><p class="api-section-title">{title}</p><dl class="params">'
+                       f'{render_params(body, page, returns=title in ("Returns", "Yields", "Raises", "Warns"))}</dl></div>')
+        elif title == "See Also":
+            items = []
+            for head, desc in param_entries(body):
+                for nm in [x.strip() for x in head.split(":")[0].split(",") if x.strip()]:
+                    hit = API_PAGE.get(nm) or API_PAGE.get(f"scorch.{nm}")
+                    link = f'<a class="xref" href="{rel(page, hit[0], hit[1])}"><code>{esc(nm)}</code></a>' if hit else f"<code>{esc(nm)}</code>"
+                    d = head.split(":", 1)[1].strip() if ":" in head else " ".join(x.strip() for x in desc)
+                    items.append(f"<li>{link}{(' – ' + rst_inline(d, page)) if d else ''}</li>")
+            out.append(f'<div class="api-section"><p class="api-section-title">See also</p><ul class="seealso">{"".join(items)}</ul></div>')
+        else:
+            out.append(f'<div class="api-section"><p class="api-section-title">{title}</p>{rst_blocks(body, page)}</div>')
+    return "\n".join(out)
+
+
+# ---------------------------------------------------------------------------
+# Pages
+# ---------------------------------------------------------------------------
+
+def text_of(html_s: str) -> str:
+    s = re.sub(r"<(script|style|pre)[^>]*>.*?</\1>", " ", html_s, flags=re.S)
+    s = re.sub(r"<[^>]+>", " ", s)
+    return re.sub(r"\s+", " ", html.unescape(s)).strip()
+
+
+def docs_page(path, title, body, toc, sections, flat, root, has_math, has_mermaid, crumbs):
+    cur_section = next((cap for cap, ps in sections if path in ps), "")
+    side = []
+    for cap, ps in sections:
+        items = "".join(
+            f'<li><a href="{rel(path, p)}"{CUR if p == path else ""}>{title_html(TITLES.get(p, p))}</a></li>'
+            for p in ps)
+        open_ = " open" if cap == cur_section or not cur_section else ""
+        side.append(f'<details class="side-group"{open_}><summary>{esc(cap)}</summary><ul>{items}</ul></details>')
+    toc_html = ""
+    if toc:
+        toc_html = '<p class="toc-title">On this page</p><ul>' + "".join(
+            f'<li class="toc-l{lv}"><a href="#{hid}">{txt}</a></li>' for lv, hid, txt in toc) + "</ul>"
+    k = flat.index(path) if path in flat else -1
+    pager = ""
+    if k >= 0:
+        prev_ = flat[k - 1] if k > 0 else None
+        next_ = flat[k + 1] if k + 1 < len(flat) else None
+        if prev_:
+            pager += f'<a class="pager-prev" href="{rel(path, prev_)}"><span>Previous</span>{title_html(TITLES[prev_])}</a>'
+        if next_:
+            pager += f'<a class="pager-next" href="{rel(path, next_)}"><span>Next</span>{title_html(TITLES[next_])}</a>'
+    crumb = " / ".join([f'<a href="{rel(path, "index")}">Docs</a>'] + [esc(c) for c in crumbs])
+    extra_head = ""
+    extra_js = ""
+    if has_math:
+        extra_head += f'<link rel="stylesheet" href="{root}assets/vendor/katex/katex.min.css">'
+        extra_js += f'<script src="{root}assets/vendor/katex/katex.min.js"></script>'
+    if has_mermaid:
+        extra_js += f'<script src="{root}assets/vendor/mermaid.min.js"></script>'
+    src_path = "index.md" if path == "index" else f"{path}.md"
+    edit = (f'<p class="edit"><a href="{REPO_URL}/blob/main/docs/source/{src_path}">View the source of this page on GitHub</a></p>'
+            if path != "index" else "")
+    return f"""<!DOCTYPE html>
+<html lang="en" data-root="{root}" data-page="docs">
+<head>
+{head(root, page_url(path))}
+<title>{esc(title_text(title))} – Scorch</title>
+<link rel="stylesheet" href="{root}assets/css/docs.css">{extra_head}
+</head>
+<body class="docs">
+{nav(root, path)}
+<div class="docs-layout">
+  <aside class="docs-sidebar" id="sidebar" aria-label="Documentation sections">
+    <nav>{''.join(side)}</nav>
+  </aside>
+  <main id="main" class="docs-main">
+    <nav class="crumbs" aria-label="Breadcrumb">{crumb}</nav>
+    <article class="prose">
+{body}
+    </article>
+    <nav class="pager" aria-label="Previous and next page">{pager}</nav>
+    {edit}
+  </main>
+  <aside class="docs-toc" aria-label="On this page">{toc_html}</aside>
+</div>
+{footer(root)}
+{SEARCH_DIALOG}
+<script src="{root}assets/js/site.js"></script>{extra_js}
+<script src="{root}assets/js/docs.js"></script>
+</body>
+</html>
+"""
+
+
+TITLES: dict = {}
+
+
+def build_docs():
+    sections = build_nav()
+    flat = [p for _, ps in sections for p in ps]
+    all_md = sorted(str(p.relative_to(DOCS))[:-3] for p in DOCS.rglob("*.md"))
+    for p in all_md:
+        TITLES[p] = doc_title(p)
+    TITLES["index"] = "Documentation"
+    collect_labels(all_md)
+    api_index()
+    search = []
+    section_of = {p: cap for cap, ps in sections for p in ps}
+    for path in all_md:
+        if path == "index":
+            continue
+        text = (DOCS / f"{path}.md").read_text()
+        r = Renderer(path, TITLES)
+        body = r.md.render(text)
+        root = "../" * (path.count("/") + 1)
+        crumbs = [section_of.get(path, "")] if section_of.get(path) else []
+        page = docs_page(path, TITLES[path], body, [h for h in r.headings if h[0] in (2, 3)], sections, flat, root,
+                         r.has_math, r.has_mermaid, crumbs)
+        out = OUT / "docs" / f"{path}.html"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(page)
+        # search entries: the page, then each h2/h3 section
+        url = f"docs/{path}.html"
+        parts = re.split(r'(<h[23] id="[^"]+">.*?</h[23]>)', body, flags=re.S)
+        intro = text_of(parts[0])
+        search.append({"t": title_text(TITLES[path]), "h": title_text(TITLES[path]), "u": url, "s": section_of.get(path, ""), "b": intro[:400]})
+        for k in range(1, len(parts), 2):
+            hm = re.match(r'<h[23] id="([^"]+)">(.*?)</h[23]>', parts[k], re.S)
+            hid, htxt = hm.group(1), text_of(hm.group(2)).rstrip("#").strip()
+            btxt = text_of(parts[k + 1]) if k + 1 < len(parts) else ""
+            search.append({"t": title_text(TITLES[path]), "h": htxt, "u": f"{url}#{hid}", "s": f"{section_of.get(path, '')} / {title_text(TITLES[path])}".strip(" /"), "b": btxt[:400], "a": 1})
+        for name, obj in API.items():
+            if obj.get("page", "").removesuffix(".md") == path:
+                search.append({"t": title_text(TITLES[path]), "h": name, "u": f"{url}#{name}", "s": "API reference", "b": (obj.get("doc") or "")[:300], "a": 1})
+                for m in obj.get("members", []):
+                    full = f"{name}.{m['name']}"
+                    search.append({"t": title_text(TITLES[path]), "h": full, "u": f"{url}#{full}", "s": "API reference", "b": (m.get("doc") or "")[:300], "a": 1})
+    # docs home: generated from the sections
+    blocks = []
+    for cap, ps in sections:
+        rows = []
+        for p in ps:
+            first = first_paragraph(p)
+            rows.append(f'<li><a href="{p}.html">{title_html(TITLES[p])}</a><p>{esc(first)}</p></li>')
+        blocks.append(f'<section class="home-group"><h2 id="{slugify(cap)}">{esc(cap)}<a class="anchor" href="#{slugify(cap)}" aria-label="Link to this section">#</a></h2><ul>{"".join(rows)}</ul></section>')
+    home_body = ('<h1>Documentation</h1>\n<p class="lede">Scorch is a sparse tensor compiler for PyTorch. Start with the installation guide and the '
+                 'quickstart, then read the user guide for formats and operations, or the compiler section for how a kernel is generated.</p>\n'
+                 + "\n".join(blocks))
+    page = docs_page("index", "Documentation", home_body, [(2, slugify(c), esc(c)) for c, _ in sections], sections, flat, "../",
+                     False, False, [])
+    (OUT / "docs" / "index.html").write_text(page)
+    (OUT / "docs" / "search-index.js").write_text("window.SCORCH_SEARCH = " + json.dumps(search, ensure_ascii=False) + ";\n")
+    return len(all_md), len(search)
+
+
+def first_paragraph(path: str) -> str:
+    text = (DOCS / f"{path}.md").read_text()
+    text = re.sub(r"^---\n.*?\n---\n", "", text, flags=re.S)
+    text = re.sub(r"```.*?```|:::.*?:::", "", text, flags=re.S)
+    for block in re.split(r"\n\s*\n", text):
+        b = block.strip()
+        if not b or b.startswith(("#", "<", "|", "-", ">", ":", "!")):
+            continue
+        b = re.sub(r"\{\w+\}`~?([^`<]*?)(?:\s*<[^>]+>)?`", r"\1", b)
+        b = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", b)
+        b = re.sub(r"[`*_]", "", b)
+        b = re.sub(r"\s+", " ", b)
+        m = re.match(r"(.+?[.!?])(\s|$)", b)
+        return (m.group(1) if m else b)[:220]
+    return ""
+
+
+# ---------------------------------------------------------------------------
+# Landing page and assets
+# ---------------------------------------------------------------------------
+
+def build_404():
+    """The page Cloudflare serves for a missing path; links are absolute because it is
+    served at whatever path was requested."""
+    src = (SRC / "404.html").read_text()
+    src = src.replace("<!--HEAD-->", head("/")).replace("<!--NAV-->", nav("/", "")).replace("<!--FOOTER-->", footer("/")).replace("<!--SEARCH-->", SEARCH_DIALOG)
+    (OUT / "404.html").write_text(src)
+
+
+def build_landing():
+    src = (SRC / "index.html").read_text()
+    root = "./"
+    src = src.replace("<!--HEAD-->", head(root, "")).replace("<!--NAV-->", nav(root, "")).replace("<!--FOOTER-->", footer(root)).replace("<!--SEARCH-->", SEARCH_DIALOG)
+
+    def repl(m):
+        lang = m.group(1)
+        code = html.unescape(m.group(2))
+        if LANG_ALIAS.get(lang.lower(), lang.lower()) == "bibtex":
+            return bibtex_pre(code)
+        return f'<pre>{hl(code, lang)}</pre>'
+    src = re.sub(r'<pre class="hl-src" data-lang="(\w+)">(.*?)</pre>', repl, src, flags=re.S)
+    src = src.replace('<div class="code"><pre>', '<div class="code hl"><pre>')
+    src = src.replace('<div class="code"><pre class="lines"', '<div class="code hl"><pre class="lines"')
+    (OUT / "index.html").write_text(src)
+
+
+def build_assets():
+    a = OUT / "assets"
+    for d in ("css", "js", "img", "fonts"):  # 404.html and index.html are built below
+        shutil.copytree(SRC / d, a / d, dirs_exist_ok=True)
+    v = a / "vendor"
+    (v / "katex").mkdir(parents=True, exist_ok=True)
+    kd = NODE / "katex" / "dist"
+    shutil.copy(kd / "katex.min.js", v / "katex" / "katex.min.js")
+    shutil.copy(kd / "katex.min.css", v / "katex" / "katex.min.css")
+    shutil.copytree(kd / "fonts", v / "katex" / "fonts", dirs_exist_ok=True)
+    shutil.copy(NODE / "mermaid" / "dist" / "mermaid.min.js", v / "mermaid.min.js")
+
+
+# Internal links are written as ``page.html`` while building and rewritten at the end to
+# the URLs Cloudflare serves without a redirect: ``page`` for a page and ``dir/`` for
+# ``dir/index.html`` (Workers static assets, html_handling "auto-trailing-slash").
+_HTML_LINK = re.compile(r'href="(?![a-zA-Z][a-zA-Z0-9+.-]*:|//)([^"#?]*?)\.html((?:#[^"]*)?)"')
+_SEARCH_URL = re.compile(r'"u": "([^"]*?)\.html')
+
+
+def _clean(path: str) -> str:
+    if path == "index":
+        return "./"
+    if path.endswith("/index"):
+        return path[: -len("index")]
+    return path
+
+
+def clean_urls():
+    for page in OUT.rglob("*.html"):
+        text = page.read_text()
+        page.write_text(_HTML_LINK.sub(lambda m: f'href="{_clean(m.group(1))}{m.group(2)}"', text))
+    index = OUT / "docs" / "search-index.js"
+    index.write_text(_SEARCH_URL.sub(lambda m: f'"u": "{_clean(m.group(1))}', index.read_text()))
+
+
+# Paths on a developer's machine must never reach a published page (docstrings are
+# published on the API pages). Caches a user's own Scorch run creates are allowed.
+_PRIVATE = re.compile(
+    r"~/\.cache/(?!torch_extensions/|scorch(?:/|(?![\w-]))|scorch_suitesparse)"
+    r"|/Users/[A-Za-z]|/home/[A-Za-z]|/scratch/"
+)
+
+
+def check_private() -> list[str]:
+    found = []
+    for f in OUT.rglob("*"):
+        if f.suffix in (".html", ".js", ".xml", ".txt") and f.is_file():
+            for m in _PRIVATE.finditer(f.read_text(errors="replace")):
+                found.append(f"{f.relative_to(OUT)}: {m.group(0)}")
+    return found
+
+
+def write_robots():
+    """robots.txt, and sitemap.xml when the site address is known."""
+    lines = ["User-agent: *", "Allow: /"]
+    if SITE_URL:
+        urls = [""] + sorted(
+            page_url(str(p.relative_to(OUT / "docs").with_suffix("")))
+            for p in (OUT / "docs").rglob("*.html")
+        )
+        (OUT / "sitemap.xml").write_text(
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'
+            + "".join(f"  <url><loc>{SITE_URL}/{u}</loc></url>\n" for u in urls)
+            + "</urlset>\n"
+        )
+        lines.append(f"Sitemap: {SITE_URL}/sitemap.xml")
+    (OUT / "robots.txt").write_text("\n".join(lines) + "\n")
+
+
+def main():
+    sys.path.insert(0, str(HERE))
+    from api import extract
+
+    API.update(extract(REPO / "src", DOCS))
+    errors = {k: v["error"] for k, v in API.items() if "error" in v}
+    if errors:
+        for k, v in errors.items():
+            print(f"error: cannot document {k}: {v}", file=sys.stderr)
+        return 1
+    if OUT.exists():
+        shutil.rmtree(OUT)
+    OUT.mkdir()
+    build_assets()
+    build_landing()
+    build_404()
+    n, s = build_docs()
+    clean_urls()
+    write_robots()
+    private = check_private()
+    if private:
+        for p in private:
+            print(f"error: a private path is in the output: {p}", file=sys.stderr)
+        return 1
+    print(f"landing + {n} docs pages, {s} search entries -> {OUT}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

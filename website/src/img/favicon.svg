@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="Scorch">
+<title>Scorch</title>
+<style>@media (prefers-color-scheme: dark){.s0{stop-color:#FF4A24}.s1{stop-color:#FFB02E}}</style>
+<defs><linearGradient id="ember" gradientUnits="userSpaceOnUse" x1="11.667" y1="-2.143" x2="20.333" y2="32.143"><stop offset="0" stop-color="#F2381D" class="s0"/><stop offset="1" stop-color="#FFA01C" class="s1"/></linearGradient></defs>
+<path d="M4 23.407L4 22.088C4 16.813 9.782 14.137 12.5 11.703C14.971 9.491 17.916 4.939 17.667 0C20.429 4.122 28 9.56 28 17.473L28 23.407C28 28.037 26.015 30 21.333 30L10.667 30C5.985 30 4 28.037 4 23.407Z" fill="url(#ember)"/>
+</svg>

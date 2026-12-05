@@ -1,0 +1,5 @@
+# Python packages for website/build.py. The build also imports scorch from src/, so it
+# needs PyTorch and a built scorch (pip install -e . --no-build-isolation).
+markdown-it-py==4.2.0
+mdit-py-plugins==0.6.1
+Pygments==2.20.0

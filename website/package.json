@@ -1,0 +1,18 @@
+{
+  "name": "scorch-website",
+  "private": true,
+  "description": "The Scorch website: landing page and documentation, served by Cloudflare Workers static assets.",
+  "license": "MIT",
+  "scripts": {
+    "build": "python build.py",
+    "preview": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "katex": "0.16.47",
+    "mermaid": "11.17.2"
+  },
+  "devDependencies": {
+    "wrangler": "4.171.0"
+  }
+}
