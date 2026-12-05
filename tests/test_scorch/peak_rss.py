@@ -13,8 +13,8 @@ The peak and the resident set are read from one source, the address space's own
 getrusage's ``ru_maxrss``: Linux keeps it across execve (getrusage(2)), so a child started by
 a large process, such as a pytest worker, begins with its parent's peak, and an allocation
 below that peak shows no rise.  (Under a parent holding 1.5 GiB a child's 2 GiB allocation
-showed a ``ru_maxrss`` rise of 536,555,520 B and a ``VmHWM`` rise of 2,150,060,032 B; sapling
-83752, diagnosing 83661's blind control.)
+showed a ``ru_maxrss`` rise of 536,555,520 B and a ``VmHWM`` rise of 2,150,060,032 B on an
+Intel Xeon E5-2640 v4, measured to explain an earlier negative control that saw nothing.)
 
 Measuring from the resident set at the mark, not the peak, counts whatever the child
 allocated and freed before its mark (the peak standing above the resident set) against the

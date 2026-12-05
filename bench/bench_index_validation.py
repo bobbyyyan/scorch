@@ -175,10 +175,11 @@ def scan_sweep(reps, interpose):
     """The grain, measured on the scan and not on the allocator.
 
     Sweeping the grain through ``from_torch`` cannot resolve it. At 480k and 1.6M
-    nonzeros that call clones 13-25 MB of index arrays, and on redwood the same grain
-    read 141.5, 784.0 and 418.7 us across three runs of the identical configuration --
-    a 5.5x spread, against a grain effect of a few percent to 2x. The small cells were
-    steady to 2% in all three, which places the variance in the large allocations.
+    nonzeros that call clones 13-25 MB of index arrays, and on an Intel Core i9-14900K
+    the same grain read 141.5, 784.0 and 418.7 us across three runs of the identical
+    configuration -- a 5.5x spread, against a grain effect of a few percent to 2x. The
+    small cells were steady to 2% in all three, which places the variance in the large
+    allocations.
 
     So this times ``_validate_index_storage`` on index arrays that already exist: no
     clone, no allocation, nothing in the loop but the thing the grain controls.
@@ -391,10 +392,10 @@ def grain_sweep(reps):
     This sweeps the grain through the whole of `from_torch`, which is the cost a caller
     actually pays -- but it CANNOT settle the grain, and the numbers below should not be
     read as if it could. At 480k and 1.6M nonzeros the call clones 13-25 MB of index
-    arrays, and on redwood one configuration read 141.5, 784.0 and 418.7 us across three
-    runs of it. A 5.5x spread swamps a grain effect of a few percent to 3x. The small
-    cells held to 2% in all three runs, which places the variance in the large
-    allocations rather than in the machine.
+    arrays, and on an Intel Core i9-14900K one configuration read 141.5, 784.0 and 418.7
+    us across three runs of it. A 5.5x spread swamps a grain effect of a few percent to
+    3x. The small cells held to 2% in all three runs, which places the variance in the
+    large allocations rather than in the machine.
 
     Use `--what scan` to choose the grain; it times the scan on arrays that already
     exist. Use this to confirm the choice is not visibly worse end to end.

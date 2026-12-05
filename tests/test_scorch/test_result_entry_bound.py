@@ -152,8 +152,8 @@ def _one_entry_csr(rows: int, cols: int) -> STensor:
 
 def test_the_public_entries_refuse_another_rank_before_the_bound(no_build):
     # The entries whose result can reach the bound, each given a format or operand of
-    # another rank: each refuses with its own code before the bound is built (sapling
-    # probe 83580 found the same on 14 calls), so the internal check above stays internal.
+    # another rank: each refuses with its own code before the bound is built (a probe
+    # found the same on 14 calls), so the internal check above stays internal.
     big = _one_entry_csr(N, N)
     for fmt in ("s", "sss"):
         with pytest.raises(TensorValidationError) as caught:

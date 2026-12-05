@@ -71,8 +71,8 @@ TRANSPOSED_PLANS_ATTR = "_scorch_transposed_plans"
 # arrays shares them, and the entry is dropped when the arrays die. Keyed on the tensor
 # object instead, a program that builds a new CSR tensor over the same arrays for every call
 # (learned edge weights, attention scores) made a first sighting on every call and was never
-# planned; on mkt1 such calls were behind MKL in 1152 of 2400 runs back to back and 2184 of
-# 2400 cold, where one persistent tensor was behind in none.
+# planned; on an AMD EPYC 9334 such calls were behind MKL in 1152 of 2400 runs back to back
+# and 2184 of 2400 cold, where one persistent tensor was behind in none.
 #
 # What remains per OBJECT is autograd.py's structure (GRAD_ATTR), which holds the arrays and so
 # cannot live in an entry that must die with them, and every entry of a COO operand. Those live
@@ -344,7 +344,7 @@ def install(
     # reached: planned_matmul.h records first sightings itself, by this same rule, and
     # calls the installer only for a product it has seen before or holds a plan for. A
     # call site that builds a new CSR tensor for every call only ever has first
-    # sightings, and this function cost it 2 us a call on mkt1.
+    # sightings, and this function cost it 2 us a call on an AMD EPYC 9334.
     seen = state.get(SEEN_ATTR)
     if seen is None:
         state[SEEN_ATTR] = {key}

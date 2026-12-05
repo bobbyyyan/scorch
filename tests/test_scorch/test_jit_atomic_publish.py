@@ -2,11 +2,11 @@
 
 Many processes can share one kernel directory (``TORCH_EXTENSIONS_DIR``): DataLoader
 workers, torchrun ranks on one node, a parallel compile step.  ``_load_validated_prepared_kernel``
-imports any ``.so`` it finds on the final path without a lock, so before patch 0064 a
+imports any ``.so`` it finds on the final path without a lock, so before this change a
 process could import a ``.so`` that another process was still linking and fail with
-``ImportError: ... file too short`` (4 of 2,824 entries in one 48-process run on mkt1).
-The build now runs in a private directory and the finished ``.so`` is moved onto its
-final path with ``os.replace``.
+``ImportError: ... file too short`` (4 of 2,824 entries in one 48-process run on an
+AMD EPYC 9334).  The build now runs in a private directory and the finished ``.so`` is
+moved onto its final path with ``os.replace``.
 
 Every test here runs its builders and readers as separate Python processes.  The
 compiler runs; a stub stands in for the link step (``subprocess.run`` of the linker
@@ -54,10 +54,11 @@ SCORCH_KERNEL_EXPORT int32_t scorch_kernel_run(const ScorchKernelCall* call) noe
 }
 """
 # The hang guard. A child's builds run one after another, and one build can take a
-# minute on a loaded host: the child that builds 10 kernels took 105 s on the M5 and
-# more than 600 s on a sapling node shared with four other jobs. So the guard limits
-# the time between kernels, not the child's whole run: a child that has neither exited
-# nor published a new kernel for TIMEOUT seconds is stuck.
+# minute on a loaded host: the child that builds 10 kernels took 105 s on an
+# Apple M5 Max and more than 600 s on a two-socket Intel Xeon E5-2640 v4 node shared
+# with four other jobs. So the guard limits the time between kernels, not the child's
+# whole run: a child that has neither exited nor published a new kernel for TIMEOUT
+# seconds is stuck.
 TIMEOUT = 600
 POLL = 5
 

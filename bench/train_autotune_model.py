@@ -15,7 +15,8 @@ Eval  : at the CELL level (each (matrix,N)): predict every candidate's time, arg
         predicted winner; regret = gflops[pred] / gflops[oracle] in (0,1]. Report the
         geomean regret on MATRIX-GROUPED held-out splits (never test on a matrix seen in
         train) vs the ANALYTIC baseline (reproduce tiling's cost-model pick on the same
-        held-out cells) — learned must beat analytic (M5 ~0.826 / redwood ~0.977).
+        held-out cells) — learned must beat analytic (Apple M5 Max ~0.826 /
+        Intel Core i9-14900K ~0.977).
 
 Ablations prove the two design hypotheses carry signal:
     full  vs  (- degree_cv)  vs  (- analytic-bytes)  vs  analytic-only(no ML).

@@ -74,10 +74,10 @@ except Exception:
 #
 # 65536 cannot regress anything, and that is structural rather than lucky: below the
 # threshold no split happens, so the code is the same code it was. Measured over 9 cells
-# from 8k to 1.6M nonzeros x {4, 32} torch threads on redwood and {4, 8} on an M5, the five
-# sub-threshold cells span 0.2-3.8%, which is this measurement's noise floor rather than an
-# effect. The four cells that do split are all wins: 1.45-1.59x at 480k, 1.07-2.92x at 98k
-# COO, 2.95-8.54x at 1M COO.
+# from 8k to 1.6M nonzeros x {4, 32} torch threads on an Intel Core i9-14900K and {4, 8} on
+# an Apple M5 Max, the five sub-threshold cells span 0.2-3.8%, which is this measurement's
+# noise floor rather than an effect. The four cells that do split are all wins: 1.45-1.59x
+# at 480k, 1.07-2.92x at 98k COO, 2.95-8.54x at 1M COO.
 #
 # What fixes the value from below is that a *lower* threshold does regress, because there
 # the code genuinely differs: 16384 costs 2.5-3.6x at 20k nonzeros and 4096 costs 3.0-5.7x
@@ -438,7 +438,7 @@ class TensorIndex:
           the copies were new arrays every time, defeated every verdict and narrowed
           copy the native call boundary keeps per array (`native_abi.h`), so each call
           also re-walked and re-narrowed them: a drop-in caller's matmul ran 2-4x slower
-          than MKL's on mkt1 although the kernel was faster.
+          than MKL's on an AMD EPYC 9334 although the kernel was faster.
 
         Safety does not rest on nobody writing: the native call boundary re-checks
         every index array per call, keyed on the array's identity and version counter,

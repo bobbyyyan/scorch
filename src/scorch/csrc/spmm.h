@@ -2296,11 +2296,11 @@ static inline void scorch_narrow_rowvec_store(
 // nonzero loop, cannot use a hardware gather for B_val[A1_crd[p]*K] because the
 // K values of a row are a contiguous group rather than a stride-1 element, and
 // synthesizes the gather with per-lane vmovss + vinsertps. Measured on the
-// shipped object, scorch_spmm_row_narrow_exact<float, 2, 4> on mkt1 (Zen4): the
-// main counted loop is 294 instructions with 105 shuffles against 8 packed FMAs
-// covering 16 nonzeros -- 6.6 shuffle instructions per nonzero, to avoid 2 FLOPs.
-// Zen4 issues 2 shuffles per cycle, so that overhead alone is ~3.3 cycles per
-// nonzero against ~1.33 for four scalar loads at 3 loads per cycle.
+// shipped object, scorch_spmm_row_narrow_exact<float, 2, 4> on an AMD EPYC 9334
+// (Zen4): the main counted loop is 294 instructions with 105 shuffles against 8
+// packed FMAs covering 16 nonzeros -- 6.6 shuffle instructions per nonzero, to
+// avoid 2 FLOPs. Zen4 issues 2 shuffles per cycle, so that overhead alone is ~3.3
+// cycles per nonzero against ~1.33 for four scalar loads at 3 loads per cycle.
 //
 // Loading the row as one register removes the reason to vectorize across
 // nonzeros: one B-row load and one FMA per nonzero, whatever K is.
@@ -2627,7 +2627,7 @@ static inline void scorch_spmm_row_gather_f32(
 // once, so K*S is held to about half the 16 architectural YMM registers.
 //
 // MEASURED, AND IT IS A NULL. Over the 118 matrices below MKL parity at k<=2, on
-// redwood, kernel timer, A/A 1.5% of cells outside +-10%:
+// an Intel Core i9-14900K, kernel timer, A/A 1.5% of cells outside +-10%:
 //   S=2/4/8 against the shipped single stream
 //     k=1  0.968 / 0.972 / 0.968      k=2  0.994 / 0.995 / 0.997
 //     k=4  1.001 / 0.994 / 1.001      k=8  1.000 / 1.000 / 0.999
@@ -2933,13 +2933,13 @@ static inline void scorch_spmm_multirow_regblock(
 // The shipped kernel prefetches the row's next-but-one nonzero -- one loop
 // iteration, about four cycles of work at two nonzeros an iteration. On the
 // kernel-only timer the narrow-k deficit against MKL is confined almost exactly to
-// the band where a B row is an L2 miss and an L3 hit: over redwood's whole
-// collection at k <= 8, with B under half a megabyte scorch reads 0.93-1.88 of MKL
-// (float64) and with B over 8 MB it reads 0.96-1.20, but in between, at 0.5-8 MB,
-// it reads 0.51-0.95. Four cycles of run-ahead cannot cover a ~40-cycle L3 hit,
-// and a deeper distance is the cheapest thing that could. PFD is in NONZEROS, so
-// the prefetch issued while working on pA lands PFD/2 iterations early; it is
-// clamped to the row, so a short row issues none.
+// the band where a B row is an L2 miss and an L3 hit: over the whole collection at
+// k <= 8 on an Intel Core i9-14900K, with B under half a megabyte scorch reads
+// 0.93-1.88 of MKL (float64) and with B over 8 MB it reads 0.96-1.20, but in
+// between, at 0.5-8 MB, it reads 0.51-0.95. Four cycles of run-ahead cannot cover
+// a ~40-cycle L3 hit, and a deeper distance is the cheapest thing that could. PFD
+// is in NONZEROS, so the prefetch issued while working on pA lands PFD/2
+// iterations early; it is clamped to the row, so a short row issues none.
 template <typename T, int NVEC, bool FULL_LAST, int PFD>
 static inline void scorch_spmm_row_regblock_pf(
     const int* SCORCH_RESTRICT A1_crd, const T* SCORCH_RESTRICT A_val,
@@ -3006,7 +3006,7 @@ static int g_scorch_regtile_base = 0;
 // Ragged-tail partial tile (kw=K%64 in 1..63), templated on the vector count NV
 // so the k-loop is COMPILE-TIME unrolled. The earlier form ran a runtime-nv loop
 // with a per-element `v==nv-1 ? maskload : loadu` branch that the compiler could
-// not unroll — measured (redwood i9-14900K P-core, standalone perf) at 3x the
+// not unroll — measured (Intel Core i9-14900K P-core, standalone perf) at 3x the
 // instructions and 7x the branches of the equivalent full-64-tile work: the
 // partial tile was FRONT-END/branch-bound (IPC ~3.5, little FMA), NOT FMA-port,
 // cache, or masking bound (a full-64-tile is L2-bandwidth-bound at IPC ~1.4 and
@@ -3087,14 +3087,15 @@ static inline void scorch_spmm_row_regtile_partial(
 // Ordinary stores, deliberately. Non-temporal stores (vmovntps) were tried here
 // behind a gate on C exceeding the last-level cache, on the theory that they skip
 // the read-for-ownership pass an ordinary store pays to bring a line it is about
-// to overwrite entirely. Measured on redwood over the 19 cells of a SuiteSparse/GCN
-// grid where such a gate fires (C from 41 MiB to 1199 MiB against a 36 MiB L3):
-// geometric mean 0.9972, range 0.975-1.028, against a 21-cell null of cells the
-// gate cannot touch that read 1.0315. The largest outputs -- where the effect
-// should have been biggest -- were the ones at or below 1.0. Whatever this part
-// does for a full-line write already costs what the read-for-ownership would have,
-// so there was nothing to skip. Not worth an alignment gate, a store fence and a
-// fault mode (vmovntps faults on a misaligned address and has no unaligned form).
+// to overwrite entirely. Measured on an Intel Core i9-14900K over the 19 cells of a
+// SuiteSparse/GCN grid where such a gate fires (C from 41 MiB to 1199 MiB against a
+// 36 MiB L3): geometric mean 0.9972, range 0.975-1.028, against a 21-cell null of
+// cells the gate cannot touch that read 1.0315. The largest outputs -- where the
+// effect should have been biggest -- were the ones at or below 1.0. Whatever this
+// part does for a full-line write already costs what the read-for-ownership would
+// have, so there was nothing to skip. Not worth an alignment gate, a store fence
+// and a fault mode (vmovntps faults on a misaligned address and has no unaligned
+// form).
 template <typename T>
 static inline void scorch_spmm_row_regtile(
     const int* SCORCH_RESTRICT A1_crd, const T* SCORCH_RESTRICT A_val,
@@ -3495,7 +3496,7 @@ static inline void scorch_spmm_row_neon_hoisted(
 //     64 stands: there the whole product is a few microseconds and the steal
 //     stream is the only cost that matters.
 //
-// Measured on the redwood i9-14900K over 25 SuiteSparse/GCN matrices x k in
+// Measured on an Intel Core i9-14900K over 25 SuiteSparse/GCN matrices x k in
 // 8..512, kernel-only against MKL in the same process: 90 of 90 cells at or above
 // MKL (worst 1.007, geometric mean 1.333) where the generic chunk lost on 7 of 90
 // (worst 0.680, geometric mean 1.240). The residual against a per-cell oracle
@@ -3788,12 +3789,12 @@ static inline bool scorch_spmm_gen_ready(scorch_spmm_gen_cursor& c, uint64_t cal
 // spmm_csr_v2_core decides per CALL which row kernel a narrow width uses (see `unswitch_rows`
 // there), and then a claim's rows can run a loop that does nothing but call that kernel -- the
 // general row loop's per-row tests unswitched. The first version wrote those loops inside the
-// core, as lambdas, and the same kernel then compiled differently in each: on mkt1 the float32
-// exact and register-block loops ran 9-20% faster than the general loop while the float64
-// register-block loop at k=16 ran 8-9% SLOWER (75 of 200 SuiteSparse cells by more than 10%,
-// against 4 of 400 in the A/A) and the float32 half-vector loop at k=4 5-9% slower -- and adding
-// the multi-row kernel to the core, without touching the k=4 path, had already cost k=4 4-5%.
-// One function holding every path, hundreds of live values, and lambdas that capture by
+// core, as lambdas, and the same kernel then compiled differently in each: on an AMD EPYC 9334
+// the float32 exact and register-block loops ran 9-20% faster than the general loop while the
+// float64 register-block loop at k=16 ran 8-9% SLOWER (75 of 200 SuiteSparse cells by more than
+// 10%, against 4 of 400 in the A/A) and the float32 half-vector loop at k=4 5-9% slower -- and
+// adding the multi-row kernel to the core, without touching the k=4 path, had already cost k=4
+// 4-5%. One function holding every path, hundreds of live values, and lambdas that capture by
 // reference leave the register allocator and GCC's restrict analysis (which it applies reliably
 // only to function parameters) a different problem every time anything in the core changes.
 //
@@ -3844,19 +3845,20 @@ static inline int scorch_spmm_flat_end(const int* SCORCH_RESTRICT A1_pos, int i,
 //
 // Where to switch is the break-even of the two, which is a number of BYTES: a row of stores costs
 // about the same at every width up to a vector, and the scan and the call cost a fixed ~4.5 ns
-// (redwood, layout/zrun.cpp: runs of R empty rows, each followed by one non-empty row). Store and
-// memset broke even at about 56 rows of 4 bytes, 64 of 8, 28 of 16 and 22 of 32 -- 220 to 700
-// bytes -- and switching at 256 keeps every run within twice the cheaper of the two, since a run that
-// switches has paid stores worth about one call before it does. Switching after a fixed eight rows
-// instead, as this walk first did, made every run of 9 to ~50 rows at width 1 pay the call to
-// clear 4-8 bytes a row: 7.3 ns against 2.9 for the stores at nine rows of 4 bytes, and in four
-// randomized code layouts float64 width 1 read 1.03 of the store-only walk on the board's
-// behind-MKL keys, as-735 (runs of 4.5 rows, up to 75) and Reuters911 (8.7, up to 147) 1.05-1.14.
+// (Intel Core i9-14900K, a standalone benchmark of runs of R empty rows, each followed by one
+// non-empty row). Store and memset broke even at about 56 rows of 4 bytes, 64 of 8, 28 of 16 and 22
+// of 32 -- 220 to 700 bytes -- and switching at 256 keeps every run within twice the cheaper of the
+// two, since a run that switches has paid stores worth about one call before it does. Switching
+// after a fixed eight rows instead, as this walk first did, made every run of 9 to ~50 rows at
+// width 1 pay the call to clear 4-8 bytes a row: 7.3 ns against 2.9 for the stores at nine rows of
+// 4 bytes, and in four randomized code layouts float64 width 1 read 1.03 of the store-only walk on
+// the benchmark matrices where scorch trailed MKL, as-735 (runs of 4.5 rows, up to 75) and
+// Reuters911 (8.7, up to 147) 1.05-1.14.
 //
 // The eight steps are peeled. Rolled, -funroll-loops unrolled the walk by eight with a remainder
 // dispatch keyed on the chunk's last row, which says nothing about the run's length, so every run
-// paid up to seven compares whose outcome was close to random (redwood, 2026-10-06: 1.07-1.13x on
-// bips07/juba40k at width 1 when that dispatch came before the first store).
+// paid up to seven compares whose outcome was close to random (Intel Core i9-14900K, 2026-10-06:
+// 1.07-1.13x on bips07/juba40k at width 1 when that dispatch came before the first store).
 // The rows past the first eight are a plain loop, not more peeled steps: peeled with a test each,
 // rows 9-64 of 4 bytes cost 0.20 ns a row against the loop's 0.12.
 #ifndef SCORCH_SPMM_ZERO_RUN_BYTES
@@ -3892,7 +3894,8 @@ __attribute__((always_inline)) static inline int scorch_spmm_zero_run(
 // The scalar row loops' form, KK elements a row (KK <= 3). Out of line, so a row loop sees one call
 // per run, as it did with memset, and allocates its registers for the non-empty rows as before.
 // Inlined at width 1, the float64 loop spilled two values and read 1.10-1.34x on case39_A_06 and
-// 1.06-1.09x on extr1b_A_30 (redwood, three replicates each), matrices with no empty row at all.
+// 1.06-1.09x on extr1b_A_30 (Intel Core i9-14900K, three replicates each), matrices with no empty
+// row at all.
 template <typename T, int KK>
 __attribute__((noinline)) static int scorch_spmm_zero_walk(const int* SCORCH_RESTRICT A1_pos,
                                                            T* SCORCH_RESTRICT C_values, int i,
@@ -3907,17 +3910,18 @@ __attribute__((noinline)) static int scorch_spmm_zero_walk(const int* SCORCH_RES
 // fused multiply-add per further nonzero, each behind a test of the row's length, so a row of L
 // nonzeros falls through L - 1 tests and leaves by the next. There is no loop, and that is the point.
 // A loop over these rows is unrolled by eight (-funroll-loops) and entered through a trip count and
-// a compare against each remainder; on redwood (GCC 11.4) the plain loop's one-nonzero row ran 37
-// instructions with 3 taken jumps, 11 of them computing the trip count and 3 comparing its
-// remainder, all before the row's one FMA. GCC 13.3 (mkt1) also vectorizes
-// the plain loop 16 wide, for rows of 16 or more that this branch never sees, and the vector body's
-// registers push A1_pos and the row's output pointer onto the stack: two loads and a store at the
-// head of every row. Peeling the first product out of a loop of scalar FMA intrinsics took the trip
-// count off the one-nonzero row and kept the vectorizer off the loop, and read 0.874 (float32) and
-// 0.966 (float64) of the plain loop on mkt1's behind-MKL keys over four randomized code layouts --
-// but 1.020 and 1.036 on redwood's. An intrinsic FMA takes its upper lanes from a multiplicand, so
-// GCC 11 cannot accumulate in place: each further nonzero costs a separate load of B's element and
-// a register move on top of the FMA, and rows of two to seven nonzeros pay it.
+// a compare against each remainder; on an Intel Core i9-14900K (GCC 11.4) the plain loop's
+// one-nonzero row ran 37 instructions with 3 taken jumps, 11 of them computing the trip count and 3
+// comparing its remainder, all before the row's one FMA. GCC 13.3 (on an AMD EPYC 9334) also
+// vectorizes the plain loop 16 wide, for rows of 16 or more that this branch never sees, and the
+// vector body's registers push A1_pos and the row's output pointer onto the stack: two loads and a
+// store at the head of every row. Peeling the first product out of a loop of scalar FMA intrinsics
+// took the trip count off the one-nonzero row and kept the vectorizer off the loop, and read 0.874
+// (float32) and 0.966 (float64) of the plain loop on the matrices where scorch trails MKL on the
+// EPYC 9334, over four randomized code layouts -- but 1.020 and 1.036 on those of the i9-14900K. An
+// intrinsic FMA takes its upper lanes from a multiplicand, so GCC 11 cannot accumulate in place:
+// each further nonzero costs a separate load of B's element and a register move on top of the FMA,
+// and rows of two to seven nonzeros pay it.
 //
 // __builtin_fma is a scalar operation: it accumulates in place with B's element as its memory
 // operand, and -ffast-math cannot reassociate one operation, so the bits are the plain loop's (an
@@ -3925,12 +3929,13 @@ __attribute__((noinline)) static int scorch_spmm_zero_walk(const int* SCORCH_RES
 // the instruction and never a libm call.
 //
 // Against the peeled intrinsic loop, over four randomized code layouts: 0.894 in both dtypes on
-// redwood's width-1 keys behind MKL and 0.969 / 0.985 on mkt1's, with no cell slower in every layout
-// on redwood. Traced in gdb on redwood, a row of one nonzero runs 26 instructions and 1 taken jump (28
-// and 2 before) and a row of five 46 and 1 (74 and 3). On mkt1, six float32 matrices whose rows
-// mostly hold one nonzero (TSOPF_RS_b*, t2dal_E, t2dal_bci_E, M80PI_n_E) read 1.06-1.08 of the
-// peeled loop in every layout while executing the same instruction count with half the taken jumps
-// (one whole call traced in gdb); the peeled loop had read 0.51-0.52 of the plain loop on them.
+// the width-1 matrices behind MKL on the i9-14900K and 0.969 / 0.985 on those of the EPYC 9334,
+// with no cell slower in every layout on the i9-14900K. Traced in gdb on the i9-14900K, a row of
+// one nonzero runs 26 instructions and 1 taken jump (28 and 2 before) and a row of five 46 and 1
+// (74 and 3). On the EPYC 9334, six float32 matrices whose rows mostly hold one nonzero
+// (TSOPF_RS_b*, t2dal_E, t2dal_bci_E, M80PI_n_E) read 1.06-1.08 of the peeled loop in every layout
+// while executing the same instruction count with half the taken jumps (one whole call traced in
+// gdb); the peeled loop had read 0.51-0.52 of the plain loop on them.
 static inline float scorch_spmm_fma(float a, float b, float c) { return __builtin_fmaf(a, b, c); }
 static inline double scorch_spmm_fma(double a, double b, double c) { return __builtin_fma(a, b, c); }
 template <typename T>
@@ -3976,8 +3981,9 @@ __attribute__((noinline)) static void scorch_spmm_rows_gather_k1(
     // instructions, so a jump to reach its sum and one to return would be a visible share of it; a
     // long row and a run of empty rows each enter their branch once for eight or more nonzeros or a
     // whole run. Left to itself GCC laid the long-row branch out first, and the two extra jumps per
-    // short row read 1.035-1.10x on extr1b_A_30 (2836 rows of 3.2 nonzeros, no empty row; redwood,
-    // three replicates, both dtypes) against 0.99-1.00 for a build that only moved the function.
+    // short row read 1.035-1.10x on extr1b_A_30 (2836 rows of 3.2 nonzeros, no empty row;
+    // Intel Core i9-14900K, three replicates, both dtypes) against 0.99-1.00 for a build that only
+    // moved the function.
     if (SCORCH_LIKELY(pe > pb && pe - pb < 8)) {
       C_values[i] = scorch_spmm_short_sum_k1<float>(A1_crd, A_val, B_val, pb, (unsigned)(pe - pb));
     } else if (pe > pb) {
@@ -3998,15 +4004,16 @@ __attribute__((noinline)) static void scorch_spmm_rows_gather_k1(
 // sum, one chain per row, and independent rows overlap in the out-of-order window.
 //
 // What this replaces is the one-lane register-block tile: a full 256-bit masked load and FMA per
-// nonzero to produce one double, plus a masked store per row. On mkt1 that put float64 width 1 at
-// mean degree 2-8 at 0.98 and 0.95 of MKL, where float32 width 1 -- which runs the loop above --
-// read 1.65 and 1.50 and float64 width 2 read 2.04 and 1.74 (pinned, matrices of 100K+ nonzeros).
-// Single-threaded on Hardesty2 (degree 4.3) the tile took 1.77x float32's time, MKL 1.04x.
+// nonzero to produce one double, plus a masked store per row. On an AMD EPYC 9334 that put
+// float64 width 1 at mean degree 2-8 at 0.98 and 0.95 of MKL, where float32 width 1 -- which runs
+// the loop above -- read 1.65 and 1.50 and float64 width 2 read 2.04 and 1.74 (pinned, matrices
+// of 100K+ nonzeros). Single-threaded on Hardesty2 (degree 4.3) the tile took 1.77x float32's
+// time, MKL 1.04x.
 //
 // The short sum is scorch_spmm_short_sum_k1, as in the float32 loop above. Before it, this loop
 // kept its sum in scalar FMA intrinsics from a zeroed register, because GCC 13 vectorizes the plain
-// loop; single-threaded on mkt1 that read 0.67 of the plain loop's time back to back on 8081
-// one-nonzero rows, 0.70-0.93 on Pd_b, m3plates and TSOPF_RS_b162_c3_b (0.77-0.93 cold), and
+// loop; single-threaded on the EPYC 9334 that read 0.67 of the plain loop's time back to back on
+// 8081 one-nonzero rows, 0.70-0.93 on Pd_b, m3plates and TSOPF_RS_b162_c3_b (0.77-0.93 cold), and
 // 0.96-0.98 on rajat29, Hardesty2 and Spielman_k200_A_01 (rotated order, 4 rounds).
 __attribute__((noinline)) static void scorch_spmm_rows_short_k1_f64(
     const int* SCORCH_RESTRICT A1_pos, const int* SCORCH_RESTRICT A1_crd,
@@ -4112,20 +4119,22 @@ __attribute__((noinline)) static void scorch_spmm_rows_regblock(
   const int width = FULL ? NV * V::lanes : B1_size;
   // The walk against one memset per run, over four randomized code layouts per host: memset read
   // 1.13-1.46 on the mostly-empty matrices that trail MKL (bips07, Pd, m3plates, TSOPF_RS, higgs) on
-  // both hosts, and up to 2.2 on t2dal_E and M80PI_n_E at widths 8-16 on redwood. On mkt1 at 32-byte
-  // rows (float32 width 8, float64 width 4) the walk instead cost 3.4-6.9% on matrices with no empty
-  // row at all (minsurfo, n3c6-b5, dwt_878, adder_dcop; at one thread and at 24), and memset read
-  // 0.974-0.975 on the keys outside the behind-MKL set there. gdb counts the same instructions for
-  // the whole call either way (111709 on dwt_878, 105796 of them in this loop), and those matrices
-  // run 1.27x MKL's speed or more on the last full board, so the walk stays.
+  // both hosts, and up to 2.2 on t2dal_E and M80PI_n_E at widths 8-16 on the Intel Core i9-14900K.
+  // On the AMD EPYC 9334 at 32-byte rows (float32 width 8, float64 width 4) the walk instead cost
+  // 3.4-6.9% on matrices with no empty row at all (minsurfo, n3c6-b5, dwt_878, adder_dcop; at one
+  // thread and at 24), and memset read 0.974-0.975 there on the matrices where scorch does not
+  // trail MKL. gdb counts the same instructions for the whole call either way (111709 on dwt_878,
+  // 105796 of them in this loop), and those matrices run 1.27x MKL's speed or more in the last full
+  // benchmark run, so the walk stays.
   //
   // One loop with the empty-row test first, not the runs form of scorch_spmm_rows_exact. The runs
-  // form (no call inside the loop over computed rows) recovered those mkt1 cells (0.955 of this
-  // form on matrices with no empty row, 0.96-0.99 on the screens) but read 1.013 on redwood's float64
-  // screens, 1.05-1.06 on Pd at float32 width 8 there, and 1.086 on m3plates at float32 width 4 on
-  // mkt1; a variant testing both exits at the bottom of its inner loop lost 12-20% on Pd and bips07
-  // on redwood. Traced in gdb on redwood at a uniform eight nonzeros a row this form runs 109
-  // instructions and 4 taken jumps a row, the runs form 104 and 4.
+  // form (no call inside the loop over computed rows) recovered those EPYC 9334 cells (0.955 of
+  // this form on matrices with no empty row, 0.96-0.99 on the screens) but read 1.013 on the
+  // i9-14900K's float64 screens, 1.05-1.06 on Pd at float32 width 8 there, and 1.086 on m3plates at
+  // float32 width 4 on the EPYC 9334; a variant testing both exits at the bottom of its inner loop
+  // lost 12-20% on Pd and bips07 on the i9-14900K. Traced in gdb on the i9-14900K at a uniform
+  // eight nonzeros a row this form runs 109 instructions and 4 taken jumps a row, the runs form 104
+  // and 4.
   for (int i = start; i < end; i++) {
     const int pb = A1_pos[i];
     const int pe = A1_pos[i + 1];
@@ -4141,9 +4150,10 @@ __attribute__((noinline)) static void scorch_spmm_rows_regblock(
 
 // Which copy of the register-block row loop a chunk runs. A chunk holding a row of at least
 // SCORCH_SPMM_REGBLOCK_LONGROW nonzeros runs the LONG copy; any other chunk runs the plain one,
-// which is the loop exactly as it was, without a per-row test. Measured on redwood, the test made
-// per row inside the kernel cost 4-9% on matrices whose rows all hold 3 to 56 nonzeros (lns_511,
-// scrs8-2c, uni_chimera_i3, extr1b) against an A/A of the same cells inside 1%.
+// which is the loop exactly as it was, without a per-row test. Measured on an
+// Intel Core i9-14900K, the test made per row inside the kernel cost 4-9% on matrices whose rows
+// all hold 3 to 56 nonzeros (lns_511, scrs8-2c, uni_chimera_i3, extr1b) against an A/A of the
+// same cells inside 1%.
 //
 // The scan is a function of its own rather than the top of the row loop: put there, the loop kept
 // B's base pointer on a realigned stack frame and reloaded it every iteration. Here it reads the
@@ -4190,12 +4200,12 @@ static inline void scorch_spmm_rows_regblock_any(
 // so that every kernel the release build can choose runs from a loop of its own and the general
 // loop below is left to the hooks, the multi-row kernel and the wide-row split.
 //
-// Measured on mkt1 against the build before any loop was outlined: float32 k=64, the one width in
-// the screen where this is the only change, 1.037 back to back and 1.033 cold on SuiteSparse
-// (1.025 and 1.026 on DLMC). Float64 k=32 and k=64 also run this kernel and read +1.2% then -2.0%
-// back to back on DLMC in two jobs, and -1.1% then +1.3% cold: the same two binaries move up to
-// 1.7% each between jobs, in opposite directions, so that width is neutral within what one job
-// can resolve, and a one-job reading of it is not evidence either way.
+// Measured on an AMD EPYC 9334 against the build before any loop was outlined: float32 k=64, the
+// one width in the screen where this is the only change, 1.037 back to back and 1.033 cold on
+// SuiteSparse (1.025 and 1.026 on DLMC). Float64 k=32 and k=64 also run this kernel and read
+// +1.2% then -2.0% back to back on DLMC in two jobs, and -1.1% then +1.3% cold: the same two
+// binaries move up to 1.7% each between jobs, in opposite directions, so that width is neutral
+// within what one job can resolve, and a one-job reading of it is not evidence either way.
 template <typename T>
 __attribute__((noinline)) static void scorch_spmm_rows_regtile(
     const int* SCORCH_RESTRICT A1_pos, const int* SCORCH_RESTRICT A1_crd,
@@ -4290,10 +4300,10 @@ torch::Tensor spmm_csr_v2_core(
   // This is the layer the row split belongs in. The alternative, and the version measured first,
   // was a wrapper that fed the unmodified kernel a matrix of segments and then summed segments back
   // into rows afterwards. That reduction walks EVERY output row, so it charged rows*k of traffic
-  // against nnz*k of arithmetic whether or not the split helped, and on redwood the matrices with
-  // many short rows went to 0.4474 of MKL while the ones the split is for went to 1.1843. Here an
-  // unsplit row is written once, in place, by the worker that claimed it, exactly as before, and
-  // only the segments of a split row need a second pass.
+  // against nnz*k of arithmetic whether or not the split helped, and on an Intel Core i9-14900K the
+  // matrices with many short rows went to 0.4474 of MKL while the ones the split is for went to
+  // 1.1843. Here an unsplit row is written once, in place, by the worker that claimed it, exactly
+  // as before, and only the segments of a split row need a second pass.
   // Two shorthands, so the row-indexed reads below say which quantity they mean. Under a redirection
   // A0_size counts UNITS, which is more than the rows, so A1_pos[A0_size] would read past the end --
   // hence the first of these. Both fold to the ordinary expression when REDIRECT is false, which is
@@ -4365,10 +4375,10 @@ torch::Tensor spmm_csr_v2_core(
   // Why the default zeroes a row where the arithmetic loop already visits it, and
   // not in a pass of its own. Every up-front variant -- 4, 5 and 6 -- walks A1_pos
   // a SECOND time looking for runs of empty rows, and the arithmetic loop was going
-  // to visit every row anyway. Over redwood's 362-matrix panel that second pass
-  // costs, and it costs exactly the way an O(rows) pass should: the loss grows with
-  // the row count and shrinks as the degree gives it more arithmetic to hide
-  // behind (float64, geomean against the default):
+  // to visit every row anyway. Over a 362-matrix panel on an Intel Core i9-14900K
+  // that second pass costs, and it costs exactly the way an O(rows) pass should:
+  // the loss grows with the row count and shrinks as the degree gives it more
+  // arithmetic to hide behind (float64, geomean against the default):
   //
   //             deg<=2   2-8   8-32   32-128   >128
   //   <1K rows   1.025  1.009  1.010   0.996   1.015
@@ -4411,9 +4421,9 @@ torch::Tensor spmm_csr_v2_core(
     // adjacencies, but 27.9% of the SuiteSparse+DLMC corpus has at least one, and
     // where most rows are empty the serial loop degenerates into a strided zero of
     // essentially the whole output, issued as `rows` separate small memsets.
-    // Measured on redwood, a 200000x256 output with 40 nonzeros wrote at 4.7-5.6
-    // GB/s where a span write on the same host runs at 14.4-20.3, and vs MKL those
-    // shapes read 0.81-0.92.
+    // Measured on an Intel Core i9-14900K, a 200000x256 output with 40 nonzeros
+    // wrote at 4.7-5.6 GB/s where a span write on the same host runs at 14.4-20.3,
+    // and vs MKL those shapes read 0.81-0.92.
     //
     // The scan is branchless and reads A1_pos, which the row loop reads anyway.
     // When it comes back zero there is nothing to zero at all -- the kernel writes
@@ -4575,14 +4585,14 @@ torch::Tensor spmm_csr_v2_core(
 
   // ROW PARTITION. The loop below hands rows out from ONE global atomic, so which
   // worker gets which rows is decided by whoever calls fetch_add first and comes
-  // out different on every call. Measured on redwood with perf counters, that
-  // costs inter-call L2 residency of A. At k=1 float32 this kernel takes 5.2x
-  // (nemeth09) to 15.3x (ts-palko) as many L2 misses per nonzero as MKL on the
-  // same product: on ts-palko 138404 per call, which at 64B a line is 8.86 MB --
-  // the whole 8.6 MB A array re-fetched from L3 on every call, against MKL's 579
-  // KB, i.e. MKL keeps 93% of A in the cores' L2 across calls and this kernel
-  // keeps none of it. It is not a DRAM effect: LLC misses are 404 against MKL's
-  // 507.
+  // out different on every call. Measured on an Intel Core i9-14900K with perf
+  // counters, that costs inter-call L2 residency of A. At k=1 float32 this kernel
+  // takes 5.2x (nemeth09) to 15.3x (ts-palko) as many L2 misses per nonzero as
+  // MKL on the same product: on ts-palko 138404 per call, which at 64B a line is
+  // 8.86 MB -- the whole 8.6 MB A array re-fetched from L3 on every call, against
+  // MKL's 579 KB, i.e. MKL keeps 93% of A in the cores' L2 across calls and this
+  // kernel keeps none of it. It is not a DRAM effect: LLC misses are 404 against
+  // MKL's 507.
   //
   // Only the miss counts are quoted because only they are clean. Both runtimes
   // spin-wait their idle workers, and a spin loop retires instructions and burns
@@ -4619,8 +4629,8 @@ torch::Tensor spmm_csr_v2_core(
   // leaves the owner's prefix where it was.
   //
   // Mode 1 isolates the locality effect; mode 2 is the shippable form, because a
-  // home range is balanced in nonzeros and NOT in time -- redwood is 8 P-cores
-  // plus 16 E-cores, so equal nnz is unequal duration and someone has to absorb
+  // home range is balanced in nonzeros and NOT in time -- an Intel Core i9-14900K has 8
+  // P-cores plus 16 E-cores, so equal nnz is unequal duration and someone has to absorb
   // the difference. Both are correct for a team SMALLER than nthreads (OpenMP may
   // hand one back): worker w owns splits w, w+team_size, w+2*team_size, ..., which
   // covers every split whatever the team size and reduces to exactly one range in
@@ -4707,12 +4717,12 @@ torch::Tensor spmm_csr_v2_core(
     // gone. The argument for it was that an unaligned range ends in a partial chunk and
     // there are nsplit of those where the shared counter has one -- on the shape where the
     // partition is worst, a 64-row rn50 bottleneck at chunk 4, six workers each end in a
-    // two or three row claim. Measured on redwood over four corpus/dtype combinations it
-    // is a null against its own A/A control every time: general corpus 0.9960 against a
-    // 1.0002 floor (float32) and 0.9925 against 0.9996 (float64), large-A corpus 1.0004
-    // against 0.9999 and 0.9973 against 0.9972 -- with the harmed tail rising 11 -> 19
-    // cells on the float64 general corpus. The cost it removes is real and too small to
-    // find; the nonzeros it moves between workers are not free.
+    // two or three row claim. Measured on an Intel Core i9-14900K over four corpus/dtype
+    // combinations it is a null against its own A/A control every time: general corpus
+    // 0.9960 against a 1.0002 floor (float32) and 0.9925 against 0.9996 (float64), large-A
+    // corpus 1.0004 against 0.9999 and 0.9973 against 0.9972 -- with the harmed tail
+    // rising 11 -> 19 cells on the float64 general corpus. The cost it removes is real and
+    // too small to find; the nonzeros it moves between workers are not free.
     for (int w = 0; w < nsplit; ++w)
       cursors[w].v.store(row_split[w], std::memory_order_relaxed);
   }
@@ -4816,8 +4826,9 @@ torch::Tensor spmm_csr_v2_core(
   // Widest k the exact-width kernel is allowed to serve. 3 is where the measured sign
   // change is; the hook is how the bound gets re-measured rather than trusted.
   // Split by dtype for the reason the constants' comment gives: width 2 wants the vector kernel on
-  // float32 on both hosts and does not want it on float64 on redwood, and one number cannot say
-  // both. Both values default to the combined constant, so this is inert until one is set.
+  // float32 on both measured hosts and does not want it on float64 on an Intel Core i9-14900K, and
+  // one number cannot say both. Both values default to the combined constant, so this is inert
+  // until one is set.
   int narrowk_exact_hi = std::is_same<scalar_t, float>::value ? SCORCH_NARROWK_EXACT_HI_F32
                                                              : SCORCH_NARROWK_EXACT_HI_F64;
   // Widths served by 128-bit registers rather than by a masked 256-bit one (see the policy
@@ -5331,7 +5342,7 @@ torch::Tensor spmm_csr_v2_core(
   //
   // Generic, too, in whether A has wide rows in segments this call (wide_on): the instance without
   // them contains none of their code, so a call on a matrix without wide rows runs the worker it
-  // ran before they existed. Sharing one instance cost those calls about 1% on mkt1.
+  // ran before they existed. Sharing one instance cost those calls about 1% on an AMD EPYC 9334.
   //
   // The team reads what it needs from ONE place: this closure, which holds a COPY of every value
   // the worker uses (288 bytes, four and a half lines, for the float AVX2 instance). Captured by
@@ -5363,8 +5374,8 @@ torch::Tensor spmm_csr_v2_core(
 #if defined(__AVX2__) && defined(__FMA__)
     // Everything the wide rows need lives in this frame, the worker's, not the launching thread's:
     // the team reads the launching frame, and adding the wide rows' closures and pointers there cost
-    // calls on matrices WITHOUT wide rows 1.2-2.3% warm (mkt1, in-process A/B, float32 DLMC), all of
-    // it on pool calls of 5-20 us. The launching frame keeps only `wide_on`.
+    // calls on matrices WITHOUT wide rows 1.2-2.3% warm (AMD EPYC 9334, in-process A/B, float32
+    // DLMC), all of it on pool calls of 5-20 us. The launching frame keeps only `wide_on`.
     [[maybe_unused]] std::atomic<int>* const wclaim =
         WIDE ? reinterpret_cast<std::atomic<int>*>(wide_rows->scratch) : nullptr;
     [[maybe_unused]] std::atomic<int>* const wleft =
@@ -5823,9 +5834,9 @@ torch::Tensor spmm_csr_v2_core(
         //
         // Simply refusing under a redirection was measured and it is expensive, because this is the
         // kernel that carries matrices with many short rows -- exactly the ones a split has the
-        // least to offer. On redwood, firing the split with no degree floor read 0.475 on a
-        // 40216-row matrix of mean degree 26 at k=1 while the setup-only arm read 0.948, and the
-        // split was adding NINE units: the whole gap was this kernel going dark.
+        // least to offer. On an Intel Core i9-14900K, firing the split with no degree floor read
+        // 0.475 on a 40216-row matrix of mean degree 26 at k=1 while the setup-only arm read 0.948,
+        // and the split was adding NINE units: the whole gap was this kernel going dark.
         // ORDER MATTERS in this condition. A1_pos is indexed by ROW, and under a redirection the
         // claim index runs past the last row into the extra units, so the region test has to come
         // BEFORE the A1_pos read or the read is out of bounds. && evaluates left to right; the first
@@ -6813,9 +6824,9 @@ Tensor spmm_csr_float_v2(std::vector<int> result_shape, std::vector<int> A_shape
 // parallel region, and hands rows out with a fixed `schedule(dynamic, 16)` and no
 // thread policy. Every one of those is a thing the float32 path was measured fixing.
 // Removing the per-call index-validation tax (see the top of this file) took float64
-// from 0.409x to 0.853x of MKL and left it below parity on 5 of 6 redwood cells,
-// which was the tax having hidden a plain kernel-quality gap: float32 beat MKL on
-// the same cells with the same taxes removed.
+// from 0.409x to 0.853x of MKL and left it below parity on 5 of 6 cells on an
+// Intel Core i9-14900K, which was the tax having hidden a plain kernel-quality gap:
+// float32 beat MKL on the same cells with the same taxes removed.
 //
 // So this is not a new float64 kernel. It is the float32 one, instantiated at double,
 // which is why the register kernels above are templated rather than copied. float64
@@ -7024,9 +7035,9 @@ Tensor spmm_csr_float_tilej(std::vector<int> result_shape, std::vector<int> A_sh
 //
 // tile-j blocks only the contraction dim j; its output C is re-streamed
 // P = J*4N/C times, so its C-traffic grows ~N^2 and its throughput collapses as
-// N widens (measured redwood scatter deg200: 262 -> 239 -> 96 GFLOP/s at
-// N=512/2048/8192). tile-ijk additionally blocks the FREE dim N into width-strips
-// of Nc columns. For each strip it:
+// N widens (measured on an Intel Core i9-14900K, scatter deg200: 262 -> 239 -> 96
+// GFLOP/s at N=512/2048/8192). tile-ijk additionally blocks the FREE dim N into
+// width-strips of Nc columns. For each strip it:
 //   (1) RELAYS that strip of B into a CONTIGUOUS [J x w] buffer (w <= Nc). Every
 //       B sub-block read in step (3) is then contiguous -> no HW-prefetch
 //       pollution. (A naive strided-Nc slice of row-major B pulls the unused
@@ -7039,8 +7050,8 @@ Tensor spmm_csr_float_tilej(std::vector<int> result_shape, std::vector<int> A_sh
 //   (4) writes Cp to the strided C strip C[:, k0:k0+w] ONCE.
 // C-traffic is now ~N (linear: each C entry written once per strip); A is
 // re-scanned nk = ceil(N/Nc) times. Result: throughput holds ~270-289 GFLOP/s
-// across N=512..8192 where tile-j collapses (redwood 9.0x vs none at N=8192;
-// M5 band N=16384 tile-ijk 286 vs tile-j 156 GFLOP/s).
+// across N=512..8192 where tile-j collapses (Intel Core i9-14900K 9.0x vs none at
+// N=8192; Apple M5 Max band N=16384 tile-ijk 286 vs tile-j 156 GFLOP/s).
 //
 // HONEST RELAYOUT COST: the relayout is an O(J*N) copy of B, done ONE strip at a
 // time (each B element is read exactly once total across all strips; the only
@@ -7160,20 +7171,21 @@ torch::Tensor spmm_csr_float_tileijk_core(
         //
         // The same change on AVX2 (cut the slice into 64-lane tiles, run
         // scorch_spmm_row_regtile_partial with ACCUM) was built and measured on
-        // redwood over the same 15 cells, 3 passes: geomean 1.033, but 4-5 cells below
-        // 1.0 in every pass, worst 0.971, all of them at Nc=112 on the short-row
-        // matrices (degree 16 and 33) where 112 lanes is two register tiles and so two
-        // walks of the row per panel. The M5 reads 1.217 on that grid with nothing
-        // below 1.122.
+        // an Intel Core i9-14900K over the same 15 cells, 3 passes: geomean 1.033, but
+        // 4-5 cells below 1.0 in every pass, worst 0.971, all of them at Nc=112 on the
+        // short-row matrices (degree 16 and 33) where 112 lanes is two register tiles
+        // and so two walks of the row per panel. An Apple M5 Max reads 1.217 on that
+        // grid with nothing below 1.122.
         //
         // The asymmetry is the hosts, not the code. What this removes is L1 traffic to
-        // the output row; redwood (~56 GB/s achieved) is DRAM-bound streaming the
-        // relaid B, so shaving L1 operations buys little, while the M5 (~412 GB/s) is
-        // core-bound and it buys a lot. A 3.3% mean does not pay for a 2.4% regression
-        // on real shapes, so the AVX2 arm is not taken. If it is ever wanted, the
-        // measured option is to gate it on the slice fitting ONE tile (w <= 8*lanes, no
-        // re-walk): every Nc 16 and Nc 32 cell won, 1.027-1.058, and every Nc=112 cell
-        // lost. scorch_spmm_row_regtile_partial keeps its ACCUM parameter for that.
+        // the output row; the i9-14900K (~56 GB/s achieved) is DRAM-bound streaming the
+        // relaid B, so shaving L1 operations buys little, while the M5 Max (~412 GB/s)
+        // is core-bound and it buys a lot. A 3.3% mean does not pay for a 2.4%
+        // regression on real shapes, so the AVX2 arm is not taken. If it is ever
+        // wanted, the measured option is to gate it on the slice fitting ONE tile (w <=
+        // 8*lanes, no re-walk): every Nc 16 and Nc 32 cell won, 1.027-1.058, and every
+        // Nc=112 cell lost. scorch_spmm_row_regtile_partial keeps its ACCUM parameter
+        // for that.
 #if defined(__ARM_NEON) && !defined(__AVX2__)
 #ifdef SCORCH_TUNE_HOOKS
         if (!tileijk_scalar_inner)
@@ -7660,11 +7672,12 @@ Tensor spmm_csr_linear_fused_float(std::vector<int> result_shape,
     // (a) keeps tiny near-empty layers, whose by-work nthreads stays <= the pool, on
     // the warm at::parallel_for pool (no fork/join over-threading — those regressed
     // ~12% under an unconditional omp team) and (b) makes the recruit fire ONLY on a
-    // P-core-only-subset pool: on a non-hybrid / all-physical-cores pool (e.g. x86
-    // redwood: pool=24 = every physical core, omp_get_num_procs()=32 counts only SMT
-    // siblings) nthreads<=32 < 2*24=48 can never trigger, so the x86 pipeline-pool
-    // launch (its measured svhn edge) is byte-unchanged. Env SCORCH_SPMM_ATPARALLEL
-    // still forces the choice for A/B (1 => this branch; 0 => the omp branch below).
+    // P-core-only-subset pool: on a non-hybrid / all-physical-cores pool (e.g. an
+    // Intel Core i9-14900K: pool=24 = every physical core, omp_get_num_procs()=32
+    // counts only SMT siblings) nthreads<=32 < 2*24=48 can never trigger, so the x86
+    // pipeline-pool launch (its measured svhn edge) is byte-unchanged. Env
+    // SCORCH_SPMM_ATPARALLEL still forces the choice for A/B (1 => this branch; 0 =>
+    // the omp branch below).
     const int atpool = at::get_num_threads();
     if (nthreads >= 2 * atpool) {
       #pragma omp parallel num_threads(nthreads)

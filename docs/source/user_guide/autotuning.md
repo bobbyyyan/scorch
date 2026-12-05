@@ -59,12 +59,12 @@ A few distinctions worth internalizing:
   `analytic` unless a model has been trained and installed for your machine.
 
   Neither used to confirm, and that was a real defect rather than a design
-  trade-off: over a 236-cell grid on redwood, `analytic` shipped six tiled-route
-  regressions — worst 0.373x of untiled on `audikw_1` at N=128, against a 1.9%
-  noise floor — and `learned` four, while `balanced` (same gate, but it times
-  `v2`) had none. The gate cannot be tightened out of it with the features
-  available: the span proxy reads 0.823 on a matrix that loses (`crankseg_1`) and
-  0.823 on one that wins (`mouse_gene`).
+  trade-off: over a 236-cell grid on an Intel Core i9-14900K, `analytic` shipped
+  six tiled-route regressions — worst 0.373x of untiled on `audikw_1` at N=128,
+  against a 1.9% noise floor — and `learned` four, while `balanced` (same gate,
+  but it times `v2`) had none. The gate cannot be tightened out of it with the
+  features available: the span proxy reads 0.823 on a matrix that loses
+  (`crankseg_1`) and 0.823 on one that wins (`mouse_gene`).
 
 `balanced` vs `max`
 : Same first-call probe. `max` adds a persistent JSON cache so the probe cost is

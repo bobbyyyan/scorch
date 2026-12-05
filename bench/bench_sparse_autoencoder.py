@@ -151,10 +151,10 @@ MODEL_CONFIGS: Dict[str, ModelConfig] = {
     "fashion":   ModelConfig("fashion",   [2048, 1024], "fashion",  lr=1e-3, epochs=3, batch_size=256),
     "kmnist":    ModelConfig("kmnist",    [2048, 1024], "kmnist",   lr=1e-3, epochs=3, batch_size=256),
     # NOTE: CIFAR-10/100 dropped -- the Toronto mirror (cs.toronto.edu) is
-    # globally throttled to ~25 kB/s (verified from both redwood and a home
-    # link). SVHN covers the same 3072-dim input tier at 117 MB/s (Stanford-
-    # hosted), so svhn + svhn_big recover the exact [2048,1024] and [4096,2048]
-    # 3072-input shapes the CIFAR configs would have provided.
+    # globally throttled to ~25 kB/s (verified from two different networks).
+    # SVHN covers the same 3072-dim input tier at 117 MB/s
+    # (Stanford-hosted), so svhn + svhn_big recover the exact [2048,1024] and
+    # [4096,2048] 3072-input shapes the CIFAR configs would have provided.
     "svhn":      ModelConfig("svhn",      [2048, 1024], "svhn",     lr=1e-3, epochs=4, batch_size=256),
     "svhn_big":  ModelConfig("svhn_big",  [4096, 2048], "svhn",     lr=1e-3, epochs=4, batch_size=256),
     "stl10":     ModelConfig("stl10",     [4096, 2048], "stl10",    lr=1e-3, epochs=5, batch_size=256),
@@ -609,7 +609,7 @@ def plot_results(
     if handles_labels is not None:
         fig.legend(*handles_labels, loc="upper center", ncol=len(handles_labels[1]),
                    fontsize=14, markerscale=1, bbox_to_anchor=(0.5, 1.02))
-    fig.suptitle("Weight-Sparse Autoencoder Inference (x86, redwood)", fontsize=18, y=1.07)
+    fig.suptitle("Weight-Sparse Autoencoder Inference (Intel Core i9-14900K)", fontsize=18, y=1.07)
     fig.tight_layout()
     fig.savefig(str(output_path), bbox_inches="tight", dpi=150)
     plt.close(fig)

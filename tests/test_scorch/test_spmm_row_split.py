@@ -253,9 +253,10 @@ def test_the_mean_degree_floor_declines_a_lopsided_matrix_of_short_rows():
     The reduction walks every output row once, so it adds work proportional to rows*k against
     arithmetic proportional to nnz*k -- a ratio of one over the mean degree, paid whether the split
     helps or not. This matrix is as lopsided as the ones the split is for (one row holds a large
-    share of the nonzeros) but averages far under one segment per row, and on redwood matrices in
-    that regime measured 0.4474 of MKL with the floor removed against 1.1843 for the high-degree
-    ones. So the imbalance probe must say yes and the gate must still say no.
+    share of the nonzeros) but averages far under one segment per row, and on an
+    Intel Core i9-14900K, matrices in that regime measured 0.4474 of MKL with the floor removed
+    against 1.1843 for the high-degree ones. So the imbalance probe must say yes and the gate must
+    still say no.
     """
     deg = np.full(60000, 4, dtype=np.int64)
     deg[0] = 300000                       # 540k nonzeros total, mean degree 9
@@ -306,10 +307,10 @@ def test_the_multirow_kernel_stays_correct_next_to_a_split_row(wide_at, torch_th
 
     It used to be refused outright under a redirection, and that was expensive -- it is the kernel
     that carries matrices with many short rows, which are exactly the ones a split has least to
-    offer. On redwood, firing the split with no degree floor read 0.475 on a 40216-row matrix of mean
-    degree 26 at k=1 where the setup-only arm read 0.948, and the split was adding nine units. So it
-    is allowed now, under two conditions, and the wide row is placed at several offsets here because
-    which groups straddle it depends on the alignment.
+    offer. On an Intel Core i9-14900K, firing the split with no degree floor read 0.475 on a
+    40216-row matrix of mean degree 26 at k=1 where the setup-only arm read 0.948, and the split was
+    adding nine units. So it is allowed now, under two conditions, and the wide row is placed at
+    several offsets here because which groups straddle it depends on the alignment.
     """
     torch_threads(4, needs_team=False)  # the override of 4 below
     deg = np.full(200, 4, dtype=np.int64)

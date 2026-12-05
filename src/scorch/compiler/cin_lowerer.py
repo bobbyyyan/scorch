@@ -6202,10 +6202,10 @@ class CINLowerer:
 
     # Min work per thread for the SpGEMM 2-phase path, where `work` is the true flop
     # (A_nnz*avg_B_row). Emitted by NAME (not as a literal) so the codegen flop grain
-    # lives in scorch/csrc/scorch_policy.h and picks up the Phase 4b
-    # per-host autotuned value; the header is prepended to every
-    # generated kernel so the macro resolves. Defaults to 1500 there — larger than the
-    # A_nnz default (500) because flop is ~avg_B_row bigger; validated on redwood.
+    # lives in scorch/csrc/scorch_policy.h and picks up the per-host autotuned value;
+    # the header is prepended to every generated kernel so the macro resolves. Defaults
+    # to 1500 there — larger than the A_nnz default (500) because flop is ~avg_B_row
+    # bigger; validated on an Intel Core i9-14900K.
     _CG_FLOP_GRAIN = "SCORCH_GRAIN_CODEGEN_SPGEMM"
 
     @classmethod

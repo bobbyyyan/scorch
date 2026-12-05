@@ -60,9 +60,9 @@ conda run -n scorch python bench/bench_sparse_autoencoder.py bench --model all -
 Input dims span 784 / 3072 / 27648 for shape diversity; STL-10 stresses the large first/last layers.
 
 > **CIFAR-10/100 note:** originally planned for the 3072-dim tier, but the Toronto
-> mirror (`cs.toronto.edu`) is globally throttled to ~25 kB/s (verified from both
-> redwood and an off-campus link — CIFAR-10 alone would take ~1 hr). SVHN is the
-> same 3072-dim tier and serves at ~117 MB/s (Stanford-hosted), so `svhn` +
+> mirror (`cs.toronto.edu`) is globally throttled to ~25 kB/s (verified from
+> two different networks — CIFAR-10 alone would take ~1 hr). SVHN
+> is the same 3072-dim tier and serves at ~117 MB/s (Stanford-hosted), so `svhn` +
 > `svhn_big` recover the exact [2048,1024] and [4096,2048] shapes CIFAR would have
 > provided. Re-add CIFAR by putting `cifar-{10,100}-python.tar.gz` in `data/` (any
 > fast mirror with matching md5) and adding the configs back.
@@ -87,7 +87,7 @@ Weight conversion (dense → CSR / STensor / SparseTensor) happens outside the t
 - **DGL** — dropped. `dgl.sparse`'s C++ backend is unavailable in this env (`libdgl_sparse_pytorch_*.so` missing), and DGL `GraphConv` is graph message-passing over an adjacency, not a weight-sparse linear layer — there is no honest mapping for `W @ x`.
 - **Scorch (fused)** — the **fastest Scorch path**; opt in with `--frameworks ... scorch-fused`. Kept out of the default set only so the default table compares like-for-like unfused SpMM kernels. Fuses each layer's SpMM + **per-output-channel** bias + activation into ONE prebuilt parallel region (`spmm_csr_linear_fused_float`) and runs the forward **feature-major**: transpose the input once via the fast cache-blocked `scorch.fast_transpose`, keep every intermediate in `[feat, batch]` through `scorch.sparse_linear_fm`, and take a single lazy transpose out — so there is no per-layer transpose and no separate torch bias/act epilogue.
 
-  This overturns an earlier finding that "fusion does not help." That attempt reused the GCN `spmm_csr_bias_relu`, whose bias is on the free/column dim (wrong for a `Linear`'s per-output-channel bias), and the homogeneous-coord workaround (`relu(SpMM([W|b], [x|1]))`) routed through the generic JIT-codegen SpMM at ~2.5–5× slower. A **dedicated per-output-channel fused kernel** plus the fast input transpose resolve both, and the two `x.T.contiguous()` transposes MKL's `torch.sparse.mm(W, x.T).T` also pays are cut by the cache-blocked transpose. Result on redwood x86: fastest of all four frameworks at every sparsity ≥ 0.7, and at 0.99 it beats PyTorch Sparse (MKL) on all 7 models (e.g. SVHN 0.41 vs 0.74 ms, STL-10 5.0 vs 32.2 ms) — fastest in 40/42 (model × sparsity) cells overall (PyTorch Dense wins only the two 50%-sparsity cases where dense GEMM still beats SpMM).
+  This overturns an earlier finding that "fusion does not help." That attempt reused the GCN `spmm_csr_bias_relu`, whose bias is on the free/column dim (wrong for a `Linear`'s per-output-channel bias), and the homogeneous-coord workaround (`relu(SpMM([W|b], [x|1]))`) routed through the generic JIT-codegen SpMM at ~2.5–5× slower. A **dedicated per-output-channel fused kernel** plus the fast input transpose resolve both, and the two `x.T.contiguous()` transposes MKL's `torch.sparse.mm(W, x.T).T` also pays are cut by the cache-blocked transpose. Result on an Intel Core i9-14900K: fastest of all four frameworks at every sparsity ≥ 0.7, and at 0.99 it beats PyTorch Sparse (MKL) on all 7 models (e.g. SVHN 0.41 vs 0.74 ms, STL-10 5.0 vs 32.2 ms) — fastest in 40/42 (model × sparsity) cells overall (PyTorch Dense wins only the two 50%-sparsity cases where dense GEMM still beats SpMM).
 
 ## Output
 

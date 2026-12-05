@@ -5,8 +5,8 @@ re-creates pool threads whenever a team is narrower than the last, and under LLV
 does not. That used to be decided by the OpenMP header the build found first. A conda environment
 holding MKL ships intel-openmp's omp.h in $PREFIX/include, ahead of GCC's, so a GCC build there
 compiled the LLVM branch while running libgomp -- and every product under pool * 16 rows paid a
-thread re-creation on every call beside a torch op (redwood: the next torch op took 186 us
-instead of 16.6). The decision is now asked of the loaded process.
+thread re-creation on every call beside a torch op (on an Intel Core i9-14900K the next torch op
+took 186 us instead of 16.6). The decision is now asked of the loaded process.
 
 What these pin down:
 

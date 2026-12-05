@@ -9,9 +9,10 @@
 // tuple built from b.shape and b.dtype, two dict probes, a two-level attribute read for the
 // values, a call to torch.get_num_threads(), and pybind11's argument conversion into `run`.
 // Warm that is a few hundred nanoseconds; cold -- after other layers have evicted the
-// interpreter's objects and code -- it is a chain of dependent misses: on mkt1 a planned call
-// through scorch.matmul cost 1.2-1.5 us MORE than the legacy entry point it replaced, at
-// every width and on both collections, while the native plan alone costs less than either.
+// interpreter's objects and code -- it is a chain of dependent misses: on an AMD EPYC 9334 a
+// planned call through scorch.matmul cost 1.2-1.5 us MORE than the legacy entry point it
+// replaced, at every width and on both collections, while the native plan alone costs less
+// than either.
 //
 // So scorch.matmul is this function when the extension provides it. It serves exactly the
 // calls the Python probe in ops.matmul served -- two positional operands, no keyword
@@ -45,10 +46,11 @@
 // For a torch operand this path also owns the SIGHTINGS (plan.install's rule that a plan is
 // installed only for an operand seen before). An operand built afresh for every call is only
 // ever sighted, never planned, so whatever a sighting costs is what such a call site pays for
-// plans existing at all: done in Python at the end of the ordinary path it was 2 us of a mkt1
-// call. So an unserved torch operand goes to the Python function with the key under a private
-// keyword (ops._C_PROBED_KW), which tells it the probe was done here and the sighting will be
-// recorded here, once it returns. Python keeps installation and decline accounting.
+// plans existing at all: done in Python at the end of the ordinary path it was 2 us of a call
+// on an AMD EPYC 9334. So an unserved torch operand goes to the Python function with the key
+// under a private keyword (ops._C_PROBED_KW), which tells it the probe was done here and the
+// sighting will be recorded here, once it returns. Python keeps installation and decline
+// accounting.
 
 #include "plan.h"
 #include "torch_structures.h"
@@ -545,8 +547,8 @@ inline PyObject* planned_matmul_torch_state(PyObject* a) {
 // Records the first sighting of the product `key` for `a`: plan.install's rule that a plan is
 // built only for an operand seen before, applied here so that an operand made afresh for every
 // call -- one that is only ever sighted, never planned -- pays for it in C rather than in a
-// cold Python function at the end of its ordinary path (2 us of a mkt1 call). Never fails the
-// call it follows: any error is cleared.
+// cold Python function at the end of its ordinary path (2 us of a call on an AMD EPYC 9334).
+// Never fails the call it follows: any error is cleared.
 inline void planned_matmul_record_sighting(const PlannedMatmul& s, PyObject* a, PyObject* key,
                                            const at::Tensor& bt) {
   // A structure Python keeps nothing for has its sightings kept as plain data in its entry
@@ -720,9 +722,9 @@ inline PyObject* planned_matmul_torch_ordinary(const PlannedMatmul& s, const at:
 // function returns for the same product, from the same function (ops.cpp,
 // spgemm_csr_torch_result). Before this, such a product always went to the Python function: two
 // STensors built around torch's arrays, the prebuilt registry, the binding and an STensor around
-// the result -- 234 Python calls, 87% of a warm call's instructions on a 400-row product (sapling
-// 84182). The new reference; nullptr with no error set for a call it does not make, which the
-// Python function then makes, reporting whatever is wrong with it.
+// the result -- 234 Python calls, 87% of a warm call's instructions on a 400-row product on an
+// Intel Xeon E5-2640 v4. The new reference; nullptr with no error set for a call it does not
+// make, which the Python function then makes, reporting whatever is wrong with it.
 //
 // Both operands are recorded as write witnesses of their arrays, as the Python function's reading
 // of them records them (torch_sparse_index_members).

@@ -2,8 +2,8 @@
 
 Every public call takes an options snapshot, and parsing one (about twenty environment
 values validated one by one, four validated objects built) cost 120 us of a 390 us warm
-``einsum`` on sapling.  The parsed snapshot is kept under a key of everything the parse
-reads.  These tests pin what keeps that exact:
+``einsum`` on an Intel Xeon E5-2640 v4.  The parsed snapshot is kept under a key of
+everything the parse reads.  These tests pin what keeps that exact:
 
 * the key reads exactly the variables the parse reads, in its order;
 * under a change of any variable, context override, schedule object, header file or

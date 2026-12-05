@@ -1,15 +1,15 @@
 """Adaptive SpMM tiling selector (runtime dispatch for the drop-in CSR SpMM).
 
 Derived + validated offline (bench/tiling_selector.py + bench_tiling_autotuner.py)
-on redwood x86 (probe geomean 1.000 / 25 cells) and Apple M5 (0.999 / 20 cells).
-This is the production wiring: it routes scorch.matmul's prebuilt CSR@dense path
-(spmm_csr_float_v2) to a column-panel kernel (spmm_csr_float_tilej) — or, for the
+on an Intel Core i9-14900K (probe geomean 1.000 / 25 cells) and an Apple M5 Max (0.999 /
+20 cells). This is the production wiring: it routes scorch.matmul's prebuilt CSR@dense
+path (spmm_csr_float_v2) to a column-panel kernel (spmm_csr_float_tilej) — or, for the
 very-wide-B tail, the width-panel-relaid 3D kernel (spmm_csr_float_tileijk) — ONLY
 on shapes where tiling provably beats v2 (the high-degree, operand-over-LLC thrash
 regime: reddit/products-class graphs and the general-library wide-B case), and to
 v2 (byte-unchanged) everywhere else.
 
-Design (the CLAUDE.md no-regression gate, by construction):
+Design (no regression against v2 on any shape, by construction):
   1. CHEAP O(1) PRE-FILTER (no wavefront W*, which is O(nnz)): from CSR metadata
      alone (J, nnz, degree, N) + the queried LLC size, a shape is tile-ELIGIBLE
      iff the dense operand thrashes the LLC (J*4N > C) AND the degree is high enough
@@ -1083,17 +1083,17 @@ _LEARNED_CONFIRM = os.environ.get("SCORCH_AUTOTUNE_CONFIRM", "0") == "1"
 _CV_NSAMP = int(os.environ.get("SCORCH_TILING_CV_NSAMP", "4096"))
 # Gate policy for learned. DEFAULT = WIDEN (operand>C only, relax degree+locality).
 # The data showed keep-gate (analytic gate) is NOT worth it -- it barely beats analytic
-# on M5 (0.917 vs 0.876) and LOSES on redwood (0.873 vs 0.879) -- because analytic's
-# DEG_FLOOR=64 EXCLUDES mid-degree scattered matrices (deg 16-64) where tiling genuinely
-# wins (scatter_deg50: tile-j 1.7x over v2). Widening catches those analytic
-# false-negatives; a tiled pick in the widened-only region (operand>C but analytic gate
-# rejects) is CONFIRMED vs v2 (keep the faster) -> provably no-regression there.
-# The analytic-eligible region used to be exempt from that confirm, on the theory that
-# the model plus its v2 floor was reliable inside the gate; a 236-cell grid showed it
-# is not (inline_1 at N=512 passes the ordinary gate and the model still shipped
-# 0.385x of untiled), so the confirm is now unconditional. Result: 0.972 (M5) /
-# 0.977 (redwood) of oracle vs analytic 0.876/0.879. SCORCH_AUTOTUNE_WIDEN=0 reverts
-# to the analytic gate.
+# on an Apple M5 Max (0.917 vs 0.876) and LOSES on an Intel Core i9-14900K (0.873 vs
+# 0.879) -- because analytic's DEG_FLOOR=64 EXCLUDES mid-degree scattered matrices (deg
+# 16-64) where tiling genuinely wins (scatter_deg50: tile-j 1.7x over v2). Widening
+# catches those analytic false-negatives; a tiled pick in the widened-only region
+# (operand>C but analytic gate rejects) is CONFIRMED vs v2 (keep the faster) -> provably
+# no-regression there. The analytic-eligible region used to be exempt from that confirm,
+# on the theory that the model plus its v2 floor was reliable inside the gate; a
+# 236-cell grid showed it is not (inline_1 at N=512 passes the ordinary gate and the
+# model still shipped 0.385x of untiled), so the confirm is now unconditional. Result:
+# 0.972 (Apple M5 Max) / 0.977 (Intel Core i9-14900K) of oracle vs analytic 0.876/0.879.
+# SCORCH_AUTOTUNE_WIDEN=0 reverts to the analytic gate.
 _LEARNED_WIDEN = os.environ.get("SCORCH_AUTOTUNE_WIDEN", "1") == "1"
 
 
@@ -1748,8 +1748,9 @@ def maybe_dispatch(
         raised: dict = {}
         # When WIDENED, a tiled pick in the widened-only region (analytic gate would
         # reject) extrapolates into v2-territory, so confirm it against v2 once
-        # (guaranteed no-regression; memoized). Data-driven: without this, redwood FEM
-        # regressed to 0.72 of oracle. SCORCH_AUTOTUNE_CONFIRM=1 forces confirm always.
+        # (guaranteed no-regression; memoized). Data-driven: without this, the FEM
+        # matrices regressed to 0.72 of oracle on an Intel Core i9-14900K.
+        # SCORCH_AUTOTUNE_CONFIRM=1 forces confirm always.
         if kind != "v2":
             # Confirm EVERY tiled pick, not just the ones in the widened-only region.
             # Restricting the confirm to picks the analytic gate would have rejected
@@ -1800,12 +1801,12 @@ def maybe_dispatch(
         #
         # The premise this level used to rest on — "passing the gate implies tile-j
         # beats v2, so nothing needs timing" — is false, and measurably so. Over a
-        # 236-cell grid on redwood, analytic shipped six tiled-route regressions, the
-        # worst a 2.68x slowdown (audikw_1 at N=128, 0.373x of untiled, against a 1.9%
-        # noise floor), while `balanced` — same gate, but it times v2 — had none. The
-        # gate cannot be tightened out of this with the features on hand: span proxy
-        # 0.823 both loses (crankseg_1) and wins (mouse_gene), and degree ~200 likewise
-        # (crankseg_1 loses, scatter200 wins).
+        # 236-cell grid on an Intel Core i9-14900K, analytic shipped six tiled-route
+        # regressions, the worst a 2.68x slowdown (audikw_1 at N=128, 0.373x of untiled,
+        # against a 1.9% noise floor), while `balanced` — same gate, but it times v2 —
+        # had none. The gate cannot be tightened out of this with the features on hand:
+        # span proxy 0.823 both loses (crankseg_1) and wins (mouse_gene), and degree
+        # ~200 likewise (crankseg_1 loses, scatter200 wins).
         #
         # So the default level now measures, once per shape, and only two candidates:
         # six kernel invocations against the eighteen a full ladder probe costs. That

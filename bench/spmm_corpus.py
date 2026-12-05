@@ -187,10 +187,10 @@ def scan_suitesparse(root):
                 # MatrixMarket *array* storage: the header carries dims but no
                 # nonzero count, so it is a dense vector or a coordinate list,
                 # not a sparse matrix. Usually that is an auxiliary file next to
-                # the matrix and dropping it is right. But redwood's shared cache
-                # holds, for 37 matrices, an auxiliary array *under the matrix's
-                # own name* -- lp_nug30.mtx there is the LP cost vector, and
-                # onera_dual.mtx is a node-coordinate list -- so dropping it
+                # the matrix and dropping it is right. But one host's shared
+                # cache holds, for 37 matrices, an auxiliary array *under the
+                # matrix's own name* -- lp_nug30.mtx there is the LP cost vector,
+                # and onera_dual.mtx is a node-coordinate list -- so dropping it
                 # silently removed the whole LP family from that host's corpus
                 # while the other host measured all of it. Record the drops whose
                 # stem matches their directory, since those are the ones that

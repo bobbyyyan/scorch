@@ -1195,10 +1195,10 @@ def test_degenerate_shapes_agree_with_the_ordinary_path(rows, cols, n, descripti
 #
 # A caller who holds a torch.sparse_csr tensor -- the drop-in case -- used to get
 # no plan: every call converted the operand afresh, copying its index arrays and
-# walking them twice, which made the call 2-4x slower than MKL's on mkt1 although
-# the kernel was faster. Its plans live in its index arrays' entry in the native
-# extension (plan.torch_operand_state), because anything stored on a torch tensor is
-# written out by torch.save with it. test_structure_plans.py covers the sharing.
+# walking them twice, which made the call 2-4x slower than MKL's on an AMD EPYC 9334
+# although the kernel was faster. Its plans live in its index arrays' entry in the
+# native extension (plan.torch_operand_state), because anything stored on a torch tensor
+# is written out by torch.save with it. test_structure_plans.py covers the sharing.
 # --------------------------------------------------------------------------- #
 
 
@@ -1415,7 +1415,7 @@ def test_dense_operands_are_untouched_by_the_torch_operand_path():
 # The C entry point records a torch operand's first sighting itself, after the ordinary
 # path returns, and calls the installer only when it has something to do. A call site
 # that builds a new CSR tensor for every call is only ever sighted, never planned, and a
-# Python installer call at the end of each of those calls cost 2 us on mkt1.
+# Python installer call at the end of each of those calls cost 2 us on an AMD EPYC 9334.
 needs_c_entry = pytest.mark.skipif(
     not hasattr(scorch_ops, "install_planned_matmul"),
     reason="the C entry point is not built",
