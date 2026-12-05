@@ -2,11 +2,11 @@
 
 ``Schedule.cache_key`` revalidated the schedule's stored state on every read by
 rebuilding a canonical Schedule from it, and a warm ``einsum`` call with a schedule
-read the key twice: about 174,000 instructions per call on sapling (jobs 85220 and
-85225), 46% of the call.  The key of each validated state is now memoized under a
-key of that state's values (``scheduler._schedule_state_key``), which every read
-rebuilds with the reads and refusals the full validation starts with, and the call
-reads the key once (``ops._DeferredOptions.schedule_key``).  These tests pin:
+read the key twice: about 174,000 instructions per call on an Intel Xeon E5-2640 v4, 46%
+of the call.  The key of each validated state is now memoized under a key of that
+state's values (``scheduler._schedule_state_key``), which every read rebuilds with the
+reads and refusals the full validation starts with, and the call reads the key once
+(``ops._DeferredOptions.schedule_key``).  These tests pin:
 
 * a second read returns the memoized string and builds no Schedule, and two equal
   schedules built apart share one entry;

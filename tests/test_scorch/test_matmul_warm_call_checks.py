@@ -2,15 +2,15 @@
 
 Two run on every call: the operands must hold one value dtype, and an explicit or
 context-forced schedule needs a sparse operand.  Both used to go through helper frames
-on every call, which cost 0.7 us of a 41 us warm ``STensor`` product on mkt1 (beat-mkl,
-job sc8r).  For the pairs a warm call makes (an ``STensor`` or a torch CSR tensor times
-a ``torch.Tensor``) and for a call with no keyword arguments, ``matmul`` now makes them
-inline.  These tests pin what the checks decide on both paths, and that the inline
+on every call, which cost 0.7 us of a 41 us warm ``STensor`` product on an
+AMD EPYC 9334.  For the pairs a warm call makes (an ``STensor`` or a torch CSR tensor
+times a ``torch.Tensor``) and for a call with no keyword arguments, ``matmul`` now makes
+them inline.  These tests pin what the checks decide on both paths, and that the inline
 path does not enter the helpers.
 
 A product that ``einsum`` runs (no prebuilt kernel takes it) used to have ``matmul``
 make an options snapshot on every call and hand it on: 60 us of a 250 us warm COO
-times dense product on sapling (job 82748).  ``einsum`` now makes it only where it
+times dense product on an Intel Xeon E5-2640 v4.  ``einsum`` now makes it only where it
 needs one, so a warm product makes none, and a forced schedule still reaches it.
 """
 

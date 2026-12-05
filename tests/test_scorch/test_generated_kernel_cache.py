@@ -5,9 +5,9 @@ keep their generated kernels in ``scorch.stensor._GENERATED_KERNELS``, keyed by 
 input their lowering reads plus the call's options key, under ``einsum``'s store and hit
 rules.  Before, each warm call built its CIN, lowered it, emitted and hashed the C++ and
 prepared a build request: about 12,000 Python calls and 12-14 ms for a 1024 x 1024
-``to_torch`` on sapling, against about 1,900 calls on 864745d (job 82763).  These tests
-pin, for each entry point and for the conversions ``einsum`` and ``matmul`` make inside a
-call:
+``to_torch`` on an Intel Xeon E5-2640 v4, against about 1,900 calls in an earlier
+version.  These tests pin, for each entry point and for the conversions ``einsum`` and
+``matmul`` make inside a call:
 
 1. an identical second call hits: it builds nothing, makes no options snapshot and no
    environment parse, and is correct; an in-place call leaves the tensor, field by

@@ -3,9 +3,9 @@
 The developer entry used to normalize, bind, lower, run the LLIR passes, emit, hash
 and prepare a build on every call, and only then find the module in the build cache:
 32,337 Python calls per warm call of a CSR float64 1,024 x 1,024 times dense 1,024 x 8
-product on the tip, against 5,697 on 864745d, which did the same work with a lighter
-pipeline (row 40; mkt1 stage 044: 6,270 us against 1,812 us).  It now keeps its kernel
-in the generated-kernel cache the conversions and ``spmv`` use
+product before this change, against 5,697 in an earlier version, which did the same work
+with a lighter pipeline (6,270 us against 1,812 us on an AMD EPYC 9334).  It now keeps
+its kernel in the generated-kernel cache the conversions and ``spmv`` use
 (``scorch.stensor._GENERATED_KERNELS``), under a key read from the caller's statement on
 every call (``cin_lowering_key``, after ``verify_cin_structure``), the result shape,
 each operand's layout and dtypes, and the options key.  These tests pin:
@@ -15,12 +15,12 @@ each operand's layout and dtypes, and the options key.  These tests pin:
    exactly, level array by level array;
 2. a second call that changes one input misses, its key differs from the first call's,
    and it does what the full path does with the cache off; a statement a warm call
-   used, then written in place in any field the lowering reads (as 864745d's entry
-   wrote shapes into it), is seen; a call writes nothing into the caller's statement;
-   the options key holds the build options (another compiler, found on ``PATH`` or
-   named by ``CXX``, misses; a directory without one on ``PATH`` hits, as does a
-   ``c++`` ahead on ``PATH`` when ``CXX`` names the compiler by its absolute path), and
-   an environment that parses to the same options hits;
+   used, then written in place in any field the lowering reads (as an earlier version's
+   entry wrote shapes into it), is seen; a call writes nothing into the caller's
+   statement; the options key holds the build options (another compiler, found on
+   ``PATH`` or named by ``CXX``, misses; a directory without one on ``PATH`` hits, as
+   does a ``c++`` ahead on ``PATH`` when ``CXX`` names the compiler by its absolute
+   path), and an environment that parses to the same options hits;
 3. another operand of the same layout hits and reads its own arrays, as do one tensor
    passed as both operands and values written in place between two hits;
 4. the hit check (``SCORCH_CHECK_KERNEL_CACHE_HITS``) passes a correct hit and refuses

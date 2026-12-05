@@ -7,8 +7,8 @@
 // caller code, so building it checks the carrier's class, its stored names, each stored value's
 // type and the class's entries at the field names. In Python each of those checks is a sweep over
 // the fields, and a sweep costs about 1,540 instructions plus about 200 per field in CPython 3.12
-// (sapling 85683): the Python key alone costs more than 864745d's whole read. Here each check is a
-// pointer comparison.
+// (measured on an Intel Xeon E5-2640 v4): the Python key alone costs more than an earlier version's
+// whole read. Here each check is a pointer comparison.
 //
 // _schedule_state_key(value, table) -> tuple or None. table is (root, nested): root describes
 // Schedule, nested the carriers a schedule holds (TileSpec, RelayoutSpec). Each description is

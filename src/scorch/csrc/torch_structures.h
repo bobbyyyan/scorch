@@ -7,9 +7,10 @@
 // values on every call. Keyed on the object (plan.TORCH_OPERANDS, id(a) checked against a weak
 // reference), a program that builds a new CSR tensor over the same arrays for every call --
 // `torch.sparse_csr_tensor(crow, col, w)` with weights that change each step, as GAT and any
-// learned edge weighting do -- made a first sighting on every call and was never planned: on
-// mkt1's 200-matrix sample such calls were behind MKL in 1152 of 2400 runs back to back and 2184
-// of 2400 cold, where the same product on one persistent object was behind in none (sc3).
+// learned edge weighting do -- made a first sighting on every call and was never planned: on an
+// AMD EPYC 9334, over a fixed sample of 200 matrices, such calls were behind MKL in 1152 of 2400
+// runs back to back and 2184 of 2400 cold, where the same product on one persistent object was
+// behind in none.
 //
 // So the state lives here, one entry per structure, found from the operand's members (the arrays
 // it was built from, which are the caller's own: native_abi.h, Write witnesses) by their storages,
@@ -171,7 +172,8 @@ struct TorchStructures {
   // The entry the last successful find returned, and its key. A product over one structure made
   // in a loop -- the case a plan exists for -- finds its entry again by comparing keys, without
   // hashing one and walking a bucket: the hash and the probe were 116 + about 40 of the ~250
-  // instructions a served call over a torch CSR operand spent finding its structure (gdb, mkt1).
+  // instructions a served call over a torch CSR operand spent finding its structure (gdb, on an
+  // AMD EPYC 9334).
   // An entry's address is stable for as long as it is in `entries` (std::unordered_map moves no
   // element on insert or rehash), and every removal goes through torch_structure_erase, which
   // forgets it first.

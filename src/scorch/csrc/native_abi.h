@@ -40,9 +40,9 @@ namespace scorch_native {
 //
 // These validators run on EVERY native call, and the CSR ones are O(nnz). Written
 // as branchy serial loops with a TORCH_CHECK per element they cost 1.29-1.82 ns per
-// nonzero — measured (redwood i9-14900K) at 1.2-2.0x the entire SpMM kernel on
+// nonzero — measured on an Intel Core i9-14900K at 1.2-2.0x the entire SpMM kernel on
 // narrow free dimensions, and, being serial, they put a hard Amdahl ceiling on
-// parallel speedup (spmm_csr_float_v2 scaled only 1.5-4.0x over 32 cores because of
+// parallel speedup (spmm_csr_float_v2 scaled only 1.5-4.0x over 32 threads because of
 // this, against MKL's 3.0-15.2x on the same cells).
 //
 // The screens below fix that without weakening a single check. Each folds every
@@ -132,13 +132,13 @@ inline R abi_reduce(int64_t begin, int64_t end, int64_t grain, R ident, const F&
 // reshape the team on every crossing, and the workers it spins up keep spinning after
 // the scan returns (GOMP's default spin) with nothing to do but compete for cores.
 //
-// Measured on redwood (i9-14900K, 32 cores, torch at 32 threads, 480k nonzeros): the
-// scan itself got FASTER with a private team, 138.5 -> 72.6 us, while a 3.8 MB tensor
-// copy standing next to it went 121 -> 1157 us. Net 259.9 -> 1229.4 us, a 4.7x
-// regression bought with a 1.9x win. Sharing torch's pool removes the mechanism
-// instead of tuning the grain around it: no reshape, no extra spinners, and the host
-// program's thread budget is respected for free (`torch.set_num_threads` is the one
-// knob, as it is everywhere else in this extension).
+// Measured on an Intel Core i9-14900K (32 hardware threads, torch at 32 threads, 480k
+// nonzeros): the scan itself got FASTER with a private team, 138.5 -> 72.6 us, while
+// a 3.8 MB tensor copy standing next to it went 121 -> 1157 us. Net 259.9 -> 1229.4
+// us, a 4.7x regression bought with a 1.9x win. Sharing torch's pool removes the
+// mechanism instead of tuning the grain around it: no reshape, no extra spinners, and
+// the host program's thread budget is respected for free (`torch.set_num_threads` is
+// the one knob, as it is everywhere else in this extension).
 //
 // `grain` keeps its meaning -- nonzeros per worker -- and is passed straight through as
 // ATen's `grain_size`, which also gives the serial case for free: a range shorter than
@@ -242,14 +242,13 @@ inline bool abi_screen_spans(const int32_t* pos, int64_t count, int64_t nnz) {
 // non-increases that sit on a span boundary, and require nothing left.
 //
 // The comparison is `>=` rather than `>` because this tree requires STRICTLY increasing
-// coordinates inside a compressed span, not merely non-decreasing ones (commit 7fd9116:
-// a duplicate entry silently miscomputes a merged kernel). A duplicate is a violation
-// here, so the screen has to count it as one; counting descents instead would report a
-// duplicate clean and the serial loop that names it would never run. Both
-// `require_sorted=true` callers — checked_csr_view on the prebuilt route and
-// validate_jit_tensor's compressed level on the generated route — are the two sites
-// 7fd9116 made strict; the `require_sorted=false` caller (the CSR attention mask) never
-// enters this branch.
+// coordinates inside a compressed span, not merely non-decreasing ones (a duplicate
+// entry silently miscomputes a merged kernel). A duplicate is a violation here, so the
+// screen has to count it as one; counting descents instead would report a duplicate
+// clean and the serial loop that names it would never run. Both `require_sorted=true`
+// callers — checked_csr_view on the prebuilt route and validate_jit_tensor's compressed
+// level on the generated route — are the two sites that were made strict; the
+// `require_sorted=false` caller (the CSR attention mask) never enters this branch.
 //
 // No loop here runs over the parents on one thread. Run serially, the position checks
 // and the boundary count cost more than the whole coordinate scan split across workers
@@ -322,14 +321,13 @@ inline bool abi_screen_compressed_typed(
   // thread, 8.4M coordinates: int32 1382 -> 467 us, int64 1375 -> 942 us.
   //
   // The ordering count is the strict contract above, a block's non-increases (crd[p - 1] >=
-  // crd[p]), taken as the block's length less its increases (crd[p - 1] < crd[p]): the same
-  // number, since one of the two holds at every p. Counted directly, the non-increase is a
-  // `>=`, which AVX2 has no packed compare for: vpcmpgtd and one more instruction per vector
-  // (clang 21 -march=broadwell: 10 instructions to the loop's 9 for int32, 11 to 10 for int64;
-  // +692 instructions per first call in GCC's build on sapling's Broadwell, attr3 83817). The
-  // increase is one vpcmpgtd. AVX-512's
-  // vpcmpd and NEON's cmge take either predicate in one instruction, so on Zen 4 and the M5
-  // the two loops are the same length.
+  // crd[p]), taken as the block's length less its increases (crd[p - 1] < crd[p]): the same number,
+  // since one of the two holds at every p. Counted directly, the non-increase is a `>=`, which AVX2
+  // has no packed compare for: vpcmpgtd and one more instruction per vector (clang 21
+  // -march=broadwell: 10 instructions to the loop's 9 for int32, 11 to 10 for int64; +692
+  // instructions per first call in GCC's build on a Broadwell Intel Xeon E5-2640 v4). The increase
+  // is one vpcmpgtd. AVX-512's vpcmpd and NEON's cmge take either predicate in one instruction, so
+  // on Zen 4 and the M5 the two loops are the same length.
   using U = std::make_unsigned_t<T>;
   const U ulim = (U)lim;
   constexpr int64_t kBlock = 16384 / (int64_t)sizeof(T);
@@ -400,7 +398,7 @@ inline bool abi_screen_compressed(const int32_t* pos, const int32_t* crd,
 //
 // The loop this replaces compared one position at a time, leaving at the first level that
 // differed; it could not be vectorized, and making it strict (`cmp < 0` to `cmp <= 0`)
-// cost about 0.25 ns more per entry under gcc (mkt1, 65,536 entries: +16 us). On the
+// cost about 0.25 ns more per entry under gcc (AMD EPYC 9334, 65,536 entries: +16 us). On the
 // standalone loops (int32 and int64, 1 to 4 levels, 8,192 to 1,048,576 entries, the first
 // level deciding at every entry, at 1 in 8, at random and never: 78 cells) this form takes
 // 0.09x to 0.64x the time of the non-strict loop it replaces under gcc 13.4 on Broadwell
@@ -703,7 +701,7 @@ inline std::shared_ptr<AbiStorageWatch> abi_watch_of(const torch::Tensor& t) {
 // no reference count. That matters when the list changes between calls: a new CSR object
 // over the same arrays each step adds a witness, and with owning copies every refresh paid
 // atomic reference-count traffic and freed the previous step's records inside the next
-// product -- about 1 us per cold call on mkt1 (sc2, 2026-10-08).
+// product -- about 1 us per cold call on an AMD EPYC 9334.
 //
 // A pointer is valid while the list is the one copied: an entry leaves the list only by
 // being pruned, pruning advances list_version, and the check compares list_version before
@@ -2603,11 +2601,11 @@ inline void validate_jit_tensor(
 // form takes them held in vectors.
 //
 // Both forms are out of line. Inlined into evaluate(), the check changed the register
-// allocation of loops it never touches: in the elementwise-product kernel built on mkt1
-// (gcc 13.3, -O3 -march=native), it moved the second operand's merge cursor into a stack
-// slot, a store and a reload on every merge step, and that kernel ran 1.18x to 1.28x
-// slower on two different patterns. Called out of line, the steps are the base's
-// instructions again; the call costs one call per kernel call.
+// allocation of loops it never touches: in the elementwise-product kernel built on an
+// AMD EPYC 9334 (gcc 13.3, -O3 -march=native), it moved the second operand's merge
+// cursor into a stack slot, a store and a reload on every merge step, and that kernel
+// ran 1.18x to 1.28x slower on two different patterns. Called out of line, the steps
+// are the base's instructions again; the call costs one call per kernel call.
 SCORCH_NOINLINE inline void validate_jit_result_shape(
     const std::vector<int64_t>& result_shape,
     std::initializer_list<int64_t> expected_shape,

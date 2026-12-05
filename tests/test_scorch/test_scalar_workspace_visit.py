@@ -1,12 +1,11 @@
-"""Patch 0055: a scalar workspace's sparse result keeps every entry its loops visit.
+"""A scalar workspace's sparse result keeps every entry its loops visit.
 
 ``spmv`` into an ``"s"`` result (and ``scorch.matmul(A, x, format="s")``) lowers a
 ``Where`` whose scalar workspace sums one row.  Its consumer appended the row only when
 the sum was nonzero, so a row that ``A`` stores was dropped when ``x`` is 0 at its
-columns, when its products cancel, or when ``A`` stores an explicit 0 there.  The rule
-(Bobby, 2026-10-12): a kernel keeps an explicit zero at a cell its loops visit.  The
-consumer now appends when the producer reached the accumulation
-(``scalar_workspace_visit.py``).
+columns, when its products cancel, or when ``A`` stores an explicit 0 there.  The rule:
+a kernel keeps an explicit zero at a cell its loops visit.  The consumer now appends
+when the producer reached the accumulation (``scalar_workspace_visit.py``).
 
 1. Kernel text, nothing built: no sum-against-zero test guards an append; the visit
    flag guards it, set before the producer loop where every iteration accumulates and
@@ -15,10 +14,10 @@ consumer now appends when the producer reached the accumulation
    in the loop.
 3. Execution: exact stored rows and values against the stored structure, every format
    of ``A``, dense and sparse ``x``, both automatic arms, float64 and int32.
-   mlsys-submission's four failing cases (``A`` in ``"ss"`` and ``"oo"``, dense ``x``,
-   output ``"s"``, both arms; sapling jobs 82871 and 82901) are among them, through
-   ``spmv`` and through ``matmul``.  The new compiler refuses the same program by name
-   (its lowering lowers no ``Where``); the refusal is pinned until it computes it.
+   The four cases that failed before this change (``A`` in ``"ss"`` and ``"oo"``, dense
+   ``x``, output ``"s"``, both arms) are among them, through ``spmv`` and through
+   ``matmul``.  The new compiler refuses the same program by name (its lowering lowers
+   no ``Where``); the refusal is pinned until it computes it.
 """
 
 import re
@@ -423,11 +422,11 @@ def test_the_new_compiler_keeps_every_visited_row_or_refuses(fmt, kind, arm):
     families"), the code lower_cin._collect_loop_nest raises on the route without a
     schedule.  Without that check the scheduler planned the loops above the Where alone,
     and its plan verification refused the plan with no code.  On the route without a
-    schedule (test_where_scoped_workspace_reduction.py) 0060 also fixes the two refusals
-    that came before the lowering's: full CIN verification's free_reduction_conflict
-    (the reduced-index rule ignored that the scalar workspace is declared inside
-    ForAll(i), so i counted as reduced while free in y[i]; sapling 82883 and 82947), and
-    the runtime binding's tensor_shape_rank_mismatch (it gave the workspace the result's
+    schedule, a separate change (test_where_scoped_workspace_reduction.py) also fixes
+    the two refusals that came before the lowering's: full CIN verification's
+    free_reduction_conflict (the reduced-index rule ignored that the scalar workspace is
+    declared inside ForAll(i), so i counted as reduced while free in y[i]), and the
+    runtime binding's tensor_shape_rank_mismatch (it gave the workspace the result's
     shape).  Here neither runs: both come after the refusal.  A new compiler that lowers
     a Where computes the program: _NEW_COMPILER_EXPECTED becomes "correct", and this
     test then checks the rows it keeps.

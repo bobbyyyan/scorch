@@ -7,8 +7,8 @@ by a ``Where`` inside ``ForAll(i)``, so ``i`` counted as reduced, and since ``i`
 free in ``y[i]`` the verifier refused the program with ``free_reduction_conflict``.
 Under full CIN verification (``SCORCH_VERIFY_CIN=1`` or ``full_cin_verification()``)
 that refused every ``ops.spmv`` call and every ``scorch.matmul`` of a matrix by a vector
-that reaches it: 22 of the 1308 programs of sapling job 83071, on the shipped compiler
-and through LoopIR's entry, and no program of any other entry.
+that reaches it: 22 of the 1308 programs of one such run, on the shipped compiler and
+through LoopIR's entry, and no program of any other entry.
 
 The rule now gives a workspace the indices of the ForAlls around the Where that declares
 it, as leading indices of its own: each iteration of them fills and reads its own
@@ -188,9 +188,9 @@ def test_a_vector_workspace_inside_forall_i_holds_one_row_per_i() -> None:
 
 # LoopIR's entry bound the runtime result's shape and dtype onto every left-hand side,
 # the workspace included (get_result_tensor_vars names both): the scalar workspace got
-# shape (7,), which its own verification refused (tensor_shape_rank_mismatch, sapling
-# job 83129), and a workspace declared in another type than the output's took the
-# output's, which changes the precision it accumulates in.
+# shape (7,), which its own verification refused (tensor_shape_rank_mismatch), and a
+# workspace declared in another type than the output's took the output's, which changes
+# the precision it accumulates in.
 _BINDINGS = {
     "scalar workspace": (
         lambda: _spmv_cin(result_shape=None),

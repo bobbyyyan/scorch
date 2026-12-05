@@ -2,11 +2,10 @@
 
 Its kernel reads ``A`` by rows in storage order and took the stored shape for the
 logical one, so an ``A`` stored transposed (``mode_order=[1, 0]``) gave the product with
-the storage layout: shape ``(5,)`` for a logical 7 x 5 matrix, and wrong values, on
-864745d and on the merge candidate (mlsys, sapling jobs 82871 and 82901).
-``scorch.matmul`` was right because it moves such an operand to row order first;
-``spmv`` now does the same.  Both automatic arms, both vector layouts, a dense and a
-sparse result, compared with the float64 product exactly.
+the storage layout: shape ``(5,)`` for a logical 7 x 5 matrix, and wrong values, before
+this change.  ``scorch.matmul`` was right because it moves such an operand to row order
+first; ``spmv`` now does the same.  Both automatic arms, both vector layouts, a dense
+and a sparse result, compared with the float64 product exactly.
 """
 
 from typing import Optional

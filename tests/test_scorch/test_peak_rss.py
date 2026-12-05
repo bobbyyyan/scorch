@@ -1,10 +1,10 @@
 """The peak-memory harness the bound tests measure with (peak_rss.py).
 
 A measurement in a fresh process sees the negative control's 2 GiB, also when the process
-that starts it holds more than that (getrusage's ``ru_maxrss`` would hide it: sapling 83661
-and 83752), catches a measured call that allocates the same 2 GiB (the positive control: the
-leak the bound tests guard against), refuses a function that never marks where its call
-starts, and reads Linux's /proc fields in bytes.
+that starts it holds more than that (getrusage's ``ru_maxrss`` would hide it), catches a
+measured call that allocates the same 2 GiB (the positive control: the leak the bound tests
+guard against), refuses a function that never marks where its call starts, and reads Linux's
+/proc fields in bytes.
 """
 
 from __future__ import annotations

@@ -1,11 +1,11 @@
 """A warm ``einsum`` call runs its cached kernel without making an options snapshot.
 
-Making the snapshot cost 85 us of a 329 us warm ``einsum`` on sapling (job 82682), with
-the parse itself kept, because the kept parse's key reads the host: 19 us for the 22
-environment variables through ``os.environ.get`` and 16 us of ``stat`` on the
-preamble's header files over NFS (job 82687).  A warm call now matches the earlier call
-on ``environment_reuse_key`` instead: the environment variables the parse reads, read
-from ``os.environ``'s own store, and the context overrides.  These tests pin:
+Making the snapshot cost 85 us of a 329 us warm ``einsum`` on an Intel Xeon E5-2640 v4,
+with the parse itself kept, because the kept parse's key reads the host: 19 us for the
+22 environment variables through ``os.environ.get`` and 16 us of ``stat`` on the
+preamble's header files over NFS.  A warm call now matches the earlier call on
+``environment_reuse_key`` instead: the environment variables the parse reads, read from
+``os.environ``'s own store, and the context overrides.  These tests pin:
 
 * the fast reader sees every variable the parse reads, set, changed or removed, and
   agrees with ``os.environ.get``;

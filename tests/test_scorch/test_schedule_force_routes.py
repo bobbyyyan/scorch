@@ -5,8 +5,8 @@ or a plan, none of which takes a schedule: the C entry point's five routes (an S
 plan, a torch CSR operand's plan, its unplanned drop-in SpMM, the gradient-recording plan,
 ``x @ A``'s transposed plan), the Python function's own plan probe, and autograd.py's two
 routes (``x @ A`` computed unrecorded, and a recorded product's forward). Each returned the
-right values under the default schedule, silently (sapling 84220, 84232). Now every one of
-them goes to the generated kernel, which honours the schedule or refuses it with a code.
+right values under the default schedule, silently. Now every one of them goes to the
+generated kernel, which honours the schedule or refuses it with a code.
 
 Each test records the generated route's calls (``ops._generated_matmul``) with the schedule
 forced at the moment of the call, so "the schedule's kernel ran" is read directly rather
@@ -297,12 +297,12 @@ def test_matrix_vector_refuses_with_its_code(call):
 # v @ A is einsum's "j,jk->k" (ops.py, the expressions for a vector operand), whose two
 # indices S cannot order; SVO is its own order, (j, k), with no tile. Two tiled schedules
 # are refusals below. SV strip-mines the reduction index j, which the scheduler refuses
-# whatever the accumulator (reduction_tiling_accumulator_unsupported; sapling 85435). SVP
-# cuts k, A's compressed level, into sparse panels, as test_schedule_api's tile-j-panel
-# cuts A's compressed level in SpMM; a panel tile needs the level's dense parent row loop
-# as Schedule.parallel_loop, here the reduction index j, and SVP names none
+# whatever the accumulator (reduction_tiling_accumulator_unsupported). SVP cuts k, A's
+# compressed level, into sparse panels, as test_schedule_api's tile-j-panel cuts A's
+# compressed level in SpMM; a panel tile needs the level's dense parent row loop as
+# Schedule.parallel_loop, here the reduction index j, and SVP names none
 # (panel_parallel_parent, the LoopPlan route's code for the same rule; it was
-# panel_parallel_loop_invalid when sapling 85441 ran).
+# panel_parallel_loop_invalid in an earlier version).
 SVO = scorch.Schedule(loop_order=("j", "k"), tag="order-j-k")
 SVP = scorch.Schedule(
     loop_order=("j", "k"),
@@ -677,8 +677,9 @@ def test_a_forced_schedule_keeps_the_unforced_result(index, n, order):
     try:
         want = product(*operands())
     except RuntimeError as error:
-        # A torch built without MKL (the M5's) has no CSR x CSR product, which two torch
-        # CSC operands reach; with MKL (sapling's) this row runs.
+        # A torch built without MKL (as on an Apple M5 Max) has no CSR x CSR product, which
+        # two torch CSC operands reach; with MKL (as on an Intel Xeon E5-2640 v4) this row
+        # runs.
         if "without MKL" not in str(error):
             raise
         pytest.skip("this torch has no CSR x CSR product")

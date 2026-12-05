@@ -320,14 +320,14 @@ class SpmmCsrPlan {
   // nonzeros it is about to compute, inside the product's own region (ScorchGatherCall): the fill
   // is shared, and each value is written on the core that reads it. Filled beforehand, the buffer
   // is written on the caller's thread alone and then read on the team's cores; in a training step
-  // that cost 11 us at 10k nonzeros and 40 us at 30k on MKT, 1 and 6-7 us on the M5.
+  // that cost 11 us at 10k nonzeros and 40 us at 30k on an AMD EPYC 9334, 1 and 6-7 us on the M5.
   //
   // Where it runs on one worker, that worker is the caller's thread, and filling first is the same
   // work, so the buffer is filled first and `run` computes the product on the kernel instance the
   // operand's other products run. In a training step the gathered instance cost 0.5-1.3 us more
-  // there on MKT, at 30 to 3000 nonzeros, and 0.4-0.7 us at 3000 on the M5. On MKT that cost is
-  // the step's: in a loop of the products alone the gathered instance was 0.1 us cheaper. Whether
-  // the product has a team is the core's own decision, asked before the call
+  // there on the EPYC 9334, at 30 to 3000 nonzeros, and 0.4-0.7 us at 3000 on the M5. On the EPYC
+  // that cost is the step's: in a loop of the products alone the gathered instance was 0.1 us
+  // cheaper. Whether the product has a team is the core's own decision, asked before the call
   // (scorch_spmm_v2_workers). The tiled and reference kinds always fill first.
   c10::optional<torch::Tensor> run_gathered(const torch::Tensor& values, const torch::Tensor& src,
                                             const torch::Tensor& perm, const torch::Tensor& b,
@@ -389,9 +389,9 @@ class SpmmCsrPlan {
   // and `crd`: the plan's own, or a borrowing plan's presented ones.
   //
   // Forced inline: it is the body `run` had before run_csr shared it, and as a call of its own it
-  // cost every served call 36 more instructions than that body did (gdb, one served call, mkt1:
-  // run 279 before; run 199 plus this 116 after), on the STensor path too, which shares nothing
-  // else with run_csr. Two callers, so the switch is emitted twice.
+  // cost every served call 36 more instructions than that body did (gdb, one served call, on an AMD
+  // EPYC 9334: run 279 before; run 199 plus this 116 after), on the STensor path too, which shares
+  // nothing else with run_csr. Two callers, so the switch is emitted twice.
   __attribute__((always_inline)) c10::optional<torch::Tensor> compute(
       const int32_t* pos, const int32_t* crd, const torch::Tensor& a_values,
       const torch::Tensor& b, int64_t nthreads, bool atparallel) {

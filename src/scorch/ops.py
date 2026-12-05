@@ -173,8 +173,8 @@ from .utils import (
 
 _kernel_cache = {}
 #: The result levels each kept kernel checks the total of before allocating them (the
-#: two-pass assembly), read from its source when it is built (patch 0056): beside
-#: ``_kernel_cache``, under the same key.  A key missing here counts no level as checked.
+#: two-pass assembly), read from its source when it is built: beside ``_kernel_cache``,
+#: under the same key.  A key missing here counts no level as checked.
 _kernel_level_totals: Dict[Any, FrozenSet[int]] = {}
 _einsum_dispatch_cache = {}
 
@@ -250,8 +250,8 @@ class _DeferredOptions:
     A call whose kernel is in the dispatch cache compiles nothing.  It needs only the
     snapshot's cache key, which decides whether an earlier call's kernel is the one it
     would select, plus the knowledge that its options would not be refused.  Making the
-    snapshot anyway cost 85 us of a 329 us warm ``einsum`` on sapling (job 82682), with
-    the parse itself kept.  So the key comes from the last parse under the same
+    snapshot anyway cost 85 us of a 329 us warm ``einsum`` on an Intel Xeon E5-2640 v4,
+    with the parse itself kept.  So the key comes from the last parse under the same
     environment and schedule (``parsed_options_key``), and the snapshot is made
     (``options()``) only where something reads it: a compilation, or a relayout or
     conversion on the cached path.
@@ -392,8 +392,8 @@ class _DeferredCompilation:
     A context times the stages of a compilation.  A call whose kernel is already in the
     dispatch cache compiles nothing: it begins the frontend stage, cancels it at the
     cache hit, and the context is dropped unread.  Making it, beginning the stage and
-    cancelling it cost 24 us of a 390 us warm ``einsum`` call on sapling (job 82239),
-    against a kernel of about 146 us.  So a call that was not handed a context
+    cancelling it cost 24 us of a 390 us warm ``einsum`` call on an Intel Xeon E5-2640
+    v4, against a kernel of about 146 us.  So a call that was not handed a context
     makes one only when it reaches a stage that records something: the frontend stage
     of a compilation, which then starts at the reading taken when the call began it
     here, or a relayout or conversion on the cached path.  A call handed a context
@@ -1457,8 +1457,7 @@ def spmv(
     >>> torch.allclose(y, A.to_torch() @ x, atol=1e-3, rtol=1e-3)
     True
     """
-    # The product entries' keyword rule (patch 0072); format= is output_format= by
-    # another name here.
+    # The product entries' keyword rule; format= is output_format= by another name here.
     if kwargs:
         # A reused time_dict first, so that a refused call leaves no earlier call's
         # time or library in it.
@@ -1667,7 +1666,7 @@ def _composition_hints(resolved):
     selector memoizes a verdict measured against the baseline these hints configure,
     then applies the same ``nthreads`` to the tiled kernels it picks. A second caller
     deriving them differently would write verdicts the first cannot reproduce, and
-    would forfeit the host-thread match (pubmed 0.78 -> 1.15x, commit e795127).
+    would forfeit the host-thread match (pubmed 0.78 -> 1.15x).
     """
     if _MATCH_HOST_THREADS and resolved.symbol_name in _DROP_IN_SPMM_SYMBOLS:
         return torch.get_num_threads(), _ATPARALLEL_PIPELINE
@@ -1847,9 +1846,10 @@ def _run_torch_operand_plan(a: torch.Tensor, b: torch.Tensor, key: Any) -> Any:
 
     Its plans live in its index arrays' entry (plan.torch_operand_state; see
     plan.TORCH_OPERANDS). Without them every call converted the operand afresh -- two
-    copies of its index arrays and two O(nnz) walks -- which made the whole call 2-4x slower than
-    torch.sparse.mm's on mkt1 although the kernel was faster. `run_csr` is given the
-    operand's arrays as they are now and declines unless they are the plan's own.
+    copies of its index arrays and two O(nnz) walks -- which made the whole call 2-4x
+    slower than torch.sparse.mm's on an AMD EPYC 9334 although the kernel was faster.
+    `run_csr` is given the operand's arrays as they are now and declines unless they are
+    the plan's own.
 
     Not inline in `matmul` like the STensor probe: the C entry point (planned_matmul.h)
     serves these calls, and passes the ones it does not serve back with `_C_PROBED_KW`,
@@ -2076,8 +2076,8 @@ def _dense_layouts_product(a: STensor, b: STensor) -> torch.Tensor:
         raise
 
 
-# The keyword arguments each product entry takes (patch 0072).  Any other name is refused
-# with KeywordArgumentError (unknown_keyword_argument): every entry used to ignore it, so a
+# The keyword arguments each product entry takes.  Any other name is refused with
+# KeywordArgumentError (unknown_keyword_argument): every entry used to ignore it, so a
 # misspelt format=, an out= or a torch keyword returned a result computed without it.
 _PRODUCT_KEYWORDS = frozenset(
     {
@@ -2182,7 +2182,7 @@ def _format_alias(entry: str, value: Any, alias: Any) -> Any:
 def _entry_keywords(
     kwargs: Dict[str, Any], accepted: FrozenSet[str], entry: str
 ) -> None:
-    """Apply the product entries' keyword rule to ``kwargs``, in place (patch 0072).
+    """Apply the product entries' keyword rule to ``kwargs``, in place.
 
     A name ``entry`` does not take is refused, with Python's own message for it.  A
     keyword holding its default is dropped (``_KEYWORD_DEFAULTS``).  ``output_format=``
@@ -2319,7 +2319,7 @@ def _names_plain_dense_result(a: Any, b: Any, requested: FormatInput) -> bool:
 
 
 def _matmul_keyword_call(a: Any, b: Any, kwargs: Dict[str, Any]) -> Any:
-    """Apply ``matmul``'s keyword rule to ``kwargs``, in place (patch 0072).
+    """Apply ``matmul``'s keyword rule to ``kwargs``, in place.
 
     The rule every product entry applies (``_entry_keywords``), and three more that make
     a keyword which changes nothing about the computation leave it the plain call's:
@@ -3000,8 +3000,9 @@ def _generated_matmul(
 
 #: The ``matmul`` calls whose generated kernel refused the ``output_mode_order`` asked
 #: for, by the refusal's code: each was computed in the default order and relaid out
-#: (``_in_default_order``).  The tests read it to record the route a call took.  The
-#: scheduler choosing between the two routes itself is a compiler frontier item.
+#: (``_in_default_order``).  The tests read it to record the route a call took.
+#: Letting the scheduler choose between the two routes itself is left to later compiler
+#: work.
 _ORDER_RELAYOUTS: Dict[str, int] = {}
 
 
@@ -3015,8 +3016,8 @@ def _in_default_order(
     """The product ``einsum(expression, a, b, **einsum_kwargs)`` refused by code (``code``)
     for its ``output_mode_order``: computed in the default order and relaid out to the
     order asked for (``STensor.change_mode_order``), so the request is honoured and
-    nothing raises.  Before patch 0072 every route but the generated kernel's dropped the
-    order and returned the product, so such a call must not raise now.  The relayout
+    nothing raises.  Earlier versions dropped the order on every route but the generated
+    kernel's and returned the product, so such a call must not raise now.  The relayout
     keeps the format's letters by storage position, as einsum's own relayout from the
     order it computes in does.  An error of the product in the default order
     propagates, its context the refusal.
@@ -3222,11 +3223,11 @@ def matmul(
     # of which `import scorch as torch` sends here.  torch sets `is_sparse` only for COO
     # and `is_sparse_csr` only for CSR, so this also sends torch every pair of torch
     # tensors whose sparse operands are all CSC, BSR or BSC, keywords included, as it has
-    # since dcdcdd2: what torch computes of those is computed as before, and what it
+    # since May 2024: what torch computes of those is computed as before, and what it
     # refuses is refused by torch as before.  CSC with a COO or CSR operand comes past
     # here, and from_torch adopts the CSC (stensor.TORCH_ADOPTED_LAYOUTS); BSR and BSC
     # there are refused by from_torch's code.  Sending CSC pairs to scorch's own kernels
-    # waits for a measurement against torch's (patch 0073b).
+    # waits for a measurement against torch's.
     if (
         isinstance(a, torch.Tensor)
         and isinstance(b, torch.Tensor)
@@ -3257,9 +3258,9 @@ def matmul(
     # dense torch tensors were handed to torch above, which raises it itself.
     # The three pairs a warm call makes are compared inline, because torch dtypes are
     # singletons, so ``is`` is equality.  The function's frame, its two getattr calls
-    # and STensor.dtype cost 0.7 us of a 41 us warm STensor call on mkt1 (beat-mkl,
-    # sc8r).  The third pair, two STensors, is every sparse x sparse product.  Every
-    # other pair, and every mismatch, goes through the function.
+    # and STensor.dtype cost 0.7 us of a 41 us warm STensor call on an AMD EPYC 9334.
+    # The third pair, two STensors, is every sparse x sparse product.  Every other pair,
+    # and every mismatch, goes through the function.
     if not (
         (
             type(b) is _TENSOR
@@ -3567,13 +3568,15 @@ def matmul(
     return _matmul_result(result, torch_result)
 
 
-# The planned fast path in C (csrc/planned_matmul.h). It serves exactly the calls the probe at
-# the top of `matmul` serves -- two positional operands, no keywords, `type(a) is STensor` or a
-# 2-D torch sparse CSR tensor, `type(b) is torch.Tensor`, plans enabled, a plan under the same
-# key -- and passes every other call, arguments untouched, to the Python function above, which
-# still carries the probe for a build without this entry point. The one exception is a torch
-# operand it does not serve, which arrives with `_C_PROBED_KW` (see the top of `matmul`). A cold planned call through the Python probe cost 1.2-1.5 us
-# more than the legacy entry point on mkt1, which is what this removes.
+# The planned fast path in C (csrc/planned_matmul.h). It serves exactly the calls the
+# probe at the top of `matmul` serves -- two positional operands, no keywords,
+# `type(a) is STensor` or a 2-D torch sparse CSR tensor, `type(b) is torch.Tensor`,
+# plans enabled, a plan under the same key -- and passes every other call, arguments
+# untouched, to the Python function above, which still carries the probe for a build
+# without this entry point. The one exception is a torch operand it does not serve,
+# which arrives with `_C_PROBED_KW` (see the top of `matmul`). A cold planned call
+# through the Python probe cost 1.2-1.5 us more than the legacy entry point on an AMD
+# EPYC 9334, which is what this removes.
 #
 # Rebinding the module global is what keeps tracing whole: a Proxy is never served here, so it
 # reaches the Python function, which records its global `matmul` -- this object -- as the
@@ -4008,9 +4011,9 @@ def sparse_linear_fm(
             return torch.sigmoid(y)
         return y
 
-    # The kernel's float32 bias, made only on the kernel's path: before step 13 the
-    # fallback above added this copy, so every float64 call carried a float32-rounded
-    # bias (L16: 3e6-5e6 times the float64 error bound on the M5).
+    # The kernel's float32 bias, made only on the kernel's path: in an earlier version
+    # the fallback above added this copy, so every float64 call carried a
+    # float32-rounded bias (3e6-5e6 times the float64 error bound on the M5).
     if bias is None:
         bias_t = torch.zeros(out_dim, dtype=torch.float32)
     else:
@@ -4154,7 +4157,7 @@ def sparse_linear(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Phase 2b (codegen-parity): register-block dual-path kernel emission.
+# Register-block dual-path kernel emission.
 #
 # The free-dim register-block transform (holding the output tile in a stack-local
 # accumulator across a row's nonzeros) WINS for narrow N (<=~3) but REGRESSES for
@@ -4166,19 +4169,21 @@ def sparse_linear(
 # discipline as the spmm.h nfloor / E-core-recruit gates.
 #
 # We build it by lowering the SAME (unscheduled) CIN twice — regblock forced OFF and
-# ON — and splicing the two top-level compute loops under one llir.IfThenElse. See
-# codegen-parity/04-phase2-results.md for the route evaluation (LLIR if-stitch chosen
-# over an N-bucketed cache key).
+# ON — and splicing the two top-level compute loops under one llir.IfThenElse. This was
+# chosen over a kernel cache key bucketed by N: with the branch inside one kernel, one
+# format-keyed module serves every N and the dispatch cache key is unchanged, while a
+# bucketed key that went wrong could hand the register-block kernel to a wide-N call,
+# which is the regression the branch exists to avoid.
 #
 # ROLLOUT: dual-path emission now defaults ON via `_regblock_dual_active()` after
-# validation on M5 (2026-07-09) and x86/redwood (2026-07-10) showed it is
-# neutral-or-better across the whole grid — narrow-k register-block WIN (x86 rb/base
-# geomean 0.89), wide-k byte-identical else-arm PARITY. This is DECOUPLED from the
-# scheduler's `SCORCH_REGBLOCK` env (which stays default OFF, so a direct
+# validation on an Apple M5 Max (2026-07-09) and an Intel Core i9-14900K (2026-07-10)
+# showed it is neutral-or-better across the whole grid — narrow-k register-block WIN
+# (x86 rb/base geomean 0.89), wide-k byte-identical else-arm PARITY. This is DECOUPLED
+# from the scheduler's `SCORCH_REGBLOCK` env (which stays default OFF, so a direct
 # `Scheduler.auto_schedule` caller — and the two schedule-shape tests — is unchanged):
-# `_build_regblock_dual_path` derives two LOCAL immutable option snapshots, so it
-# needs nothing from the global env. Escape hatch: `SCORCH_REGBLOCK_DUAL=0` restores
-# the pre-flip single baseline path (also byte-identical to before the whole feature).
+# `_build_regblock_dual_path` derives two LOCAL immutable option snapshots, so it needs
+# nothing from the global env. Escape hatch: `SCORCH_REGBLOCK_DUAL=0` restores the
+# pre-flip single baseline path (also byte-identical to before the whole feature).
 # ─────────────────────────────────────────────────────────────────────────────
 
 
@@ -4470,7 +4475,7 @@ def _build_regblock_dual_path(
     compile_options: Optional[CompileOptions] = None,
     compilation_context: Optional[CompilationContext] = None,
 ) -> Optional[Tuple[llir.Function, str]]:
-    """Build the Phase 2b dual-path kernel from an unscheduled CIN.
+    """Build the register-block dual-path kernel from an unscheduled CIN.
 
     Schedules + lowers the CIN twice (regblock forced OFF -> baseline nest, ON ->
     tiled nest) and stitches a runtime free-dim branch. Returns (Function, cache_key)
@@ -4637,12 +4642,11 @@ def _refuse_einsum_result_past_bound(
     tensors: Sequence[Any],
     compile_only: Optional[bool],
 ) -> Optional[EntryBound]:
-    """An einsum result's bound (patch 0056) with the levels its kernel checks itself,
-    after refusing the call when a level assembled one entry at a time may pass the
-    position bound -- read from the shapes and stored counts, and where those pass it,
-    from the operands' coordinates (result_bound, J).  ``None`` (a shape that cannot
-    pass) is returned as it is.  A ``compile_only`` call has no stored counts and is not
-    refused.
+    """An einsum result's bound with the levels its kernel checks itself, after refusing
+    the call when a level assembled one entry at a time may pass the position bound --
+    read from the shapes and stored counts, and where those pass it, from the operands'
+    coordinates (result_bound, J).  ``None`` (a shape that cannot pass) is returned as
+    it is.  A ``compile_only`` call has no stored counts and is not refused.
 
     A separate function so that ``_einsum_owned`` keeps within its complexity.
     """
@@ -4656,7 +4660,7 @@ def _refuse_einsum_result_past_bound(
 
 
 def _stored_counts(tensors: Sequence[Any]) -> List[int]:
-    """Each operand's stored entries, the counts a result bound reads (patch 0056)."""
+    """Each operand's stored entries, the counts a result bound reads."""
 
     return [tensor._raw_values.numel() for tensor in tensors]
 
@@ -4968,11 +4972,11 @@ def _einsum_owned(
                 compilation._cancelled = True
             else:
                 compilation.cancel_frontend()
-            # The result bound (patch 0056): None unless the result's shape can pass
-            # the 32-bit position bound at a level assembled one entry at a time, so a
-            # call whose shape cannot pays this test and no call.  Before any move.  The
-            # operands' coordinates are read only where the counts pass the bound, and
-            # once per index structure (result_bound._cached_join).
+            # The result bound: None unless the result's shape can pass the 32-bit
+            # position bound at a level assembled one entry at a time, so a call whose
+            # shape cannot pays this test and no call.  Before any move.  The operands'
+            # coordinates are read only where the counts pass the bound, and once per
+            # index structure (result_bound._cached_join).
             if _cached[8] is not None:
                 _cached[8].refuse_past_limit(_stored_counts(tensors), tensors)
             _module = _cached[0]
@@ -5260,10 +5264,10 @@ def _einsum_owned(
     physical_result_shape = tuple(
         logical_result_shape[logical_mode] for logical_mode in result_mode_order
     )
-    # Patch 0056: the result's levels bounded from the shapes and stored counts, for a
-    # result whose shape can pass the position bound at a sparse level (else None).  The
-    # expression is one product of every operand, each carrying its own indices; their
-    # order per operand lets the bound read the coordinates where the counts pass it.
+    # The result's levels bounded from the shapes and stored counts, for a result whose
+    # shape can pass the position bound at a sparse level (else None).  The expression
+    # is one product of every operand, each carrying its own indices; their order per
+    # operand lets the bound read the coordinates where the counts pass it.
     result_bound = entry_bound(
         "einsum",
         [result_index_strs[logical_mode] for logical_mode in result_mode_order],
@@ -5365,7 +5369,7 @@ def _einsum_owned(
     _cache_key_suffix = str(_post_ops) if _post_ops else ""
     lowering_stmt: Union[IndexStmt, ScheduledCIN] = cin_stmt
 
-    # Phase 2b (codegen-parity): emit ONE kernel that branches at runtime on the
+    # Register-block dual path: emit ONE kernel that branches at runtime on the
     # free-dim size — register-block for small N (single tile, no re-traversal), the
     # byte-identical baseline nest for large N. Default ON via `_regblock_dual_active()`
     # (post M5+x86 validation); `SCORCH_REGBLOCK_DUAL=0` restores the single path.
@@ -5604,11 +5608,10 @@ def _requests_sparse_result(kwargs: Dict[str, Any]) -> bool:
     """Whether a call names a result ``format`` with a level that is not dense.
 
     ``output_format=`` has been read as ``format=`` by then (``_entry_keywords``).  A
-    sparse result is scorch's computation even when every operand is dense (Bobby,
-    2026-10-14: "for sparse stuff it should always be scorch").  Such a call keeps the
-    compiler path, the route einsum ships for it: the shipped route is kept until the
-    measurement in drop-in note 5.1 decides between it and torch's product followed by
-    a conversion.  The two give the same values; their stored entries can differ,
+    sparse result is always scorch's computation, even when every operand is dense.
+    Such a call keeps the compiler path, the route einsum ships for it: the shipped
+    route is kept until a measurement decides between it and torch's product followed
+    by a conversion.  The two give the same values; their stored entries can differ,
     which is allowed when the values are the same.  A ``format`` that does not parse is
     the compiler path's to refuse, so it counts as not dense.
     """
@@ -5732,24 +5735,23 @@ def einsum(
     hold for the same call still serves it.
     """
 
-    # The product entries' keyword rule first (patch 0072): a name einsum does not take
-    # is refused, and output_format= is read as format=.  A call with no keywords pays
-    # the test alone.
+    # The product entries' keyword rule first: a name einsum does not take is refused,
+    # and output_format= is read as format=.  A call with no keywords pays the test
+    # alone.
     if kwargs:
         # A reused time_dict first, so that a refused call leaves no earlier call's
         # time or library in it.
         _clear_kernel_path(kwargs)
         _entry_keywords(kwargs, _EINSUM_KEYWORDS, "einsum")
-    # Operands and a result that are all dense are torch's computation (drop-in
-    # note, section 0.1, step 1): ``_dense_einsum``.  Tested before anything else
-    # is built, so a dense model pays one pass over its operands.  A sparse result
-    # format (``_requests_sparse_result``), a compile-only request, a schedule
-    # request (``_requests_schedule``), and the internal calls that carry another
-    # call's options (``_deferred_options``, from ``matmul``) or fused
-    # post-operations (``_post_ops``, ``_post_ops_tensors``), keep the compiler path,
-    # ``_einsum_compiler_path``.  This is the one decision between the two routes:
-    # neither hands a call to the other.  The operands read here are handed on, so a
-    # call reads them once.
+    # Operands and a result that are all dense are torch's computation:
+    # ``_dense_einsum``.  Tested before anything else is built, so a dense model pays
+    # one pass over its operands.  A sparse result format (``_requests_sparse_result``),
+    # a compile-only request, a schedule request (``_requests_schedule``), and the
+    # internal calls that carry another call's options (``_deferred_options``, from
+    # ``matmul``) or fused post-operations (``_post_ops``, ``_post_ops_tensors``), keep
+    # the compiler path, ``_einsum_compiler_path``.  This is the one decision between
+    # the two routes: neither hands a call to the other.  The operands read here are
+    # handed on, so a call reads them once.
     operands: Optional[Tuple[Any, ...]] = None
     if (
         not compile_only

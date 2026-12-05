@@ -1002,8 +1002,8 @@ class CompileOptions:
         argument says so, its arguments, and what the build snapshot is keyed by
         (``_snapshot_kernel_build_options``).  Every public call takes a snapshot, and
         the parse validates each value and builds the nested policy objects: 120 us of a
-        390 us warm ``einsum`` call on sapling, whose kernel ran about 146 us (job
-        82239).  So the parsed snapshot is kept under a key of exactly those inputs
+        390 us warm ``einsum`` call on an Intel Xeon E5-2640 v4, whose kernel ran about
+        146 us.  So the parsed snapshot is kept under a key of exactly those inputs
         (``_environment_options_key``) and every call receives its own copy of it, as
         the build snapshot does.  A change in any input parses again; an input that the
         parse would refuse is not keyed at all, so the parse raises as it always did.
@@ -1587,9 +1587,10 @@ def _environment_values(source: Mapping[str, str]) -> Optional[tuple[object, ...
 
     ``os.environ.get`` decodes the value and, for a variable that is not set, raises
     and catches ``KeyError`` inside ``Mapping.get``.  Reading the 22 variables that
-    way cost 19.4 us on sapling (job 82687), most of them unset.  ``os.environ`` keeps
-    its variables encoded in a dict (``os._Environ._data``), and its encoding is one to
-    one, so for ``os.environ`` the encoded values are read from that dict instead.  They
+    way cost 19.4 us on an Intel Xeon E5-2640 v4, most of them unset.  ``os.environ``
+    keeps its variables encoded in a dict (``os._Environ._data``), and its encoding is
+    one to one, so for ``os.environ`` the encoded values are read from that dict
+    instead.  They
     are tagged, so they never compare equal to decoded ones.  Any other mapping is read
     through ``get``, as the parse reads it.
     """
@@ -1651,9 +1652,9 @@ def environment_reuse_key() -> Optional[tuple[object, ...]]:
     options, and this key holds exactly these values.  The next build makes its
     options in full, so it sees any change to the host.
 
-    Making the options on such a call cost 85 us of a 329 us warm ``einsum`` on sapling
-    (job 82682), even with the parse kept (``from_environment``), because the parse's
-    key reads the host too.  This key took about 2 us there (job 82687's parts).
+    Making the options on such a call cost 85 us of a 329 us warm ``einsum`` on an
+    Intel Xeon E5-2640 v4, even with the parse kept (``from_environment``), because the
+    parse's key reads the host too.  This key took about 2 us there.
 
     None when a value is one the parse would refuse to read.  The caller then makes
     its options in full and lets the parse raise.
@@ -1666,7 +1667,7 @@ def environment_reuse_key() -> Optional[tuple[object, ...]]:
     checks their readers (``get_forced_regblock``, ``get_full_cin_verification``)
     make.  A value a reader would refuse gives None here, as the reader's TypeError
     did.  The four helper calls this replaces were four of the frames a warm call made
-    beyond 864745d's.
+    beyond those of an earlier version.
     """
 
     source = os.environ

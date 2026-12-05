@@ -3,8 +3,8 @@
 The build key (``KernelBuildOptions.cache_key``) names each kernel's build directory and
 enters every kept kernel's options key.  It used to hold the raw ``PATH``, so a profiler
 that put its own directory first, or an environment activation, built every kernel
-again with the same compiler (POST_LANDING item 14; sapling job 85671, about 102G
-instructions a kernel).  It now holds ``build.toolchain_identity``
+again with the same compiler (about 102G instructions a kernel on an
+Intel Xeon E5-2640 v4).  It now holds ``build.toolchain_identity``
 (``scorch/compiler/toolchain_identity.py``): the wrapper, the driver by the name it is
 invoked as, every program ``-###`` shows the driver running for a compile and a link,
 with its arguments, collect2's linker on gcc, and the build child's closed environment

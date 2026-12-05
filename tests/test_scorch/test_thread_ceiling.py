@@ -60,8 +60,8 @@ def threads():
     current name: libgomp never names its workers, so each inherits the name of the thread that
     created it, while a library that starts threads of its own usually names them -- on a GPU host
     the first generated kernel call reaches the CUDA driver's cuInit, which starts threads named
-    "cuda..." (sapling 84423) that are no team's. Those are listed in the report (other_threads) and
-    not counted. On macOS (ps -M, no names) every thread counts."""
+    "cuda..." that are no team's. Those are listed in the report (other_threads) and not counted. On
+    macOS (ps -M, no names) every thread counts."""
     names = tasks()
     if names is not None:
         main = main_name(names)

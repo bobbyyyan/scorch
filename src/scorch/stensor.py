@@ -86,8 +86,8 @@ from .storage import (
 )
 from . import result_bound
 
-# Autograd for the stored values (drop-in note, section 0.2). It imports storage, layout
-# and exceptions only, so there is no cycle.
+# Autograd for the stored values. It imports storage, layout and exceptions only, so
+# there is no cycle.
 from . import stensor_grad as _grad
 from .stensor_grad import AUTOGRAD_VALUES as _AUTOGRAD_VALUES
 from .result_bound import EntryBound, entry_bound
@@ -578,11 +578,11 @@ except Exception:
     _NATIVE_INDEX_MEMBERS = None
 
 
-# The torch layouts from_torch adopts (patch 0073 added CSC). The block layouts, BSR and BSC,
-# are refused by code: they need blocked levels TensorFormat does not have. A module-level
-# tuple in this order, so a dense, COO or CSR tensor matches at the position it did in the
-# tuple this replaces, which from_torch built on every call. ops.matmul hands torch every
-# pair of torch tensors with no COO or CSR operand (its tier 1), so of matmul's torch pairs
+# The torch layouts from_torch adopts. The block layouts, BSR and BSC, are refused by
+# code: they need blocked levels TensorFormat does not have. A module-level tuple in
+# this order, so a dense, COO or CSR tensor matches at the position it did in the tuple
+# this replaces, which from_torch built on every call. ops.matmul hands torch every pair
+# of torch tensors with no COO or CSR operand (its tier 1), so of matmul's torch pairs
 # only those with a COO or CSR operand reach from_torch.
 TORCH_ADOPTED_LAYOUTS = (
     torch.strided,
@@ -738,7 +738,7 @@ def _linked(
     """``result``, built from the values ``given`` and the index arrays ``mode_indices``,
     with the history of its values when ``given`` requires grad in grad mode: torch's
     own sparse constructors are differentiable in their values, and an STensor built
-    from them must not lose the gradient (drop-in note, section 0.2)."""
+    from them must not lose the gradient."""
 
     if given.requires_grad and torch.is_grad_enabled():
         _grad.link_constructed(
@@ -753,7 +753,7 @@ def _csc_from_torch(
     mode_order: List[int],
     natural_order: bool,
 ) -> "STensor":
-    """A torch CSC matrix as an STensor, its arrays adopted (``from_torch``, patch 0073).
+    """A torch CSC matrix as an STensor, its arrays adopted (``from_torch``).
 
     A logical M x N CSC matrix's (ccol_indices, row_indices, values) are exactly the CSR
     arrays of its N x M transpose, so it is stored as that: "ds" over the storage order
@@ -895,10 +895,10 @@ def _is_directly_materialized_format(output_format: TensorFormat) -> bool:
 # Each of these used to build its CIN, lower it, emit the C++, hash the preamble and the
 # source and prepare a build request on every call, and only then find the module in the
 # build cache.  A warm ``to_torch`` of a 1024 x 1024 CSR matrix made about 12,000 Python
-# calls and took 12-14 ms on sapling, against about 1,900 calls and 5-8 ms on 864745d,
-# with the same native time (job 82763).  ``einsum`` keeps a dispatch cache in front of
-# its lowering for that reason (``ops._einsum_dispatch_cache``).  This is the same cache
-# for these entries, with the same store and hit rules:
+# calls and took 12-14 ms on an Intel Xeon E5-2640 v4, against about 1,900 calls and
+# 5-8 ms in an earlier version, with the same native time.  ``einsum`` keeps a dispatch
+# cache in front of its lowering for that reason (``ops._einsum_dispatch_cache``).  This
+# is the same cache for these entries, with the same store and hit rules:
 #
 # - the key is every input the entry's lowering reads, plus the call's options key
 #   (``ops._DeferredOptions.reuse_key``), which names the options without making them;
@@ -918,14 +918,14 @@ def _is_directly_materialized_format(output_format: TensorFormat) -> bool:
 # has no bound: an entry is a key and a module the build cache holds anyway.
 _GENERATED_KERNELS: Dict[tuple, Any] = {}
 
-# Patch 0056: the result bound of each addition and conversion key (its layout fixes the
-# result's shape), ``None`` when no sparse level can pass the 32-bit position bound.  A
-# call looks here only when its result's logical cells reach the bound
+# The result bound of each addition and conversion key (its layout fixes the result's
+# shape), ``None`` when no sparse level can pass the 32-bit position bound.  A call
+# looks here only when its result's logical cells reach the bound
 # (``math.prod(shape) >= result_bound.MAX_INDEX_POSITION``, no Python call): every
 # prefix of levels holds at most those cells and every level's limit is at least
 # ``MAX_INDEX_POSITION - 1``, so a smaller result cannot pass at any level and pays only
-# that product.  These kernels assemble their result one entry at a time (sapling 82893),
-# so no level is left to a total the kernel checks itself.
+# that product.  These kernels assemble their result one entry at a time, so no level is
+# left to a total the kernel checks itself.
 _RESULT_BOUNDS: Dict[tuple, Optional[EntryBound]] = {}
 
 
@@ -1671,7 +1671,7 @@ class STensor:
         state.pop(_PLAN_GRAD_ATTR, None)
         # Autograd's history is not state either. The metadata keeps the flag, and
         # ``__setstate__`` gives a tensor that requires grad a new leaf: what torch.save
-        # and pickle give a tensor that requires grad (drop-in note, 0.2).
+        # and pickle give a tensor that requires grad.
         state.pop(_AUTOGRAD_VALUES, None)
         state.pop(_grad.AUTOGRAD_ROOT, None)
         return state
@@ -1908,8 +1908,8 @@ class STensor:
         """Whether autograd records operations on the stored values.
 
         True exactly when the STensor carries ``_autograd_values``, the tensor autograd
-        tracks for its values (drop-in note, section 0.2): a leaf the user asked for,
-        or the output of a recorded operation.
+        tracks for its values: a leaf the user asked for, or the output of a recorded
+        operation.
         """
         return self._metadata.requires_grad
 
@@ -2215,8 +2215,8 @@ class STensor:
                 cin_stmt = ForAll(index_var, cin_stmt)
             return cin_stmt
 
-        # Patch 0056: refused before the kernel is built or run when a level of the sum
-        # may pass the position bound: at most every stored entry of both operands.
+        # Refused before the kernel is built or run when a level of the sum may pass the
+        # position bound: at most every stored entry of both operands.
         if math.prod(result_shape) >= result_bound.MAX_INDEX_POSITION:
             bound = _bound_of_result(key, "addition", result_shape, output_format, 2)
             if bound is not None:
@@ -2651,9 +2651,9 @@ class STensor:
                     f"invalid COO coordinates: {error}", code="coo_coordinates_invalid"
                 ) from error
             # Raw arrays that store a coordinate twice are refused, where a torch COO
-            # tensor's repeats are summed above (torch defines them as a sum; Bobby,
-            # 2026-10-12). coalesce() has already run, so a repeat is exactly a drop in
-            # the entry count and costs nothing to detect.
+            # tensor's repeats are summed above (torch defines them as a sum).
+            # coalesce() has already run, so a repeat is exactly a drop in the entry
+            # count and costs nothing to detect.
             if canonical._nnz() != given._nnz():
                 raise repeated_coordinate_in(
                     given._indices(),
@@ -2907,7 +2907,7 @@ class STensor:
         dense_tensor = self.to_dense(in_place=in_place)
         # Convert the dense Scorch tensor to a torch.Tensor: its values' history when they
         # require grad (to_dense recorded it), so the dtype cast, reshape and permute
-        # below are recorded by torch too (drop-in note, 0.2).
+        # below are recorded by torch too.
         torch_tensor = dense_tensor.__dict__.get(_AUTOGRAD_VALUES)
         if torch_tensor is None:
             torch_tensor = dense_tensor.storage.value
@@ -3414,10 +3414,10 @@ class STensor:
                     cin_stmt = ForAll(index_var, cin_stmt)
                 return cin_stmt
 
-            # Patch 0056: refused before the kernel is built or run when a level may
-            # pass the position bound.  The kernel stores only the source's nonzero
-            # entries, so a shape that can pass reads their exact count (one read of
-            # values the conversion reads anyway).
+            # Refused before the kernel is built or run when a level may pass the
+            # position bound.  The kernel stores only the source's nonzero entries, so a
+            # shape that can pass reads their exact count (one read of values the
+            # conversion reads anyway).
             if math.prod(layout.physical_shape) >= result_bound.MAX_INDEX_POSITION:
                 bound = _bound_of_result(
                     key, "to_sparse", layout.physical_shape, output_format, 1
@@ -3906,9 +3906,9 @@ class STensor:
             )
             return cin_stmt
 
-        # Patch 0056: the moved tensor stores at most the source's entries, which its own
-        # checks hold to the bound; a compressed level the move puts below a level of
-        # exactly 2**31 - 1 entries needs one position more, and is refused here.
+        # The moved tensor stores at most the source's entries, which its own checks
+        # hold to the bound; a compressed level the move puts below a level of exactly
+        # 2**31 - 1 entries needs one position more, and is refused here.
         if math.prod(result_shape) >= result_bound.MAX_INDEX_POSITION:
             bound = _bound_of_result(
                 key, "change_mode_order", result_shape, target_format, 1

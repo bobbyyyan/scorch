@@ -595,7 +595,8 @@ class Schedule:
             object.__setattr__(self, "tiles", tuple(self.tiles))
         # Each check over the tiles passes when there are none, so it is skipped
         # then: most schedules have no tiles, and building Schedule() cost 6,310
-        # instructions more than on 864745d (sapling 85672).
+        # instructions more than in an earlier version (measured on an Intel Xeon
+        # E5-2640 v4).
         if self.tiles and any(type(tile) is not TileSpec for tile in self.tiles):
             # Exact-type admission: a TileSpec subclass is caller code that
             # would otherwise execute inside compiler-trusted scopes.
@@ -686,14 +687,15 @@ class Schedule:
         as before.  The key is built by value, so a schedule built afresh for each
         call finds the entry of an equal one, and no reference to a schedule is
         kept.  Rebuilding two Schedule objects on each read cost a warm ``einsum``
-        with a schedule about 87,000 instructions per read, twice per call (sapling
-        85220 and 85225); building the key through generic per-field checks then
-        cost 40,243 instructions per read, about four times 864745d's ``repr`` (sapling
-        85672).  Each of the key's checks is a sweep over the fields, which in Python
-        cost 14,378 instructions at ``Schedule()``, more than 864745d's whole read; the
-        C version (``scorch_ops._schedule_state_key``) makes the same checks in 2,614
-        (sapling 85683 and 85684).  The read uses it when scorch_ops has it, and the
-        Python version, which gives the same answers, otherwise.
+        with a schedule about 87,000 instructions per read, twice per call (measured
+        on an Intel Xeon E5-2640 v4, as are the counts below); building the key
+        through generic per-field checks then cost 40,243 instructions per read, about
+        four times what the ``repr`` cost in an earlier version.  Each of the key's
+        checks is a sweep over the fields, which in Python cost 14,378 instructions at
+        ``Schedule()``, more than that earlier version's whole read; the C version
+        (``scorch_ops._schedule_state_key``) makes the same checks in 2,614.  The read
+        uses it when scorch_ops has it, and the Python version, which gives the same
+        answers, otherwise.
         """
 
         context = _current_context()

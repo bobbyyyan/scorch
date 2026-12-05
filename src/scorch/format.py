@@ -525,8 +525,9 @@ class LevelPack:
 
 
 _FORMAT_LEVELS = _TensorFormatFields.__dict__["_level_formats"]
-# The derived fields that trees before the read-only fields memoized in a format's instance
-# state on first use, and so wrote into its pickles (864745d did; 154320f kept them out).
+# The derived fields that trees before the read-only fields memoized in a format's
+# instance state on first use, and so wrote into its pickles (some did; later ones kept
+# them out).
 _FORMAT_MEMOS = tuple(
     (name, _TensorFormatFields.__dict__[name])
     for name in ("_level_types", "_is_dense", "_str")
@@ -574,7 +575,7 @@ def _format_fields(levels: Tuple[LevelFormat, ...]) -> Tuple[Any, ...]:
 # (see "Read-only stored state"), so every format made from one string may hold the same
 # levels, and every caller naming the string may hold the same format. Deriving the fields
 # at construction made TensorFormat("ds") cost 2.10 us against 1.53 us when they were
-# derived lazily (mkt1, job 17813665); a hit here skips the parse and the derivation.
+# derived lazily (on an AMD EPYC 9334); a hit here skips the parse and the derivation.
 # Bounded like the layout cache (layout.py): a program names a handful of format strings,
 # and one that names more is served the ordinary way.
 _TEXT_FIELDS: Dict[str, Tuple[Any, ...]] = {}

@@ -15,31 +15,32 @@
 //     grain = SCORCH_GRAIN_SPMSPM.
 //   * prebuilt spmm_csr_float_v2 (scorch/csrc/spmm.h): work = A_nnz*k, grain = SCORCH_GRAIN_SPMM.
 //
-// WHY (validated on redwood i9-14900K, a hybrid P+E CPU, back-to-back vs the old
-// unconditional-all-cores + coarse-fixed-chunk policy): an unconditional
-// `#pragma omp parallel` over-threads small products (fork/join + O(rows)
-// per-thread workspace dwarf the work — a 130-row product ran 4-7x SLOWER than
-// PyTorch), and a coarse fixed chunk starves load-balancing so the join barrier
-// stalls on the slowest cores. So (a) bound the worker count two ways and take
-// the smaller — by WORK (>= one grain of work per worker) and by ROWS (>= ~16
-// rows per worker) — then (b) size the schedule chunk to ~7 chunks per worker so
-// every core, fast or slow, stays fed. omp_get_num_procs() is the stable OS count
+// WHY (validated on an Intel Core i9-14900K, a hybrid CPU with 8 performance and
+// 16 efficiency cores, back-to-back vs the old unconditional-all-cores +
+// coarse-fixed-chunk policy): an unconditional `#pragma omp parallel`
+// over-threads small products (fork/join + O(rows) per-thread workspace dwarf
+// the work — a 130-row product ran 4-7x SLOWER than PyTorch), and a coarse
+// fixed chunk starves load-balancing so the join barrier stalls on the slowest
+// cores. So (a) bound the worker count two ways and take the smaller — by WORK
+// (>= one grain of work per worker) and by ROWS (>= ~16 rows per worker) — then
+// (b) size the schedule chunk to ~7 chunks per worker so every core, fast or
+// slow, stays fed. omp_get_num_procs() is the stable OS count
 // (omp_get_max_threads() is mutated by torch run-to-run).
 //
-// ---- The tuning surface (Phase 4b per-host autotune) -----------------------
+// ---- The tuning surface (per-host autotune) --------------------------------
 // The constants below are the tuning surface. The values written here are tuned
-// on redwood and are robust-but-not-universally-optimal across CPUs (the policy
-// SHAPE transfers with no P/E-topology constants; only the CONSTANTS vary by
-// host). They are declared as #ifndef-guarded macros so a per-host autotune can
-// override any subset WITHOUT editing this file:
+// on an Intel Core i9-14900K and are robust-but-not-universally-optimal across
+// CPUs (the policy SHAPE transfers with no P/E-topology constants; only the
+// CONSTANTS vary by host). They are declared as #ifndef-guarded macros so a
+// per-host autotune can override any subset WITHOUT editing this file:
 //
 //   * tools/autotune_policy.py measures THIS build host and writes
 //     src/scorch/csrc/scorch_policy_tuned.h (gitignored) with `#define`s for the constants
 //     it retunes. That file is #included FIRST below (when present), so its
 //     defines win over the #ifndef defaults here.
 //   * When the tuned header is absent — CI, cross-compile, `pip install` without
-//     running the autotune — the redwood-tuned defaults below apply and this
-//     header compiles standalone. This is the always-safe fallback.
+//     running the autotune — the defaults below, tuned on the i9-14900K, apply
+//     and this header compiles standalone. This is the always-safe fallback.
 //
 // CACHE NOTE: the JIT kernel cache key (_kernel_name in src/scorch/utils.py) folds
 // in the text of THIS file and the tuned header, so retuning busts stale .so's.
@@ -87,8 +88,8 @@
 
 // The processor count, read once per process. On Linux, libgomp's omp_get_num_procs()
 // re-reads the affinity mask with a sched_getaffinity system call on EVERY call, and the
-// thread-count policy below asked for it 7 times per SpMM call: measured on MKT (Zen4,
-// Slurm cgroup) as 7 syscalls per call by strace, inside a 7.07 us fixed cost against
+// thread-count policy below asked for it 7 times per SpMM call: measured on an AMD EPYC 9334
+// (Zen 4, Slurm cgroup) as 7 syscalls per call by strace, inside a 7.07 us fixed cost against
 // 1.47 us for the same call on the M5. LLVM's libomp (the M5) already answers from a value
 // it computed at initialisation, so this gives every platform the semantics one of them
 // had. What it gives up: a process that narrows its own affinity mask after its first
@@ -101,7 +102,7 @@
 // on large SuiteSparse inputs by up to 10% in both directions for reasons unrelated to the
 // syscalls this removes.
 //
-// Effect on MKT over the fixed 200-matrix screening sample (100 SuiteSparse + 100 DLMC,
+// Effect on the EPYC 9334 over a fixed 200-matrix screening sample (100 SuiteSparse + 100 DLMC,
 // k = 2..32), together with the single-worker launch in spmm_csr_v2_core: the kernel is
 // 1.22-1.31x faster per width (geometric mean), outputs bit-identical, fixed per-call
 // cost 7.07 -> 3.17 us against MKL's 3.39 us single-threaded.
@@ -122,11 +123,11 @@ __attribute__((noinline)) inline int scorch_num_procs() {
 // LLVM's and Intel's define KMP_VERSION_MAJOR. The header is whichever omp.h comes first on the
 // include path, which need not belong to the runtime the process loads. A conda environment
 // that holds MKL ships intel-openmp's omp.h in $PREFIX/include, and Python's build flags pass
-// that directory as -isystem, ahead of GCC's own omp.h. redwood's build compiled against it
-// (KMP_VERSION_MAJOR 5) while the process ran conda's libgomp.so.1, so every product under
-// pool * 16 rows launched a private team of its own width: gdb on GOMP_parallel showed an 8-wide
-// region for a 128-row layer, strace 16 thread creations (clone3 + sched_setaffinity) per call,
-// and the torch op after it took 186 us instead of 16.6.
+// that directory as -isystem, ahead of GCC's own omp.h. A build on an Intel Core i9-14900K
+// compiled against it (KMP_VERSION_MAJOR 5) while the process ran conda's libgomp.so.1, so
+// every product under pool * 16 rows launched a private team of its own width: gdb on
+// GOMP_parallel showed an 8-wide region for a 128-row layer, strace 16 thread creations (clone3 +
+// sched_setaffinity) per call, and the torch op after it took 186 us instead of 16.6.
 //
 // So the answer is the library that the address of omp_get_thread_num, as this module binds
 // it, lives in: the dynamic linker resolves this module's GOMP_parallel and omp_get_thread_num
@@ -183,11 +184,11 @@ __attribute__((noinline)) inline bool scorch_omp_is_libgomp() {
 // than the processors. A region whose team the runtime sizes -- a `#pragma omp parallel` with no
 // num_threads clause, or torch's at::parallel_for / at::parallel_reduce pool -- takes the caller's
 // count, as torch's own ops do, so above the processors it oversubscribes them exactly as torch
-// does when asked to (sapling 84403 and 84423: such regions ran at twice the processors under a
-// count of twice the processors, beside torch.mm and torch.add at the same width). Narrowing those
-// teams instead would make libgomp release and re-create pool threads on every switch between them
-// and torch's own ops (300-1064 us per alternation, MKT 2026-10-03). Every region and who sizes it:
-// tests/test_scorch/test_thread_sites.py.
+// does when asked to (measured on an Intel Xeon E5-2640 v4: such regions ran at twice the
+// processors under a count of twice the processors, beside torch.mm and torch.add at the same
+// width). Narrowing those teams instead would make libgomp release and re-create pool threads on
+// every switch between them and torch's own ops (300-1064 us per alternation on an AMD EPYC 9334).
+// Every region and who sizes it: tests/test_scorch/test_thread_sites.py.
 //
 // A setting is in force when any of these holds:
 //   * torch's count differs from its count when scorch_ops loaded (`import scorch`);
@@ -201,11 +202,12 @@ __attribute__((noinline)) inline bool scorch_omp_is_libgomp() {
 //
 // Not torch's DEFAULT count, which would have closed the first gap. torch exposes it as
 // at::intraop_default_num_threads(), but a torch built with MKL starts its pool from
-// mkl_get_max_threads() instead, and the two disagree: on mkt1 (torch 2.13.0+cpu) the pool follows
-// the allocation, 8, 16 and 32 under 8, 16 and 32 CPUs, while at::intraop_default_num_threads()
-// read 128 in all three. Those three runs would still have kept their teams, because there the pool
-// equals the processors; under 126 CPUs, where the pool is 64, a run with nothing set would have
-// been capped at 64 of its 126 processors. On sapling (torch 2.14.1) the two agree.
+// mkl_get_max_threads() instead, and the two disagree: on a two-socket AMD EPYC 9334 (torch
+// 2.13.0+cpu) the pool follows the allocation, 8, 16 and 32 under 8, 16 and 32 CPUs, while
+// at::intraop_default_num_threads() read 128 in all three. Those three runs would still have kept
+// their teams, because there the pool equals the processors; under 126 CPUs, where the pool is 64,
+// a run with nothing set would have been capped at 64 of its 126 processors. On an Intel Xeon
+// E5-2640 v4 (torch 2.14.1) the two agree.
 //
 // The state is one int, the count at which no setting is in force: torch's count at load, -1 once
 // a setting has been recorded, and 0 until scorch_ops has loaded (torch's count is never -1 or 0,
@@ -290,7 +292,7 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 #  endif
 #endif
 
-// --- Tunable policy constants (redwood-tuned defaults = the safe fallback) ----
+// --- Tunable policy constants (defaults tuned on an i9-14900K = the safe fallback) ----
 // Per-kernel work grain: minimum "work" per worker thread. The work measure
 // differs per call site, so the grain does too (flop vs A_nnz vs nnz*k).
 #ifndef SCORCH_GRAIN_SPMSPM
@@ -317,9 +319,9 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // because the pre-loop span is still one of the arms that path is priced against,
 // and that arm needs the gate it was measured with.
 //
-// The value: measured on redwood, the span arm beats the serial one by 2.099x
-// (float32) / 3.152x (float64) on the 205 panel cells it fires on, and LOSES on 19
-// of the float32 ones, by up to 1.9x. Those losses sit entirely below an 8 MB
+// The value: measured on an Intel Core i9-14900K, the span arm beats the serial one
+// by 2.099x (float32) / 3.152x (float64) on the 205 panel cells it fires on, and
+// LOSES on 19 of the float32 ones, by up to 1.9x. Those losses sit entirely below an 8 MB
 // output span and, within that band, on the cells with the most arithmetic after
 // the zero -- the cost of the first team is paid by whatever runs next. 512K
 // elements is where the gate was left; it is not the value that makes the span arm
@@ -360,15 +362,15 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // Whether the composition adoption below may give a call one worker per ROW, rather than one
 // per SCORCH_ROWS_PER_THREAD rows, when the call runs on the caller's full-width team.
 //
-// The 16-rows-per-worker ceiling bounds how wide a team the call opens, because on a private
-// team every worker is a thread to wake and, under libgomp, a pool to resize. Since cc1bef5 a
-// multi-worker drop-in call under libgomp runs on torch's own intra-op team via
-// at::parallel_for, which is always the full width: every pool thread wakes whatever the count,
-// and the count only decides how many of them take rows. On that path the ceiling no longer
-// buys anything it was there to buy, and it still holds a 71-row product with 212536 nonzeros
-// (kl02) to 4 of 24-32 workers. The caller tells the policy which path it is on (`full_team`);
-// the drop-in SpMM passes it under libgomp only, so LLVM's runtime (the M5), whose private teams
-// do pay per worker, keeps the 16-row ceiling. The fused Linear kernel does not pass it yet.
+// The 16-rows-per-worker ceiling bounds how wide a team the call opens, because on a private team
+// every worker is a thread to wake and, under libgomp, a pool to resize. A multi-worker drop-in
+// call under libgomp now runs on torch's own intra-op team via at::parallel_for, which is always
+// the full width: every pool thread wakes whatever the count, and the count only decides how many
+// of them take rows. On that path the ceiling no longer buys anything it was there to buy, and it
+// still holds a 71-row product with 212536 nonzeros (kl02) to 4 of 24-32 workers. The caller tells
+// the policy which path it is on (`full_team`); the drop-in SpMM passes it under libgomp only, so
+// LLVM's runtime (the M5), whose private teams do pay per worker, keeps the 16-row ceiling. The
+// fused Linear kernel does not pass it yet.
 //
 // It can only change products with fewer than 16 rows per pool thread (under 384 rows at pool 24)
 // that clear the adoption's grain: every GCN and autoencoder layer in the workload harness has
@@ -378,26 +380,28 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // production launch path (atparallel, pool 24), split by whether the resolver's count changes
 // (base/candidate time, geometric mean; >1 means the candidate is faster):
 //
-//   mkt1, 2 processes per build, cells where any pass stalled on the node dropped (MKL's time
-//   moving >2x between passes, or both libraries at 4-6 ms a call):
+//   AMD EPYC 9334, 2 processes per build, cells where any pass stalled on the node dropped (MKL's
+//   time moving >2x between passes, or both libraries at 4-6 ms a call):
 //     115 few-row matrices, k=1..32   back to back 1.075 (0 cells >10% slower, 59 faster)
 //                                     in a pipeline 1.116, cold 1.041 (5 slower, 69 faster)
 //                                     behind MKL: 137 -> 101 back to back, 32 -> 3 cold
 //     held-out 128-256-row layers     1.042 / 1.053 / 1.144
 //     cells the switch cannot touch   0.98-1.03 (the node's own drift between passes)
-//   redwood: an earlier version of this comment reported 1.012 / 1.009 / 1.003 there. That build
-//     chose its launch from the OpenMP header, which on redwood was intel-openmp's while the process
-//     ran libgomp (see scorch_omp_is_libgomp), so `full_team` was never passed and the switch could
-//     not fire: those numbers were an A/A of identical code. Measured again once the runtime is
-//     asked, release builds with the switch at 0 and 1, 2 processes per build per protocol, pinned,
-//     1590 cells of which the switch changes the count in 381 (mostly 4, 8 or 16 workers -> 24):
+//   Intel Core i9-14900K: an earlier version of this comment reported 1.012 / 1.009 / 1.003 there.
+//     That build chose its launch from the OpenMP header, which on that machine was intel-openmp's
+//     while the process ran libgomp (see scorch_omp_is_libgomp), so `full_team` was never passed
+//     and the switch could not fire: those numbers were an A/A of identical code. Measured again
+//     once the runtime is asked, release builds with the switch at 0 and 1, 2 processes per build
+//     per protocol, pinned, 1590 cells of which the switch changes the count in 381 (mostly 4, 8
+//     or 16 workers -> 24):
 //     changed cells                   1.193 back to back, 1.206 in a pipeline, 0.582 COLD
 //                                     cold against MKL: 2.324 -> 1.484, behind MKL 9 -> 14
 //     cells the switch cannot touch   0.999 / 1.002 / 1.000
 //     The cold loss is the wake: after the eviction sweep the pool is asleep, and waking 24 workers
-//     costs redwood about 200 us (a 4-worker call read 31-34 us cold, the same call on 24 workers
-//     218-250 us, MKL 280-310 us). mkt1 does not pay it (cold 1.041 above): on cold calls the two
-//     hosts disagree, and the switch is on here as it was before this was measured.
+//     costs the i9-14900K about 200 us (a 4-worker call read 31-34 us cold, the same call on 24
+//     workers 218-250 us, MKL 280-310 us). The EPYC 9334 does not pay it (cold 1.041 above): on
+//     cold calls the two hosts disagree, and the switch is on here as it was before this was
+//     measured.
 #ifndef SCORCH_SPMM_FULL_TEAM_ROWS
 #  define SCORCH_SPMM_FULL_TEAM_ROWS 1
 #endif
@@ -452,8 +456,8 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 //
 // -2 is the rule worth shipping and the other two are not. The SpMM currently ceilings at
 // omp_get_num_procs() in three places -- the base bound inside scorch_nthreads, the row-proxy
-// raise, and the adoption -- and that is 32 against torch's pool of 24 on redwood and 18
-// against 6 on the M5. Capping at the pool instead reads, on the cells it moves:
+// raise, and the adoption -- and that is 32 against torch's pool of 24 on an Intel Core
+// i9-14900K and 18 against 6 on the M5. Capping at the pool instead reads, on the cells it moves:
 //
 //     x86 f32   1.2033 / 1.2395 / 1.2249 / 1.2349 / 1.2053 / 1.0787   at k = 1/2/4/8/16/64
 //     ARM f32   1.2539 / 1.2729 / 1.2476 / 1.1686 / 1.0104            at k = 1/2/4/8/16
@@ -481,7 +485,7 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // there. A cap leaves every one of them untouched.
 //
 // Why the machine needs one at all: both hosts resolve above the pool the surrounding
-// framework advertises. On redwood 48 of 231 cells land on 32, which is
+// framework advertises. On the i9-14900K 48 of 231 cells land on 32, which is
 // omp_get_num_procs(), inside a 24-thread torch pool; on the M5 128 of 676 land above 6,
 // as high as 18, inside a pool of 6. Scored as a cap -- unchanged where it cannot fire,
 // the ladder's tC arm where it can -- the P-core count reads, against A/A floors of
@@ -492,7 +496,7 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 //     ARM f32, cap 6   128/676 cells fire   1.0486 corpus   1.2850 firing    2 matrices -5%
 //
 // The P-core count beats the more obvious "never exceed the caller's pool" form: on the
-// M5 they are the same number, but on redwood the pool is 24 and capping there is worth
+// M5 they are the same number, but on the i9-14900K the pool is 24 and capping there is worth
 // 1.0470 against 1.0865.
 //
 // ON as of the compiled-in three-builds on both hosts. Everything above was synthesised from
@@ -522,7 +526,7 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 //
 // -2 is the caller's pool -- the override when the caller passed one, otherwise what the
 // framework configured. Deliberately not omp_get_num_procs(), which is the defect being
-// corrected: on redwood 48 of 231 cells resolved to 32 inside a 24-thread torch pool.
+// corrected: on the i9-14900K 48 of 231 cells resolved to 32 inside a 24-thread torch pool.
 #ifndef SCORCH_SPMM_NT_CAP
 #  define SCORCH_SPMM_NT_CAP (-2L)
 #endif
@@ -566,18 +570,18 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // time proxy `nnz*max(k,16)`, which raises the count on the few-row very-high-degree class the raise
 // currently strands -- kl02 4 to 11 workers, nw14 4 to 24, bibd_17_8 8 to 18 on a pool of 24.
 //
-// A compiled-in constant and not only a hook, because the question it answers is a comparison against
-// MKL and a hooks object cannot ask that one: 54 getenv lookups a call is 18.9 us on MKT, which
-// manufactures a deficit on a 25 us kernel. Arm against arm inside one hooks object is safe and is
-// how the numbers below were taken; against MKL it takes two release objects.
+// A compiled-in constant and not only a hook, because the question it answers is a comparison
+// against MKL and a hooks object cannot ask that one: 54 getenv lookups a call is 18.9 us on an AMD
+// EPYC 9334, which manufactures a deficit on a 25 us kernel. Arm against arm inside one hooks
+// object is safe and is how the numbers below were taken; against MKL it takes two release objects.
 //
-// STILL 0, and the reason is a measured regression rather than a missing measurement. On redwood it is
-// +25.9% (float32, z=3.86) and +32.8% (float64, z=3.36) per matrix on exactly the three matrices that
-// are the deficit, across eleven cells with not one regression among them, inert on the other 265 and
-// on every guarded workload. On the M5 it costs kl02 6% at k=1 and 20% at k=2 on float32, reproducibly
-// over three rounds against a floor within 0.7% of 1.000. The M5 has no MKL, so that is a trade of
-// absolute ARM performance on two cells against x86 cells that are losing to a competitor -- which is
-// a decision to be taken deliberately and not by a default.
+// STILL 0, and the reason is a measured regression rather than a missing measurement. On an Intel
+// Core i9-14900K it is +25.9% (float32, z=3.86) and +32.8% (float64, z=3.36) per matrix on exactly
+// the three matrices that are the deficit, across eleven cells with not one regression among them,
+// inert on the other 265 and on every guarded workload. On the M5 it costs kl02 6% at k=1 and 20%
+// at k=2 on float32, reproducibly over three rounds against a floor within 0.7% of 1.000. The M5
+// has no MKL, so that is a trade of absolute ARM performance on two cells against x86 cells that
+// are losing to a competitor -- which is a decision to be taken deliberately and not by a default.
 #ifndef SCORCH_SPMM_RAISE_ON_FLOORED
 #  define SCORCH_SPMM_RAISE_ON_FLOORED 0
 #endif
@@ -616,8 +620,8 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 #endif
 // Conditions on the nonzero-expressed row ceiling above. 0 disables a condition, which
 // reproduces the ungated rule that measures null. The measured region is rows <= 128 and
-// mean degree >= 192 on redwood; a plateau, not an edge -- rows in {96,128,192} crossed
-// with degree in {192,256} all read 1.108-1.164 with z of 3.2-3.9.
+// mean degree >= 192 on an Intel Core i9-14900K; a plateau, not an edge -- rows in
+// {96,128,192} crossed with degree in {192,256} all read 1.108-1.164 with z of 3.2-3.9.
 #ifndef SCORCH_SPMM_CEIL_MAXROWS
 #  define SCORCH_SPMM_CEIL_MAXROWS 128L
 #endif
@@ -688,12 +692,12 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // This feeds SCORCH_SPMM_NT_CAP rather than acting on its own, so it composes with that
 // block's measured recruit decline instead of pre-empting it. The effective cap becomes the
 // smaller of the caller's pool and the physical core count, which is inert on both existing
-// hosts by construction: redwood min(24, 24), the M5 min(6, 18).
+// hosts by construction: the Intel Core i9-14900K min(24, 24), the M5 min(6, 18).
 //
-// NOT the P-core cap chain21 rejected: capping redwood at its EIGHT P-cores discarded
-// sixteen real E-cores and cost 32%. Physical cores there are 24, so redwood's pool is
-// untouched. The two counts are exported separately -- scorch_phys_cores_avail() and
-// scorch_pcore_count() -- because they are easy to conflate and differ by exactly the
+// NOT the P-core cap an earlier measurement rejected: capping the i9-14900K at its EIGHT
+// P-cores discarded sixteen real E-cores and cost 32%. Physical cores there are 24, so its
+// pool is untouched. The two counts are exported separately -- scorch_phys_cores_avail()
+// and scorch_pcore_count() -- because they are easy to conflate and differ by exactly the
 // factor that matters inside a cgroup.
 //
 // Off by default until measured on two hosts, per the convention for a new policy.
@@ -721,8 +725,8 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // balance and the extra pass costs a full extra output. So the floor's natural scale is the segment
 // width itself -- at mean degree equal to one segment the split at most doubles the row count.
 //
-// Measured on redwood, ours/MKL before against after (MKL timed inside each process, so this is
-// immune to drift between the two builds):
+// Measured on an Intel Core i9-14900K, ours/MKL before against after (MKL timed inside each
+// process, so this is immune to drift between the two builds):
 //
 //   mean degree >= 1000   nw14 12396, kl02 2993, connectus 2202     1.1843 (f32)  1.3259 (f64)
 //   mean degree <  1000   lp_osa_14 136, case39 26, FullChip 9      0.4474        0.6057
@@ -757,8 +761,7 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 #endif
 // How much of B one unit should be able to keep resident. An L1-scale figure: the measured point is
 // a 600000-row matrix of mean degree 9 at k=64, where a 256-nonzero unit -- 64 KB of B -- read 1.690
-// of the unsplit kernel and an 11445-nonzero unit -- 2.9 MB -- read 1.057. Swept, not assumed; the
-// sweep is in the ledger.
+// of the unsplit kernel and an 11445-nonzero unit -- 2.9 MB -- read 1.057. Swept, not assumed.
 #ifndef SCORCH_SPMM_SEG_BFOOT_KB
 #  define SCORCH_SPMM_SEG_BFOOT_KB 64L
 #endif
@@ -783,13 +786,14 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // many DRAM regions as there are workers where the global counter keeps it
 // near-sequential. 0 disables the gate.
 //
-// Swept on redwood's large-A corpus (56 matrices, 204 float32 / 183 float64 cells,
-// same-code floor 0.996/0.998). The geomean is flat across every threshold to within
-// 0.3%; what the threshold buys is the TAIL. Fraction of cells more than 10% slower than
-// what ships: 0.0%/0.5% at 1x LLC, 0.0%/0.5% at 2x, 1.5%/1.6% at 4x, 2.5%/3.8% at 8x,
-// 2.9%/4.9% ungated. Broken out by output megabytes the partition gains 1.13-1.14x below
-// 16 MB and 1.04-1.07x from 16-64 MB, then flattens; the harm is confined to 144-256 MB,
-// where 8x reads 0.921/0.954 and ungated 0.915/0.950 while 1x and 2x hold 1.00.
+// Swept on an Intel Core i9-14900K over a corpus of 56 matrices with a large A (204
+// float32 / 183 float64 cells, same-code floor 0.996/0.998). The geomean is flat across
+// every threshold to within 0.3%; what the threshold buys is the TAIL. Fraction of cells
+// more than 10% slower than what ships: 0.0%/0.5% at 1x LLC, 0.0%/0.5% at 2x, 1.5%/1.6%
+// at 4x, 2.5%/3.8% at 8x, 2.9%/4.9% ungated. Broken out by output megabytes the partition
+// gains 1.13-1.14x below 16 MB and 1.04-1.07x from 16-64 MB, then flattens; the harm is
+// confined to 144-256 MB, where 8x reads 0.921/0.954 and ungated 0.915/0.950 while 1x and
+// 2x hold 1.00.
 // 2x rather than 1x because 1x also switches the partition off through the 16-64 MB band
 // that still pays (1.0573 against 1.0730 on float32, 1.0252 against 1.0407 on float64).
 // Whether the row partition is switched off when the policy resolved a single worker.
@@ -852,8 +856,8 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // nonzero count below which it declines.
 //
 // The kernel exists (spmm.h, AVX2+FMA) but its dispatch has only ever been inside
-// SCORCH_TUNE_HOOKS, so a release binary does not contain it. Measured on redwood, 302 matrices,
-// 1208 cells per dtype, kernel timer, against an A/A floor of 0.995-1.009:
+// SCORCH_TUNE_HOOKS, so a release binary does not contain it. Measured on an Intel Core i9-14900K,
+// 302 matrices, 1208 cells per dtype, kernel timer, against an A/A floor of 0.995-1.009:
 //
 //   ROWS=2         float32                    float64
 //   nnz 200k-1M    1.1043 (k=4) 1.1171 (k=8)  1.1365 (k=4) 1.0932 (k=8)
@@ -879,12 +883,12 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // The row count is per dtype, on the same grounds as SCORCH_SPMM_HALFVEC_F32/_F64 below: the
 // compiled-in gate on both hosts found the mechanism worth having on float32 and worth nothing on
 // float64. Read by cell count against MKL -- which is the goal as set, and not the same as a
-// geomean -- ROWS=2 on float32 cleared 7 cells at k=8 on MKT and broke none, against a same-code
-// floor that moved +0/-1, and took redwood's float32 deficit from 43 cells to 34. On float64 both
-// hosts read null: MKT's floor arm alone moved 6 cells (float64 cells sit closer to the MKL line),
-// ROWS=2 moved +7/-6 and ROWS=4 +7/-5, and redwood called it a wash with a regression at deg<8
-// k=16. So float64 is 0 and not "0 for now": the grid that would justify a non-zero value is the
-// one that measured it null.
+// geomean -- ROWS=2 on float32 cleared 7 cells at k=8 on an AMD EPYC 9334 and broke none, against
+// a same-code floor that moved +0/-1, and took an Intel Core i9-14900K's float32 deficit from 43
+// cells to 34. On float64 both hosts read null: the EPYC's A/A arm alone moved 6 cells (float64
+// cells sit closer to the MKL line), ROWS=2 moved +7/-6 and ROWS=4 +7/-5, and the i9-14900K read
+// it as a wash with a regression at deg<8 k=16. So float64 is 0 and not "0 for now": the grid that
+// would justify a non-zero value is the one that measured it null.
 //
 // A single -DSCORCH_SPMM_MULTIROW_ROWS=N still sets both, so every harness written before the split
 // keeps meaning what it meant.
@@ -892,10 +896,10 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // RE-MEASURED once the single-row loops became functions of their own (spmm.h, the outlined row
 // loops before spmm_csr_v2_core), and float32 stays 0 on that evidence. Every gain above was taken
 // against the general row loop, where the register-block kernel took 25-33% longer on SuiteSparse
-// (5-15% on DLMC) at float32 k=8-32 than the same kernel compiled on its own. Against the
-// outlined loop, mkt1, float32,
-// 200-matrix screening sample, both run orders, ROWS=2 -- itself outlined the same way, so the two
-// kernels compiled on equal terms -- read (outlined single-row time / two-row time):
+// (5-15% on DLMC) at float32 k=8-32 than the same kernel compiled on its own. Against the outlined
+// loop, on an AMD EPYC 9334, float32, the 200-matrix screening sample, both run orders, ROWS=2 --
+// itself outlined the same way, so the two kernels compiled on equal terms -- read (outlined
+// single-row time / two-row time):
 //   back to back  SuiteSparse k=8 0.967/0.975, k=16 0.974, k=32 0.923/0.900 (63 of 200 cells more
 //                 than 10% slower, 5 of 400 in the A/A); DLMC k=8 1.017/1.032, k=16 1.012/1.016,
 //                 k=32 0.997/1.006
@@ -923,11 +927,11 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // them at that width. `multirow_ok` excludes it deliberately, so that an arm could never swap two
 // kernels in one step; this constant is how that exclusion gets lifted on purpose.
 //
-// Why the width is worth a second mechanism. The dense width sweep on MKT (23 widths, both dtypes,
-// 50 matrices) puts the below-MKL count on ONE curve once it is plotted against the B row's
-// footprint in BYTES rather than its element count: 43 and 30 cells at 8 bytes, 15 and 10 at 32, 3
-// and 3 at 64, zero by 80. Both dtypes lose at the same byte width, not the same element count, so
-// the cause is at cache-line granularity: a gathered B row pulls a 64-byte line and uses
+// Why the width is worth a second mechanism. The dense width sweep on an AMD EPYC 9334 (23 widths,
+// both dtypes, 50 matrices) puts the below-MKL count on ONE curve once it is plotted against the B
+// row's footprint in BYTES rather than its element count: 43 and 30 cells at 8 bytes, 15 and 10 at
+// 32, 3 and 3 at 64, zero by 80. Both dtypes lose at the same byte width, not the same element
+// count, so the cause is at cache-line granularity: a gathered B row pulls a 64-byte line and uses
 // N*sizeof(T) of it.
 //
 // Multi-row does NOT fix that by reuse, and it is worth being exact about this because the obvious
@@ -1000,9 +1004,9 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // than the reorder buffer can reach past is bound by its own chains. 64 nonzeros is about 400
 // uops of the loop, the scale of that buffer on current x86 cores.
 //
-// Measured 2026-10-05 on one redwood core (i9-14900K), a standalone copy of the loop, 27 matrices
-// chosen one per (mean degree band x B footprint band) from the SuiteSparse and DLMC dims, B from
-// 1 KB to 3 MB at k=4; four streams on rows of >= 64 nonzeros against two, time ratio:
+// Measured 2026-10-05 on one core of an Intel Core i9-14900K, a standalone copy of the loop, 27
+// matrices chosen one per (mean degree band x B footprint band) from the SuiteSparse and DLMC dims,
+// B from 1 KB to 3 MB at k=4; four streams on rows of >= 64 nonzeros against two, time ratio:
 //   mean degree >= 100   k=4: 1.08-1.62 P-core, 1.09-1.84 E-core;  k=8: 1.00-1.49 / 0.97-1.42
 //                        (k=8 gains only where B fits in L1; elsewhere 0.97-1.05)
 //   mean degree 56-98    k=4: 0.99-1.20 / 0.99-1.17
@@ -1012,10 +1016,11 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // On the same matrices MKL's one-core time was 1.30-1.44x ours at k=4 before this change.
 //
 // Where the length is tested. Per row, inside the kernel, it cost 4-9% on matrices with no row this
-// long (redwood, in one process: lns_511, scrs8-2c, uni_chimera_i3, extr1b, rows of 3-56 nonzeros, a
-// short row being about 20 cycles), against an A/A of the same cells inside 1%. So the outlined row
-// loop asks once per stolen chunk, from the row bounds it is about to read, and a chunk without such
-// a row runs the loop exactly as before; only the general loop and the fused Linear never take it.
+// long (i9-14900K, in one process: lns_511, scrs8-2c, uni_chimera_i3, extr1b, rows of 3-56
+// nonzeros, a short row being about 20 cycles), against an A/A of the same cells inside 1%. So the
+// outlined row loop asks once per stolen chunk, from the row bounds it is about to read, and a
+// chunk without such a row runs the loop exactly as before; only the general loop and the fused
+// Linear never take it.
 #ifndef SCORCH_SPMM_REGBLOCK_LONGROW
 #  define SCORCH_SPMM_REGBLOCK_LONGROW 64
 #endif
@@ -1071,11 +1076,11 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 //
 // The measurement that made this necessary. EXACT_HI_F32=1 with MULTIROW_ROWS_F32=2 wins 11-20%
 // at float32 width 2 and 10-35% at width 8 on uniform-degree matrices, on both x86 hosts, and
-// loses on exactly the irregular ones: connectus 0.602 (redwood) and 0.817 (MKT) against
-// same-code floors of 1.080 and 0.983, the lhr family 0.820-0.845, cari 0.850, lp_osa_14 0.852,
-// com-Amazon 0.885, as-caida 0.934. The loss is flat per NONZERO, 0.01-0.04 ns, not per row --
-// connectus has 512 rows and loses 49 microseconds, which no per-row cost can pay for. A
-// per-nonzero loss on ragged rows is the serial-tail mechanism and nothing else.
+// loses on exactly the irregular ones: connectus 0.602 (Intel Core i9-14900K) and 0.817 (AMD EPYC
+// 9334) against same-code floors of 1.080 and 0.983, the lhr family 0.820-0.845, cari 0.850,
+// lp_osa_14 0.852, com-Amazon 0.885, as-caida 0.934. The loss is flat per NONZERO, 0.01-0.04 ns,
+// not per row -- connectus has 512 rows and loses 49 microseconds, which no per-row cost can pay
+// for. A per-nonzero loss on ragged rows is the serial-tail mechanism and nothing else.
 //
 // Mean degree separates the two populations in the data (0 losers of 46 between degree 8 and 16,
 // 7 of 12 above 128) but it is not the mechanism, and a first attempt to justify a degree bound
@@ -1097,17 +1102,19 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 //
 //   MINDEG -- below about four nonzeros a row a two-row group holds eight nonzeros in total and
 //   frequently contains an empty row, so the common prefix cannot cover the kernel's own prologue:
-//   2*NVEC accumulators zeroed, the minimum-length scan, two tail loops. MKT's width-2 losers are
-//   exactly this population and none of them is ragged -- com-Amazon at mean degree 0.2 (0.885),
-//   as-caida_G_084 at 3.1 (0.934), _G_083 at 3.1 (0.935), _G_073 at 3.0 (0.945), _G_038 at 2.8
-//   (0.945), relat8 at 3.9 (0.905, and it admits 1.000 of its nonzeros at every raggedness
-//   setting). A floor at 4 takes MKT's width-2 loser count from 7 to 1 and costs nothing anywhere:
-//   at width 3 the effective geomean is 1.1196 against 1.1198 for admitting everything.
+//   2*NVEC accumulators zeroed, the minimum-length scan, two tail loops. The AMD EPYC 9334's
+//   width-2 losers are exactly this population and none of them is ragged -- com-Amazon at mean
+//   degree 0.2 (0.885), as-caida_G_084 at 3.1 (0.934), _G_083 at 3.1 (0.935), _G_073 at 3.0
+//   (0.945), _G_038 at 2.8 (0.945), relat8 at 3.9 (0.905, and it admits 1.000 of its nonzeros at
+//   every raggedness setting). A floor at 4 takes the EPYC's width-2 loser count from 7 to 1 and
+//   costs nothing anywhere: at width 3 the effective geomean is 1.1196 against 1.1198 for admitting
+//   everything.
 //
 //   MAXDEG -- a long row issues enough independent loads by itself, so the extra streams add
-//   nothing while their register pressure is paid per nonzero. redwood's losers are this
-//   population: connectus at mean degree 2202 (0.602), cari at 382 (0.850), body_decoder at 323
-//   (0.858), lp_osa_14 at 136 (0.852), bottleneck at 133 (0.895), the lhr family at 21 (0.82-0.85).
+//   nothing while their register pressure is paid per nonzero. The Intel Core i9-14900K's losers
+//   are this population: connectus at mean degree 2202 (0.602), cari at 382 (0.850), body_decoder
+//   at 323 (0.858), lp_osa_14 at 136 (0.852), bottleneck at 133 (0.895), the lhr family at 21
+//   (0.82-0.85).
 //
 // The two bounds are NOT symmetric in how well they are established, and the difference matters:
 //
@@ -1117,17 +1124,17 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 //   The ceiling is HOST-CONDITIONAL and therefore stays 0. A cost model in mean degree -- per-row
 //   cost P/deg plus per-nonzero cost W, fitted to ns-per-nonzero against 1/deg, weighted by
 //   nonzeros because the variance of ns-per-nonzero is far larger on a short kernel -- says
-//   multi-row costs redwood +0.0049 ns a nonzero and saves it 0.08 ns a row, which crosses at mean
-//   degree 16.7. That estimate is stable on that host: 18.1, 18.1, 16.7 and 18.7 as the residual
-//   trim goes 1.0, 0.9, 0.8, 0.7, and a 200-sample bootstrap over matrices implies a crossover in
-//   173 of them with median 17.6 (p10 13.5, p90 47.9). It also lands on the gap in the measured
-//   data, where the winners stop at 18.6 and the losers start at 21.3.
+//   multi-row costs the i9-14900K +0.0049 ns a nonzero and saves it 0.08 ns a row, which crosses at
+//   mean degree 16.7. That estimate is stable on that host: 18.1, 18.1, 16.7 and 18.7 as the
+//   residual trim goes 1.0, 0.9, 0.8, 0.7, and a 200-sample bootstrap over matrices implies a
+//   crossover in 173 of them with median 17.6 (p10 13.5, p90 47.9). It also lands on the gap in the
+//   measured data, where the winners stop at 18.6 and the losers start at 21.3.
 //
-//   On MKT the same fit implies NO crossing under any weighting or trim -- multi-row is 0.0086 ns a
-//   nonzero CHEAPER there -- and the bootstrap implies one in 12 of 200 resamples. That is not a
-//   weaker version of redwood's answer, it is the opposite answer, and it matches the measured
-//   populations: MKT's losers are all at the low-degree end and it has 12 winners above degree 20 at
-//   width 3 that a ceiling would give away.
+//   On the EPYC 9334 the same fit implies NO crossing under any weighting or trim -- multi-row is
+//   0.0086 ns a nonzero CHEAPER there -- and the bootstrap implies one in 12 of 200 resamples. That
+//   is not a weaker version of the i9-14900K's answer, it is the opposite answer, and it matches
+//   the measured populations: the EPYC's losers are all at the low-degree end and it has 12 winners
+//   above degree 20 at width 3 that a ceiling would give away.
 //
 //   So a compiled-in ceiling would be right on one x86 host and a pure give-away on the other. This
 //   is the same conclusion SCORCH_NARROWK_EXACT_MINDEG reached about its own value a few hundred
@@ -1137,7 +1144,7 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 //   the estimate is weighting-dependent and the weighting is justified as inverse-variance rather
 //   than by the answer it gives.
 //
-//   The withdrawal of this model two chains ago was wrong, and specifically it was wrong about the
+//   The earlier withdrawal of this model was wrong, and specifically it was wrong about the
 //   estimator rather than the model. That fit was unweighted and it was fitted across TWO kernel
 //   swaps at once -- the band replaces the exact-width kernel with the general path, and multi-row
 //   then replaces that -- with a model that has terms for one. It returned a per-row saving of
@@ -1155,15 +1162,15 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // THE DEFECT THIS ADDRESSES. Enabling the multi-row kernel costs the widths where it PROVABLY
 // CANNOT RUN, and the cost scales as 1/degree -- the signature of a per-row tax, not of a kernel:
 //
-//   redwood, width 1 (exact kernel owns it, multi-row refused)   0.9635 / 0.9652 / 0.9882 / 1.0036
-//   redwood, width 4 (half-vector width, multi-row refused)      0.9566 / 0.9756 / 1.0145 / 1.0032
-//   MKT,     width 4                                             0.9696 / 0.9751 / 1.0101 / 1.0153
-//   MKT,     width 2 with the band at 2, so exact owns it        0.9119 / 0.9754 / 1.0057 / 1.0224
+//   i9-14900K, width 1 (exact kernel owns it, multi-row refused)  0.9635 / 0.9652 / 0.9882 / 1.0036
+//   i9-14900K, width 4 (half-vector width, multi-row refused)     0.9566 / 0.9756 / 1.0145 / 1.0032
+//   EPYC 9334, width 4                                            0.9696 / 0.9751 / 1.0101 / 1.0153
+//   EPYC 9334, width 2 with the band at 2, so exact owns it       0.9119 / 0.9754 / 1.0057 / 1.0224
 //
 // reading across mean-degree bands 0-4 / 8-20 / 20-128 / 128+, against same-code floors inside 1%
 // except where noted. The band-only arm, which carries no multi-row, reads 0.9985 / 0.9989 /
-// 1.0038 / 1.0152 at redwood width 1 -- flat. So the tax belongs to the multi-row constant and not
-// to the band, at a width where the kernel it enables cannot execute.
+// 1.0038 / 1.0152 on the i9-14900K at width 1 -- flat. So the tax belongs to the multi-row
+// constant and not to the band, at a width where the kernel it enables cannot execute.
 //
 // WHY IT IS NOT SIMPLY A BRANCH. `multirow_ok` is already hoisted out of the row loop, and a
 // perfectly-predicted not-taken branch does not cost 8.8%. What costs is that the discarded block
@@ -1184,8 +1191,8 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // The mechanism, measured rather than supposed. The guarded block stores to C_values, and the
 // compiler cannot prove that store does not alias A1_pos, so on the widths where the multi-row
 // kernel DECLINES it reloaded A1_pos[i] and A1_pos[i+1] after the branch -- a cost per ROW, in
-// inverse proportion to row length. MKT job 17287573 put it at 2%: unswitching the block out of
-// the loop entirely made 22 of 26 and 25 of 26 low-degree matrices faster at widths 1 and 4
+// inverse proportion to row length. On an AMD EPYC 9334 it measured 2%: unswitching the block out
+// of the loop entirely made 22 of 26 and 25 of 26 low-degree matrices faster at widths 1 and 4
 // (median 1.019 and 1.021, float32).
 //
 // But unswitching pays for it by instantiating the whole worker body twice, and that cost 1-2.3%
@@ -1211,13 +1218,14 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // Why a third arm on the same question. Direct attribution (two hosts, three stages) says the two
 // hosts pay for different things, and UNSWITCH does one good thing and one bad thing at once:
 //
-//   redwood -- the cost is the PER-ROW ADMISSION BRANCH. Placement is flat (identical source at a
-//     build path one character longer read 0.9951/0.9995 at widths 1 and 4, past-floor 1 and 0),
-//     code presence is nearly flat (0.9920/0.9972), and only the candidate moves, 0.9711 at width
-//     1 with 29 of 60 cells past their own floor. UNSWITCH removes that branch, so it gains here.
-//   MKT -- the cost is the code being PRESENT. At width 4 the arm with the branch folded away at
-//     compile time reads 0.9772, WORSE than the candidate's 0.9822 (15 cells past floor against
-//     8). UNSWITCH instantiates the worker body twice, so it loses here.
+//   Intel Core i9-14900K -- the cost is the PER-ROW ADMISSION BRANCH. Placement is flat (identical
+//     source at a build path one character longer read 0.9951/0.9995 at widths 1 and 4, past-floor
+//     1 and 0), code presence is nearly flat (0.9920/0.9972), and only the candidate moves, 0.9711
+//     at width 1 with 29 of 60 cells past their own floor. UNSWITCH removes that branch, so it
+//     gains here.
+//   AMD EPYC 9334 -- the cost is the code being PRESENT. At width 4 the arm with the branch folded
+//     away at compile time reads 0.9772, WORSE than the candidate's 0.9822 (15 cells past floor
+//     against 8). UNSWITCH instantiates the worker body twice, so it loses here.
 //
 // So the gain is branch removal and the cost is the second instantiation, and they are separately
 // priced. This splits at the ROW LOOP instead: `multirow_ok` is decided once per call, before the
@@ -1268,7 +1276,7 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // Decomposed, the gain is the prefetch's ABSENCE: at k=16 float32, depth alone reads 0.9633 and
 // turning the deep kernel's prefetch off is worth 1.0792 on top of that.
 //
-// chain199 re-measured both signs in RELEASE-shaped objects, on 89 matrices over 10 passes, after
+// Both signs were then re-measured in RELEASE-shaped objects, on 89 matrices over 10 passes, after
 // correcting two handicaps that were not depth (the kernel hardcoded the full-width vector, and its
 // remainder ran one accumulator chain where the kernel it replaces runs two).
 //
@@ -1291,23 +1299,24 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // the folded-away block moves the inliner's cost model. Do not price a layout control at k=4.
 //
 // 2026-10-04/05, asked again with each kernel compiled on its own. Every reading above ran the deep
-// kernel inside the general row loop, which 4a1203b showed compiles the same kernel 25-33% slower
+// kernel inside the general row loop, which was measured to compile the same kernel 25-33% slower
 // or faster depending on what surrounds it, so the deep kernel was given an outlined row loop of
 // its own (as the two-stream kernel has) and measured against the shipped build:
 //
 //   - Every row on the deep kernel: mean degree under 4 was the one band that lost (0.958-0.972
-//     back to back on mkt1), because a row shorter than the depth never enters the main loop and
-//     still folds four accumulators. Rows shorter than the depth were then sent to the two-stream
-//     kernel, which removed that band's loss.
+//     back to back on an AMD EPYC 9334), because a row shorter than the depth never enters the main
+//     loop and still folds four accumulators. Rows shorter than the depth were then sent to the
+//     two-stream kernel, which removed that band's loss.
 //   - With a prefetch of the next group's B rows: 5-13% SLOWER on SuiteSparse (up to 72 of 200
-//     cells by more than 10%), the prefetch's cost as chain197 found for the two-stream kernel.
+//     cells by more than 10%), the same prefetch cost an earlier measurement found for the
+//     two-stream kernel.
 //   - At two vectors a row: DLMC gained, SuiteSparse rows of mean degree 4-16 lost up to 8% in one
 //     of two jobs. Two vectors already give four accumulator chains, the FMA latency.
 //   - At one vector a row, the form with a mechanism behind it (two chains against a four-cycle
-//     FMA): mkt1 (Zen4, AVX-512 encodings) gained in two jobs, float32 k=4 and k=8 by 3-9% and
-//     float64 k=4 by 2-3.4%. redwood (i9-14900K, AVX2), on 300 held-out matrices: 12-20% SLOWER,
-//     float32 k=8 0.806 SuiteSparse / 0.874 DLMC and float64 k=4 0.804 / 0.881, with 72-84 of
-//     150 cells more than 10% slower, while the widths it does not touch read 0.98-1.00.
+//     FMA): an AMD EPYC 9334 (Zen 4, AVX-512 encodings) gained in two jobs, float32 k=4 and k=8 by
+//     3-9% and float64 k=4 by 2-3.4%. An Intel Core i9-14900K (AVX2), on 300 held-out matrices:
+//     12-20% SLOWER, float32 k=8 0.806 SuiteSparse / 0.874 DLMC and float64 k=4 0.804 / 0.881, with
+//     72-84 of 150 cells more than 10% slower, while the widths it does not touch read 0.98-1.00.
 //
 // The two x86 hosts disagree in sign and nothing measured explains why, so a gate on the host
 // would be fitted to two machines. The outlined loop is not in the tree: it was scorch_spmm_rows_
@@ -1395,12 +1404,12 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 //                row and this kernel pays two -- twice the per-row cost, against the same
 //                per-nonzero gain.
 //   body width   MEASURED rather than assumed, because this loop carries no unroll pragma and
-//                the probe's does. On redwood (g++ 11, -O3 -march=native -funroll-loops) this
-//                kernel's machine body equals its SOURCE step in all nine out-of-line
-//                instantiations -- 4.0 nonzeros per body at UNROLL=4, 8.0 at UNROLL=8. So
-//                -funroll-loops left it alone, where in the probe it quadrupled the two-chain
-//                arm and doubled the four-chain one to eight. A body of 4 against 8 means this
-//                kernel crosses a loop boundary twice as often per nonzero.
+//                the probe's does. On an Intel Core i9-14900K (g++ 11, -O3 -march=native
+//                -funroll-loops) this kernel's machine body equals its SOURCE step in all nine
+//                out-of-line instantiations -- 4.0 nonzeros per body at UNROLL=4, 8.0 at
+//                UNROLL=8. So -funroll-loops left it alone, where in the probe it quadrupled
+//                the two-chain arm and doubled the four-chain one to eight. A body of 4 against
+//                8 means this kernel crosses a loop boundary twice as often per nonzero.
 //
 // Both raise this kernel's per-row cost relative to the probe's, so its crossing is AT OR ABOVE
 // the probe's bracket, not below it. Neither can pull it down, which is the only reason a bound
@@ -1419,9 +1428,9 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // free of both.) Degree 6 was also the one short-row point whose own A/A floor was large, 5.3%.
 // The clean points replace it and say the same thing more defensibly.
 //
-// MEASURED, AND THE DEEP ARM LOSES. The production pair has now been run against MKL on a 60-key
-// screen of the DLMC board, three objects on redwood, float32, pool 24. deep/base on our own
-// kernel, with NVEC = ceil(k/8) as defined above this file's register-block kernel:
+// MEASURED, AND THE DEEP ARM LOSES. The production pair has now been run against MKL on a sample
+// of 60 DLMC matrices, three objects on an Intel Core i9-14900K, float32, pool 24. deep/base on
+// our own kernel, with NVEC = ceil(k/8) as defined above this file's register-block kernel:
 //
 //     k   NVEC   deep/base   spilled vmovs in the innermost loop
 //     2     1      1.0177    -- does not fire (negative control)
@@ -1437,19 +1446,19 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 //
 // NO MECHANISM IS ESTABLISHED FOR THIS, and an earlier version of this comment claimed one. What
 // is measured is that the deep kernel at NVEC=4 spills 23 times in its innermost loop where the
-// shipped kernel spills zero at every NVEC, running 21.75 instructions per nonzero against
-// 10.50. That is true and it is not the board's story: NVEC=4 is k=32 alone, which is the THIRD
-// worst of the four widths that fire, behind two widths at NVEC=1 that spill nothing. The largest
-// regression, k=8 at +18.6%, is at NVEC=1 with four accumulators in a sixteen-register file. A
-// mechanism that predicts the worst outcome at the widest register block predicts the opposite of
-// what the board shows.
+// shipped kernel spills zero at every NVEC, running 21.75 instructions per nonzero against 10.50.
+// That is true and it does not explain the measured slowdown: NVEC=4 is k=32 alone, which is the
+// THIRD worst of the four widths that fire, behind two widths at NVEC=1 that spill nothing. The
+// largest regression, k=8 at +18.6%, is at NVEC=1 with four accumulators in a sixteen-register
+// file. A mechanism that predicts the worst outcome at the widest register block predicts the
+// opposite of what was measured.
 //
 // The reading was also taken where it could not see the effect. Only the NVEC=3 and NVEC=4 deep
 // instantiations survive as out-of-line symbols; NVEC=1 and NVEC=2 are inlined and carry no
-// symbol, so there is no disassembly for them. NVEC=3 is k=17..24 and is not a board width at
+// symbol, so there is no disassembly for them. NVEC=3 is k=17..24 and is not a measured width at
 // all. So both the spill count and the doubled prefetch volume (1.00 per nonzero against the
-// shipped kernel's 0.50) are measured only at the two vector counts the board either never runs
-// or runs at one width, and extrapolating them to NVEC=1 is exactly the move that fails when a
+// shipped kernel's 0.50) are measured only at the two vector counts the measurement either never
+// ran or ran at one width, and extrapolating them to NVEC=1 is exactly the move that fails when a
 // mechanism is characterised where its effect is smallest.
 //
 // What the register budget is worth stating for: it is ALREADY enforced, weakly, by the switch
@@ -1457,7 +1466,7 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // instantiated at UNROLL=4 only, under a comment saying NVEC*UNROLL accumulators must stay
 // resident. The 16-accumulator case at NVEC=4, UNROLL=4 is the one that rule lets through, and
 // the 23 spills are what that costs. Tightening it is defensible on the disassembly alone. It is
-// not an explanation of the board.
+// not an explanation of the measured slowdown.
 //
 // A row-length minimum does not address any of this. Every candidate still standing is paid per
 // nonzero or per row, not per row-length band, and the one cost that is measured -- the spill --
@@ -1518,9 +1527,9 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // (UNROLL-1)*K adds, both paid per row whatever the row holds, so its cost per nonzero FALLS as rows
 // lengthen, while the gather's is roughly flat. Two curves like that cross once.
 //
-// Measured on both hosts, served-over-withheld within each degree band, ladder arms chosen to be band
-// edges so no arm is ever partial inside a band (chain69 on x86, two probes x two seeds x two dtypes,
-// 302 matrices; the k1lad ladder on ARM, two seeds):
+// Measured on both hosts, served-over-withheld within each degree band, the arms' degree thresholds
+// chosen to be band edges so no arm is ever partial inside a band (on x86, two probes x two seeds x
+// two dtypes, 302 matrices; on ARM, a sweep of degree thresholds, two seeds):
 //
 //   x86 float32:  deg<1 0.978-0.983 | 2-4 0.987-0.992 | 4-8 0.984-0.994 | 8-64 1.002-1.010
 //                 | 64-256 1.100-1.117 | >=256 1.097-1.146
@@ -1541,10 +1550,10 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // band from 0.968 to 1.004 -- costs about 1.8% at k=2 below degree 1 (z -2.9 on float32, z -4.6 on
 // float64) while gaining 1-2% at degrees 1-4.
 //
-// Correctness: chain70 -- the two compiled objects differ, the kernel fires at k=1 in every degree
-// band and at no other width (verified by output diff, since two summation orders cannot agree
-// bitwise), 60 matrices agree with a dense reference at atol=rtol=1e-3, and the full suite passes
-// against the hookless candidate.
+// Correctness: the two compiled objects differ, the kernel fires at k=1 in every degree band and
+// at no other width (verified by output diff, since two summation orders cannot agree bitwise), 60
+// matrices agree with a dense reference at atol=rtol=1e-3, and the full suite passes against the
+// hookless candidate.
 #ifndef SCORCH_NARROWK_EXACT_K1
 #  define SCORCH_NARROWK_EXACT_K1 1
 #endif
@@ -1601,8 +1610,8 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // over five passes on each host:
 //
 //              float32                      float64
-//   redwood    k=2 1.2186  k=3 1.2061       k=2 1.0712  k=3 1.0458
-//   MKT        k=2 1.1708  k=3 1.0999       k=2 0.9603  k=3 0.8819
+//   i9-14900K  k=2 1.2186  k=3 1.2061       k=2 1.0712  k=3 1.0458
+//   EPYC 9334  k=2 1.1708  k=3 1.0999       k=2 0.9603  k=3 0.8819
 //
 // float32 is a two-host gain of 10-22%. float64 is +5 to +7% on one host and -4 to -12% on the
 // other, and it is not noise: the MULT=2 arm, which cannot reach that band because a matrix of
@@ -1621,18 +1630,18 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // Leaving float64 at 1 makes it bit-identical to what ships today, which is a stronger guarantee
 // than any host predicate would give.
 // float32's multiplier is 8 on x86 and the shared 1 everywhere else, and BOTH halves of that are
-// measured. This is the ladder's threshold, not its depth: at 8 a matrix of mean degree under 16
-// gets unroll 1, 16-32 gets 2, and 32 up keeps the shipped 4.
+// measured. This is the halving loop's threshold, not its depth: at 8 a matrix of mean degree under
+// 16 gets unroll 1, 16-32 gets 2, and 32 up keeps the shipped 4.
 //
-// x86, mean degree 8-16, target group, against the shipped multiplier. Five builds over five
-// passes on each host, and the numbers survive one-vote-per-family weighting (9 families on
-// redwood, 3 on MKT), so they are not one generated family repeated:
+// x86, mean degree 8-16, target group, against the shipped multiplier. Five builds over five passes
+// on each host, and the numbers survive one-vote-per-family weighting (9 families on the Intel Core
+// i9-14900K, 3 on the AMD EPYC 9334), so they are not one generated family repeated:
 //
 //               per-matrix          per-family
-//   redwood     k=2 1.2186          1.2181        k=3 1.2061 -> 1.2496
-//   MKT         k=2 1.1708          1.2004        k=3 1.0999 -> 1.1013
+//   i9-14900K   k=2 1.2186          1.2181        k=3 1.2061 -> 1.2496
+//   EPYC 9334   k=2 1.1708          1.2004        k=3 1.0999 -> 1.1013
 //
-// Against MKL that moves the cell count, which is the goal it serves: on MKT's target group,
+// Against MKL that moves the cell count, which is the goal it serves: on the EPYC's target group,
 // width 2 goes from 18 of 18 below MKL to 2 of 18, and width 3 from 18 to 3. The two survivors,
 // connectus and relat8, are far outside the band and the threshold cannot reach them.
 //
@@ -1656,11 +1665,11 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // What the gate emits, checked rather than argued, because a define inside an #ifndef is exactly
 // the kind of thing that silently does not fire:
 //
-//   x86 fires.  Three objects from this tree: the default, the same tree with _F32 forced to 8,
-//   and forced to 1. The default and the forced-8 build are BYTE-IDENTICAL (sha 700d8b5d, 1536048
-//   bytes) and both differ from forced-1. A presence count of the ladder's own comparison
-//   immediates was tried first and is worthless -- `cmp $0x1` occurs 615 times in the object for
-//   unrelated reasons, so its presence proves nothing and its absence was never expected.
+//   x86 fires.  Three objects from this tree: the default, the same tree with _F32 forced to 8, and
+//   forced to 1. The default and the forced-8 build are BYTE-IDENTICAL (1536048 bytes) and both
+//   differ from forced-1. A presence count of the halving loop's own comparison immediates was
+//   tried first and is worthless -- `cmp $0x1` occurs 615 times in the object for unrelated
+//   reasons, so its presence proves nothing and its absence was never expected.
 //
 //   ARM is untouched.  Pre-gate against gated, same source otherwise: identical disassembly over
 //   169165 instructions.
@@ -1687,17 +1696,17 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 #  define SCORCH_NARROWK_EXACT_DEGUNROLL_MULT_F64 SCORCH_NARROWK_EXACT_DEGUNROLL_MULT
 #endif
 
-// The ladder above trades per-row setup, which scales with the UNROLL, against useful work, which
-// scales with the mean degree TIMES THE WIDTH: an exact-width row does `exact_width` multiply-adds
-// per nonzero, not one. SCORCH_NARROWK_EXACT_DEGUNROLL_MULT_F32 = 8 ignores the width, and chain184
-// measured the cost of that at the narrowest width.
+// The halving loop above trades per-row setup, which scales with the UNROLL, against useful work,
+// which scales with the mean degree TIMES THE WIDTH: an exact-width row does `exact_width`
+// multiply-adds per nonzero, not one. SCORCH_NARROWK_EXACT_DEGUNROLL_MULT_F32 = 8 ignores the
+// width, and the measurement below priced that at the narrowest width.
 //
-// redwood, float32, the pinned corpus's target group, one balanced 3-pass rotation, gate against
-// the tip it ships on. Widths 2 and 3 -- what the constant was raised for -- read 1.1937 and 1.1998
-// against A/A floors of 0.9995 and 1.0005. Width 1 reads 0.9824 against a 1.0026 floor, and the
-// whole of it is one degree band:
+// Intel Core i9-14900K, float32, the target group of a fixed corpus, one balanced 3-pass rotation,
+// gate against the tree it ships on. Widths 2 and 3 -- what the constant was raised for -- read
+// 1.1937 and 1.1998 against A/A floors of 0.9995 and 1.0005. Width 1 reads 0.9824 against a 1.0026
+// floor, and the whole of it is one degree band:
 //
-//   k=1 by mean-degree band   c0b floor    gate      n
+//   k=1 by mean-degree band   A/A floor    gate      n
 //     <4                        1.0019    1.0018     1
 //     8-16                       0.9989    1.0402    22
 //     16-32                      1.0085    0.8792    12   <-- every matrix slower
@@ -1707,49 +1716,50 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // Twelve of twelve slower, across TEN families, so it is not one shape: lhr71 0.8157, lhr71c
 // 0.8158, TSOPF_FS_b39_c19 0.8193, shipsec8 0.8514, qa8fk 0.8816, filter3D_E 0.8850, barrier2-12
 // 0.8947, barrier2-9 0.8981, barrier2-10 0.9080, qa8fm 0.9166, xenon2 0.9212, 2cubes_sphere 0.9562.
-// Per-family geomean 0.8750. Mechanism is exact: MULT=8 makes the ladder take unroll 2 rather than 4
-// for mean degree 16..31, and every one of those matrices sits at 16.2-28.8. At widths 2 and 3 that
-// same halving is the win, because there are two or three multiply-adds per nonzero to hide the
-// per-row setup behind; at width 1 there is one.
+// Per-family geomean 0.8750. Mechanism is exact: MULT=8 makes the halving loop take unroll 2 rather
+// than 4 for mean degree 16..31, and every one of those matrices sits at 16.2-28.8. At widths 2 and
+// 3 that same halving is the win, because there are two or three multiply-adds per nonzero to hide
+// the per-row setup behind; at width 1 there is one.
 //
 // REVERTED. There is no width-1 multiplier, and the measurements are why.
 //
-// chain185 gave the shipped constant (1 at width 1, so unroll 4 from mean degree 4 upward) a proper
-// grid: 37 target matrices, 8 position- and predecessor-balanced passes, both hosts, and for the
-// first time an identical corpus on both. Against the pre-gate behaviour at width 1 it reads, on
-// redwood (i9-14900K, AVX2 only):
+// A follow-up gave the shipped constant (1 at width 1, so unroll 4 from mean degree 4 upward) a
+// proper grid: 37 target matrices, 8 position- and predecessor-balanced passes, both hosts, and for
+// the first time an identical corpus on both. Against the pre-gate behaviour at width 1 it reads,
+// on an Intel Core i9-14900K (AVX2 only):
 //
 //     mean degree 16-32, n=12    unroll 4 beats unroll 2 by 12.6%   [1.0980, 1.1567]
 //     mean degree  8-16, n=22    unroll 1 beats unroll 4 by  5.2%   [0.9336, 0.9658]
 //     whole target group         a wash: +0.7%, CI -2.0% to +3.7%
 //
-// So the constant wins the band chain184 measured and loses the band next door, which holds nearly
-// twice as many matrices. That is the sawtooth this file's ladder comment describes -- setup is
-// 2*UNROLL-1 scalar operations per row, so the setup-to-work ratio peaks just above each threshold
-// -- and a multiplier of 1 lands 8-16 on the worst point of it.
+// So the constant wins the band measured above and loses the band next door, which holds nearly
+// twice as many matrices. That is the sawtooth the comment on SCORCH_NARROWK_EXACT_DEGUNROLL_MULT
+// describes -- setup is 2*UNROLL-1 scalar operations per row, so the setup-to-work ratio peaks just
+// above each threshold -- and a multiplier of 1 lands 8-16 on the worst point of it.
 //
-// On MKT (EPYC 9334, Zen4) every one of those cells is flat: 1.0005 in 16-32 and 1.0018 in 8-16,
+// On an AMD EPYC 9334 (Zen 4) every one of those cells is flat: 1.0005 in 16-32 and 1.0018 in 8-16,
 // both inside the floor. The hosts do not compile the same kernel. `-march=native` defines
 // __AVX512F__ and __AVX512VL__ on Zen4 and nothing on Raptor Lake, whose AVX-512 is fused off, and
-// MKT's object carries 2565 zmm instructions and 56 mask-register uses in the SpMM symbols. The
-// unroll trade is scalar per-row setup against vector work, and AVX-512 masking removes the
+// the EPYC's object carries 2565 zmm instructions and 56 mask-register uses in the SpMM symbols.
+// The unroll trade is scalar per-row setup against vector work, and AVX-512 masking removes the
 // remainder structure the trade is made of. THE WIDTH-1 UNROLL QUESTION IS AVX2-ONLY, so anything
-// that ever ships for it must be gated on !defined(__AVX512F__) and be provably inert on an
-// AVX-512 build.
+// that ever ships for it must be gated on !defined(__AVX512F__) and be provably inert on an AVX-512
+// build.
 //
 // What IS confirmed on both hosts is the gate above at the widths it was raised for: reverting it
 // costs 15.1-16.6% at width 2 and 11.1-22.1% at width 3. The gate stays. Only its width-1 side
-// effect is open, and the ladder cannot express the answer -- it halves from 4, so every multiplier
-// it admits passes through unroll 2, while the measured cells want 1 below 16 and 4 above.
-// SCORCH_NARROWK_EXACT_UNROLL_W1_FORCE below is how that gets measured directly.
-// A MEASUREMENT HOOK for the width-1 unroll, not a policy. chain185 put the ladder's two reachable
-// width-1 decisions against each other over 37 matrices and 8 balanced passes, and the trade is
-// not monotonic in degree: at mean degree 16-32 unroll 4 beats unroll 2 by 12.6%, while at 8-16
-// unroll 1 beats unroll 4 by 5.2%. The 8-16 band holds 22 of the 37 target matrices, so the
-// multiplier that fixes one band breaks the other, and over the whole group width 1 comes out a
-// wash. That is the sawtooth this file's ladder comment already describes -- setup is 2*UNROLL-1
-// scalar operations per row, so the ratio peaks just above each threshold -- but no multiplier the
-// ladder admits can express "1 below 16, 4 above": every one of them passes through unroll 2.
+// effect is open, and the halving loop cannot express the answer -- it halves from 4, so every
+// multiplier it admits passes through unroll 2, while the measured cells want 1 below 16 and 4
+// above. SCORCH_NARROWK_EXACT_UNROLL_W1_FORCE below is how that gets measured directly.
+// A MEASUREMENT HOOK for the width-1 unroll, not a policy. The grid above put the halving loop's
+// two reachable width-1 decisions against each other over 37 matrices and 8 balanced passes, and
+// the trade is not monotonic in degree: at mean degree 16-32 unroll 4 beats unroll 2 by 12.6%,
+// while at 8-16 unroll 1 beats unroll 4 by 5.2%. The 8-16 band holds 22 of the 37 target matrices,
+// so the multiplier that fixes one band breaks the other, and over the whole group width 1 comes
+// out a wash. That is the sawtooth the comment on SCORCH_NARROWK_EXACT_DEGUNROLL_MULT already
+// describes -- setup is 2*UNROLL-1 scalar operations per row, so the ratio peaks just above each
+// threshold -- but no multiplier the halving loop admits can express "1 below 16, 4 above": every
+// one of them passes through unroll 2.
 //
 // Rather than guess a third constant, a build sets this to force one unroll at width 1 so each
 // candidate can be read off per band directly. 0 is the shipped value and the #if in spmm.h means
@@ -1760,7 +1770,7 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 //
 // Measured by forcing the width-1 unroll to 1, 2 and 4 in four builds that differ only in one
 // immediate operand, on 37 SuiteSparse matrices over 8 passes counterbalanced in both position and
-// predecessor. On redwood (i9-14900K, AVX2 only), ratios against unroll 4:
+// predecessor. On an Intel Core i9-14900K (AVX2 only), ratios against unroll 4:
 //
 //     mean degree  8-16, n=22   unroll 1  0.9594 [0.9423, 0.9777]   unroll 2  1.0336
 //     mean degree 16-32, n=12   unroll 1  1.1925 [1.1143, 1.2860]   unroll 2  1.1265 [1.0958, 1.1591]
@@ -1775,7 +1785,7 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // spread at widths 2, 3, 4 and 8 -- where this constant is not consulted -- was at most 0.51%,
 // which bounds the code-layout contribution to the numbers above.
 //
-// ZERO ON AVX-512 AND ON FLOAT64, deliberately. MKT (EPYC 9334, Zen4) reads every one of these
+// ZERO ON AVX-512 AND ON FLOAT64, deliberately. An AMD EPYC 9334 (Zen 4) reads every one of these
 // cells flat, because `-march=native` gives it AVX-512 there and masking removes the remainder
 // structure the per-row setup trade is made of; its 16-32 bin was additionally unreadable, its
 // identical-source control sitting 2.12% off parity under a co-tenant job. float64 was never in
@@ -1866,19 +1876,20 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // per nonzero. The object says otherwise. GCC 13 vectorizes the nonzero loop, has
 // no hardware gather for B_val[A1_crd[p]*K] -- the K values of a row are a
 // contiguous group, not a stride-1 element -- and fakes one per lane. In the
-// shipped object on mkt1 (Zen4), scorch_spmm_row_narrow_exact<float, 2, 4>'s main
-// counted loop is 294 instructions: 105 shuffles against 8 packed FMAs covering 16
-// nonzeros. That is 6.6 shuffle instructions per nonzero to avoid 2 FLOPs, and at
-// Zen4's 2 shuffles per cycle it costs ~3.3 cycles per nonzero where four scalar
-// loads at 3 loads per cycle cost ~1.33.
+// shipped object on an AMD EPYC 9334 (Zen 4),
+// scorch_spmm_row_narrow_exact<float, 2, 4>'s main counted loop is 294
+// instructions: 105 shuffles against 8 packed FMAs covering 16 nonzeros. That is
+// 6.6 shuffle instructions per nonzero to avoid 2 FLOPs, and at Zen4's 2 shuffles
+// per cycle it costs ~3.3 cycles per nonzero where four scalar loads at 3 loads per
+// cycle cost ~1.33.
 //
 // MEASURED, kernel in isolation, three arms in ONE binary so no process boundary
-// separates them (mkt1, g++ 13, shipped flags, nnz fixed at 2^20, 7 reps, arms
-// interleaved ABBA). Arm "vec" is the shipped kernel, "sca" is the same source with
-// -fno-tree-vectorize, "rowvec" is this kernel; a third copy of "vec" under another
-// name gives the floor. rowvec/vec over 40 cells spanning k in {2,3,4}, UNROLL in
-// {4,8}, mean degree in {8,32,64,256,1024} and a B that is L1-resident (1024 rows)
-// or not (2^20 rows):
+// separates them (an AMD EPYC 9334, g++ 13, shipped flags, nnz fixed at 2^20, 7
+// reps, arms interleaved ABBA). Arm "vec" is the shipped kernel, "sca" is the same
+// source with -fno-tree-vectorize, "rowvec" is this kernel; a third copy of "vec"
+// under another name gives the floor. rowvec/vec over 40 cells spanning k in
+// {2,3,4}, UNROLL in {4,8}, mean degree in {8,32,64,256,1024} and a B that is
+// L1-resident (1024 rows) or not (2^20 rows):
 //
 //   k=2: 1.289 .. 2.536      k=3: 1.352 .. 2.865      k=4: 1.769 .. 3.233
 //
@@ -1893,9 +1904,10 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // on uniform-degree synthetic CSR. The end-to-end figure on the real dispatch path
 // against MKL is a separate measurement and the only one that decides the default.
 //
-// THE END-TO-END FIGURE, which is what turned it on. mkt1, the fixed 200-matrix screening
-// sample (100 SuiteSparse, 100 DLMC), today's code against this switch alone in two builds of
-// one tree, both run orders, the production launch path, MKL timed in the same process:
+// THE END-TO-END FIGURE, which is what turned it on. On an AMD EPYC 9334, the fixed 200-matrix
+// screening sample (100 SuiteSparse, 100 DLMC), today's code against this switch alone in two
+// builds of one tree, both run orders, the production launch path, MKL timed in the same
+// process:
 //
 //   float32       back to back     in a pipeline     cold        (base/rowvec time, gmean)
 //     k=1          1.00 .. 1.04     0.97 .. 1.04     1.02 .. 1.07
@@ -1916,8 +1928,9 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 //
 // On the largest matrices the scalar kernel was slower at k=2 and k=3 than at k=4 -- af_shell7
 // (17.6M nonzeros) took 1149/1419 us at k=2/3 and 787 at k=4 -- and the row-as-vector kernel
-// takes 665/711, ahead of MKL's 756/932. Confirmed on one x86 host so far; redwood (AVX2 only,
-// a different microarchitecture for the k=3 masked load and store) is still to run it.
+// takes 665/711, ahead of MKL's 756/932. Confirmed on one x86 host so far; an Intel Core
+// i9-14900K (AVX2 only, a different microarchitecture for the k=3 masked load and store) is
+// still to run it.
 //
 // The 256-bit form (double k=3, 24 bytes) came after, measured the same way against the
 // 128-bit-only build: double k=3 back to back 1.125..1.134 SuiteSparse and 1.233..1.275 DLMC,
@@ -1942,21 +1955,22 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // carry both. Both default to the combined value, so a build that names neither emits what it
 // emitted before, and every harness written against SCORCH_NARROWK_EXACT_HI keeps its meaning.
 //
-// The split is here because the pending measurement needs it. Re-reading the retired mr2h arm
+// The split is here because the pending measurement needs it. Re-reading a retired arm
 // (EXACT_HI=1 with multi-row) over only the matrices where the KERNEL is most of the call -- nnz
 // >= 1e6, a threshold taken from the floor measurement and not from this arm -- gives, as the
-// geomean of c0/arm over 18 matrices on MKT and 37 on redwood, with the same-code c0/c0b pair
-// beside it:
+// geomean of base/arm over 18 matrices on an AMD EPYC 9334 and 37 on an Intel Core i9-14900K,
+// with the same-code A/A ratio (base against a second build of the same code) beside it:
 //
-//              MKT k=2   MKT k=3   redwood k=2   redwood k=3   floors (MKT / redwood)
-//   float32     1.1588    1.4657        1.0157        1.1581    1.015-1.026 / 1.001-1.009
-//   float64     1.0850    1.2263        0.9566        1.0294    0.995-1.001 / 0.998-0.999
+//              EPYC k=2  EPYC k=3  i9-14900K k=2  i9-14900K k=3  floors (EPYC / i9-14900K)
+//   float32     1.1588    1.4657         1.0157         1.1581    1.015-1.026 / 1.001-1.009
+//   float64     1.0850    1.2263         0.9566         1.0294    0.995-1.001 / 0.998-0.999
 //
-// improving 17/18 and 18/18 of MKT's and 28/37 and 36/37 of redwood's on float32; and on float64
-// 11/18 and 14/18 on MKT against 9/37 and 27/37 on redwood. So width 3 wants the vector kernel on
-// both hosts and both dtypes, and width 2 wants it on float32 on both hosts but NOT on float64 on
-// redwood, where it is a 4.3% regression that improves only 9 of 37 matrices. One combined number
-// has to give up one of those; 1 for float32 and 2 for float64 gives up neither.
+// improving 17/18 and 18/18 of the EPYC's and 28/37 and 36/37 of the i9-14900K's on float32; and on
+// float64 11/18 and 14/18 on the EPYC against 9/37 and 27/37 on the i9-14900K. So width 3 wants the
+// vector kernel on both hosts and both dtypes, and width 2 wants it on float32 on both hosts but
+// NOT on float64 on the i9-14900K, where it is a 4.3% regression that improves only 9 of 37
+// matrices. One combined number has to give up one of those; 1 for float32 and 2 for float64 gives
+// up neither.
 //
 // Not yet shipped as that pair: the numbers above are a re-analysis of an arm that ran for a
 // different purpose, and the arm that isolates EXACT_HI from multi-row is queued on both hosts with
@@ -1967,12 +1981,12 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // SCORCH_SPMM_HALFVEC_F32/_F64, SCORCH_SPMM_MULTIROW_ROWS_F32/_F64, the pair below, and the
 // ISA-conditional SCORCH_NARROWK_EXACT_K1_MINDEG all split by dtype, and they all split at the same
 // underlying thing: how a B row of N elements sits in a vector register. A gathered B row pulls a
-// 64-byte line and uses N*sizeof(T) of it, and the dense width sweep on MKT put the below-MKL COUNT
-// on one curve against that footprint in bytes -- 43 and 30 cells at 8 bytes, 15 and 10 at 32, 3
-// and 3 at 64, zero by 80 -- for both dtypes at the same byte width and not the same element count.
-// So the four pairs are neighbours: each is a boundary on one quantity, discretised where its own
-// mechanism changes sign, and whoever moves one should look at the other three rather than treat
-// them as unrelated knobs.
+// 64-byte line and uses N*sizeof(T) of it, and the dense width sweep on an AMD EPYC 9334 put the
+// below-MKL COUNT on one curve against that footprint in bytes -- 43 and 30 cells at 8 bytes, 15
+// and 10 at 32, 3 and 3 at 64, zero by 80 -- for both dtypes at the same byte width and not the
+// same element count. So the four pairs are neighbours: each is a boundary on one quantity,
+// discretised where its own mechanism changes sign, and whoever moves one should look at the other
+// three rather than treat them as unrelated knobs.
 //
 // They are NOT one expression, and should not be replaced by one. Four independently measured
 // constants beat one unmeasured formula, and each measured a different sign change: the mask's
@@ -2009,16 +2023,16 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // read identically on a six-thread host, and they differed by 0.7% (1.0154 against 1.0087
 // on float32). The resolved count is raised per shape and is bounded by
 // omp_get_num_procs(), which is 18 there, so it straddles 16 and the ceiling blocked the
-// gate on exactly the shapes whose count had been raised. The pool the surrounding pipeline
-// runs is 6 there and 24 on redwood -- a factor of four apart, shape-independent, and it is
-// the quantity the contention argument is actually about.
+// gate on exactly the shapes whose count had been raised. The pool the surrounding
+// pipeline runs is 6 there and 24 on an Intel Core i9-14900K -- a factor of four apart,
+// shape-independent, and it is the quantity the contention argument is actually about.
 //
 // The partition buys A's inter-call L2 residency and pays a setup plus a claim per chunk;
 // the shared counter buys perfect load balance and pays contention on one atomic line.
 // Contention scales with the number of workers, so which cost binds is a question about
-// the pool: on redwood's 24 the counter is the bottleneck and the partition wins even on
-// tiny products (no-partition / partition = 0.785 pooled, 65% of cells more than 10%
-// behind), while on the M5's 12 it is not, and on the 70 matrices where the partition
+// the pool: on the i9-14900K's 24 the counter is the bottleneck and the partition wins
+// even on tiny products (no-partition / partition = 0.785 pooled, 65% of cells more than
+// 10% behind), while on the M5's 12 it is not, and on the 70 matrices where the partition
 // regresses there -- 100 KB of A that was never leaving L2, so no residency to win -- the
 // counter wins 1.0303 and every home-range variant loses (no stealing 0.9826,
 // front-stealing 0.9682).
@@ -2037,19 +2051,19 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 // has to clear a higher bar than going from 1 to 2.
 //
 // 2 is where the measurement puts it, over 582 raises on two hosts and both dtypes
-// (redwood i9-14900K, Apple M5), scored on whether any admitted cell came out more
-// than 10% slower than the un-raised arm on the kernel timer:
-//     gate                        redwood                 M5
+// (an Intel Core i9-14900K and an Apple M5), scored on whether any admitted cell
+// came out more than 10% slower than the un-raised arm on the kernel timer:
+//     gate                        i9-14900K               M5
 //     no gate            212 admitted, 30 harmed   370 admitted, 91 harmed
 //     1 grain / worker   162 admitted, 18 harmed   320 admitted, 76 harmed
 //     2 grains / worker   64 admitted,  0 harmed   156 admitted,  0 harmed
 //     4 grains / worker   48 admitted,  0 harmed   116 admitted,  0 harmed
 // 2 is the smallest value with no harm on either host, so it is the one that keeps
-// the most of the win: +24% (redwood) / +33% (M5) on the cells it admits. Zero
+// the most of the win: +24% (i9-14900K) / +33% (M5) on the cells it admits. Zero
 // harmed out of 64 is not luck -- same-code noise alone puts 4-7% of cells below
 // 0.9 on this grid, so a merely neutral set of 64 would show three or four.
 //
-// It is deliberately conservative. It declines 80 redwood cells that were better
+// It is deliberately conservative. It declines 80 i9-14900K cells that were better
 // than 1.15x, because the alternative rules that keep those (bounding on the work
 // the raise moves off the critical path) each harmed one to three cells, and the
 // performance convention here does not trade a regression for an average.
@@ -2066,13 +2080,14 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 #  define SCORCH_CHUNK_MAX 64L
 #endif
 
-// Dense-output parallel zero-fill threshold (scorch/csrc/kernel_support.h scorch_zero_dense,
-// called by the JIT dense-output kernels): minimum OUTPUT BYTES at which the zero
-// is parallelized across all cores. Below this a single memset is used — fork/join
-// would exceed the saving. 256 KB keeps >= 2 pages per thread even at 32 threads
-// and has a clear no-regression margin above the serial/parallel crossover (~32-64
-// KB on redwood); every meaningful win (large outputs) is >= 1 MB. This is a
-// zero-fill span threshold, NOT a work grain, so it is bytes rather than flop/nnz.
+// Dense-output parallel zero-fill threshold (scorch/csrc/kernel_support.h
+// scorch_zero_dense, called by the JIT dense-output kernels): minimum OUTPUT BYTES at
+// which the zero is parallelized across all cores. Below this a single memset is used —
+// fork/join would exceed the saving. 256 KB keeps >= 2 pages per thread even at 32
+// threads and has a clear no-regression margin above the serial/parallel crossover
+// (~32-64 KB on an Intel Core i9-14900K); every meaningful win (large outputs) is
+// >= 1 MB. This is a zero-fill span threshold, NOT a work grain, so it is bytes rather
+// than flop/nnz.
 #ifndef SCORCH_MEMSET_GRAIN_BYTES
 #  define SCORCH_MEMSET_GRAIN_BYTES 262144L
 #endif
@@ -2130,14 +2145,14 @@ inline int scorch_nthreads(long work, long rows, long grain_default = SCORCH_GRA
 // what the thread rule is working with has to be able to ask, rather than restate the derivation
 // and drift from it.
 //
-// Nothing reads this yet. It exists because chain46 made the resolved thread count the largest
-// single error on the scoreboard -- forcing eight threads took the cells behind MKL from 78/231 to
-// 15/231 on float32 and 52/231 to 15/231 on float64, with the optimum flat at a median of 8 in
-// every row band above 128 rows while the rule's median ran 9, 13, then 32 -- and eight is exactly
-// this host's P-core count. That is a hypothesis about the mechanism, not a decided rule; the ARM
-// host has previously wanted its E-cores RECRUITED for a bandwidth-bound kernel, so the two may
-// disagree. Either way the count has to be available and inspectable before a rule can be written
-// in terms of it.
+// Nothing reads this yet. It exists because a measurement found the resolved thread count to be the
+// largest single error in the comparison against MKL -- forcing eight threads took the cells behind
+// MKL from 78/231 to 15/231 on float32 and 52/231 to 15/231 on float64, with the optimum flat at a
+// median of 8 in every row band above 128 rows while the rule's median ran 9, 13, then 32 -- and
+// eight is exactly the P-core count of the Intel Core i9-14900K it was measured on. That is a
+// hypothesis about the mechanism, not a decided rule; the ARM host has previously wanted its
+// E-cores RECRUITED for a bandwidth-bound kernel, so the two may disagree. Either way the count has
+// to be available and inspectable before a rule can be written in terms of it.
 //
 // How it is derived, per platform:
 //   Linux -- count physical cores whose thread_siblings_list names more than one CPU. On Intel
@@ -2202,7 +2217,7 @@ inline int scorch_pcore_count() {
     // two-CPU container it would still answer 8. That is wrong in the safe direction for a cap --
     // a ceiling above the resolved count never binds -- but it is wrong, and this is a host
     // property other rules may come to read. On both project machines the bound is inactive:
-    // 8 against 32 procs on redwood, 6 against 18 on the M5.
+    // 8 against 32 procs on an Intel Core i9-14900K, 6 against 18 on the M5.
     const int hw = scorch_num_procs();
     if (best > 0) return (hw > 0 && best > hw) ? hw : best;
     return hw > 0 ? hw : 1;
@@ -2222,7 +2237,7 @@ inline int scorch_pcore_count() {
 //
 // Why the distinction earns its keep: a sparse SpMM row loop is bound by memory, not by
 // issue width, so a second thread on the same physical core adds contention and fork/join
-// cost without adding bandwidth. Measured on MKT (AMD EPYC 9334, one socket, pool 32 over 16
+// cost without adding bandwidth. Measured on an AMD EPYC 9334 (one socket, pool 32 over 16
 // physical cores) one worker per physical core is 17-45% faster than one per logical CPU at
 // every width from 1 to 64 wherever the count can be lowered at all.
 //
@@ -2408,26 +2423,28 @@ inline int scorch_spmm_nthreads(long work, long rows, int nthreads_override,
     if (e && *e) { long v = std::atol(e); if (v >= 0) nnz_per_thread = v; } }
 #endif
   // Whether the nonzero statement is allowed to fire at all. Unconditionally it is a
-  // null: over 2172 redwood cells it reads 1.2579 against back-stealing's 1.2670 on
-  // float32 and 1.2362 against 1.2374 on float64. That null is a gain and a loss
-  // cancelling. Scored against the same-code floor inside each region, it is 1.1109
-  // (float32, z=3.38) and 1.1542 (float64, z=3.18) on the 42 cells with few rows and
-  // very high degree, and 0.9837 (float32, z=-2.63) on the 276 cells with few rows and
-  // ordinary degree. So both conditions are load-bearing: the row cap has to be leaving
-  // most of the machine idle AND each row has to still have thousands of nonzeros to
-  // chew. kl02 (71 rows, degree 2993) is the shape it is for; a 64-row pruned-ResNet
-  // layer at degree 288 with 18432 nonzeros in total is the shape it must not catch.
+  // null: over 2172 cells on an Intel Core i9-14900K it reads 1.2579 against
+  // back-stealing's 1.2670 on float32 and 1.2362 against 1.2374 on float64. That null
+  // is a gain and a loss cancelling. Scored against the same-code floor inside each
+  // region, it is 1.1109 (float32, z=3.38) and 1.1542 (float64, z=3.18) on the 42 cells
+  // with few rows and very high degree, and 0.9837 (float32, z=-2.63) on the 276 cells
+  // with few rows and ordinary degree. So both conditions are load-bearing: the row cap
+  // has to be leaving most of the machine idle AND each row has to still have thousands
+  // of nonzeros to chew. kl02 (71 rows, degree 2993) is the shape it is for; a 64-row
+  // pruned-ResNet layer at degree 288 with 18432 nonzeros in total is the shape it must
+  // not catch.
   //
   // Both thresholds are read off one host and one corpus, so both are hooks and the
   // compiled-in defaults leave the rule OFF. Promote them only once the M5 and the
   // held-out large-A corpus agree.
   //
   // Re-measured with equal environment-variable counts across arms, which the first
-  // measurement did not have: over 2660 redwood cells the rule reads 1.1125 (float32,
-  // z=3.38) and 1.1926 (float64, z=5.31) inside this gate against floors of 1.0180 and
-  // 0.9956, and the cells below MKL there fall 53 -> 47 and 48 -> 40. The earlier null
-  // was the arm being charged for naming two extra knobs. Capping at the caller's pool
-  // costs x86 nothing (1.1059 / 1.1978), so if that is what ARM needs it is free here.
+  // measurement did not have: over 2660 cells on the i9-14900K the rule reads 1.1125
+  // (float32, z=3.38) and 1.1926 (float64, z=5.31) inside this gate against floors of
+  // 1.0180 and 0.9956, and the cells below MKL there fall 53 -> 47 and 48 -> 40. The
+  // earlier null was the arm being charged for naming two extra knobs. Capping at the
+  // caller's pool costs x86 nothing (1.1059 / 1.1978), so if that is what ARM needs it
+  // is free here.
   //
   // What a HOOKED grid cannot decide is whether the rule is inert where it cannot fire.
   // Outside the gate all four variants read 0.9863-0.9962 with z from -6 to -19, ordered
@@ -2484,13 +2501,14 @@ inline int scorch_spmm_nthreads(long work, long rows, int nthreads_override,
     long by_nnz = nnz / nnz_per_thread;
     if (by_nnz > rows) by_nnz = rows;      // one worker per row is the hard ceiling
     // ... and optionally at the pool the CALLER manages rather than at the machine.
-    // Inside the gate above the rule reads 1.1109/1.1542 on redwood and 0.934/0.948 on
-    // the M5, and the candidate mechanism for that disagreement is here: the widened
-    // count is capped by omp_get_num_procs(), which is 32 against torch's 24 on redwood
-    // but 18 against torch's 6 on the M5. So the same rule widens kl02 from 4 workers to
-    // 22 inside a 24-thread pool on one host and to 18 -- three times the pool, pulling
-    // in twelve efficiency cores -- on the other. Capping at the override makes the ARM
-    // widening 4 -> 6 and leaves the x86 widening untouched, which is the claim to test.
+    // Inside the gate above the rule reads 1.1109/1.1542 on an Intel Core i9-14900K and
+    // 0.934/0.948 on the M5, and the candidate mechanism for that disagreement is here:
+    // the widened count is capped by omp_get_num_procs(), which is 32 against torch's
+    // 24 on the i9-14900K but 18 against torch's 6 on the M5. So the same rule widens
+    // kl02 from 4 workers to 22 inside a 24-thread pool on one host and to 18 -- three
+    // times the pool, pulling in twelve efficiency cores -- on the other. Capping at
+    // the override makes the ARM widening 4 -> 6 and leaves the x86 widening untouched,
+    // which is the claim to test.
     if (ceil_cap_pool && nthreads_override > 0 && by_nnz > (long)nthreads_override)
       by_nnz = (long)nthreads_override;
     if (by_nnz > rows_axis) rows_axis = by_nnz;
@@ -2654,8 +2672,8 @@ inline int scorch_spmm_nthreads(long work, long rows, int nthreads_override,
     // The case for it looked strong. On a 32-logical-CPU allocation over 16 physical cores, forcing
     // one worker per core is 1.24-1.35x on the native symbol at every width below two million
     // nonzeros, on both dtypes, and it flips cells from losing to beating MKL. Neither of the
-    // project's other hosts is affected: redwood's pool of 24 IS its 24 physical cores and the M5's
-    // is 6 against 18, so min() leaves both untouched by construction.
+    // project's other hosts is affected: an Intel Core i9-14900K's pool of 24 IS its 24 physical
+    // cores and the M5's is 6 against 18, so min() leaves both untouched by construction.
     //
     // Two gates then failed, independently.
     //
@@ -2686,7 +2704,7 @@ inline int scorch_spmm_nthreads(long work, long rows, int nthreads_override,
     //
     // A second min(), so the effective cap is the SMALLER of the caller's pool and the
     // core count. That is what makes it inert on both of the project's existing hosts by
-    // construction rather than by measurement: redwood caps at min(24, 24) and the M5 at
+    // construction rather than by measurement: the i9-14900K caps at min(24, 24) and the M5 at
     // min(6, 18), both unchanged, while an allocation of 32 logical CPUs over 16 physical
     // cores caps at 16 instead of 32.
     // Compiled out entirely when the constant is 0 and the hooks are off, rather than left
@@ -2980,7 +2998,7 @@ inline long scorch_spmm_split_seg(const int* A1_pos, long rows, long k, long ele
 // rest of the team has finished. 47 SuiteSparse matrices of at least 150K nonzeros have a row
 // holding more than 2/64 of them -- degme's widest row has 624079 of its 8.1M nonzeros, 7.7%,
 // against a fair share of 4.2% on 24 workers. Three of them (ins2, rajat30, ASIC_100k) read
-// 0.88-0.97 of MKL cold at widths 1-2 on mkt1 with every row whole.
+// 0.88-0.97 of MKL cold at widths 1-2 on an AMD EPYC 9334 with every row whole.
 //
 // A row is wide when its degree exceeds nnz/SCORCH_SPMM_SPLIT_REFN: a fixed reference width and
 // not the pool, so which rows are segmented, and so how their sums associate, depends on the
@@ -3322,8 +3340,8 @@ inline int neon_regtile()   { SCORCH_FLAG_BODY("SCORCH_NEON_REGTILE",     neon_r
 // same pipeline as the drop-in SpMM -- the SDDMM of its gradient (sparse_grad.h) is the other --
 // launches by the same rule. A second kernel launching its own way is not merely slower in
 // isolation: under libgomp a parallel region of a different width than torch's pool releases or
-// re-creates pool threads, 300 us per alternation on MKT (see the launch in spmm_csr_v2_core for
-// the measurements behind both rules).
+// re-creates pool threads, 300 us per alternation on an AMD EPYC 9334 (see the launch in
+// spmm_csr_v2_core for the measurements behind both rules).
 
 // Whether a multi-worker call will run on torch's full-width team (scorch_spmm_nthreads'
 // `full_team`): under libgomp, exactly when the caller asked for it or the process-wide flag

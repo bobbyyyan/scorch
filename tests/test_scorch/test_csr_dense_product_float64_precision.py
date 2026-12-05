@@ -1,17 +1,15 @@
-"""Float64 products of a CSR matrix and a dense operand keep float64 precision
-(series step 30).
+"""Float64 products of a CSR matrix and a dense operand keep float64 precision.
 
-The shipped performance line (864745d) computed ``einsum("ik,kj->ij")`` of a
-float64 CSR matrix and a dense float64 matrix at float32 precision: every row was
-off by 1e-7 to 4e-7, at 5 rows and at 1,024, whether the CSR operand came from a
-torch CSR tensor or from ``to_sparse("ds")``, while ``matmul`` and the
-matrix-vector ``einsum`` on the same operand were exact (sapling 85225,
-2026-10-16).  The suite's usual tolerance (``assert_close``, 1e-3) cannot tell a
-float32 result from a float64 one, so these tests compare each result with a
-float64 reference to a relative 1e-12: in several result formats, both automatic
-arms, both ways of making the CSR operand, and both sizes.  Every value is
-positive, so no reference entry comes from cancellation and an elementwise
-relative bound holds; row 1 is empty, so its entries must be exactly zero.
+The previous version computed ``einsum("ik,kj->ij")`` of a float64 CSR matrix and a
+dense float64 matrix at float32 precision: every row was off by 1e-7 to 4e-7, at 5 rows
+and at 1,024, whether the CSR operand came from a torch CSR tensor or from
+``to_sparse("ds")``, while ``matmul`` and the matrix-vector ``einsum`` on the same
+operand were exact (Intel Xeon E5-2640 v4, 2026-10-16).  The suite's usual tolerance
+(``assert_close``, 1e-3) cannot tell a float32 result from a float64 one, so these tests
+compare each result with a float64 reference to a relative 1e-12: in several result
+formats, both automatic arms, both ways of making the CSR operand, and both sizes.
+Every value is positive, so no reference entry comes from cancellation and an
+elementwise relative bound holds; row 1 is empty, so its entries must be exactly zero.
 
 The judge fails a NaN or an infinity explicitly.  A control shows that it rejects
 a planted NaN and the reference rounded through float32.
