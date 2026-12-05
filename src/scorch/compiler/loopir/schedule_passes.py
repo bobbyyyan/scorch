@@ -115,6 +115,7 @@ from typing import (
     cast,
 )
 
+from ...exceptions import _PicklableError
 from ...format import LevelType
 from ..diagnostics import VerificationError
 from ..identity import IndexId
@@ -232,7 +233,7 @@ class SchedulePassDefect:
     message: str
 
 
-class SchedulePassError(Exception):
+class SchedulePassError(_PicklableError):
     """A verified program/plan pair is outside the migrated schedule families."""
 
     def __init__(self, defect: SchedulePassDefect) -> None:

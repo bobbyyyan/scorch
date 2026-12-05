@@ -21,7 +21,10 @@ variant on two input families (``FAMILIES``: the operands as drawn, and the same
 empty rows forced, below), each judged; a kernel is correct only when it is correct on both,
 and the empty-row family is the one recorded for timing.  Each run goes through a hook on
 ``utils._load_validated_prepared_kernel``: every generated kernel the call loads is wrapped,
-and each ``evaluate`` call records the kernel's ``.so`` path and its arguments.  One call
+and each ``evaluate`` call records the kernel's ``.so`` path, how it is loaded (``kind``:
+``scorch_kernel_abi``, a library with the C interface of ``csrc/kernel_abi.h`` that
+``scorch_ops.load_generated_kernel`` loads; or ``python_extension``, a Torch extension module
+an older tree built, which Python imports) and its arguments.  One call
 may run several kernels: the public call converts an operand to another layout before the
 program's own kernel, or the result after it, and the new compiler's plan may convert operands
 too.  Which operand is converted is a schedule decision, so every kernel call of the route is
@@ -114,6 +117,26 @@ class _Recording:
 
     def __getattr__(self, name):
         return getattr(self._module, name)
+
+
+def kernel_identity(module):
+    """How the timing step loads ``module`` again: its file, the kind of library it is,
+    and for a C-interface library the function name ``load_generated_kernel`` expects.
+
+    A tree from before generated kernels left Torch returns a Python extension module
+    (``__file__``); a later one returns ``scorch_ops.GeneratedKernel`` (``path``,
+    ``function_name``). Anything else stops the capture rather than being timed as
+    something it is not.
+    """
+
+    kind = type(module).__name__
+    if kind == "GeneratedKernel" and type(module).__module__ == "scorch_ops":
+        return dict(
+            kernel=module.path, kind="scorch_kernel_abi", function=module.function_name
+        )
+    if kind == "module" and hasattr(module, "__file__"):
+        return dict(kernel=module.__file__, kind="python_extension")
+    raise TypeError(f"a generated kernel loaded as {type(module).__module__}.{kind}")
 
 
 _REAL_LOAD = U._load_validated_prepared_kernel
@@ -379,16 +402,12 @@ def record_call(key, variant, before):
         return {"kernel": None}
     kernels = []
     for position, (module, args) in enumerate(calls):
-        so_path = module.__file__
+        identity = kernel_identity(module)
         args_file = os.path.join(OUT, "args", f"{key}.{variant}.{LABEL}.{position}.pt")
         torch.save(list(args), args_file)
-        kernels.append(
-            dict(
-                kernel=so_path,
-                args=args_file,
-                sha256=hashlib.sha256(open(so_path, "rb").read()).hexdigest(),
-            )
-        )
+        with open(identity["kernel"], "rb") as library:
+            digest = hashlib.sha256(library.read()).hexdigest()
+        kernels.append(dict(identity, args=args_file, sha256=digest))
     MAIN["call"] = list(calls)
     return {
         # The last kernel called; ``kernels`` is what is timed.

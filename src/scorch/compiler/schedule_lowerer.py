@@ -701,6 +701,7 @@ def _rewrite_stmt_access_sequence(
                 template_args=stmt.template_args,
                 args=rewritten_args,
                 result_storage=stmt.result_storage,
+                local_callable=stmt.local_callable,
             )
         elif isinstance(stmt, llir.MemberCallStmt):
             rewritten_base, base_count = _rewrite_expr_access(
@@ -744,6 +745,7 @@ def _rewrite_stmt_access_sequence(
                     template_args=stmt.call.template_args,
                     args=rewritten_args,
                     result_storage=stmt.call.result_storage,
+                    local_callable=stmt.call.local_callable,
                 ),
             )
         rewritten_stmts.append(rewritten_stmt)
@@ -1034,6 +1036,7 @@ def _redirect_sparse_prefetch(
                 llir.Literal(0, llir.DataType.INT),
                 llir.Literal(1, llir.DataType.INT),
             ),
+            local_callable=False,
         ),
     )
     sparse_loop.body = [replacement, *retained]

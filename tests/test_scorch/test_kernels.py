@@ -6,12 +6,6 @@ from itertools import product
 import pytest
 import torch
 
-# Six tests below build a kernel with torch.utils.cpp_extension.load_inline.  The
-# attribute exists only once the submodule has been imported; Scorch imports it on
-# first compile, so without this line those tests fail whenever they are the first
-# in their process to compile.
-import torch.utils.cpp_extension
-
 import scorch
 import scorch.ops as scorch_ops
 from scorch import STensor, einsum, utils
@@ -29,12 +23,8 @@ from scorch.compiler.cin_lowerer import CINLowerer
 from scorch.compiler.codegen import LLIRLowerer
 from scorch.ops import lower_and_exec_cin, matmul
 from scorch.storage import TensorIndex
-from scorch.utils import (
-    get_extra_cflags,
-    get_extra_ldflags,
-    jit_preamble_text,
-    parse_format,
-)
+from scorch.utils import parse_format
+from tests.test_scorch.generated_kernel_support import build_generated_kernel
 
 # indent 2 pretty print
 pp = pprint.PrettyPrinter(indent=2)
@@ -579,15 +569,7 @@ def test_spmm_ds_ds_ds_ikj_gustavson():
 
     print(cpp_code)
 
-    header_cpp_code = jit_preamble_text()
-
-    module = torch.utils.cpp_extension.load_inline(
-        name="kernel",
-        cpp_sources=[header_cpp_code, cpp_code],
-        functions=["evaluate"],
-        extra_cflags=get_extra_cflags(["-O3"]),
-        extra_ldflags=get_extra_ldflags(),
-    )
+    module = build_generated_kernel(cpp_code)
 
     tensor_a_torch = torch.Tensor(
         [
@@ -725,15 +707,7 @@ def test_spmm_ds_ds_ds_kij_outer():
     llir_lowerer = LLIRLowerer()
     cpp_code = llir_lowerer.lower_llir(lowered_llir)
 
-    header_cpp_code = jit_preamble_text()
-
-    module = torch.utils.cpp_extension.load_inline(
-        name="kernel",
-        cpp_sources=[header_cpp_code, cpp_code],
-        functions=["evaluate"],
-        extra_cflags=get_extra_cflags(["-O3"]),
-        extra_ldflags=get_extra_ldflags(),
-    )
+    module = build_generated_kernel(cpp_code)
 
     tensor_b_torch = torch.Tensor(
         [
@@ -1076,15 +1050,7 @@ def test_spmm_ss_dd_dd_ikj_gustavson():
 
     print(cpp_code)
 
-    header_cpp_code = jit_preamble_text()
-
-    module = torch.utils.cpp_extension.load_inline(
-        name="kernel",
-        cpp_sources=[header_cpp_code, cpp_code],
-        functions=["evaluate"],
-        extra_cflags=get_extra_cflags(["-O3"]),
-        extra_ldflags=get_extra_ldflags(),
-    )
+    module = build_generated_kernel(cpp_code)
 
     tensor_a_torch = torch.Tensor(
         [
@@ -1194,15 +1160,7 @@ def test_spmm_ds_dd_dd_ikj_gustavson():
 
     print(cpp_code)
 
-    header_cpp_code = jit_preamble_text()
-
-    module = torch.utils.cpp_extension.load_inline(
-        name="kernel",
-        cpp_sources=[header_cpp_code, cpp_code],
-        functions=["evaluate"],
-        extra_cflags=get_extra_cflags(["-O3"]),
-        extra_ldflags=get_extra_ldflags(),
-    )
+    module = build_generated_kernel(cpp_code)
 
     tensor_a_torch = torch.Tensor(
         [
@@ -1313,15 +1271,7 @@ def test_spmm_ds_ds_ds_ikj_gustavson_random():
 
     print(cpp_code)
 
-    header_cpp_code = jit_preamble_text()
-
-    module = torch.utils.cpp_extension.load_inline(
-        name="kernel",
-        cpp_sources=[header_cpp_code, cpp_code],
-        functions=["evaluate"],
-        extra_cflags=get_extra_cflags(["-O3"]),
-        extra_ldflags=get_extra_ldflags(),
-    )
+    module = build_generated_kernel(cpp_code)
 
     tensor_a_torch = torch.rand(dim_n, dim_n)
     tensor_b_torch = torch.rand(dim_n, dim_n)
@@ -1414,15 +1364,7 @@ def test_spmm_ss_ds_ds_ikj_gustavson():
 
     print(cpp_code)
 
-    header_cpp_code = jit_preamble_text()
-
-    module = torch.utils.cpp_extension.load_inline(
-        name="kernel",
-        cpp_sources=[header_cpp_code, cpp_code],
-        functions=["evaluate"],
-        extra_cflags=get_extra_cflags(["-O3"]),
-        extra_ldflags=get_extra_ldflags(),
-    )
+    module = build_generated_kernel(cpp_code)
 
     tensor_a_torch = torch.Tensor(
         [

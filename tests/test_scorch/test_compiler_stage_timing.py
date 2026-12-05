@@ -1378,7 +1378,16 @@ def test_timing_is_excluded_from_source_name_request_and_cache_identity(
         "extra_ldflags",
         "build_directory",
         "build_options",
+        # Recorded by code generation, and not compared.
+        "packaged_header_lines",
+        # Made from cpp_sources and packaged_header_lines, and not compared.
+        "source_parts",
     )
+    assert (
+        first_prepared.request.packaged_header_lines  # type: ignore[attr-defined]
+        == second_prepared.request.packaged_header_lines  # type: ignore[attr-defined]
+    )
+    assert first_prepared.request.source_parts == second_prepared.request.source_parts  # type: ignore[attr-defined]
     assert first_prepared.request.name == second_prepared.request.name  # type: ignore[attr-defined]
     assert first_prepared.request.cpp_sources == second_prepared.request.cpp_sources  # type: ignore[attr-defined]
     assert first_prepared.cache_key == second_prepared.cache_key  # type: ignore[attr-defined]
@@ -1456,13 +1465,16 @@ def test_known_nnz_extent_is_independent_across_full_compilations(
     )
     assert (
         sum(
-            source.count("int64_t _known_nnz = A_values.size(0);")
+            source.count(
+                "int64_t _known_nnz = ::scorch_input_values_length(scorch_call, 0);"
+            )
             for source in prepared_builds[0].request.cpp_sources
         )
         == 1
     )
     assert any(
-        "torch::empty({_known_nnz}, torch::kFloat32);" in source
+        "::scorch_array D_values_array = "
+        "::scorch_array_empty<float>(scorch_call, _known_nnz);" in source
         for source in prepared_builds[0].request.cpp_sources
     )
     assert prepared_builds[0].request.build_options is options.build
@@ -1862,10 +1874,10 @@ def test_forged_scheduled_cin_fails_adapter_with_exact_prior_records(
     )
     with pytest.raises(InvalidSchedule) as timed_failure:
         lowered = lowerer._lower_owned_IndexStmt(forged)
-        cpp = LLIRLowerer(compile_options=options).lower_llir(lowered)
+        generated = LLIRLowerer(compile_options=options).lower_generated_source(lowered)
         ops._prepare_generated_kernel_build(  # pragma: no cover
             options.build.preamble_source,
-            cpp,
+            generated,
             options,
             context,
         )
@@ -2091,7 +2103,7 @@ def test_legality_verification_is_nonsemantic_and_plans_are_independent() -> Non
         ("cin_pass", _EINSUM_PREFIX_THROUGH_ADAPTER),
         ("abi", _EINSUM_PREFIX_THROUGH_ADAPTER),
         ("kernel_abi_input_prologue", _EINSUM_PREFIX_THROUGH_ADAPTER),
-        ("kernel_abi_validation", _EINSUM_PREFIX_THROUGH_ADAPTER),
+        ("kernel_abi_entry_bindings", _EINSUM_PREFIX_THROUGH_ADAPTER),
         ("kernel_abi_extra_prologue", _EINSUM_PREFIX_THROUGH_ADAPTER),
         (
             "kernel_abi_function",
@@ -2150,10 +2162,10 @@ def test_stage_failures_raise_original_error_and_suppress_all_later_stages(
             "emit_input_prologue",
             _raise_same(error),
         )
-    elif failure_site == "kernel_abi_validation":
+    elif failure_site == "kernel_abi_entry_bindings":
         monkeypatch.setattr(
             TorchCppKernelABI,
-            "emit_validation",
+            "emit_entry_bindings",
             _raise_same(error),
         )
     elif failure_site == "kernel_abi_extra_prologue":
@@ -2227,7 +2239,7 @@ def test_stage_failures_raise_original_error_and_suppress_all_later_stages(
         ]
     elif failure_site in {
         "kernel_abi_input_prologue",
-        "kernel_abi_validation",
+        "kernel_abi_entry_bindings",
         "kernel_abi_extra_prologue",
     }:
         assert context.llir_pass_run_records == ()
@@ -2878,15 +2890,15 @@ def test_prepared_build_rejects_detached_request_cache_and_path_before_native_wo
     monkeypatch.setattr(utils, "_so_cache", {})
     monkeypatch.setattr(
         utils,
-        "_build_and_load_extension",
+        "_build_and_load_kernel",
         lambda request: (_ for _ in ()).throw(
             AssertionError("invalid carrier reached native compilation")
         ),
     )
     monkeypatch.setattr(
         utils,
-        "_load_extension_file",
-        lambda name, path: (_ for _ in ()).throw(
+        "_load_kernel_library",
+        lambda request, path: (_ for _ in ()).throw(
             AssertionError("invalid carrier reached native loading")
         ),
     )
@@ -3034,9 +3046,9 @@ def test_malformed_assembled_member_call_fails_owner_and_suppresses_later_stages
         object.__setattr__(
             malformed,
             "base",
-            llir.Var("values_torch", llir.DataType.TORCH_TENSOR),
+            llir.Var("values_array", llir.DataType.SCORCH_ARRAY),
         )
-        object.__setattr__(malformed, "member", "data_ptr")
+        object.__setattr__(malformed, "member", "data")
         object.__setattr__(malformed, "template_args", (llir.DataType.FLOAT32,))
         object.__setattr__(malformed, "args", [])
         return [
@@ -3151,22 +3163,23 @@ def test_known_nnz_size_construction_failure_fails_result_abi_owner(
             ]
             assert len(matches) == 1
             initializer = matches[0]
-            assert type(initializer.value) is llir.MemberCall
-            call = cast(llir.MemberCall, initializer.value)
-            assert type(call.base) is llir.Var
-            base = cast(llir.Var, call.base)
+            # ::scorch_input_values_length(scorch_call, <input>)
+            assert type(initializer.value) is llir.FunctionCall
+            call = cast(llir.FunctionCall, initializer.value)
             assert call.template_args == ()
-            assert len(call.args) == 1
-            assert type(call.args[0]) is llir.Literal
-            extent = cast(llir.Literal, call.args[0])
+            assert len(call.args) == 2
+            assert type(call.args[0]) is llir.Var
+            receiver = cast(llir.Var, call.args[0])
+            assert type(call.args[1]) is llir.Literal
+            input_index = cast(llir.Literal, call.args[1])
             observed.append(
                 (
                     initializer.var.name,
                     initializer.var.type,
-                    base.name,
-                    base.type,
-                    call.member,
-                    cast(int, extent.value),
+                    receiver.name,
+                    receiver.type,
+                    call.name,
+                    cast(int, input_index.value),
                 )
             )
             raise error
@@ -3212,9 +3225,9 @@ def test_known_nnz_size_construction_failure_fails_result_abi_owner(
         (
             "_known_nnz",
             llir.DataType.INT64,
-            "A_values",
-            llir.DataType.TORCH_TENSOR,
-            "size",
+            llir.KERNEL_CALL,
+            llir.DataType.CONST_PTR_SCORCH_KERNEL_CALL,
+            "::scorch_input_values_length",
             0,
         )
     ]
@@ -3278,21 +3291,22 @@ def test_malformed_known_nnz_size_fails_dynamic_owner_and_suppresses_later_stage
         ]
         assert len(matches) == 1
         initializer = matches[0]
-        assert type(initializer.value) is llir.MemberCall
-        call = cast(llir.MemberCall, initializer.value)
-        assert type(call.base) is llir.Var
-        base = cast(llir.Var, call.base)
-        assert len(call.args) == 1
-        assert type(call.args[0]) is llir.Literal
-        extent = cast(llir.Literal, call.args[0])
+        # ::scorch_input_values_length(scorch_call, <input>)
+        assert type(initializer.value) is llir.FunctionCall
+        call = cast(llir.FunctionCall, initializer.value)
+        assert len(call.args) == 2
+        assert type(call.args[0]) is llir.Var
+        receiver = cast(llir.Var, call.args[0])
+        assert type(call.args[1]) is llir.Literal
+        input_index = cast(llir.Literal, call.args[1])
         injected.append(
             (
                 initializer.var.name,
                 initializer.var.type,
-                base.name,
-                base.type,
-                call.member,
-                cast(int, extent.value),
+                receiver.name,
+                receiver.type,
+                call.name,
+                cast(int, input_index.value),
             )
         )
         object.__setattr__(call, "args", list(call.args))
@@ -3332,13 +3346,13 @@ def test_malformed_known_nnz_size_fails_dynamic_owner_and_suppresses_later_stage
         (
             "_known_nnz",
             llir.DataType.INT64,
-            "A_values",
-            llir.DataType.TORCH_TENSOR,
-            "size",
+            llir.KERNEL_CALL,
+            llir.DataType.CONST_PTR_SCORCH_KERNEL_CALL,
+            "::scorch_input_values_length",
             0,
         )
     ]
-    assert diagnostic.code == "invalid_member_call_args"
+    assert diagnostic.code == "invalid_function_call_args"
     assert diagnostic.path == ("root", "[22]", "value", "args")
     assert diagnostic.stage == "LLIR rewrite"
     assert diagnostic.pass_name == "rewrite_dynamic_vector_accesses"
@@ -3512,7 +3526,7 @@ def test_malformed_tiled_stack_decl_fails_first_pass_and_suppresses_later_stages
 
 
 @pytest.mark.parametrize("route", ("dense_capacity", "known_nnz"))
-def test_malformed_torch_empty_extent_fails_dynamic_owner_and_suppresses_later_stages(
+def test_malformed_result_array_count_fails_dynamic_owner_and_suppresses_later_stages(
     monkeypatch: pytest.MonkeyPatch,
     route: str,
 ) -> None:
@@ -3539,6 +3553,9 @@ def test_malformed_torch_empty_extent_fails_dynamic_owner_and_suppresses_later_s
     original_initialization = ResultTensorAssembler.emit_value_array_init
     injected_extents: list[str] = []
 
+    class UnknownResultCount(llir.Var):
+        pass
+
     def emit_malformed_extent(self: ResultTensorAssembler) -> list[llir.Stmt]:
         statements = original_initialization(self)
         for statement in statements:
@@ -3547,13 +3564,17 @@ def test_malformed_torch_empty_extent_fails_dynamic_owner_and_suppresses_later_s
             initializer = cast(llir.VarInit, statement)
             if type(initializer.value) is not llir.FunctionCall:
                 continue
+            # ::scorch_array_empty<T>(scorch_call, <count>)
             call = cast(llir.FunctionCall, initializer.value)
-            if call.name != "torch::empty" or type(call.args[0]) is not llir.Array:
+            if call.name != "::scorch_array_empty" or len(call.args) != 2:
                 continue
-            extent = cast(llir.Array, call.args[0])
-            child = cast(llir.Var, extent.values[0])
-            injected_extents.append(child.name)
-            object.__setattr__(extent, "data_type", "int64_t")
+            count = cast(llir.Var, call.args[1])
+            injected_extents.append(count.name)
+            object.__setattr__(
+                call,
+                "args",
+                (call.args[0], UnknownResultCount(count.name, count.type)),
+            )
         return statements
 
     monkeypatch.setattr(
@@ -3598,10 +3619,11 @@ def test_malformed_torch_empty_extent_fails_dynamic_owner_and_suppresses_later_s
 
     diagnostic = failure.value.diagnostic
     assert injected_extents == [expected_extent]
-    assert diagnostic.code == "invalid_array_data_type"
+    assert diagnostic.code == "unknown_llir_node"
+    assert diagnostic.node_type == "UnknownResultCount"
     assert diagnostic.stage == "LLIR rewrite"
     assert diagnostic.pass_name == "rewrite_dynamic_vector_accesses"
-    assert diagnostic.path[-4:] == ("value", "args", "[0]", "data_type")
+    assert diagnostic.path[-3:] == ("value", "args", "[1]")
     assert _stage_values(context) == [
         *_EINSUM_PREFIX_THROUGH_ADAPTER,
         CompilerStageId.RESULT_ABI_ASSEMBLY.value,
@@ -3800,27 +3822,25 @@ def test_malformed_known_nnz_coordinate_owner_fails_result_abi_and_stops_later_w
             if type(statement) is not llir.VarInit:
                 continue
             initializer = cast(llir.VarInit, statement)
-            if not initializer.var.name.endswith("_crd_torch"):
+            if not initializer.var.name.endswith("_crd_array"):
                 continue
             if type(initializer.value) is not llir.FunctionCall:
                 continue
+            # ::scorch_array_empty<int>(scorch_call, _known_nnz)
             call = cast(llir.FunctionCall, initializer.value)
-            if call.name != "torch::empty" or type(call.args[0]) is not llir.Array:
+            if call.name != "::scorch_array_empty" or len(call.args) != 2:
                 continue
-            extent = cast(llir.Array, call.args[0])
-            child = cast(llir.Var, extent.values[0])
-            injected.append((initializer.var.name, child.name, child.type))
+            count = cast(llir.Var, call.args[1])
+            injected.append((initializer.var.name, count.name, count.type))
             if malformation == "forged_field":
-                object.__setattr__(extent, "data_type", "int64_t")
+                object.__setattr__(call, "template_args", ("int",))
             else:
                 object.__setattr__(
-                    extent,
-                    "values",
+                    call,
+                    "args",
                     (
-                        UnknownCoordinateExtent(
-                            child.name,
-                            child.type,
-                        ),
+                        call.args[0],
+                        UnknownCoordinateExtent(count.name, count.type),
                     ),
                 )
             break
@@ -3857,21 +3877,15 @@ def test_malformed_known_nnz_coordinate_owner_fails_result_abi_and_stops_later_w
 
     diagnostic = failure.value.diagnostic
     assert injected == [
-        ("D0_crd_torch", "_known_nnz", llir.DataType.INT64),
+        ("D0_crd_array", "_known_nnz", llir.DataType.INT64),
     ]
     if malformation == "forged_field":
-        assert diagnostic.code == "invalid_array_data_type"
-        assert diagnostic.path[-4:] == ("value", "args", "[0]", "data_type")
+        assert diagnostic.code == "invalid_function_call_template_arg"
+        assert diagnostic.path[-3:] == ("value", "template_args", "[0]")
     else:
         assert diagnostic.code == "unknown_llir_node"
         assert diagnostic.node_type == "UnknownCoordinateExtent"
-        assert diagnostic.path[-5:] == (
-            "value",
-            "args",
-            "[0]",
-            "values",
-            "[0]",
-        )
+        assert diagnostic.path[-3:] == ("value", "args", "[1]")
     assert diagnostic.stage == "LLIR rewrite"
     assert diagnostic.pass_name == "rewrite_dynamic_vector_accesses"
     assert _stage_values(context) == [
@@ -3914,7 +3928,7 @@ def test_malformed_known_nnz_coordinate_owner_fails_result_abi_and_stops_later_w
     assert suppressed.value.diagnostic.code == "failed_compilation"
 
 
-def test_malformed_final_qualified_name_fails_dynamic_owner_and_suppresses_later_stages(
+def test_malformed_final_result_array_type_fails_dynamic_owner_and_suppresses_later_stages(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     specs = _spmm_specs()
@@ -3930,6 +3944,8 @@ def test_malformed_final_qualified_name_fails_dynamic_owner_and_suppresses_later
     injected_names: list[tuple[str, str, llir.DataType]] = []
 
     def emit_malformed_dtype(self: ResultTensorAssembler) -> list[llir.Stmt]:
+        # The values array's element type: the template argument of
+        # ::scorch_array_empty<T>(scorch_call, <count>), forged to a string.
         statements = original_initialization(self)
         for statement in statements:
             if type(statement) is not llir.VarInit:
@@ -3938,23 +3954,11 @@ def test_malformed_final_qualified_name_fails_dynamic_owner_and_suppresses_later
             if type(initializer.value) is not llir.FunctionCall:
                 continue
             call = cast(llir.FunctionCall, initializer.value)
-            if (
-                call.name != "torch::empty"
-                or type(call.args[1]) is not llir.QualifiedName
-            ):
+            if call.name != "::scorch_array_empty":
                 continue
-            dtype_name = cast(llir.QualifiedName, call.args[1])
-            injected_names.append(
-                (dtype_name.namespace, dtype_name.name, dtype_name.data_type)
-            )
-            malformed = object.__new__(llir.QualifiedName)
-            object.__setattr__(malformed, "namespace", "torch::detail")
-            object.__setattr__(malformed, "name", dtype_name.name)
-            object.__setattr__(malformed, "data_type", dtype_name.data_type)
-            initializer.value = llir.FunctionCall(
-                name=call.name,
-                args=(call.args[0], malformed),
-            )
+            (element,) = call.template_args
+            injected_names.append((initializer.var.name, call.name, element))
+            object.__setattr__(call, "template_args", (element.value,))
         return statements
 
     monkeypatch.setattr(
@@ -3987,12 +3991,12 @@ def test_malformed_final_qualified_name_fails_dynamic_owner_and_suppresses_later
 
     diagnostic = failure.value.diagnostic
     assert injected_names == [
-        ("torch", "kFloat32", llir.DataType.TORCH_SCALAR_TYPE),
+        ("C_values_array", "::scorch_array_empty", llir.DataType.FLOAT32),
     ]
-    assert diagnostic.code == "invalid_qualified_name_namespace"
+    assert diagnostic.code == "invalid_function_call_template_arg"
     assert diagnostic.stage == "LLIR rewrite"
     assert diagnostic.pass_name == "rewrite_dynamic_vector_accesses"
-    assert diagnostic.path[-4:] == ("value", "args", "[1]", "namespace")
+    assert diagnostic.path[-3:] == ("value", "template_args", "[0]")
     assert _stage_values(context) == [
         *_EINSUM_PREFIX_THROUGH_ADAPTER,
         CompilerStageId.RESULT_ABI_ASSEMBLY.value,
@@ -4033,12 +4037,12 @@ def test_malformed_final_qualified_name_fails_dynamic_owner_and_suppresses_later
     assert suppressed.value.diagnostic.code == "failed_compilation"
 
 
-def test_malformed_intermediate_qualified_name_fails_first_managed_pass(
+def test_malformed_intermediate_member_call_fails_first_managed_pass(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     schedule = Schedule(
         loop_order=("q", "r", "c"),
-        tag="malformed-intermediate-qualified-name",
+        tag="malformed-intermediate-member-call",
     )
     specs = (
         TensorSpec(
@@ -4061,6 +4065,8 @@ def test_malformed_intermediate_qualified_name_fails_first_managed_pass(
     original_lower_outer_consumer = CINLowerer.lower_outer_ConsumerIndexStmt
     injected_names: list[tuple[str, str, llir.DataType]] = []
 
+    # The where-statement temporary's coordinate count, read from its vector in
+    # place (``T0_crd_vec.size()``), with its member forged to a non-identifier.
     def lower_with_malformed_dtype(
         self: CINLowerer,
         statement: IndexStmt,
@@ -4070,16 +4076,11 @@ def test_malformed_intermediate_qualified_name_fails_first_managed_pass(
         def inject(value: object) -> None:
             if injected_names:
                 return
-            if type(value) is llir.QualifiedName:
-                qualified_name = cast(llir.QualifiedName, value)
-                injected_names.append(
-                    (
-                        qualified_name.namespace,
-                        qualified_name.name,
-                        qualified_name.data_type,
-                    )
-                )
-                object.__setattr__(qualified_name, "namespace", "torch::detail")
+            if type(value) is llir.MemberCall and value.member == "size":
+                call = cast(llir.MemberCall, value)
+                base = cast(llir.Var, call.base)
+                injected_names.append((base.name, call.member, base.type))
+                object.__setattr__(call, "member", "size()")
                 return
             if isinstance(value, llir.Node):
                 for child in vars(value).values():
@@ -4122,12 +4123,12 @@ def test_malformed_intermediate_qualified_name_fails_first_managed_pass(
 
     diagnostic = failure.value.diagnostic
     assert injected_names == [
-        ("torch", "kInt", llir.DataType.TORCH_SCALAR_TYPE),
+        ("T0_crd_vec", "size", llir.DataType.STD_VECTOR_C_INT),
     ]
-    assert diagnostic.code == "invalid_qualified_name_namespace"
+    assert diagnostic.code == "invalid_member_call_member"
     assert diagnostic.stage == "LLIR transformation"
     assert diagnostic.pass_name == "insert_sparse_prefetch"
-    assert diagnostic.path[-1] == "namespace"
+    assert diagnostic.path[-1] == "member"
     assert _stage_values(context) == _EINSUM_PREFIX_THROUGH_ADAPTER
     assert context.llir_pass_run_records == ()
     assert later_calls == []

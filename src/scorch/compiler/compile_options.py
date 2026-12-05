@@ -10,6 +10,7 @@ from __future__ import annotations
 import functools
 import glob
 import hashlib
+import json
 import math
 import os
 import platform
@@ -18,6 +19,7 @@ import shutil
 import sys
 import subprocess
 import sysconfig
+import tempfile
 import weakref
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
@@ -76,9 +78,32 @@ class IndexWidthPolicy(Enum):
 
 
 class ABIPolicy(Enum):
-    """Native wrapper ABI emitted by the current JIT compiler."""
+    """Native interface emitted by the current JIT compiler: a kernel library with
+    csrc/kernel_abi.h's interface table and entry point, loaded by scorch_ops."""
 
-    TORCH_CPP_EXTENSION = "torch_cpp_extension_v1"
+    SCORCH_KERNEL_LIBRARY = "scorch_kernel_library_v1"
+
+
+class KernelCxxRuntime(Enum):
+    """How a generated kernel library holds the C++ runtime (libstdc++ and libgcc).
+
+    A process holds one libstdc++, the first one loaded, and ``import torch`` loads the
+    system's. A kernel built by a newer compiler can need symbols that one lacks, and
+    then it cannot load: gcc 13 instantiates std::string's members in a C++20
+    translation unit itself, and they call ``_M_replace_cold`` (GLIBCXX_3.4.31), where
+    the system libstdc++ of Ubuntu 20.04 ends at GLIBCXX_3.4.28.
+
+    STATIC links the runtime into the library, its symbols kept local, so the library
+    needs only libc, libm and the OpenMP runtime, and loads whatever libstdc++ the
+    process holds. Nothing of the runtime crosses the kernel's interface: kernel_abi.h
+    is C (arrays, callbacks, and release functions that live in the library), and no
+    exception leaves the library. SHARED links the shared libraries, as kernels were
+    linked before: on Darwin, where libc++ is part of the system, and with a toolchain
+    that has no static archive (Fedora packages libstdc++-static on its own).
+    """
+
+    STATIC = "static"
+    SHARED = "shared"
 
 
 class CompilerABICheckPolicy(Enum):
@@ -558,6 +583,9 @@ class KernelBuildOptions:
     # without a probe holds those three strings instead, as the key did before.
     toolchain_identity: Tuple[object, ...] = ()
     toolchain_probe: str = ""
+    # How a kernel library holds the C++ runtime (KernelCxxRuntime), decided when the
+    # snapshot is made: STATIC where the compiler driver finds the static archives.
+    kernel_cxx_runtime: KernelCxxRuntime = KernelCxxRuntime.SHARED
 
     def __post_init__(self) -> None:
         enum_fields = (
@@ -586,6 +614,7 @@ class KernelBuildOptions:
                 self.compiler_wrapper_policy,
                 CompilerWrapperPolicy,
             ),
+            ("kernel_cxx_runtime", self.kernel_cxx_runtime, KernelCxxRuntime),
         )
         for field_name, enum_value, expected_type in enum_fields:
             if type(enum_value) is not expected_type:
@@ -601,6 +630,12 @@ class KernelBuildOptions:
                     "invalid_darwin_toolchain",
                     "build.darwin_toolchain",
                     "Darwin builds require exact DarwinToolchainOptions",
+                )
+            if self.kernel_cxx_runtime is not KernelCxxRuntime.SHARED:
+                _raise_options_error(
+                    "invalid_kernel_cxx_runtime",
+                    "build.kernel_cxx_runtime",
+                    "Darwin kernels link the system's shared C++ runtime",
                 )
         elif self.darwin_toolchain is not None:
             _raise_options_error(
@@ -874,9 +909,11 @@ class KernelBuildOptions:
             self.scorch_python_path,
             self.cxx_compiler,
             self.cxx_compiler_from_environment,
+            self.kernel_cxx_runtime.value,
             # PATH, and the driver's and wrapper's paths found through it, enter only
             # as the programs they resolve to.
             self.toolchain_identity,
+            # Last, as the key has always ended (tests read it there).
             preamble_digest,
         )
 
@@ -1289,9 +1326,13 @@ def _validate_supported_build_flags(
             ("-I/opt/homebrew/opt/libomp/include",),
             ("-I/usr/local/opt/libomp/include",),
         )
+        # torch's include directory, for the <omp.h> beside its libomp, when it has one.
+        torch_include_path = os.path.join(os.path.dirname(build.torch_path), "include")
+        openmp_header_tails = ((), (f"-isystem{torch_include_path}",))
         supported_cflags = {
-            _BASE_CFLAGS + production_tail + include_tail + tune_suffix
+            _BASE_CFLAGS + production_tail + include_tail + header_tail + tune_suffix
             for include_tail in include_tails
+            for header_tail in openmp_header_tails
         }
         supported_direct_cflags = {
             _BASE_CFLAGS + direct_tail + include_tail + tune_suffix
@@ -1438,14 +1479,36 @@ def clear_build_snapshot_cache() -> None:
     cache keys of the parses that succeeded (``parsed_options_key``), so a call that
     skipped the parse makes it again.
 
+    The static C++ runtime verdicts kept in the process (``_static_cxx_runtime_links``,
+    ``_StaticCxxRuntimeState``) are forgotten too, and from then on the process asks the
+    compiler driver which archives it would link before it reuses a verdict kept on
+    disk: the verdict is reused only if the driver still finds the same files,
+    unchanged, so an archive installed in a directory the driver searches first is
+    seen.
+
+    So are the macro inventories of kernel translation units kept in the process
+    (``utils.kernel_macro_names``), and the inventories this process finds on disk:
+    the next lookup of each asks the compiler again and writes its disk entry again.
+    So are the texts of the kernel preamble and of the packaged headers kept in the
+    process (``utils.clear_packaged_text_memo``): the next use reads the files again,
+    even one changed in place in a way its file identity does not show.
+
     Needed only after a change the cache key cannot see: a compiler or compiler
-    wrapper installed, removed or replaced in a directory already on ``PATH``, or a
-    change to the files in Torch's library directory, inside one process.
+    wrapper installed, removed or replaced in a directory already on ``PATH``, a
+    static C++ runtime archive installed or removed, a change to the files in Torch's
+    library directory, or a change to a header the kernel preamble includes, inside
+    one process.
     """
 
     _build_snapshot_cache.clear()
     _environment_options_cache.clear()
     _parsed_options_keys.clear()
+    _static_cxx_runtime_state.verdicts.clear()
+    _static_cxx_runtime_state.refreshed = True
+    from ..utils import clear_kernel_macro_memo, clear_packaged_text_memo
+
+    clear_kernel_macro_memo()
+    clear_packaged_text_memo()
 
 
 def _own_copy_of_build_options(kept: KernelBuildOptions) -> KernelBuildOptions:
@@ -2101,6 +2164,13 @@ def _resolve_kernel_build_options(
                 cflags.append(f"-I{header_path}")
                 direct_extension_cflags.append(f"-I{header_path}")
                 break
+        # A generated kernel includes no torch header, and its build passes no torch
+        # path, but on macOS <omp.h> is the header torch ships beside the libomp the
+        # kernel links (below): the same header the kernel found when torch's extension
+        # builder put torch's include directory on its path, searched after the one
+        # above.
+        if os.path.exists(os.path.join(torch_include_path, "omp.h")):
+            cflags.append(f"-isystem{torch_include_path}")
 
         torch_omp = os.path.join(torch_lib_path, "libomp.dylib")
         if os.path.exists(torch_omp):
@@ -2135,18 +2205,19 @@ def _resolve_kernel_build_options(
     from .toolchain_identity import toolchain_identity
 
     cxx_compiler_path = os.path.abspath(resolved_cxx)
+    child_environment = _build_child_environment(
+        executable_search_path=executable_search_path,
+        scorch_python_path=scorch_python_path,
+        compiler_wrapper_policy=compiler_wrapper_policy,
+        cxx_compiler=normalized_cxx,
+        cxx_compiler_from_environment=cxx_compiler_from_environment,
+        darwin_toolchain=darwin_toolchain,
+    )
     identity, probe = toolchain_identity(
         cxx_compiler=normalized_cxx,
         cxx_compiler_path=cxx_compiler_path,
         compiler_wrapper_path=compiler_wrapper_path,
-        environment=_build_child_environment(
-            executable_search_path=executable_search_path,
-            scorch_python_path=scorch_python_path,
-            compiler_wrapper_policy=compiler_wrapper_policy,
-            cxx_compiler=normalized_cxx,
-            cxx_compiler_from_environment=cxx_compiler_from_environment,
-            darwin_toolchain=darwin_toolchain,
-        ),
+        environment=child_environment,
         cflags=tuple(cflags),
         ldflags=tuple(ldflags),
         memo_directory=toolchain_memo_directory(),
@@ -2162,7 +2233,7 @@ def _resolve_kernel_build_options(
         legacy_parallel_policy=LegacyParallelPolicy.CURRENT,
         legacy_lowering_policy=LegacyLoweringPolicy.CURRENT,
         index_width=IndexWidthPolicy.INT32,
-        abi_policy=ABIPolicy.TORCH_CPP_EXTENSION,
+        abi_policy=ABIPolicy.SCORCH_KERNEL_LIBRARY,
         compiler_abi_check_policy=CompilerABICheckPolicy.REQUIRED,
         compiler_wrapper_policy=compiler_wrapper_policy,
         compiler_wrapper_name=compiler_wrapper_name,
@@ -2190,7 +2261,218 @@ def _resolve_kernel_build_options(
         preamble_source=preamble_source,
         toolchain_identity=identity,
         toolchain_probe=probe,
+        kernel_cxx_runtime=(
+            KernelCxxRuntime.STATIC
+            if target_os is not TargetOS.DARWIN
+            and _static_cxx_runtime_links(
+                cxx_compiler_path, child_environment, identity
+            )
+            else KernelCxxRuntime.SHARED
+        ),
     )
+
+
+# The archives a static C++ runtime links (KernelCxxRuntime.STATIC): libstdc++ itself,
+# and libgcc_eh, the unwinder -static-libgcc puts in place of libgcc_s.
+_STATIC_CXX_RUNTIME_ARCHIVES = ("libstdc++.a", "libgcc_eh.a")
+# The library the trial link builds (``_static_cxx_runtime_links``): std::string's
+# members, which gcc 13 instantiates in a C++20 translation unit, call into libstdc++,
+# and its constructor can throw, which needs the unwinder, so it links what a kernel does.
+_STATIC_CXX_RUNTIME_TRIAL_SOURCE = """#include <string>
+extern "C" __attribute__((visibility("default"))) int scorch_kernel_interface = 1;
+extern "C" __attribute__((visibility("default"))) int scorch_kernel_run(int count) {
+  std::string text(static_cast<unsigned>(count), 'x');
+  text.replace(0, 1, "yz");
+  return static_cast<int>(text.size());
+}
+"""
+# Changes when the trial or its kept result's layout changes.
+_STATIC_CXX_RUNTIME_TRIAL_VERSION = 2
+# The prefix of the directory the trial runs in: its driver queries, compile and link
+# all run there.
+_STATIC_CXX_RUNTIME_TRIAL_PREFIX = "scorch-static-cxx-"
+
+
+@dataclass
+class _StaticCxxRuntimeState:
+    """What this process holds of the static C++ runtime probe.
+
+    ``verdicts`` are the results decided or read in the process, by compiler, build
+    environment and toolchain identity. ``refreshed`` is set by an explicit refresh
+    (``clear_build_snapshot_cache``): the process then asks the driver which archives it
+    would link before it reuses a result kept on disk. One object holds both, so a new
+    process's state is one fresh instance, and nothing resets one without the other.
+    """
+
+    verdicts: dict[Tuple[str, str, str], bool] = field(default_factory=dict)
+    refreshed: bool = False
+
+
+_static_cxx_runtime_state = _StaticCxxRuntimeState()
+
+
+def _static_cxx_runtime_links(
+    cxx_compiler_path: str,
+    environment: Mapping[str, str],
+    toolchain: Tuple[object, ...],
+) -> bool:
+    """Whether a kernel library links with a static C++ runtime here: the compiler
+    driver, in the build child's environment, finds every archive
+    (``-print-file-name`` prints the path it would link, or the bare name when it finds
+    none), and a trial library built with the kernel's compile flags and its static
+    link recipe (utils._kernel_link_flags) links. The archives can be present and still
+    not link into a shared library: built without -fPIC, or with a linker that lacks
+    --exclude-libs. Then kernels link the shared runtime, as before this choice existed.
+
+    The result is kept in the process, and on disk beside the toolchain probes
+    (``toolchain_memo_directory``), as the toolchain probe keeps its own: under a key
+    that needs no program run (the toolchain's identity, which names the driver and the
+    programs it runs by content, the environment, and the trial's source and flags),
+    with the archives the driver found, each by path and ``stat`` identity, checked
+    again on every read. A later process that finds the result kept and its archives
+    unchanged runs no program. A result decided because the driver found no archive is
+    not kept: what would change it (an archive installed where the driver looks) has no
+    file to check, so each process asks the driver again.
+
+    The ``stat`` check sees an archive changed or removed, not one installed in a
+    directory the driver searches before the kept one's. After an explicit refresh
+    (``clear_build_snapshot_cache``), as after a compiler installed on ``PATH``, the
+    driver is asked again which archives it would link (``-print-file-name``, no
+    compile or link), and the kept result is reused only if they are the files it was
+    decided from; otherwise the trial runs again.
+    """
+
+    process_key = (
+        cxx_compiler_path,
+        repr(sorted(environment.items())),
+        repr(toolchain),
+    )
+    verdicts = _static_cxx_runtime_state.verdicts
+    links = verdicts.get(process_key)
+    if links is None:
+        links = _static_cxx_runtime_trial(cxx_compiler_path, environment, toolchain)
+        verdicts[process_key] = links
+    return links
+
+
+def _kept_static_cxx_runtime(
+    memo_path: str, inputs: str
+) -> Optional[Tuple[bool, list]]:
+    """The kept trial result at ``memo_path`` for ``inputs`` and the archives it was
+    decided from (``[path, inode, size, modification time]`` each), if every one is
+    where it was, with the same inode, size and modification time."""
+
+    try:
+        with open(memo_path) as handle:
+            kept = json.load(handle)
+        if kept["inputs"] != inputs or type(kept["links"]) is not bool:
+            return None
+        archives = kept["archives"]
+        if type(archives) is not list or len(archives) != len(
+            _STATIC_CXX_RUNTIME_ARCHIVES
+        ):
+            return None
+        for path, inode, size, modified in archives:
+            status = os.stat(path)
+            if (status.st_ino, status.st_size, status.st_mtime_ns) != (
+                inode,
+                size,
+                modified,
+            ):
+                return None
+        links: bool = kept["links"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return links, archives
+
+
+def _static_cxx_runtime_trial(
+    cxx_compiler_path: str,
+    environment: Mapping[str, str],
+    toolchain: Tuple[object, ...],
+) -> bool:
+    """``_static_cxx_runtime_links`` without the process's memo."""
+
+    from ..utils import (
+        _KERNEL_COMPILE_FLAGS,
+        _KERNEL_EXPORTS_FILE,
+        _KERNEL_EXPORTS_SCRIPT,
+        _KERNEL_LINK_FLAGS,
+        _KERNEL_STATIC_CXX_RUNTIME_LINK_FLAGS,
+        _KERNEL_STRIP_DEBUG_FLAG,
+    )
+    from .toolchain_identity import _write_atomically
+
+    compile_command = list(_KERNEL_COMPILE_FLAGS) + ["-c", "trial.cpp", "-o", "trial.o"]
+    link_command = (
+        list(_KERNEL_LINK_FLAGS)
+        + [f"-Wl,--version-script={_KERNEL_EXPORTS_FILE}"]
+        + list(_KERNEL_STATIC_CXX_RUNTIME_LINK_FLAGS)
+        + [_KERNEL_STRIP_DEBUG_FLAG, "trial.o", "-o", "trial.so"]
+    )
+    inputs = json.dumps(
+        [
+            _STATIC_CXX_RUNTIME_TRIAL_VERSION,
+            cxx_compiler_path,
+            toolchain,
+            sorted(environment.items()),
+            compile_command,
+            link_command,
+            _KERNEL_EXPORTS_SCRIPT,
+            _STATIC_CXX_RUNTIME_TRIAL_SOURCE,
+        ],
+        default=repr,
+    )
+    key = hashlib.sha256(inputs.encode()).hexdigest()
+    memo_path = os.path.join(
+        toolchain_memo_directory(), f"static-cxx-runtime-{key}.json"
+    )
+    kept = _kept_static_cxx_runtime(memo_path, inputs)
+    if kept is not None and not _static_cxx_runtime_state.refreshed:
+        return kept[0]
+
+    def run(arguments: list[str], directory: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [cxx_compiler_path] + arguments,
+            cwd=directory,
+            env=dict(environment),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+
+    archives: list[list[object]] = []
+    links = False
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix=_STATIC_CXX_RUNTIME_TRIAL_PREFIX
+        ) as directory:
+            for archive in _STATIC_CXX_RUNTIME_ARCHIVES:
+                path = run([f"-print-file-name={archive}"], directory).stdout.strip()
+                if not os.path.isabs(path):
+                    return False  # not found, so not kept (see above)
+                status = os.stat(path)
+                archives.append(
+                    [path, status.st_ino, status.st_size, status.st_mtime_ns]
+                )
+            if kept is not None and kept[1] == archives:
+                return kept[0]  # the driver still links the files it was decided from
+            with open(os.path.join(directory, "trial.cpp"), "w") as source:
+                source.write(_STATIC_CXX_RUNTIME_TRIAL_SOURCE)
+            with open(os.path.join(directory, _KERNEL_EXPORTS_FILE), "w") as script:
+                script.write(_KERNEL_EXPORTS_SCRIPT)
+            links = all(
+                run(arguments, directory).returncode == 0
+                for arguments in (compile_command, link_command)
+            ) and os.path.isfile(os.path.join(directory, "trial.so"))
+    except (OSError, subprocess.SubprocessError):
+        return False  # the driver or an archive could not be read: nothing to keep
+    _write_atomically(
+        memo_path,
+        json.dumps({"inputs": inputs, "archives": archives, "links": links}),
+    )
+    return links
 
 
 def _build_child_environment(

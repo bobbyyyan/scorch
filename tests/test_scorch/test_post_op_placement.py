@@ -70,9 +70,9 @@ BUILT = []
 _build = ops._prepare_generated_kernel_build
 
 
-def _recording_build(header, source, *args, **kwargs):
-    BUILT.append(source)
-    return _build(header, source, *args, **kwargs)
+def _recording_build(header, generated, *args, **kwargs):
+    BUILT.append(generated.text)
+    return _build(header, generated, *args, **kwargs)
 
 
 ops._prepare_generated_kernel_build = _recording_build
@@ -316,7 +316,8 @@ def test_the_value_pass_on_every_assembly_path(dtype, extents) -> None:
     the small results (35 cells) take one, the large (3,072 cells) up to six.
     """
 
-    lines = _child(f"""
+    lines = _child(
+        f"""
         extents = {extents!r}
         dtype = torch.{dtype}
         programs = {_PATH_PROGRAMS!r}
@@ -329,7 +330,9 @@ def test_the_value_pass_on_every_assembly_path(dtype, extents) -> None:
                 name = expr + " " + ",".join(formats) + "->" + result
                 name += " " + "+".join(chain)
                 run(name, expr, formats, result, chain, extents, dtype, path=True)
-        """, threads=6)  # the large results' 3,072 values: 3072 // 500 = 6 workers
+        """,
+        threads=6,
+    )  # the large results' 3,072 values: 3072 // 500 = 6 workers
     assert len(lines) == 1 * 3 + 7 * 2, lines
     wrong = [line for line in lines if line.split(" | ")[1] != "OK"]
     assert not wrong, wrong
@@ -514,11 +517,14 @@ def test_a_copy_out_that_reaches_every_cell_applies_them_as_it_writes() -> None:
                                extra_tensors=["bias"])
                 lowered = CINLowerer(post_ops=post, compile_options=options).lower_IndexStmt(
                     program)
-                cpp = LLIRLowerer(compile_options=options).lower_llir(lowered)
+                generated = LLIRLowerer(compile_options=options).lower_generated_source(
+                    lowered)
+                cpp = generated.text
                 placement = "value pass" if VALUE_PASS in cpp else "copy-out"
                 once = cpp.count("bias_val[") == 1 and cpp.count("scorch_relu(") == 1
                 prepared = ops._prepare_generated_kernel_build(
-                    options.build.preamble_source, cpp, options, CompilationContext(options))
+                    options.build.preamble_source, generated, options,
+                    CompilationContext(options))
                 evaluate = ops._load_validated_prepared_kernel(prepared).evaluate
                 a, a_values = operand((n, kk), a_format, f64)
                 b, b_values = operand((kk, m), "ds", f64)
@@ -587,15 +593,17 @@ def test_the_lowering_emits_the_value_pass_before_the_storage_assignment() -> No
     assert type(function) is llir.Function
     cpp = LLIRLowerer().lower_llir(function)
     pass_at = cpp.index(VALUE_PASS)
-    assert pass_at < cpp.index("return Result;")
+    assert pass_at < cpp.index(
+        "::scorch_result_assign(scorch_call, {{}}, Result_values_array);"
+    )
     block = cpp[pass_at:]
     assert (
         "double* __restrict__ Result_post_op_values = "
-        "Result_values_torch.data_ptr<double>();" in block
+        "Result_values_array.data<double>();" in block
         or "float* __restrict__ Result_post_op_values = "
-        "Result_values_torch.data_ptr<float>();" in block
+        "Result_values_array.data<float>();" in block
     )
-    assert "int64_t Result_post_op_count = Result_values_torch.numel();" in block
+    assert "int64_t Result_post_op_count = Result_values_array.numel();" in block
     assert (
         "#pragma omp parallel for num_threads(scorch_nthreads(Result_post_op_count, "
         "Result_post_op_count)) schedule(static)" in block

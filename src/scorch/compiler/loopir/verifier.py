@@ -147,6 +147,7 @@ from typing import (
     cast,
 )
 
+from ...exceptions import _PicklableError
 from ...format import LevelType
 from ..identity import IndexId, SymbolId
 from ..sparse_assembly import (
@@ -260,7 +261,7 @@ class LoopIRDefect:
     message: str
 
 
-class LoopIRVerificationError(Exception):
+class LoopIRVerificationError(_PicklableError):
     """A LoopIR program violated a structural invariant."""
 
     def __init__(self, defect: LoopIRDefect) -> None:

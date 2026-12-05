@@ -19,7 +19,10 @@ from scorch.compiler.cin import (
     Workspace,
 )
 from scorch.compiler.cin_lowerer import CINLowerer, _torch_cpp_kernel_abi
-from scorch.compiler.codegen import LLIRLowerer  # type: ignore[import-untyped]
+from scorch.compiler.codegen import (  # type: ignore[import-untyped]
+    KERNEL_INTERFACE_HEADING,
+    LLIRLowerer,
+)
 from scorch.compiler.diagnostics import (
     CodegenError,
     CompilerInvariantError,
@@ -56,11 +59,20 @@ from scorch.compiler.torch_cpp_abi import (  # type: ignore[import-untyped]
     KernelTensorABI,
     ResultTensorAssembler,
     TorchCppKernelABI,
-    mode_index_tensor,
-    tensor_data_ptr,
-    tensor_storage_member,
+    input_level_array,
+    input_values,
+    mode_position_length,
+    result_array_data,
+    result_array_empty,
+    result_array_from_vector,
 )
 from scorch.format import LevelType  # type: ignore[import-untyped]
+from tests.test_scorch.result_array_support import (
+    assert_helper_call,
+    assert_kernel_call,
+    assert_result_array_owner,
+    assert_result_array_pointer,
+)
 
 
 class UnknownCIN(CIN):
@@ -295,20 +307,21 @@ def _assert_vector_move_initialization(
     target_name: str,
     vector_name: str,
     vector_type: llir.DataType,
-    dtype_name: str,
-) -> tuple[llir.FunctionCall, llir.QualifiedName]:
+) -> llir.FunctionCall:
+    """``::scorch_array <target> = ::scorch_array_from_vector(scorch_call,
+    std::move(<vector>));``; returns the ``std::move`` call."""
+
     assert type(statement) is llir.VarInit
     initializer = cast(llir.VarInit, statement)
     assert initializer.var.name == target_name
-    assert initializer.var.type is llir.DataType.TORCH_TENSOR
-    assert type(initializer.value) is llir.FunctionCall
-    conversion = cast(llir.FunctionCall, initializer.value)
-    assert conversion.name == "scorch_tensor_from_vector"
-    assert type(conversion.args) is tuple
-    assert len(conversion.args) == 2
-    assert type(conversion.args[0]) is llir.FunctionCall
-    move = cast(llir.FunctionCall, conversion.args[0])
+    assert initializer.var.type is llir.DataType.SCORCH_ARRAY
+    _, (moved,) = assert_helper_call(
+        initializer.value, "::scorch_array_from_vector", (), 1
+    )
+    assert type(moved) is llir.FunctionCall
+    move = cast(llir.FunctionCall, moved)
     assert move.name == "std::move"
+    assert move.template_args == ()
     assert type(move.args) is tuple
     assert len(move.args) == 1
     assert type(move.args[0]) is llir.Var
@@ -316,32 +329,18 @@ def _assert_vector_move_initialization(
     assert vector.name == vector_name
     assert vector.type is vector_type
     assert vector.tensor_access is None
-    dtype = _assert_torch_qualified_name(conversion.args[1], dtype_name)
-    return move, dtype
+    return move
 
 
-def _assert_torch_qualified_name(
-    expression: llir.Expr,
-    expected_spelling: str,
-) -> llir.QualifiedName:
-    assert type(expression) is llir.QualifiedName
-    qualified = cast(llir.QualifiedName, expression)
-    namespace, separator, name = expected_spelling.partition("::")
-    assert separator == "::"
-    assert qualified.namespace == namespace == "torch"
-    assert qualified.name == name
-    assert qualified.data_type is llir.DataType.TORCH_SCALAR_TYPE
-    assert LLIRLowerer().lower_llir(qualified) == expected_spelling
-    return qualified
-
-
-def _assert_data_ptr_call(
+def _assert_array_data_call(
     expression: llir.Expr,
     data_type: llir.DataType,
 ) -> llir.MemberCall:
+    """``<array>.data<T>()``: a result array's first element."""
+
     assert type(expression) is llir.MemberCall
     call = cast(llir.MemberCall, expression)
-    assert call.member == "data_ptr"
+    assert call.member == "data"
     assert type(call.template_args) is tuple
     assert call.template_args == (data_type,)
     assert type(call.args) is tuple
@@ -349,80 +348,76 @@ def _assert_data_ptr_call(
     return call
 
 
-def _assert_torch_tensor_var(expression: llir.Expr, name: str) -> llir.Var:
+def _assert_vector_member_call(
+    expression: llir.Expr,
+    member: str,
+    vector_name: str,
+    vector_type: llir.DataType,
+) -> tuple[llir.MemberCall, llir.Var]:
+    """``<vector>.<member>()`` on a ``std::vector`` the kernel owns."""
+
+    assert type(expression) is llir.MemberCall
+    call = cast(llir.MemberCall, expression)
+    assert call.member == member
+    assert call.template_args == ()
+    assert call.args == ()
+    assert type(call.base) is llir.Var
+    vector = cast(llir.Var, call.base)
+    assert vector.name == vector_name
+    assert vector.type is vector_type
+    assert vector.is_ptr is False
+    assert vector.tensor_access is None
+    return call, vector
+
+
+def _assert_scorch_array_var(expression: llir.Expr, name: str) -> llir.Var:
     assert type(expression) is llir.Var
     variable = cast(llir.Var, expression)
     assert variable.name == name
-    assert variable.type is llir.DataType.TORCH_TENSOR
+    assert variable.type is llir.DataType.SCORCH_ARRAY
     assert variable.is_ptr is False
     assert variable.is_restrict is False
     assert variable.tensor_access is None
     return variable
 
 
-def _assert_mode_index_tensor(
+def _assert_int_literal(expression: llir.Expr, value: int) -> llir.Literal:
+    assert type(expression) is llir.Literal
+    literal = cast(llir.Literal, expression)
+    assert literal.value == value
+    assert literal.data_type is llir.DataType.INT
+    return literal
+
+
+def _assert_input_level_call(
     expression: llir.Expr,
     *,
-    tensor_name: str,
-    level: int,
+    input_index: int,
     slot: int,
-) -> tuple[llir.ArrayAccess, llir.ArrayAccess, llir.Var]:
-    assert type(expression) is llir.ArrayAccess
-    outer = cast(llir.ArrayAccess, expression)
-    assert outer.tensor_access is None
-    assert type(outer.index) is llir.Literal
-    outer_index = cast(llir.Literal, outer.index)
-    assert outer_index.value == slot
-    assert outer_index.data_type is llir.DataType.INT
+) -> tuple[llir.FunctionCall, llir.Literal, llir.Literal]:
+    """``::scorch_input_level<int>(scorch_call, input_index, slot)``: one of an input's
+    index arrays, level ``l``'s at slots ``2l`` and ``2l + 1``."""
 
-    assert type(outer.array) is llir.ArrayAccess
-    inner = cast(llir.ArrayAccess, outer.array)
-    assert inner.tensor_access is None
-    assert type(inner.index) is llir.Literal
-    inner_index = cast(llir.Literal, inner.index)
-    assert inner_index.value == level
-    assert inner_index.data_type is llir.DataType.INT
-
-    assert type(inner.array) is llir.Var
-    root = cast(llir.Var, inner.array)
-    assert root.name == f"{tensor_name}_mode_indices"
-    assert root.type is llir.DataType.STD_VECTOR_2D_TORCH_TENSOR
-    assert root.is_ptr is False
-    assert root.is_restrict is False
-    assert root.tensor_access is None
-    return outer, inner, root
+    call, (input_literal, slot_literal) = assert_helper_call(
+        expression, "::scorch_input_level", (llir.DataType.INT,), 2
+    )
+    return (
+        call,
+        _assert_int_literal(input_literal, input_index),
+        _assert_int_literal(slot_literal, slot),
+    )
 
 
-def _assert_tensor_storage_member(
-    expression: llir.Expr,
-    tensor_name: str,
-    *members: str,
-) -> tuple[llir.Var, tuple[llir.MemberAccess, ...]]:
-    chain: list[llir.MemberAccess] = []
-    current = expression
-    while type(current) is llir.MemberAccess:
-        member = cast(llir.MemberAccess, current)
-        chain.append(member)
-        current = member.base
-
-    assert [member.member for member in reversed(chain)] == list(members)
-    assert type(current) is llir.Var
-    root = cast(llir.Var, current)
-    assert root.name == tensor_name
-    assert root.type is llir.DataType.TACO_TENSOR
-    assert root.is_ptr is False
-    assert root.is_restrict is False
-    assert root.tensor_access is None
-    return root, tuple(chain)
-
-
-def _assert_mode_index_initializer(
+def _assert_result_levels_initializer(
     expression: llir.Expr,
     expected_names: tuple[tuple[str, ...], ...],
 ) -> tuple[llir.Array, tuple[llir.Array, ...], tuple[llir.Var, ...]]:
+    """``{{...}, ...}``: each result level's arrays, as ``scorch_result_assign`` takes
+    them."""
+
     assert type(expression) is llir.Array
     outer = cast(llir.Array, expression)
-    assert outer.data_type is llir.DataType.STD_VECTOR_2D_TORCH_TENSOR
+    assert outer.data_type is llir.DataType.SCORCH_RESULT_LEVEL
     assert type(outer.values) is tuple
     assert len(outer.values) == len(expected_names)
 
@@ -432,47 +427,71 @@ def _assert_mode_index_initializer(
         assert type(expression_set) is llir.Array
         inner = cast(llir.Array, expression_set)
         inner_arrays.append(inner)
-        assert inner.data_type is llir.DataType.STD_VECTOR_TORCH_TENSOR
+        assert inner.data_type is llir.DataType.SCORCH_ARRAY
         assert type(inner.values) is tuple
         assert len(inner.values) == len(names)
         for child, name in zip(inner.values, names):
-            children.append(_assert_torch_tensor_var(child, name))
+            children.append(_assert_scorch_array_var(child, name))
     return outer, tuple(inner_arrays), tuple(children)
 
 
 def test_torch_cpp_abi_helpers_reject_malformed_boundary_inputs() -> None:
+    # Positive controls: each helper builds its csrc/kernel_runtime.h call.
+    lowerer = LLIRLowerer()
+    assert lowerer.lower_llir(input_level_array(0, 1, llir.DataType.INT)) == (
+        "::scorch_input_level<int>(scorch_call, 0, 1)"
+    )
+    assert lowerer.lower_llir(input_values(1, llir.DataType.FLOAT32)) == (
+        "::scorch_input_values<float>(scorch_call, 1)"
+    )
+    count = llir.Var("_total1", llir.DataType.INT64)
+    assert lowerer.lower_llir(result_array_empty(count, llir.DataType.INT)) == (
+        "::scorch_array_empty<int>(scorch_call, _total1)"
+    )
+    vector = llir.Var("Result1_crd", llir.DataType.STD_VECTOR_C_INT)
+    assert lowerer.lower_llir(result_array_from_vector(vector)) == (
+        "::scorch_array_from_vector(scorch_call, std::move(Result1_crd))"
+    )
+    array = llir.Var("Result1_crd_array", llir.DataType.SCORCH_ARRAY)
+    assert lowerer.lower_llir(result_array_data(array, llir.DataType.INT)) == (
+        "Result1_crd_array.data<int>()"
+    )
+    assert lowerer.lower_llir(mode_position_length("Input", 1)) == ("Input1_pos_length")
+
+    for input_index in (-1, True, 1.0, None):
+        with pytest.raises(TypeError, match="input index"):
+            input_level_array(
+                input_index, 0, llir.DataType.INT  # type: ignore[arg-type]
+            )
+        with pytest.raises(TypeError, match="input index"):
+            input_values(input_index, llir.DataType.FLOAT32)  # type: ignore[arg-type]
+    for slot in (-1, True, 1.0, None):
+        with pytest.raises(TypeError, match="level slot"):
+            input_level_array(0, slot, llir.DataType.INT)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="template argument"):
+        input_level_array(0, 0, "int")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="template argument"):
+        input_values(0, "float")  # type: ignore[arg-type]
+
+    with pytest.raises(TypeError, match="count"):
+        result_array_empty(4, llir.DataType.FLOAT32)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="template argument"):
+        result_array_empty(count, "float")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="named vector"):
+        result_array_from_vector(
+            llir.Literal(0, llir.DataType.INT)  # type: ignore[arg-type]
+        )
+    with pytest.raises(TypeError, match="receiver"):
+        result_array_data(object(), llir.DataType.FLOAT32)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="template argument"):
+        result_array_data(array, "float")  # type: ignore[arg-type]
+
     for tensor_name in ("", "Input.value", 1, None):
-        with pytest.raises(TypeError, match="root"):
-            tensor_storage_member(  # type: ignore[arg-type]
-                tensor_name,
-                "storage",
-            )
-        with pytest.raises(TypeError, match="root"):
-            mode_index_tensor(  # type: ignore[arg-type]
-                tensor_name,
-                0,
-                0,
-            )
-
-    with pytest.raises(TypeError, match="cannot be empty"):
-        tensor_storage_member("Input")
-    with pytest.raises(TypeError, match="non-empty identifier"):
-        tensor_storage_member("Input", "storage.value")
-
+        with pytest.raises(TypeError, match="owner"):
+            mode_position_length(tensor_name, 0)  # type: ignore[arg-type]
     for level in (-1, True, 1.0):
         with pytest.raises(TypeError, match="level"):
-            mode_index_tensor("Input", level, 0)  # type: ignore[arg-type]
-    for slot in (-1, True, 1.0):
-        with pytest.raises(TypeError, match="slot"):
-            mode_index_tensor("Input", 0, slot)  # type: ignore[arg-type]
-
-    with pytest.raises(TypeError, match="receiver"):
-        tensor_data_ptr(object(), llir.DataType.FLOAT32)  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="template argument"):
-        tensor_data_ptr(  # type: ignore[arg-type]
-            llir.Var("Input_values", llir.DataType.TORCH_TENSOR),
-            "float",
-        )
+            mode_position_length("Input", level)  # type: ignore[arg-type]
 
     valid_metadata = {
         "name": "Result",
@@ -723,17 +742,21 @@ def test_kernel_abi_contracts_reject_malformed_and_forged_fields() -> None:
     forged_tensor = KernelTensorABI(**valid_tensor)
     object.__setattr__(forged_tensor, "shape", [3, 5])
     with pytest.raises(TypeError, match="kernel tensor shape"):
-        forged_tensor.emit_value_pointer()
+        forged_tensor.emit_value_pointer(0)
+    with pytest.raises(TypeError, match="kernel tensor shape"):
+        forged_tensor.interface()
 
     forged_kernel = TorchCppKernelABI(**valid_kernel)
     object.__setattr__(forged_kernel, "input_tensors", (forged_tensor,))
     with pytest.raises(TypeError, match="kernel tensor shape"):
         forged_kernel.emit_arguments()
+    with pytest.raises(TypeError, match="kernel tensor shape"):
+        forged_kernel.interface()
 
     forged_order = KernelTensorABI(**valid_tensor)
     object.__setattr__(forged_order, "mode_order", (0, 0))
     with pytest.raises(ValueError, match="rank-sized permutation"):
-        forged_order.emit_level_array_bindings()
+        forged_order.emit_level_array_bindings(0)
 
 
 def test_kernel_abi_owns_one_frozen_semantic_snapshot() -> None:
@@ -795,7 +818,8 @@ def test_kernel_abi_owns_one_frozen_semantic_snapshot() -> None:
 
     assert abi == equal
     assert abi.emit_arguments() == equal.emit_arguments()
-    assert abi.emit_validation() == equal.emit_validation()
+    assert abi.interface() == equal.interface()
+    assert abi.emit_entry_bindings() == equal.emit_entry_bindings()
     assert LLIRLowerer().lower_llir(
         abi.emit_input_prologue()
     ) == LLIRLowerer().lower_llir(equal.emit_input_prologue())
@@ -813,10 +837,8 @@ def test_kernel_abi_owns_one_frozen_semantic_snapshot() -> None:
         abi.input_tensors[0].shape = ()
 
 
-def test_kernel_abi_arguments_validation_and_function_are_fresh_and_byte_exact() -> (
-    None
-):
-    abi = TorchCppKernelABI(
+def _two_input_kernel_abi(extra_tensor_names: tuple[str, ...]) -> TorchCppKernelABI:
+    return TorchCppKernelABI(
         result_shape=(5, 3),
         result_level_types=(LevelType.DENSE, LevelType.DENSE),
         input_tensors=(
@@ -835,20 +857,20 @@ def test_kernel_abi_arguments_validation_and_function_are_fresh_and_byte_exact()
                 torch.float32,
             ),
         ),
-        extra_tensor_names=("bias",),
+        extra_tensor_names=extra_tensor_names,
         extra_tensor_dtype=torch.float64,
     )
+
+
+def test_kernel_abi_arguments_validation_and_function_are_fresh_and_byte_exact() -> (
+    None
+):
+    abi = _two_input_kernel_abi(("bias",))
     first_args = abi.emit_arguments()
     second_args = abi.emit_arguments()
+    # The call (csrc/kernel_abi.h) carries every tensor; the function takes it alone.
     expected_arguments = (
-        ("result_shape", llir.DataType.STD_VECTOR_INT),
-        ("Left_shape", llir.DataType.STD_VECTOR_INT),
-        ("Left_mode_indices", llir.DataType.STD_VECTOR_2D_TORCH_TENSOR),
-        ("Left_values", llir.DataType.TORCH_TENSOR),
-        ("Mask_shape", llir.DataType.STD_VECTOR_INT),
-        ("Mask_mode_indices", llir.DataType.STD_VECTOR_2D_TORCH_TENSOR),
-        ("Mask_values", llir.DataType.TORCH_TENSOR),
-        ("bias_values", llir.DataType.TORCH_TENSOR),
+        (llir.KERNEL_CALL, llir.DataType.CONST_PTR_SCORCH_KERNEL_CALL),
     )
     assert tuple((argument.name, argument.type) for argument in first_args) == (
         expected_arguments
@@ -863,33 +885,58 @@ def test_kernel_abi_arguments_validation_and_function_are_fresh_and_byte_exact()
         for argument in first_args
     )
 
-    first_validation = abi.emit_validation()
-    second_validation = abi.emit_validation()
-    expected_validation = (
-        "scorch_native::validate_jit_result_shape(result_shape, {5, 3}, {0, 0}, "
-        '"evaluate")',
-        'scorch_native::validate_jit_tensor("evaluate", "Left", Left_shape, '
-        "Left_mode_indices, Left_values, torch::kFloat64, {0, 1}, {1, 0}, {3, 5})",
-        'scorch_native::validate_jit_tensor("evaluate", "Mask", Mask_shape, '
-        "Mask_mode_indices, Mask_values, torch::kFloat32, {2, 2}, {0, 1}, {5, 3})",
-        "scorch_native::validate_jit_extra_tensor(bias_values, torch::kFloat64, "
-        '"evaluate", "bias_values", result_shape)',
+    # The constants each entry check took, now in the interface table scorch_ops
+    # validates the call with: the result's shape and level kinds; each input's value
+    # type, level kinds, mode order and shape; the post-op tensor's name and value type.
+    first_interface = abi.interface()
+    second_interface = abi.interface()
+    assert first_interface == llir.KernelInterface(
+        function_name="evaluate",
+        result_level_types=(0, 0),
+        result_level_kinds=(0, 0),
+        result_shape=(5, 3),
+        inputs=(
+            llir.KernelTensorInterface(
+                name="Left",
+                dtype="SCORCH_KERNEL_FLOAT64",
+                level_kinds=(0, 1),
+                mode_order=(1, 0),
+                shape=(3, 5),
+            ),
+            llir.KernelTensorInterface(
+                name="Mask",
+                dtype="SCORCH_KERNEL_FLOAT32",
+                level_kinds=(2, 2),
+                mode_order=(0, 1),
+                shape=(5, 3),
+            ),
+        ),
+        extra_names=("bias_values",),
+        extra_dtype="SCORCH_KERNEL_FLOAT64",
+        extent_argument_names=(),
+        extent_index_names=(),
+        extent_bindings=(),
     )
+    assert second_interface == first_interface
+    assert second_interface is not first_interface
+
+    first_bindings = abi.emit_entry_bindings()
+    second_bindings = abi.emit_entry_bindings()
+    assert all(type(statement) is llir.VarInit for statement in first_bindings)
+    assert first_bindings == second_bindings
     assert all(
-        type(statement) is llir.FunctionCallStmt for statement in first_validation
+        first is not second for first, second in zip(first_bindings, second_bindings)
     )
-    assert all(type(statement.args) is tuple for statement in first_validation)
-    assert first_validation == second_validation
-    assert all(
-        first is not second
-        for first, second in zip(first_validation, second_validation)
-    )
-    assert LLIRLowerer().lower_llir(first_validation) == "\n".join(
-        f"{code};" for code in expected_validation
+    assert LLIRLowerer().lower_llir(first_bindings) == "\n".join(
+        (
+            "scorch_native::span<const int64_t> result_shape = ::scorch_result_shape(scorch_call, 2);",
+            "scorch_native::span<const int64_t> Left_shape = ::scorch_input_shape(scorch_call, 0, 2);",
+            "scorch_native::span<const int64_t> Mask_shape = ::scorch_input_shape(scorch_call, 1, 2);",
+        )
     )
 
     artifact: list[llir.Stmt] = [
-        *first_validation,
+        *first_bindings,
         *abi.emit_input_prologue(),
         *abi.emit_extra_tensor_prologue(),
     ]
@@ -942,254 +989,152 @@ def test_kernel_abi_arguments_validation_and_function_are_fresh_and_byte_exact()
 
     assert node_ids(artifact).isdisjoint(node_ids(rewritten))
 
-    body = [
-        llir.Comment("body"),
-        llir.Return(llir.Var("Result", llir.DataType.TACO_TENSOR)),
-    ]
+    body = [llir.Comment("body"), llir.Return()]
     first_function = abi.assemble_function(body)
     second_function = abi.assemble_function(body)
-    assert first_function.return_type is llir.DataType.TACO_TENSOR
+    assert first_function.return_type is llir.DataType.VOID
     assert first_function.name == "evaluate"
     assert first_function.args == second_function.args == first_args
     assert first_function.args is not second_function.args
     assert first_function.body == second_function.body == body
     assert first_function.body is not second_function.body
     assert first_function.body is not body
+    assert first_function.interface == second_function.interface == first_interface
+    assert first_function.interface is not second_function.interface
     body.append(llir.BlankLine())
     assert len(first_function.body) == len(second_function.body) == 2
-    assert (
-        LLIRLowerer()
-        .lower_llir(first_function)
-        .startswith(
-            "Tensor evaluate(std::vector<int64_t> result_shape, "
-            "std::vector<int64_t> Left_shape, "
-            "std::vector<std::vector<torch::Tensor>> Left_mode_indices, "
-            "torch::Tensor Left_values, std::vector<int64_t> Mask_shape, "
-            "std::vector<std::vector<torch::Tensor>> Mask_mode_indices, "
-            "torch::Tensor Mask_values, torch::Tensor bias_values) {"
-        )
+    emitted = LLIRLowerer().lower_llir(first_function)
+    assert emitted.startswith(
+        "SCORCH_KERNEL_BODY void evaluate(const ScorchKernelCall* scorch_call) {\n"
+        "  // body\n"
+        "  return;\n"
+        "}\n"
+        f"{KERNEL_INTERFACE_HEADING}\n"
+    )
+    assert emitted.endswith(
+        "SCORCH_KERNEL_EXPORT int32_t scorch_kernel_run("
+        "const ScorchKernelCall* call) noexcept {\n"
+        "  return scorch_kernel::run<&evaluate>(call);\n"
+        "}\n"
     )
 
     with pytest.raises(TypeError, match="exact LLIR list"):
         abi.assemble_function(tuple(body))  # type: ignore[arg-type]
 
 
-def test_kernel_abi_validation_calls_are_structured_frozen_and_byte_exact() -> None:
-    abi = TorchCppKernelABI(
-        result_shape=(5, 3),
-        result_level_types=(LevelType.DENSE, LevelType.DENSE),
-        input_tensors=(
-            KernelTensorABI(
-                "Left",
-                (LevelType.DENSE, LevelType.COMPRESSED),
-                (1, 0),
-                (3, 5),
-                torch.float64,
-            ),
-            KernelTensorABI(
-                "Mask",
-                (LevelType.COORDINATE, LevelType.COORDINATE),
-                (0, 1),
-                (5, 3),
-                torch.float32,
-            ),
-        ),
-        extra_tensor_names=("bias", "scale"),
-        extra_tensor_dtype=torch.float64,
-    )
+def test_kernel_abi_interface_is_structured_frozen_and_byte_exact() -> None:
+    abi = _two_input_kernel_abi(("bias", "scale"))
 
-    first = abi.emit_validation()
-    second = abi.emit_validation()
-    assert [type(statement) for statement in first] == [llir.FunctionCallStmt] * 5
-    assert not any(type(statement) is llir.RawStmt for statement in first)
-    assert [statement.name for statement in first] == [
-        "scorch_native::validate_jit_result_shape",
-        "scorch_native::validate_jit_tensor",
-        "scorch_native::validate_jit_tensor",
-        "scorch_native::validate_jit_extra_tensor",
-        "scorch_native::validate_jit_extra_tensor",
-    ]
-    assert all(type(statement.args) is tuple for statement in first)
-
-    result_call = first[0]
-    assert [type(argument) for argument in result_call.args] == [
-        llir.Var,
-        llir.Array,
-        llir.Array,
-        llir.Literal,
-    ]
-    result_vector = cast(llir.Var, result_call.args[0])
-    assert (result_vector.name, result_vector.type) == (
-        "result_shape",
-        llir.DataType.STD_VECTOR_INT,
+    first = abi.interface()
+    second = abi.interface()
+    # The constants the kernel's entry checks took, as exact ints, strings and tuples:
+    # scorch_ops validates the call with them (csrc/generated_kernel.cpp).
+    assert type(first) is llir.KernelInterface
+    assert first.function_name == "evaluate"
+    for field in (
+        first.result_level_types,
+        first.result_level_kinds,
+        first.result_shape,
+        first.extent_bindings,
+    ):
+        assert type(field) is tuple
+        assert all(type(value) is int for value in field)
+    assert (first.result_level_types, first.result_level_kinds) == ((0, 0), (0, 0))
+    assert first.result_shape == (5, 3)
+    assert type(first.inputs) is tuple
+    left, mask = first.inputs
+    assert type(left) is llir.KernelTensorInterface
+    assert type(mask) is llir.KernelTensorInterface
+    assert (left.name, left.dtype, left.level_kinds, left.mode_order, left.shape) == (
+        "Left",
+        "SCORCH_KERNEL_FLOAT64",
+        (0, 1),
+        (1, 0),
+        (3, 5),
     )
-    assert result_call.args[1] == llir.Array(
-        values=(
-            llir.Literal(value=5, data_type=llir.DataType.INT64),
-            llir.Literal(value=3, data_type=llir.DataType.INT64),
-        ),
-        data_type=llir.DataType.INT64,
+    assert (mask.name, mask.dtype, mask.level_kinds, mask.mode_order, mask.shape) == (
+        "Mask",
+        "SCORCH_KERNEL_FLOAT32",
+        (2, 2),
+        (0, 1),
+        (5, 3),
     )
-    assert result_call.args[2] == llir.Array(
-        values=(
-            llir.Literal(value=0, data_type=llir.DataType.INT),
-            llir.Literal(value=0, data_type=llir.DataType.INT),
-        ),
-        data_type=llir.DataType.INT,
-    )
-    assert result_call.args[3] == llir.Literal(
-        value="evaluate", data_type=llir.DataType.STRING
-    )
-
-    tensor_call = first[1]
-    assert [type(argument) for argument in tensor_call.args] == [
-        llir.Literal,
-        llir.Literal,
-        llir.Var,
-        llir.Var,
-        llir.Var,
-        llir.QualifiedName,
-        llir.Array,
-        llir.Array,
-        llir.Array,
-    ]
-    assert tensor_call.args[0] == llir.Literal(
-        value="evaluate", data_type=llir.DataType.STRING
-    )
-    assert tensor_call.args[1] == llir.Literal(
-        value="Left", data_type=llir.DataType.STRING
-    )
-    assert [
-        (cast(llir.Var, argument).name, cast(llir.Var, argument).type)
-        for argument in tensor_call.args[2:5]
-    ] == [
-        ("Left_shape", llir.DataType.STD_VECTOR_INT),
-        ("Left_mode_indices", llir.DataType.STD_VECTOR_2D_TORCH_TENSOR),
-        ("Left_values", llir.DataType.TORCH_TENSOR),
-    ]
-    assert tensor_call.args[5] == llir.QualifiedName(
-        namespace="torch",
-        name="kFloat64",
-        data_type=llir.DataType.TORCH_SCALAR_TYPE,
-    )
-    assert tensor_call.args[6] == llir.Array(
-        values=(
-            llir.Literal(value=0, data_type=llir.DataType.INT),
-            llir.Literal(value=1, data_type=llir.DataType.INT),
-        ),
-        data_type=llir.DataType.INT,
-    )
-    assert tensor_call.args[7] == llir.Array(
-        values=(
-            llir.Literal(value=1, data_type=llir.DataType.INT),
-            llir.Literal(value=0, data_type=llir.DataType.INT),
-        ),
-        data_type=llir.DataType.INT,
-    )
-    assert tensor_call.args[8] == llir.Array(
-        values=(
-            llir.Literal(value=3, data_type=llir.DataType.INT64),
-            llir.Literal(value=5, data_type=llir.DataType.INT64),
-        ),
-        data_type=llir.DataType.INT64,
-    )
-    assert first[2].args[6] == llir.Array(
-        values=(
-            llir.Literal(value=2, data_type=llir.DataType.INT),
-            llir.Literal(value=2, data_type=llir.DataType.INT),
-        ),
-        data_type=llir.DataType.INT,
-    )
-
-    extra_call = first[3]
-    assert [type(argument) for argument in extra_call.args] == [
-        llir.Var,
-        llir.QualifiedName,
-        llir.Literal,
-        llir.Literal,
-        llir.Var,
-    ]
-    extra_values = cast(llir.Var, extra_call.args[0])
-    assert (extra_values.name, extra_values.type) == (
-        "bias_values",
-        llir.DataType.TORCH_TENSOR,
-    )
-    assert extra_call.args[1] == llir.QualifiedName(
-        namespace="torch",
-        name="kFloat64",
-        data_type=llir.DataType.TORCH_SCALAR_TYPE,
-    )
-    assert extra_call.args[2] == llir.Literal(
-        value="evaluate", data_type=llir.DataType.STRING
-    )
-    assert extra_call.args[3] == llir.Literal(
-        value="bias_values", data_type=llir.DataType.STRING
-    )
-    # The result's shape, whose cell count the post-op tensor must hold.
-    extra_shape = cast(llir.Var, extra_call.args[4])
-    assert (extra_shape.name, extra_shape.type) == (
-        "result_shape",
-        llir.DataType.STD_VECTOR_INT,
-    )
-    assert cast(llir.Var, first[4].args[0]).name == "scale_values"
-    assert first[4].args[3] == llir.Literal(
-        value="scale_values", data_type=llir.DataType.STRING
-    )
+    # Each post-op tensor must hold a value per result cell (result_shape's product).
+    assert first.extra_names == ("bias_values", "scale_values")
+    assert first.extra_dtype == "SCORCH_KERNEL_FLOAT64"
+    # Every extent is compiled in, so no index's extents are compared at the call.
+    assert first.extent_argument_names == first.extent_index_names == ()
+    assert first.extent_bindings == ()
 
     assert first == second
-    assert all(
-        one is not other and hash(one) == hash(other)
-        for one, other in zip(first, second)
-    )
+    assert hash(first) == hash(second)
+    assert first is not second
+    assert first.inputs is not second.inputs
     with pytest.raises(FrozenInstanceError):
-        first[0].name = "forged"  # type: ignore[misc]
+        first.function_name = "forged"  # type: ignore[misc]
+    with pytest.raises(FrozenInstanceError):
+        left.dtype = "SCORCH_KERNEL_FLOAT32"  # type: ignore[misc]
 
     expected_lines = [
-        "scorch_native::validate_jit_result_shape(result_shape, {5, 3}, {0, 0}, "
-        '"evaluate");',
-        'scorch_native::validate_jit_tensor("evaluate", "Left", Left_shape, '
-        "Left_mode_indices, Left_values, torch::kFloat64, {0, 1}, {1, 0}, {3, 5});",
-        'scorch_native::validate_jit_tensor("evaluate", "Mask", Mask_shape, '
-        "Mask_mode_indices, Mask_values, torch::kFloat32, {2, 2}, {0, 1}, {5, 3});",
-        "scorch_native::validate_jit_extra_tensor(bias_values, torch::kFloat64, "
-        '"evaluate", "bias_values", result_shape);',
-        "scorch_native::validate_jit_extra_tensor(scale_values, torch::kFloat64, "
-        '"evaluate", "scale_values", result_shape);',
+        KERNEL_INTERFACE_HEADING,
+        "namespace {",
+        "const int32_t scorch_interface_input0_level_kinds[] = {0, 1};",
+        "const int32_t scorch_interface_input0_mode_order[] = {1, 0};",
+        "const int64_t scorch_interface_input0_shape[] = {3, 5};",
+        "const int32_t scorch_interface_input1_level_kinds[] = {2, 2};",
+        "const int32_t scorch_interface_input1_mode_order[] = {0, 1};",
+        "const int64_t scorch_interface_input1_shape[] = {5, 3};",
+        "const int32_t scorch_interface_result_level_types[] = {0, 0};",
+        "const int32_t scorch_interface_result_level_kinds[] = {0, 0};",
+        "const int64_t scorch_interface_result_shape[] = {5, 3};",
+        "const ScorchKernelTensorInterface scorch_interface_inputs[] = "
+        '{{"Left", SCORCH_KERNEL_FLOAT64, 2, scorch_interface_input0_level_kinds, '
+        "scorch_interface_input0_mode_order, 2, scorch_interface_input0_shape}, "
+        '{"Mask", SCORCH_KERNEL_FLOAT32, 2, scorch_interface_input1_level_kinds, '
+        "scorch_interface_input1_mode_order, 2, scorch_interface_input1_shape}};",
+        "const char* const scorch_interface_extra_names[] = "
+        '{"bias_values", "scale_values"};',
+        "}  // namespace",
+        "SCORCH_KERNEL_EXPORT const ScorchKernelInterface scorch_kernel_interface = {",
+        "    SCORCH_KERNEL_ABI_VERSION,",
+        '    "evaluate",',
+        "    2,",
+        "    scorch_interface_result_level_types,",
+        "    scorch_interface_result_level_kinds,",
+        "    2,",
+        "    scorch_interface_result_shape,",
+        "    2,",
+        "    scorch_interface_inputs,",
+        "    2,",
+        "    scorch_interface_extra_names,",
+        "    SCORCH_KERNEL_FLOAT64,",
+        "    0,",
+        "    nullptr,",
+        "    0,",
+        "    nullptr,",
+        "    0,",
+        "    nullptr,",
+        "};",
+        "SCORCH_KERNEL_EXPORT int32_t scorch_kernel_run("
+        "const ScorchKernelCall* call) noexcept {",
+        "  return scorch_kernel::run<&evaluate>(call);",
+        "}",
     ]
-    assert LLIRLowerer().lower_llir(first) == "\n".join(expected_lines)
+    function = abi.assemble_function([llir.Return()])
+    emitted = LLIRLowerer().lower_llir(function)
+    assert emitted.split("\n")[3:] == [*expected_lines, ""]
 
-    def node_ids(value: list[llir.Stmt]) -> set[int]:
-        identities: set[int] = set()
-
-        class IdentityCollector(LLIRWalker):
-            def enter_node(
-                self,
-                node: llir.Node,
-                path: tuple[str, ...],
-            ) -> None:
-                del path
-                identities.add(id(node))
-
-        IdentityCollector(
-            LLIRTraversalContext(stage="test", pass_name="validation_ownership")
-        ).walk(value)
-        return identities
-
-    first_ids = node_ids(list(first))
-    assert first_ids == node_ids(list(first))
-    assert first_ids.isdisjoint(node_ids(list(second)))
-    rewritten = cast(
-        "list[llir.Stmt]",
-        LLIRRewriter(
-            LLIRTraversalContext(stage="test", pass_name="rewrite_validation")
-        ).rewrite(list(first)),
-    )
-    assert rewritten == list(first)
-    assert first_ids.isdisjoint(node_ids(rewritten))
-    assert LLIRLowerer().lower_llir(rewritten) == "\n".join(expected_lines)
+    # A rewrite keeps the table, which holds only immutable values.
+    rewritten = LLIRRewriter(
+        LLIRTraversalContext(stage="test", pass_name="rewrite_interface")
+    ).rewrite(function)
+    assert type(rewritten) is llir.Function
+    assert rewritten is not function
+    assert cast(llir.Function, rewritten).interface == first
+    assert LLIRLowerer().lower_llir(rewritten) == emitted
 
 
-def test_kernel_abi_validation_handles_empty_shapes_and_unknown_extents() -> None:
+def test_kernel_abi_interface_handles_empty_shapes_and_unknown_extents() -> None:
     abi = TorchCppKernelABI(
         result_shape=(),
         result_level_types=(LevelType.COMPRESSED,),
@@ -1203,29 +1148,33 @@ def test_kernel_abi_validation_handles_empty_shapes_and_unknown_extents() -> Non
             ),
         ),
     )
-    statements = abi.emit_validation()
-    assert [type(statement) for statement in statements] == (
-        [llir.FunctionCallStmt] * 2
+    interface = abi.interface()
+    assert interface.result_shape == ()
+    assert interface.inputs[0].shape == ()
+    assert (interface.extra_names, interface.extra_dtype) == ((), None)
+    emitted = LLIRLowerer().lower_llir(abi.assemble_function([llir.Return()]))
+    # An unknown shape is a null array with a count of 0, which scorch_ops reads as
+    # "any extents", as the entry check read {}.
+    assert "scorch_interface_result_shape" not in emitted
+    assert "scorch_interface_input0_shape" not in emitted
+    assert (
+        "const ScorchKernelTensorInterface scorch_interface_inputs[] = "
+        '{{"Input", SCORCH_KERNEL_FLOAT32, 1, scorch_interface_input0_level_kinds, '
+        "scorch_interface_input0_mode_order, 0, nullptr}};" in emitted
     )
-    assert cast(llir.FunctionCallStmt, statements[0]).args[1] == llir.Array(
-        values=(),
-        data_type=llir.DataType.INT64,
+    assert (
+        "    scorch_interface_result_level_kinds,\n    0,\n    nullptr,\n    1,\n"
+        "    scorch_interface_inputs,\n    0,\n    nullptr,\n    0,\n" in emitted
     )
-    assert cast(llir.FunctionCallStmt, statements[1]).args[8] == llir.Array(
-        values=(),
-        data_type=llir.DataType.INT64,
-    )
-    assert LLIRLowerer().lower_llir(statements) == "\n".join(
+    assert LLIRLowerer().lower_llir(abi.emit_entry_bindings()) == "\n".join(
         [
-            "scorch_native::validate_jit_result_shape(result_shape, {}, {1}, "
-            '"evaluate");',
-            'scorch_native::validate_jit_tensor("evaluate", "Input", Input_shape, '
-            "Input_mode_indices, Input_values, torch::kFloat32, {1}, {0}, {});",
+            "scorch_native::span<const int64_t> result_shape = ::scorch_result_shape(scorch_call, 1);",
+            "scorch_native::span<const int64_t> Input_shape = ::scorch_input_shape(scorch_call, 0, 1);",
         ]
     )
 
 
-def test_kernel_abi_validation_preserves_unicode_identifiers() -> None:
+def test_kernel_abi_interface_preserves_unicode_identifiers() -> None:
     abi = TorchCppKernelABI(
         result_shape=(2,),
         result_level_types=(LevelType.DENSE,),
@@ -1242,26 +1191,23 @@ def test_kernel_abi_validation_preserves_unicode_identifiers() -> None:
         extra_tensor_dtype=torch.float32,
         function_name="évaluate",
     )
-    assert LLIRLowerer().lower_llir(abi.emit_validation()) == "\n".join(
-        [
-            "scorch_native::validate_jit_result_shape(result_shape, {2}, {0}, "
-            '"\\303\\251valuate");',
-            'scorch_native::validate_jit_tensor("\\303\\251valuate", '
-            '"\\316\\224", Δ_shape, Δ_mode_indices, Δ_values, torch::kFloat32, '
-            "{0}, {0}, {2});",
-            "scorch_native::validate_jit_extra_tensor(β_values, torch::kFloat32, "
-            '"\\303\\251valuate", "\\316\\262_values", result_shape);',
-        ]
-    )
     function_cpp = LLIRLowerer().lower_llir(
-        abi.assemble_function(abi.emit_validation())
+        abi.assemble_function([*abi.emit_entry_bindings(), llir.Return()])
     )
+    # The C++ identifiers keep the names; the table's strings hold their UTF-8 bytes as
+    # octal escapes, as the entry checks' string arguments did.
     assert function_cpp.startswith(
-        "Tensor évaluate(std::vector<int64_t> result_shape, "
-        "std::vector<int64_t> Δ_shape, "
-        "std::vector<std::vector<torch::Tensor>> Δ_mode_indices, "
-        "torch::Tensor Δ_values, torch::Tensor β_values) {"
+        "SCORCH_KERNEL_BODY void évaluate(const ScorchKernelCall* scorch_call) {\n"
+        "  scorch_native::span<const int64_t> result_shape = ::scorch_result_shape(scorch_call, 1);\n"
+        "  scorch_native::span<const int64_t> Δ_shape = ::scorch_input_shape(scorch_call, 0, 1);\n"
     )
+    assert '    "\\303\\251valuate",\n' in function_cpp
+    assert '{{"\\316\\224", SCORCH_KERNEL_FLOAT32, 1, ' in function_cpp
+    assert (
+        'const char* const scorch_interface_extra_names[] = {"\\316\\262_values"};'
+        in function_cpp
+    )
+    assert function_cpp.endswith("  return scorch_kernel::run<&évaluate>(call);\n}\n")
 
     index = IndexVar("i")
     result = TensorVar("Result", fmt="d")
@@ -1275,18 +1221,22 @@ def test_kernel_abi_validation_preserves_unicode_identifiers() -> None:
     assert type(lowered) is llir.Function
     cpp = LLIRLowerer().lower_llir(lowered)
     assert (
-        'scorch_native::validate_jit_tensor("evaluate", "\\317\\200", '
-        "π_shape, π_mode_indices, π_values, torch::kFloat32, {0}, {0}, {});" in cpp
-    )
-    assert (
-        "scorch_native::validate_jit_extra_tensor(β_values, torch::kFloat32, "
-        '"evaluate", "\\316\\262_values", result_shape);' in cpp
-    )
-    # Neither shape is compiled in, so the entry compares the extents `i` is bound to.
-    assert (
-        'scorch_native::validate_jit_index_extents("evaluate", '
-        '{"result", "\\317\\200"}, {"i"}, {0, 0, 0, 0, 1, 0}, result_shape, π_shape);'
+        "scorch_native::span<const int64_t> π_shape = ::scorch_input_shape(scorch_call, 0, 1);"
         in cpp
+    )
+    assert '{{"\\317\\200", SCORCH_KERNEL_FLOAT32, 1, ' in cpp
+    assert (
+        'const char* const scorch_interface_extra_names[] = {"\\316\\262_values"};'
+        in cpp
+    )
+    # Neither shape is compiled in, so scorch_ops compares the extents `i` is bound to.
+    assert (
+        "const char* const scorch_interface_extent_argument_names[] = "
+        '{"result", "\\317\\200"};' in cpp
+    )
+    assert 'const char* const scorch_interface_extent_index_names[] = {"i"};' in cpp
+    assert (
+        "const int32_t scorch_interface_extent_bindings[] = {0, 0, 0, 0, 1, 0};" in cpp
     )
 
 
@@ -1309,7 +1259,9 @@ def test_kernel_abi_rejects_unsupported_singleton_validation() -> None:
     )
     object.__setattr__(forged, "level_types", (LevelType.SINGLETON,))
     with pytest.raises(ValueError, match="unsupported JIT level type"):
-        forged.emit_level_array_bindings()
+        forged.emit_level_array_bindings(0)
+    with pytest.raises(ValueError, match="unsupported JIT level type"):
+        forged.interface()
 
 
 def _collect_move_calls(value: llir.Node) -> list[llir.FunctionCall]:
@@ -1418,32 +1370,37 @@ def test_post_op_extra_tensor_data_ptr_is_live_typed_and_fresh() -> None:
     assert type(second_function) is llir.Function
     first_function = cast(llir.Function, first_function)
     second_function = cast(llir.Function, second_function)
-    assert first_function.return_type is llir.DataType.TACO_TENSOR
+    assert first_function.return_type is llir.DataType.VOID
     assert first_function.name == second_function.name == "evaluate"
     assert tuple(
         (argument.name, argument.type) for argument in first_function.args
-    ) == (
-        ("result_shape", llir.DataType.STD_VECTOR_INT),
-        ("Input_shape", llir.DataType.STD_VECTOR_INT),
-        ("Input_mode_indices", llir.DataType.STD_VECTOR_2D_TORCH_TENSOR),
-        ("Input_values", llir.DataType.TORCH_TENSOR),
-        ("bias_values", llir.DataType.TORCH_TENSOR),
-    )
+    ) == ((llir.KERNEL_CALL, llir.DataType.CONST_PTR_SCORCH_KERNEL_CALL),)
     assert first_function.args == second_function.args
     assert first_function.args is not second_function.args
     assert all(
         first is not second
         for first, second in zip(first_function.args, second_function.args)
     )
-    validation = first_function.body[:3]
-    assert all(type(node) is llir.FunctionCallStmt for node in validation)
-    assert not any(type(node) is llir.RawStmt for node in validation)
-    assert [LLIRLowerer().lower_llir(node) for node in validation] == [
-        'scorch_native::validate_jit_result_shape(result_shape, {}, {0}, "evaluate");',
-        'scorch_native::validate_jit_tensor("evaluate", "Input", Input_shape, '
-        "Input_mode_indices, Input_values, torch::kFloat32, {0}, {0}, {});",
-        "scorch_native::validate_jit_extra_tensor(bias_values, torch::kFloat32, "
-        '"evaluate", "bias_values", result_shape);',
+    # The entry checks are scorch_ops', against the interface table: the post-op
+    # tensor's name and value type, and (from result_shape) its value count.
+    interface = first_function.interface
+    assert type(interface) is llir.KernelInterface
+    assert interface == second_function.interface
+    assert interface is not second_function.interface
+    assert (interface.result_level_kinds, interface.result_shape) == ((0,), ())
+    assert [
+        (tensor.name, tensor.dtype, tensor.level_kinds, tensor.mode_order)
+        for tensor in interface.inputs
+    ] == [("Input", "SCORCH_KERNEL_FLOAT32", (0,), (0,))]
+    assert (interface.extra_names, interface.extra_dtype) == (
+        ("bias_values",),
+        "SCORCH_KERNEL_FLOAT32",
+    )
+    entry = first_function.body[:2]
+    assert all(type(node) is llir.VarInit for node in entry)
+    assert [LLIRLowerer().lower_llir(node) for node in entry] == [
+        "scorch_native::span<const int64_t> result_shape = ::scorch_result_shape(scorch_call, 1);",
+        "scorch_native::span<const int64_t> Input_shape = ::scorch_input_shape(scorch_call, 0, 1);",
     ]
 
     def pointer_initializer(function: llir.Function) -> llir.VarInit:
@@ -1458,17 +1415,20 @@ def test_post_op_extra_tensor_data_ptr_is_live_typed_and_fresh() -> None:
     assert first.var.type is llir.DataType.PTR_FLOAT32
     assert first.var.is_restrict is True
     assert first.var.tensor_access is None
-    first_call = _assert_data_ptr_call(first.value, llir.DataType.FLOAT32)
-    second_call = _assert_data_ptr_call(second.value, llir.DataType.FLOAT32)
-    first_base = _assert_torch_tensor_var(first_call.base, "bias_values")
-    second_base = _assert_torch_tensor_var(second_call.base, "bias_values")
+    first_call, (first_index,) = assert_helper_call(
+        first.value, "::scorch_extra_values", (llir.DataType.FLOAT32,), 1
+    )
+    second_call, (second_index,) = assert_helper_call(
+        second.value, "::scorch_extra_values", (llir.DataType.FLOAT32,), 1
+    )
+    _assert_int_literal(first_index, 0)
     assert first_call == second_call
     assert hash(first_call) == hash(second_call)
     assert first_call is not second_call
-    assert first_base is not second_base
-    assert first_base is not first.var
+    assert first_call.args[0] is not second_call.args[0]
+    assert first_index is not second_index
     assert LLIRLowerer().lower_llir(first) == (
-        "float* __restrict__ bias_val = bias_values.data_ptr<float>();"
+        "float* __restrict__ bias_val = ::scorch_extra_values<float>(scorch_call, 0);"
     )
     assert LLIRLowerer().lower_llir(second) == LLIRLowerer().lower_llir(first)
     assert str(statement) == original
@@ -1550,42 +1510,36 @@ def test_fixed_result_position_owner_is_typed_fresh_direct_initialization() -> N
     assert LLIRLowerer().lower_llir(first) == (
         "std::vector<int> Result1_pos((size_t)Result0_size + 1, 0);"
     )
-    assert "scorch_tensor_from_vector(std::move(Result1_pos), torch::kInt)" in (
+    assert "::scorch_array_from_vector(scorch_call, std::move(Result1_pos))" in (
         LLIRLowerer().lower_llir(assembler.emit_final_assembly())
     )
 
 
-def _assert_torch_empty_extent(
+def _assert_values_array_empty(
     statements: list[llir.Stmt],
     *,
-    extent_name: str,
-    dtype_name: str = "torch::kFloat32",
-) -> tuple[llir.Array, llir.QualifiedName, llir.VarInit]:
+    count_name: str,
+) -> tuple[llir.Var, llir.FunctionCall, llir.VarInit]:
+    """``::scorch_array Result_values_array = ::scorch_array_empty<float>(scorch_call,
+    <count_name>);``; returns the count, the call and the statement."""
+
     initializer = next(
         cast(llir.VarInit, statement)
         for statement in statements
         if type(statement) is llir.VarInit
-        and cast(llir.VarInit, statement).var.name == "Result_values_torch"
+        and cast(llir.VarInit, statement).var.name == "Result_values_array"
     )
-    assert type(initializer.value) is llir.FunctionCall
-    call = cast(llir.FunctionCall, initializer.value)
-    assert call.name == "torch::empty"
-    assert type(call.args) is tuple
-    assert len(call.args) == 2
-    assert type(call.args[0]) is llir.Array
-    extent = cast(llir.Array, call.args[0])
-    assert extent.data_type is llir.DataType.INT64
-    assert type(extent.values) is tuple
-    assert len(extent.values) == 1
-    assert type(extent.values[0]) is llir.Var
-    child = cast(llir.Var, extent.values[0])
-    assert child.name == extent_name
+    _, call, count = assert_result_array_owner(
+        initializer, "Result_values_array", llir.DataType.FLOAT32
+    )
+    assert type(count) is llir.Var
+    child = cast(llir.Var, count)
+    assert child.name == count_name
     assert child.type is llir.DataType.INT64
     assert child.is_ptr is False
     assert child.is_restrict is False
     assert child.tensor_access is None
-    dtype = _assert_torch_qualified_name(call.args[1], dtype_name)
-    return extent, dtype, initializer
+    return child, call, initializer
 
 
 def test_dense_result_torch_empty_extent_is_structured_typed_and_fresh() -> None:
@@ -1593,31 +1547,28 @@ def test_dense_result_torch_empty_extent_is_structured_typed_and_fresh() -> None
 
     first_statements = _result_tensor_assembler(tensor).emit_value_array_init()
     second_statements = _result_tensor_assembler(tensor).emit_value_array_init()
-    first, first_dtype, first_initializer = _assert_torch_empty_extent(
+    first, first_call, first_initializer = _assert_values_array_empty(
         first_statements,
-        extent_name="Result_capacity",
+        count_name="Result_capacity",
     )
-    second, second_dtype, second_initializer = _assert_torch_empty_extent(
+    second, second_call, second_initializer = _assert_values_array_empty(
         second_statements,
-        extent_name="Result_capacity",
+        count_name="Result_capacity",
     )
     capacity_initializer = cast(llir.VarInit, first_statements[0])
 
-    assert first == second
-    assert hash(first) == hash(second)
+    assert first_call == second_call
+    assert hash(first_call) == hash(second_call)
+    assert first_call is not second_call
     assert first is not second
-    assert first.values[0] is not second.values[0]
-    assert first.values[0] is not capacity_initializer.var
-    assert first_dtype == second_dtype
-    assert hash(first_dtype) == hash(second_dtype)
-    assert first_dtype is not second_dtype
+    assert first is not capacity_initializer.var
+    assert first_call.args[0] is not second_call.args[0]
     assert LLIRLowerer().lower_llir(first_initializer) == (
-        "torch::Tensor Result_values_torch = "
-        "torch::empty({Result_capacity}, torch::kFloat32);"
+        "::scorch_array Result_values_array = "
+        "::scorch_array_empty<float>(scorch_call, Result_capacity);"
     )
     assert LLIRLowerer().lower_llir(second_initializer) == (
-        "torch::Tensor Result_values_torch = "
-        "torch::empty({Result_capacity}, torch::kFloat32);"
+        LLIRLowerer().lower_llir(first_initializer)
     )
 
 
@@ -1632,29 +1583,26 @@ def test_known_nnz_result_torch_empty_extent_is_structured_typed_and_fresh() -> 
         tensor,
         known_nnz_var="_known_nnz",
     ).emit_value_array_init()
-    first, first_dtype, first_initializer = _assert_torch_empty_extent(
+    first, first_call, first_initializer = _assert_values_array_empty(
         first_statements,
-        extent_name="_known_nnz",
+        count_name="_known_nnz",
     )
-    second, second_dtype, second_initializer = _assert_torch_empty_extent(
+    second, second_call, second_initializer = _assert_values_array_empty(
         second_statements,
-        extent_name="_known_nnz",
+        count_name="_known_nnz",
     )
 
-    assert first == second
-    assert hash(first) == hash(second)
+    assert first_call == second_call
+    assert hash(first_call) == hash(second_call)
+    assert first_call is not second_call
     assert first is not second
-    assert first.values[0] is not second.values[0]
-    assert first_dtype == second_dtype
-    assert hash(first_dtype) == hash(second_dtype)
-    assert first_dtype is not second_dtype
+    assert first_call.args[0] is not second_call.args[0]
     assert LLIRLowerer().lower_llir(first_initializer) == (
-        "torch::Tensor Result_values_torch = "
-        "torch::empty({_known_nnz}, torch::kFloat32);"
+        "::scorch_array Result_values_array = "
+        "::scorch_array_empty<float>(scorch_call, _known_nnz);"
     )
     assert LLIRLowerer().lower_llir(second_initializer) == (
-        "torch::Tensor Result_values_torch = "
-        "torch::empty({_known_nnz}, torch::kFloat32);"
+        LLIRLowerer().lower_llir(first_initializer)
     )
 
 
@@ -1681,19 +1629,19 @@ def test_known_nnz_coordinate_torch_owners_and_pointers_are_structured_and_fresh
     first = initializers(first_statements)
     second = initializers(second_statements)
     assert set(first) == {
-        "Result0_crd_torch",
+        "Result0_crd_array",
         "Result0_crd",
         "pResult0",
-        "Result1_crd_torch",
+        "Result1_crd_array",
         "Result1_crd",
         "pResult1",
     }
     assert set(second) == set(first)
 
-    owner_children: list[tuple[llir.Var, llir.QualifiedName]] = []
+    owner_children: list[tuple[llir.Var, llir.Var]] = []
     pointer_receivers: list[llir.Var] = []
     for level in range(2):
-        owner_name = f"Result{level}_crd_torch"
+        owner_name = f"Result{level}_crd_array"
         pointer_name = f"Result{level}_crd"
         first_owner = first[owner_name]
         second_owner = second[owner_name]
@@ -1704,79 +1652,62 @@ def test_known_nnz_coordinate_torch_owners_and_pointers_are_structured_and_fresh
         assert hash(first_owner) == hash(second_owner)
         assert first_owner is not second_owner
         assert first_owner.var is not second_owner.var
-        assert first_owner.var.name == owner_name
-        assert first_owner.var.type is llir.DataType.TORCH_TENSOR
-        assert first_owner.var.is_ptr is False
-        assert first_owner.var.is_restrict is False
-        assert first_owner.var.tensor_access is None
         assert first_owner.op == "="
         assert first_owner.cast is False
-
-        assert type(first_owner.value) is llir.FunctionCall
-        assert type(second_owner.value) is llir.FunctionCall
-        first_empty = cast(llir.FunctionCall, first_owner.value)
-        second_empty = cast(llir.FunctionCall, second_owner.value)
+        _, first_empty, count = assert_result_array_owner(
+            first_owner, owner_name, llir.DataType.INT
+        )
+        _, second_empty, second_count = assert_result_array_owner(
+            second_owner, owner_name, llir.DataType.INT
+        )
         assert first_empty == second_empty
         assert hash(first_empty) == hash(second_empty)
         assert first_empty is not second_empty
-        assert first_empty.name == "torch::empty"
-        assert type(first_empty.args) is tuple
-        assert len(first_empty.args) == 2
-        assert type(first_empty.args[0]) is llir.Array
-        assert type(second_empty.args[0]) is llir.Array
-        first_extent = cast(llir.Array, first_empty.args[0])
-        second_extent = cast(llir.Array, second_empty.args[0])
-        assert first_extent == second_extent
-        assert hash(first_extent) == hash(second_extent)
-        assert first_extent is not second_extent
-        assert first_extent.data_type is llir.DataType.INT64
-        assert type(first_extent.values) is tuple
-        assert len(first_extent.values) == 1
-        assert first_extent.values[0] is not second_extent.values[0]
-        assert type(first_extent.values[0]) is llir.Var
-        extent = cast(llir.Var, first_extent.values[0])
+        assert count is not second_count
+        assert type(count) is llir.Var
+        extent = cast(llir.Var, count)
         assert extent.name == "_known_nnz"
         assert extent.type is llir.DataType.INT64
         assert extent.is_ptr is False
         assert extent.is_restrict is False
         assert extent.tensor_access is None
-        dtype = _assert_torch_qualified_name(first_empty.args[1], "torch::kInt")
-        second_dtype = _assert_torch_qualified_name(second_empty.args[1], "torch::kInt")
-        assert dtype == second_dtype
-        assert hash(dtype) == hash(second_dtype)
-        assert dtype is not second_dtype
-        owner_children.append((extent, dtype))
+        call = cast(llir.Var, first_empty.args[0])
+        assert call is not second_empty.args[0]
+        owner_children.append((extent, call))
 
         assert first_pointer == second_pointer
         assert hash(first_pointer) == hash(second_pointer)
         assert first_pointer is not second_pointer
         assert first_pointer.var is not second_pointer.var
-        assert first_pointer.var.name == pointer_name
-        assert first_pointer.var.type is llir.DataType.PTR_INT
         assert first_pointer.var.is_ptr is False
         assert first_pointer.var.is_restrict is False
         assert first_pointer.var.tensor_access is None
-        first_data_ptr = _assert_data_ptr_call(
-            first_pointer.value,
+        _, first_data = assert_result_array_pointer(
+            first_pointer,
+            pointer_name,
+            llir.DataType.PTR_INT,
+            owner_name,
             llir.DataType.INT,
         )
-        second_data_ptr = _assert_data_ptr_call(
-            second_pointer.value,
+        _, second_data = assert_result_array_pointer(
+            second_pointer,
+            pointer_name,
+            llir.DataType.PTR_INT,
+            owner_name,
             llir.DataType.INT,
         )
-        assert first_data_ptr == second_data_ptr
-        assert hash(first_data_ptr) == hash(second_data_ptr)
-        assert first_data_ptr is not second_data_ptr
-        first_receiver = _assert_torch_tensor_var(first_data_ptr.base, owner_name)
-        second_receiver = _assert_torch_tensor_var(second_data_ptr.base, owner_name)
-        assert first_receiver is not second_receiver
+        assert first_data == second_data
+        assert hash(first_data) == hash(second_data)
+        assert first_data is not second_data
+        first_receiver = cast(llir.Var, first_data.base)
+        assert first_receiver is not second_data.base
         assert first_receiver is not first_owner.var
         pointer_receivers.append(first_receiver)
 
         assert LLIRLowerer().lower_llir([first_owner, first_pointer]) == (
-            f"torch::Tensor {owner_name} = "
-            "torch::empty({_known_nnz}, torch::kInt);\n"
-            f"int* {pointer_name} = {owner_name}.data_ptr<int>();"
+            f"::scorch_array {owner_name} = "
+            "::scorch_array_empty<int>(scorch_call, _known_nnz);\n"
+            f"int* {pointer_name} = {owner_name}.data<int>();"
         )
 
     assert len({id(child) for pair in owner_children for child in pair}) == 4
@@ -1786,24 +1717,26 @@ def test_known_nnz_coordinate_torch_owners_and_pointers_are_structured_and_fresh
         for statement in first_statements
     )
 
-    first["Result0_crd_torch"].var.name = "owned_owner"
+    first["Result0_crd_array"].var.name = "owned_owner"
     owner_children[0][0].name = "owned_extent"
+    owner_children[0][1].name = "owned_call"
     pointer_receivers[0].name = "owned_receiver"
-    assert second["Result0_crd_torch"].var.name == "Result0_crd_torch"
+    assert second["Result0_crd_array"].var.name == "Result0_crd_array"
     second_empty = cast(
         llir.FunctionCall,
-        second["Result0_crd_torch"].value,
+        second["Result0_crd_array"].value,
     )
-    second_extent = cast(llir.Array, second_empty.args[0])
-    assert cast(llir.Var, second_extent.values[0]).name == "_known_nnz"
+    assert cast(llir.Var, second_empty.args[0]).name == llir.KERNEL_CALL
+    assert cast(llir.Var, second_empty.args[1]).name == "_known_nnz"
     second_pointer = cast(
         llir.MemberCall,
         second["Result0_crd"].value,
     )
-    assert cast(llir.Var, second_pointer.base).name == "Result0_crd_torch"
-    assert first["Result1_crd_torch"].var.name == "Result1_crd_torch"
+    assert cast(llir.Var, second_pointer.base).name == "Result0_crd_array"
+    assert first["Result1_crd_array"].var.name == "Result1_crd_array"
     assert owner_children[1][0].name == "_known_nnz"
-    assert pointer_receivers[1].name == "Result1_crd_torch"
+    assert owner_children[1][1].name == llir.KERNEL_CALL
+    assert pointer_receivers[1].name == "Result1_crd_array"
 
 
 @pytest.mark.parametrize(
@@ -1870,35 +1803,22 @@ def test_first_compressed_position_allocation_is_typed_fresh_and_rewritable(
     assert hash(owner) == hash(equal_owner)
     assert owner is not equal_owner
     assert owner.var is not equal_owner.var
-    assert owner.var.name == "Result1_pos_torch"
-    assert owner.var.type is llir.DataType.TORCH_TENSOR
-    assert owner.var.is_ptr is False
-    assert owner.var.is_restrict is False
-    assert owner.var.tensor_access is None
     assert owner.op == "="
     assert owner.cast is False
-    assert type(owner.value) is llir.FunctionCall
-    empty = cast(llir.FunctionCall, owner.value)
-    equal_empty = cast(llir.FunctionCall, equal_owner.value)
+    _, empty, count = assert_result_array_owner(
+        owner, "Result1_pos_array", llir.DataType.INT
+    )
+    _, equal_empty, equal_count = assert_result_array_owner(
+        equal_owner, "Result1_pos_array", llir.DataType.INT
+    )
     assert empty == equal_empty
     assert hash(empty) == hash(equal_empty)
     assert empty is not equal_empty
-    assert empty.name == "torch::empty"
-    assert type(empty.args) is tuple
-    assert len(empty.args) == 2
+    assert empty.args[0] is not equal_empty.args[0]
 
-    assert type(empty.args[0]) is llir.Array
-    extent = cast(llir.Array, empty.args[0])
-    equal_extent = cast(llir.Array, equal_empty.args[0])
-    assert extent == equal_extent
-    assert hash(extent) == hash(equal_extent)
-    assert extent is not equal_extent
-    assert extent.data_type is llir.DataType.INT64
-    assert type(extent.values) is tuple
-    assert len(extent.values) == 1
-    assert type(extent.values[0]) is llir.Cast
-    extent_cast = cast(llir.Cast, extent.values[0])
-    equal_extent_cast = cast(llir.Cast, equal_extent.values[0])
+    assert type(count) is llir.Cast
+    extent_cast = cast(llir.Cast, count)
+    equal_extent_cast = cast(llir.Cast, equal_count)
     assert extent_cast == equal_extent_cast
     assert hash(extent_cast) == hash(equal_extent_cast)
     assert extent_cast is not equal_extent_cast
@@ -1922,39 +1842,34 @@ def test_first_compressed_position_allocation_is_typed_fresh_and_rewritable(
     extent_increment = cast(llir.Literal, cardinality.right)
     assert extent_increment.value == 1
     assert extent_increment.data_type is llir.DataType.INT
-    dtype = _assert_torch_qualified_name(empty.args[1], "torch::kInt")
-    equal_dtype = _assert_torch_qualified_name(
-        equal_empty.args[1],
-        "torch::kInt",
-    )
-    assert dtype == equal_dtype
-    assert hash(dtype) == hash(equal_dtype)
-    assert dtype is not equal_dtype
-
     assert pointer == equal_pointer
     assert hash(pointer) == hash(equal_pointer)
     assert pointer is not equal_pointer
     assert pointer.var is not equal_pointer.var
-    assert pointer.var.name == "Result1_pos_data"
-    assert pointer.var.type is llir.DataType.PTR_INT
     assert pointer.var.is_ptr is False
     assert pointer.var.is_restrict is False
     assert pointer.var.tensor_access is None
     assert pointer.op == "="
     assert pointer.cast is False
-    data_ptr = _assert_data_ptr_call(pointer.value, llir.DataType.INT)
-    equal_data_ptr = _assert_data_ptr_call(
-        equal_pointer.value,
+    _, data_ptr = assert_result_array_pointer(
+        pointer,
+        "Result1_pos_data",
+        llir.DataType.PTR_INT,
+        "Result1_pos_array",
+        llir.DataType.INT,
+    )
+    _, equal_data_ptr = assert_result_array_pointer(
+        equal_pointer,
+        "Result1_pos_data",
+        llir.DataType.PTR_INT,
+        "Result1_pos_array",
         llir.DataType.INT,
     )
     assert data_ptr == equal_data_ptr
     assert hash(data_ptr) == hash(equal_data_ptr)
     assert data_ptr is not equal_data_ptr
-    receiver = _assert_torch_tensor_var(data_ptr.base, "Result1_pos_torch")
-    equal_receiver = _assert_torch_tensor_var(
-        equal_data_ptr.base,
-        "Result1_pos_torch",
-    )
+    receiver = data_ptr.base
+    equal_receiver = equal_data_ptr.base
     assert receiver is not owner.var
     assert receiver is not equal_receiver
 
@@ -2054,9 +1969,9 @@ def test_first_compressed_position_allocation_is_typed_fresh_and_rewritable(
     assert len({id(index) for index in index_references}) == len(index_references)
 
     expected_cpp = (
-        "torch::Tensor Result1_pos_torch = "
-        "torch::empty({(int64_t)(extent + 1)}, torch::kInt);\n"
-        "int* Result1_pos_data = Result1_pos_torch.data_ptr<int>();\n"
+        "::scorch_array Result1_pos_array = "
+        "::scorch_array_empty<int>(scorch_call, (int64_t)(extent + 1));\n"
+        "int* Result1_pos_data = Result1_pos_array.data<int>();\n"
         "for (int _i = 0; _i <= extent; _i++) {\n"
         "  Result1_pos_data[_i] = (int)_offset1[_i];\n"
         "}"
@@ -2123,7 +2038,7 @@ def test_first_compressed_position_allocation_is_typed_fresh_and_rewritable(
         ) -> llir.Var:
             rewritten_var = super().rewrite_var(node, path)
             rewritten_var.name = {
-                "Result1_pos_torch": "Renamed1_pos_torch",
+                "Result1_pos_array": "Renamed1_pos_array",
                 "Result1_pos_data": "Renamed1_pos_data",
                 "extent": "renamed_extent",
                 "_offset1": "renamed_offsets",
@@ -2141,7 +2056,7 @@ def test_first_compressed_position_allocation_is_typed_fresh_and_rewritable(
         ).rewrite(first),
     )
     renamed_cpp = LLIRLowerer().lower_llir(renamed)
-    assert "Renamed1_pos_torch" in renamed_cpp
+    assert "Renamed1_pos_array" in renamed_cpp
     assert "Renamed1_pos_data" in renamed_cpp
     assert "renamed_extent" in renamed_cpp
     assert "renamed_offsets" in renamed_cpp
@@ -2441,7 +2356,7 @@ def test_compressed_coordinate_torch_owners_are_typed_fresh_and_ordered(
     expected_names = [
         name
         for level in compressed_levels
-        for name in (f"Result{level}_crd_torch", f"Result{level}_crd_data")
+        for name in (f"Result{level}_crd_array", f"Result{level}_crd_data")
     ]
     assert [type(statement) for statement in first] == [llir.VarInit] * (
         2 * len(compressed_levels)
@@ -2461,110 +2376,86 @@ def test_compressed_coordinate_torch_owners_are_typed_fresh_and_ordered(
         pointer = cast(llir.VarInit, first[2 * index + 1])
         equal_owner = cast(llir.VarInit, second[2 * index])
         equal_pointer = cast(llir.VarInit, second[2 * index + 1])
-        owner_name = f"Result{level}_crd_torch"
+        owner_name = f"Result{level}_crd_array"
         pointer_name = f"Result{level}_crd_data"
 
         assert owner is not equal_owner
         assert owner.var is not equal_owner.var
-        assert owner.var.name == owner_name
-        assert owner.var.type is llir.DataType.TORCH_TENSOR
-        assert owner.var.is_ptr is False
-        assert owner.var.is_restrict is False
-        assert owner.var.tensor_access is None
         assert owner.op == "="
         assert owner.cast is False
-        assert type(owner.value) is llir.FunctionCall
-        empty = cast(llir.FunctionCall, owner.value)
-        equal_empty = cast(llir.FunctionCall, equal_owner.value)
-        assert empty.name == "torch::empty"
-        assert type(empty.args) is tuple
-        assert len(empty.args) == 2
-        assert type(empty.args[0]) is llir.Array
-        extent = cast(llir.Array, empty.args[0])
-        equal_extent = cast(llir.Array, equal_empty.args[0])
-        assert extent.data_type is llir.DataType.INT64
-        assert type(extent.values) is tuple
-        assert len(extent.values) == 1
-        assert type(extent.values[0]) is llir.Var
-        total = cast(llir.Var, extent.values[0])
+        _, empty, count = assert_result_array_owner(
+            owner, owner_name, llir.DataType.INT
+        )
+        _, equal_empty, equal_count = assert_result_array_owner(
+            equal_owner, owner_name, llir.DataType.INT
+        )
+        assert type(count) is llir.Var
+        total = cast(llir.Var, count)
         assert total.name == f"_total{level}"
         assert total.type is llir.DataType.INT64
         assert total.is_ptr is False
         assert total.is_restrict is False
         assert total.tensor_access is None
         assert total is not totals[index]
-        dtype = _assert_torch_qualified_name(empty.args[1], "torch::kInt")
-        equal_dtype = _assert_torch_qualified_name(
-            equal_empty.args[1],
-            "torch::kInt",
-        )
-        assert extent == equal_extent
-        assert hash(extent) == hash(equal_extent)
-        assert extent is not equal_extent
-        assert total is not equal_extent.values[0]
-        assert dtype == equal_dtype
-        assert hash(dtype) == hash(equal_dtype)
-        assert dtype is not equal_dtype
+        assert empty == equal_empty
+        assert hash(empty) == hash(equal_empty)
+        assert empty is not equal_empty
+        assert total is not equal_count
+        call = cast(llir.Var, empty.args[0])
+        assert call is not equal_empty.args[0]
 
         assert pointer is not equal_pointer
         assert pointer.var is not equal_pointer.var
-        assert pointer.var.name == pointer_name
-        assert pointer.var.type is llir.DataType.PTR_INT
         assert pointer.var.is_ptr is False
         assert pointer.var.is_restrict is False
         assert pointer.var.tensor_access is None
         assert pointer.op == "="
         assert pointer.cast is False
-        data_ptr = _assert_data_ptr_call(pointer.value, llir.DataType.INT)
-        equal_data_ptr = _assert_data_ptr_call(
-            equal_pointer.value,
+        _, data_ptr = assert_result_array_pointer(
+            pointer, pointer_name, llir.DataType.PTR_INT, owner_name, llir.DataType.INT
+        )
+        _, equal_data_ptr = assert_result_array_pointer(
+            equal_pointer,
+            pointer_name,
+            llir.DataType.PTR_INT,
+            owner_name,
             llir.DataType.INT,
         )
-        receiver = _assert_torch_tensor_var(data_ptr.base, owner_name)
-        equal_receiver = _assert_torch_tensor_var(
-            equal_data_ptr.base,
-            owner_name,
-        )
+        receiver = cast(llir.Var, data_ptr.base)
         assert data_ptr == equal_data_ptr
         assert hash(data_ptr) == hash(equal_data_ptr)
         assert data_ptr is not equal_data_ptr
-        assert receiver is not equal_receiver
+        assert receiver is not equal_data_ptr.base
         assert receiver is not owner.var
-        owned_children.extend((total, dtype, receiver))
+        owned_children.extend((total, call, receiver))
         expected_cpp.extend(
             (
-                f"torch::Tensor {owner_name} = "
-                f"torch::empty({{{total.name}}}, torch::kInt);",
-                f"int* {pointer_name} = {owner_name}.data_ptr<int>();",
+                f"::scorch_array {owner_name} = "
+                f"::scorch_array_empty<int>(scorch_call, {total.name});",
+                f"int* {pointer_name} = {owner_name}.data<int>();",
             )
         )
 
     assert len({id(child) for child in owned_children}) == len(owned_children)
     assert LLIRLowerer().lower_llir(first) == "\n".join(expected_cpp)
     totals[0].name = "caller_owned_total"
-    first_source_owner = cast(llir.VarInit, first[0])
-    first_source_empty = cast(llir.FunctionCall, first_source_owner.value)
-    first_source_extent = cast(llir.Array, first_source_empty.args[0])
-    assert cast(llir.Var, first_source_extent.values[0]).name == "_total1"
     first_owner = cast(llir.VarInit, first[0])
     first_empty = cast(llir.FunctionCall, first_owner.value)
-    first_extent = cast(llir.Array, first_empty.args[0])
-    cast(llir.Var, first_extent.values[0]).name = "owned_total"
+    assert cast(llir.Var, first_empty.args[1]).name == "_total1"
+    cast(llir.Var, first_empty.args[1]).name = "owned_total"
     first_pointer = cast(llir.VarInit, first[1])
     first_call = cast(llir.MemberCall, first_pointer.value)
     cast(llir.Var, first_call.base).name = "owned_receiver"
     second_owner = cast(llir.VarInit, second[0])
     second_empty = cast(llir.FunctionCall, second_owner.value)
-    second_extent = cast(llir.Array, second_empty.args[0])
-    assert cast(llir.Var, second_extent.values[0]).name == "_total1"
+    assert cast(llir.Var, second_empty.args[1]).name == "_total1"
     second_pointer = cast(llir.VarInit, second[1])
     second_call = cast(llir.MemberCall, second_pointer.value)
-    assert cast(llir.Var, second_call.base).name == "Result1_crd_torch"
+    assert cast(llir.Var, second_call.base).name == "Result1_crd_array"
     if len(compressed_levels) == 2:
         sibling_owner = cast(llir.VarInit, first[2])
         sibling_empty = cast(llir.FunctionCall, sibling_owner.value)
-        sibling_extent = cast(llir.Array, sibling_empty.args[0])
-        assert cast(llir.Var, sibling_extent.values[0]).name == "_total2"
+        assert cast(llir.Var, sibling_empty.args[1]).name == "_total2"
 
 
 @pytest.mark.parametrize(
@@ -2683,7 +2574,7 @@ def test_deeper_compressed_position_allocations_are_typed_fresh_and_ordered(
         name
         for level in deeper_levels
         for name in (
-            f"Result{level}_pos_torch",
+            f"Result{level}_pos_array",
             f"Result{level}_pos_data",
         )
     ]
@@ -2707,7 +2598,7 @@ def test_deeper_compressed_position_allocations_are_typed_fresh_and_ordered(
         equal_owner = cast(llir.VarInit, second[offset])
         equal_pointer = cast(llir.VarInit, second[offset + 1])
         equal_sentinel = cast(llir.Assign, second[offset + 2])
-        owner_name = f"Result{level}_pos_torch"
+        owner_name = f"Result{level}_pos_array"
         pointer_name = f"Result{level}_pos_data"
         parent_name = f"_total{level - 1}"
 
@@ -2715,37 +2606,24 @@ def test_deeper_compressed_position_allocations_are_typed_fresh_and_ordered(
         assert hash(owner) == hash(equal_owner)
         assert owner is not equal_owner
         assert owner.var is not equal_owner.var
-        assert owner.var.name == owner_name
-        assert owner.var.type is llir.DataType.TORCH_TENSOR
-        assert owner.var.is_ptr is False
-        assert owner.var.is_restrict is False
-        assert owner.var.tensor_access is None
         assert owner.op == "="
         assert owner.cast is False
-        assert type(owner.value) is llir.FunctionCall
-        assert type(equal_owner.value) is llir.FunctionCall
-        empty = cast(llir.FunctionCall, owner.value)
-        equal_empty = cast(llir.FunctionCall, equal_owner.value)
+        _, empty, count = assert_result_array_owner(
+            owner, owner_name, llir.DataType.INT
+        )
+        _, equal_empty, equal_count = assert_result_array_owner(
+            equal_owner, owner_name, llir.DataType.INT
+        )
         assert empty == equal_empty
         assert hash(empty) == hash(equal_empty)
         assert empty is not equal_empty
-        assert empty.name == "torch::empty"
-        assert type(empty.args) is tuple
-        assert len(empty.args) == 2
-        assert type(empty.args[0]) is llir.Array
-        assert type(equal_empty.args[0]) is llir.Array
-        extent = cast(llir.Array, empty.args[0])
-        equal_extent = cast(llir.Array, equal_empty.args[0])
-        assert extent == equal_extent
-        assert hash(extent) == hash(equal_extent)
-        assert extent is not equal_extent
-        assert extent.data_type is llir.DataType.INT64
-        assert type(extent.values) is tuple
-        assert len(extent.values) == 1
-        assert type(extent.values[0]) is llir.Add
-        assert type(equal_extent.values[0]) is llir.Add
-        parent_extent = cast(llir.Add, extent.values[0])
-        equal_parent_extent = cast(llir.Add, equal_extent.values[0])
+        call = cast(llir.Var, empty.args[0])
+        equal_call = cast(llir.Var, equal_empty.args[0])
+        assert call is not equal_call
+        assert type(count) is llir.Add
+        assert type(equal_count) is llir.Add
+        parent_extent = cast(llir.Add, count)
+        equal_parent_extent = cast(llir.Add, equal_count)
         assert parent_extent == equal_parent_extent
         assert hash(parent_extent) == hash(equal_parent_extent)
         assert parent_extent is not equal_parent_extent
@@ -2768,39 +2646,31 @@ def test_deeper_compressed_position_allocations_are_typed_fresh_and_ordered(
         assert extent_sentinel is not equal_extent_sentinel
         assert extent_sentinel.value == 1
         assert extent_sentinel.data_type is llir.DataType.INT
-        dtype = _assert_torch_qualified_name(empty.args[1], "torch::kInt")
-        equal_dtype = _assert_torch_qualified_name(
-            equal_empty.args[1],
-            "torch::kInt",
-        )
-        assert dtype == equal_dtype
-        assert hash(dtype) == hash(equal_dtype)
-        assert dtype is not equal_dtype
 
         assert pointer == equal_pointer
         assert hash(pointer) == hash(equal_pointer)
         assert pointer is not equal_pointer
         assert pointer.var is not equal_pointer.var
-        assert pointer.var.name == pointer_name
-        assert pointer.var.type is llir.DataType.PTR_INT
         assert pointer.var.is_ptr is False
         assert pointer.var.is_restrict is False
         assert pointer.var.tensor_access is None
         assert pointer.op == "="
         assert pointer.cast is False
-        data_ptr = _assert_data_ptr_call(pointer.value, llir.DataType.INT)
-        equal_data_ptr = _assert_data_ptr_call(
-            equal_pointer.value,
+        _, data_ptr = assert_result_array_pointer(
+            pointer, pointer_name, llir.DataType.PTR_INT, owner_name, llir.DataType.INT
+        )
+        _, equal_data_ptr = assert_result_array_pointer(
+            equal_pointer,
+            pointer_name,
+            llir.DataType.PTR_INT,
+            owner_name,
             llir.DataType.INT,
         )
         assert data_ptr == equal_data_ptr
         assert hash(data_ptr) == hash(equal_data_ptr)
         assert data_ptr is not equal_data_ptr
-        receiver = _assert_torch_tensor_var(data_ptr.base, owner_name)
-        equal_receiver = _assert_torch_tensor_var(
-            equal_data_ptr.base,
-            owner_name,
-        )
+        receiver = data_ptr.base
+        equal_receiver = equal_data_ptr.base
         assert receiver is not equal_receiver
         assert receiver is not owner.var
 
@@ -2846,11 +2716,10 @@ def test_deeper_compressed_position_allocations_are_typed_fresh_and_ordered(
             (
                 owner.var,
                 empty,
-                extent,
+                call,
                 parent_extent,
                 parent_total,
                 extent_sentinel,
-                dtype,
                 pointer.var,
                 data_ptr,
                 receiver,
@@ -2864,11 +2733,10 @@ def test_deeper_compressed_position_allocations_are_typed_fresh_and_ordered(
             (
                 equal_owner.var,
                 equal_empty,
-                equal_extent,
+                equal_call,
                 equal_parent_extent,
                 equal_parent_total,
                 equal_extent_sentinel,
-                equal_dtype,
                 equal_pointer.var,
                 equal_data_ptr,
                 equal_receiver,
@@ -2881,9 +2749,9 @@ def test_deeper_compressed_position_allocations_are_typed_fresh_and_ordered(
         parent_references.append(parent_total)
         expected_cpp.extend(
             (
-                f"torch::Tensor {owner_name} = "
-                f"torch::empty({{{parent_name} + 1}}, torch::kInt);",
-                f"int* {pointer_name} = {owner_name}.data_ptr<int>();",
+                f"::scorch_array {owner_name} = "
+                f"::scorch_array_empty<int>(scorch_call, {parent_name} + 1);",
+                f"int* {pointer_name} = {owner_name}.data<int>();",
                 f"{pointer_name}[0] = 0;",
             )
         )
@@ -2898,8 +2766,7 @@ def test_deeper_compressed_position_allocations_are_typed_fresh_and_ordered(
 
     first_coordinate_owner = cast(llir.VarInit, coordinate_allocations[0])
     first_coordinate_empty = cast(llir.FunctionCall, first_coordinate_owner.value)
-    first_coordinate_extent = cast(llir.Array, first_coordinate_empty.args[0])
-    coordinate_total = cast(llir.Var, first_coordinate_extent.values[0])
+    coordinate_total = cast(llir.Var, first_coordinate_empty.args[1])
     assert coordinate_total is not parent_references[0]
     assert coordinate_total is not totals[0]
     totals[0].name = "caller_owned_total"
@@ -2911,14 +2778,12 @@ def test_deeper_compressed_position_allocations_are_typed_fresh_and_ordered(
     assert coordinate_total.name == "coordinate_owned_total"
     equal_first_owner = cast(llir.VarInit, second[0])
     equal_first_empty = cast(llir.FunctionCall, equal_first_owner.value)
-    equal_first_extent = cast(llir.Array, equal_first_empty.args[0])
-    equal_first_add = cast(llir.Add, equal_first_extent.values[0])
+    equal_first_add = cast(llir.Add, equal_first_empty.args[1])
     assert cast(llir.Var, equal_first_add.left).name == "_total1"
     if len(deeper_levels) == 2:
         sibling_owner = cast(llir.VarInit, first[3])
         sibling_empty = cast(llir.FunctionCall, sibling_owner.value)
-        sibling_extent = cast(llir.Array, sibling_empty.args[0])
-        sibling_add = cast(llir.Add, sibling_extent.values[0])
+        sibling_add = cast(llir.Add, sibling_empty.args[1])
         assert cast(llir.Var, sibling_add.left).name == "_total2"
 
 
@@ -3234,48 +3099,42 @@ def test_linked_list_workspace_pool_type_rejects_non_string_coercion() -> None:
     ),
 )
 @pytest.mark.parametrize(
-    ("dtype", "c_type", "pointer_type", "torch_name"),
+    ("dtype", "c_type", "pointer_type"),
     (
         pytest.param(
             torch.float32,
             llir.DataType.FLOAT32,
             llir.DataType.PTR_FLOAT32,
-            "kFloat32",
             id="float32",
         ),
         pytest.param(
             torch.float64,
             llir.DataType.FLOAT64,
             llir.DataType.PTR_FLOAT64,
-            "kFloat64",
             id="float64",
         ),
         pytest.param(
             torch.int32,
             llir.DataType.INT32,
             llir.DataType.PTR_INT_32,
-            "kInt32",
             id="int32",
         ),
         pytest.param(
             torch.int64,
             llir.DataType.INT64,
             llir.DataType.PTR_INT_64,
-            "kInt64",
             id="int64",
         ),
         pytest.param(
             torch.int8,
             llir.DataType.INT8,
             llir.DataType.PTR_INT8,
-            "kInt8",
             id="int8",
         ),
         pytest.param(
             torch.uint8,
             llir.DataType.UINT8,
             llir.DataType.PTR_UINT8,
-            "kUInt8",
             id="uint8",
         ),
     ),
@@ -3286,7 +3145,6 @@ def test_compressed_value_allocation_is_typed_fresh_and_rewritable(
     dtype: torch.dtype,
     c_type: llir.DataType,
     pointer_type: llir.DataType,
-    torch_name: str,
 ) -> None:
     assembler = ResultTensorAssembler(
         name="Result",
@@ -3311,34 +3169,19 @@ def test_compressed_value_allocation_is_typed_fresh_and_rewritable(
     equal_pointer = cast(llir.VarInit, second[1])
     assert owner is not equal_owner
     assert owner.var is not equal_owner.var
-    assert owner.var.name == "Result_values_torch"
-    assert owner.var.type is llir.DataType.TORCH_TENSOR
-    assert owner.var.is_ptr is False
-    assert owner.var.is_restrict is False
-    assert owner.var.tensor_access is None
     assert owner.op == "="
     assert owner.cast is False
-    assert type(owner.value) is llir.FunctionCall
-    empty = cast(llir.FunctionCall, owner.value)
-    equal_empty = cast(llir.FunctionCall, equal_owner.value)
+    _, empty, count = assert_result_array_owner(owner, "Result_values_array", c_type)
+    _, equal_empty, equal_count = assert_result_array_owner(
+        equal_owner, "Result_values_array", c_type
+    )
     assert empty == equal_empty
     assert hash(empty) == hash(equal_empty)
     assert empty is not equal_empty
-    assert empty.name == "torch::empty"
-    assert type(empty.args) is tuple
-    assert len(empty.args) == 2
-    assert type(empty.args[0]) is llir.Array
-    extent = cast(llir.Array, empty.args[0])
-    equal_extent = cast(llir.Array, equal_empty.args[0])
-    assert extent == equal_extent
-    assert hash(extent) == hash(equal_extent)
-    assert extent is not equal_extent
-    assert extent.data_type is llir.DataType.INT64
-    assert type(extent.values) is tuple
-    assert len(extent.values) == 1
-    assert type(extent.values[0]) is llir.Var
-    total = cast(llir.Var, extent.values[0])
-    equal_total = cast(llir.Var, equal_extent.values[0])
+    assert empty.args[0] is not equal_empty.args[0]
+    assert type(count) is llir.Var
+    total = cast(llir.Var, count)
+    equal_total = cast(llir.Var, equal_count)
     assert total == equal_total
     assert hash(total) == hash(equal_total)
     assert total is not equal_total
@@ -3348,46 +3191,34 @@ def test_compressed_value_allocation_is_typed_fresh_and_rewritable(
     assert total.is_ptr is False
     assert total.is_restrict is False
     assert total.tensor_access is None
-    dtype_constant = _assert_torch_qualified_name(
-        empty.args[1],
-        f"torch::{torch_name}",
-    )
-    equal_dtype_constant = _assert_torch_qualified_name(
-        equal_empty.args[1],
-        f"torch::{torch_name}",
-    )
-    assert dtype_constant == equal_dtype_constant
-    assert hash(dtype_constant) == hash(equal_dtype_constant)
-    assert dtype_constant is not equal_dtype_constant
 
     assert pointer is not equal_pointer
     assert pointer.var is not equal_pointer.var
-    assert pointer.var.name == "Result_values_data"
-    assert pointer.var.type is pointer_type
     assert pointer.var.is_ptr is False
     assert pointer.var.is_restrict is False
     assert pointer.var.tensor_access is None
     assert pointer.op == "="
     assert pointer.cast is False
     assert llir.DataType.ptr_type(c_type) is pointer_type
-    data_ptr = _assert_data_ptr_call(pointer.value, c_type)
-    equal_data_ptr = _assert_data_ptr_call(equal_pointer.value, c_type)
+    _, data_ptr = assert_result_array_pointer(
+        pointer, "Result_values_data", pointer_type, "Result_values_array", c_type
+    )
+    _, equal_data_ptr = assert_result_array_pointer(
+        equal_pointer, "Result_values_data", pointer_type, "Result_values_array", c_type
+    )
     assert data_ptr == equal_data_ptr
     assert hash(data_ptr) == hash(equal_data_ptr)
     assert data_ptr is not equal_data_ptr
-    receiver = _assert_torch_tensor_var(data_ptr.base, "Result_values_torch")
-    equal_receiver = _assert_torch_tensor_var(
-        equal_data_ptr.base,
-        "Result_values_torch",
-    )
+    receiver = cast(llir.Var, data_ptr.base)
+    equal_receiver = equal_data_ptr.base
     assert receiver is not owner.var
     assert receiver is not equal_receiver
 
     expected_cpp = (
-        "torch::Tensor Result_values_torch = "
-        f"torch::empty({{{total.name}}}, torch::{torch_name});\n"
+        "::scorch_array Result_values_array = "
+        f"::scorch_array_empty<{c_type.value}>(scorch_call, {total.name});\n"
         f"{c_type.value}* Result_values_data = "
-        f"Result_values_torch.data_ptr<{c_type.value}>();"
+        f"Result_values_array.data<{c_type.value}>();"
     )
     assert LLIRLowerer().lower_llir(first) == expected_cpp
     assert LLIRLowerer().lower_llir(second) == expected_cpp
@@ -3603,7 +3434,6 @@ def test_result_assembler_rejects_unrepresentable_rank() -> None:
     (
         "emit_value_array_init",
         "emit_level_indices_init",
-        "emit_result_declaration",
         "emit_storage_epilogue",
         "emit_final_assembly",
     ),
@@ -3644,7 +3474,6 @@ def test_result_assembler_general_emitters_revalidate_forged_state(
     (
         "emit_value_array_init",
         "emit_level_indices_init",
-        "emit_result_declaration",
         "emit_storage_epilogue",
         "emit_final_assembly",
     ),
@@ -3749,16 +3578,10 @@ def test_result_value_data_ptr_producers_are_structured_typed_and_fresh(
     assert first.var.type is llir.DataType.PTR_FLOAT32
     assert first.var.is_restrict is is_restrict
     assert first.var.tensor_access is None
-    first_call = _assert_data_ptr_call(first.value, llir.DataType.FLOAT32)
-    second_call = _assert_data_ptr_call(second.value, llir.DataType.FLOAT32)
-    first_base = _assert_torch_tensor_var(
-        first_call.base,
-        "Result_values_torch",
-    )
-    second_base = _assert_torch_tensor_var(
-        second_call.base,
-        "Result_values_torch",
-    )
+    first_call = _assert_array_data_call(first.value, llir.DataType.FLOAT32)
+    second_call = _assert_array_data_call(second.value, llir.DataType.FLOAT32)
+    first_base = _assert_scorch_array_var(first_call.base, "Result_values_array")
+    second_base = _assert_scorch_array_var(second_call.base, "Result_values_array")
 
     assert first_call == second_call
     assert hash(first_call) == hash(second_call)
@@ -3769,7 +3592,7 @@ def test_result_value_data_ptr_producers_are_structured_typed_and_fresh(
     assert LLIRLowerer().lower_llir(first) == (
         "float* "
         + ("__restrict__ " if is_restrict else "")
-        + "Result_values = Result_values_torch.data_ptr<float>();"
+        + "Result_values = Result_values_array.data<float>();"
     )
     assert LLIRLowerer().lower_llir(second) == LLIRLowerer().lower_llir(first)
 
@@ -3777,66 +3600,78 @@ def test_result_value_data_ptr_producers_are_structured_typed_and_fresh(
 def test_multi_compressed_mode_index_data_ptrs_are_nested_typed_and_fresh() -> None:
     tensor = TensorVar("Input", fmt="dss")
     tensor_abi = _kernel_tensor_abi(tensor)
-    first_statements = tensor_abi.emit_level_array_bindings()
-    second_statements = tensor_abi.emit_level_array_bindings()
+    first_statements = tensor_abi.emit_level_array_bindings(1)
+    second_statements = tensor_abi.emit_level_array_bindings(1)
+    # Level l's arrays are the call's slots 2l and 2l + 1 of input 1.
     expected = (
-        ("Input1_pos", 1, 0),
-        ("Input1_crd", 1, 1),
-        ("Input2_pos", 2, 0),
-        ("Input2_crd", 2, 1),
+        ("Input1_pos", 2),
+        ("Input1_crd", 3),
+        ("Input2_pos", 4),
+        ("Input2_crd", 5),
     )
 
-    def pointer_initializers(
-        statements: list[llir.Stmt],
-    ) -> dict[str, llir.VarInit]:
+    def initializers(statements: list[llir.Stmt]) -> dict[str, llir.VarInit]:
         return {
             statement.var.name: statement
             for statement in statements
             if type(statement) is llir.VarInit
-            and type(statement.value) is llir.MemberCall
         }
 
-    first = pointer_initializers(first_statements)
-    second = pointer_initializers(second_statements)
+    first = initializers(first_statements)
+    second = initializers(second_statements)
+    assert set(first) == {
+        "Input0_size",
+        *(name for name, _ in expected),
+        *(f"{name}_length" for name, _ in expected),
+    }
     first_nodes: list[llir.Expr] = []
     second_nodes: list[llir.Expr] = []
-    for name, level, slot in expected:
+    for name, slot in expected:
         first_initializer = first[name]
         second_initializer = second[name]
         assert first_initializer.var.type is llir.DataType.PTR_INT
         assert first_initializer.var.is_restrict is True
         assert first_initializer.var.tensor_access is None
-        first_call = _assert_data_ptr_call(
-            first_initializer.value,
-            llir.DataType.INT,
+        first_call, first_input, first_slot = _assert_input_level_call(
+            first_initializer.value, input_index=1, slot=slot
         )
-        second_call = _assert_data_ptr_call(
-            second_initializer.value,
-            llir.DataType.INT,
-        )
-        first_access, first_inner, first_root = _assert_mode_index_tensor(
-            first_call.base,
-            tensor_name="Input",
-            level=level,
-            slot=slot,
-        )
-        second_access, second_inner, second_root = _assert_mode_index_tensor(
-            second_call.base,
-            tensor_name="Input",
-            level=level,
-            slot=slot,
+        second_call, second_input, second_slot = _assert_input_level_call(
+            second_initializer.value, input_index=1, slot=slot
         )
         assert first_call == second_call
         assert hash(first_call) == hash(second_call)
         assert first_call is not second_call
-        assert first_access is not second_access
-        assert first_inner is not second_inner
-        assert first_root is not second_root
-        first_nodes.extend((first_call, first_access, first_inner, first_root))
-        second_nodes.extend((second_call, second_access, second_inner, second_root))
-        assert LLIRLowerer().lower_llir(first_initializer) == (
+        assert first_input is not second_input
+        assert first_slot is not second_slot
+        assert first_call.args[0] is not second_call.args[0]
+
+        first_length = first[f"{name}_length"]
+        assert first_length.var.type is llir.DataType.INT64
+        length_call, (length_input, length_slot) = assert_helper_call(
+            first_length.value, "::scorch_input_level_length", (), 2
+        )
+        _assert_int_literal(length_input, 1)
+        _assert_int_literal(length_slot, slot)
+        first_nodes.extend(
+            (
+                first_call,
+                first_call.args[0],
+                first_input,
+                first_slot,
+                length_call,
+                length_call.args[0],
+                length_input,
+                length_slot,
+            )
+        )
+        second_nodes.extend(
+            (second_call, second_call.args[0], second_input, second_slot)
+        )
+        assert LLIRLowerer().lower_llir([first_initializer, first_length]) == (
             f"int* __restrict__ {name} = "
-            f"Input_mode_indices[{level}][{slot}].data_ptr<int>();"
+            f"::scorch_input_level<int>(scorch_call, 1, {slot});\n"
+            f"int64_t {name}_length = "
+            f"::scorch_input_level_length(scorch_call, 1, {slot});"
         )
 
     assert len({id(node) for node in first_nodes}) == len(first_nodes)
@@ -3849,8 +3684,8 @@ def test_multi_compressed_mode_index_data_ptrs_are_nested_typed_and_fresh() -> N
 def test_coordinate_mode_index_tensor_and_pointer_are_independently_owned() -> None:
     tensor = TensorVar("Mask", fmt="oo")
     tensor_abi = _kernel_tensor_abi(tensor)
-    first_statements = tensor_abi.emit_level_array_bindings()
-    second_statements = tensor_abi.emit_level_array_bindings()
+    first_statements = tensor_abi.emit_level_array_bindings(0)
+    second_statements = tensor_abi.emit_level_array_bindings(0)
 
     def initializers(statements: list[llir.Stmt]) -> dict[str, llir.VarInit]:
         return {
@@ -3861,130 +3696,119 @@ def test_coordinate_mode_index_tensor_and_pointer_are_independently_owned() -> N
 
     first = initializers(first_statements)
     second = initializers(second_statements)
+    assert set(first) == {
+        "Mask0_crd",
+        "Mask0_crd_length",
+        "Mask1_crd",
+        "Mask1_crd_length",
+    }
     for level in range(2):
-        tensor_name = f"Mask{level}_crd_tensor"
+        # A coordinate level's one array is slot 2l; its length is read beside it.
+        slot = 2 * level
         pointer_name = f"Mask{level}_crd"
-        first_tensor = first[tensor_name]
-        second_tensor = second[tensor_name]
-        assert first_tensor.var.type is llir.DataType.TORCH_TENSOR
-        assert first_tensor.var.is_restrict is False
-        first_access, first_inner, first_root = _assert_mode_index_tensor(
-            first_tensor.value,
-            tensor_name="Mask",
-            level=level,
-            slot=0,
-        )
-        second_access, second_inner, second_root = _assert_mode_index_tensor(
-            second_tensor.value,
-            tensor_name="Mask",
-            level=level,
-            slot=0,
-        )
-
+        length_name = f"Mask{level}_crd_length"
         first_pointer = first[pointer_name]
         second_pointer = second[pointer_name]
         assert first_pointer.var.type is llir.DataType.PTR_INT
         assert first_pointer.var.is_restrict is True
-        first_call = _assert_data_ptr_call(first_pointer.value, llir.DataType.INT)
-        second_call = _assert_data_ptr_call(second_pointer.value, llir.DataType.INT)
-        first_call_access, first_call_inner, first_call_root = (
-            _assert_mode_index_tensor(
-                first_call.base,
-                tensor_name="Mask",
-                level=level,
-                slot=0,
-            )
+        first_call, first_input, first_slot = _assert_input_level_call(
+            first_pointer.value, input_index=0, slot=slot
         )
-        second_call_access, second_call_inner, second_call_root = (
-            _assert_mode_index_tensor(
-                second_call.base,
-                tensor_name="Mask",
-                level=level,
-                slot=0,
-            )
+        second_call, _, _ = _assert_input_level_call(
+            second_pointer.value, input_index=0, slot=slot
         )
 
-        assert first_access == first_call_access == second_access == second_call_access
-        assert hash(first_access) == hash(first_call_access) == hash(second_access)
-        assert first_access is not first_call_access
-        assert first_inner is not first_call_inner
-        assert first_root is not first_call_root
-        assert second_access is not second_call_access
-        assert second_inner is not second_call_inner
-        assert second_root is not second_call_root
-        assert first_access is not second_access
-        assert first_call_access is not second_call_access
-        assert LLIRLowerer().lower_llir(first_tensor) == (
-            f"torch::Tensor {tensor_name} = Mask_mode_indices[{level}][0];"
+        first_length = first[length_name]
+        second_length = second[length_name]
+        assert first_length.var.type is llir.DataType.INT64
+        assert first_length.var.is_restrict is False
+        first_length_call, (first_length_input, first_length_slot) = assert_helper_call(
+            first_length.value, "::scorch_input_level_length", (), 2
         )
+        second_length_call, _ = assert_helper_call(
+            second_length.value, "::scorch_input_level_length", (), 2
+        )
+        _assert_int_literal(first_length_input, 0)
+        _assert_int_literal(first_length_slot, slot)
+
+        assert first_call == second_call
+        assert first_length_call == second_length_call
+        assert hash(first_call) == hash(second_call)
+        assert first_call is not second_call
+        assert first_length_call is not second_length_call
+        assert first_input == first_length_input
+        assert first_input is not first_length_input
+        assert first_slot is not first_length_slot
+        assert first_call.args[0] is not first_length_call.args[0]
         assert LLIRLowerer().lower_llir(first_pointer) == (
             f"int* __restrict__ {pointer_name} = "
-            f"Mask_mode_indices[{level}][0].data_ptr<int>();"
+            f"::scorch_input_level<int>(scorch_call, 0, {slot});"
+        )
+        assert LLIRLowerer().lower_llir(first_length) == (
+            f"int64_t {length_name} = "
+            f"::scorch_input_level_length(scorch_call, 0, {slot});"
         )
 
 
 def test_input_value_data_ptr_is_structured_typed_and_fresh() -> None:
     tensor = TensorVar("Input", fmt="d", dtype=torch.float64)
     tensor_abi = _kernel_tensor_abi(tensor)
-    first = tensor_abi.emit_value_pointer()
-    second = tensor_abi.emit_value_pointer()
+    first = tensor_abi.emit_value_pointer(2)
+    second = tensor_abi.emit_value_pointer(2)
 
     assert first.var.name == "Input_val"
     assert first.var.type is llir.DataType.PTR_FLOAT64
     assert first.var.is_restrict is True
     assert first.var.tensor_access is None
-    first_call = _assert_data_ptr_call(first.value, llir.DataType.FLOAT64)
-    second_call = _assert_data_ptr_call(second.value, llir.DataType.FLOAT64)
-    first_base = _assert_torch_tensor_var(first_call.base, "Input_values")
-    second_base = _assert_torch_tensor_var(second_call.base, "Input_values")
+    first_call, (first_index,) = assert_helper_call(
+        first.value, "::scorch_input_values", (llir.DataType.FLOAT64,), 1
+    )
+    second_call, (second_index,) = assert_helper_call(
+        second.value, "::scorch_input_values", (llir.DataType.FLOAT64,), 1
+    )
+    _assert_int_literal(first_index, 2)
     assert first_call == second_call
     assert hash(first_call) == hash(second_call)
     assert first_call is not second_call
-    assert first_base is not second_base
-    assert first_base is not first.var
+    assert first_call.args[0] is not second_call.args[0]
+    assert first_index is not second_index
     assert LLIRLowerer().lower_llir(first) == (
-        "double* __restrict__ Input_val = Input_values.data_ptr<double>();"
+        "double* __restrict__ Input_val = ::scorch_input_values<double>(scorch_call, 2);"
     )
     assert LLIRLowerer().lower_llir(second) == LLIRLowerer().lower_llir(first)
 
 
 @pytest.mark.parametrize(
-    ("dtype", "vector_type", "dtype_name"),
+    ("dtype", "vector_type"),
     [
         pytest.param(
             torch.float32,
             llir.DataType.STD_VECTOR_FLOAT32,
-            "torch::kFloat32",
             id="float32",
         ),
         pytest.param(
             torch.float64,
             llir.DataType.STD_VECTOR_FLOAT64,
-            "torch::kFloat64",
             id="float64",
         ),
         pytest.param(
             torch.int32,
             llir.DataType.STD_VECTOR_INT32,
-            "torch::kInt32",
             id="int32",
         ),
         pytest.param(
             torch.int64,
             llir.DataType.STD_VECTOR_INT,
-            "torch::kInt64",
             id="int64",
         ),
         pytest.param(
             torch.int8,
             llir.DataType.STD_VECTOR_INT8,
-            "torch::kInt8",
             id="int8",
         ),
         pytest.param(
             torch.uint8,
             llir.DataType.STD_VECTOR_UINT8,
-            "torch::kUInt8",
             id="uint8",
         ),
     ],
@@ -3992,7 +3816,6 @@ def test_input_value_data_ptr_is_structured_typed_and_fresh() -> None:
 def test_final_value_qualified_dtype_preserves_every_supported_mapping(
     dtype: torch.dtype,
     vector_type: llir.DataType,
-    dtype_name: str,
 ) -> None:
     initializers = {
         statement.var.name: statement
@@ -4001,18 +3824,17 @@ def test_final_value_qualified_dtype_preserves_every_supported_mapping(
         ).emit_final_assembly()
         if type(statement) is llir.VarInit
     }
-    _, qualified = _assert_vector_move_initialization(
-        initializers["Result_values_torch"],
-        target_name="Result_values_torch",
+    # The result array's element type is the vector's (scorch_dtype_of<T>,
+    # csrc/kernel_runtime.h), so the vector's type carries the mapping.
+    _assert_vector_move_initialization(
+        initializers["Result_values_array"],
+        target_name="Result_values_array",
         vector_name="Result_values",
         vector_type=vector_type,
-        dtype_name=dtype_name,
     )
-
-    assert qualified.name == dtype_name.removeprefix("torch::")
-    assert LLIRLowerer().lower_llir(initializers["Result_values_torch"]) == (
-        "torch::Tensor Result_values_torch = "
-        f"scorch_tensor_from_vector(std::move(Result_values), {dtype_name});"
+    assert LLIRLowerer().lower_llir(initializers["Result_values_array"]) == (
+        "::scorch_array Result_values_array = "
+        "::scorch_array_from_vector(scorch_call, std::move(Result_values));"
     )
 
 
@@ -4027,50 +3849,37 @@ def test_final_result_assembly_uses_structured_typed_move_calls() -> None:
     }
 
     expected = (
-        (
-            "Result1_pos_torch",
-            "Result1_pos",
-            llir.DataType.STD_VECTOR_C_INT,
-            "torch::kInt",
-        ),
-        (
-            "Result1_crd_torch",
-            "Result1_crd",
-            llir.DataType.STD_VECTOR_C_INT,
-            "torch::kInt",
-        ),
-        (
-            "Result_values_torch",
-            "Result_values",
-            llir.DataType.STD_VECTOR_FLOAT32,
-            "torch::kFloat32",
-        ),
+        ("Result1_pos_array", "Result1_pos", llir.DataType.STD_VECTOR_C_INT),
+        ("Result1_crd_array", "Result1_crd", llir.DataType.STD_VECTOR_C_INT),
+        ("Result_values_array", "Result_values", llir.DataType.STD_VECTOR_FLOAT32),
     )
-    move_and_dtypes = [
+    moves = [
         _assert_vector_move_initialization(
             initializers[target_name],
             target_name=target_name,
             vector_name=vector_name,
             vector_type=vector_type,
-            dtype_name=dtype_name,
         )
-        for target_name, vector_name, vector_type, dtype_name in expected
+        for target_name, vector_name, vector_type in expected
     ]
-    moves = [move for move, _ in move_and_dtypes]
-    dtypes = [dtype for _, dtype in move_and_dtypes]
+    calls = [
+        cast(llir.FunctionCall, initializers[name].value).args[0]
+        for name, *_ in expected
+    ]
 
     assert [LLIRLowerer().lower_llir(initializers[name]) for name, *_ in expected] == [
-        "torch::Tensor Result1_pos_torch = "
-        "scorch_tensor_from_vector(std::move(Result1_pos), torch::kInt);",
-        "torch::Tensor Result1_crd_torch = "
-        "scorch_tensor_from_vector(std::move(Result1_crd), torch::kInt);",
-        "torch::Tensor Result_values_torch = "
-        "scorch_tensor_from_vector(std::move(Result_values), torch::kFloat32);",
+        "::scorch_array Result1_pos_array = "
+        "::scorch_array_from_vector(scorch_call, std::move(Result1_pos));",
+        "::scorch_array Result1_crd_array = "
+        "::scorch_array_from_vector(scorch_call, std::move(Result1_crd));",
+        "::scorch_array Result_values_array = "
+        "::scorch_array_from_vector(scorch_call, std::move(Result_values));",
     ]
+    assert len({id(move) for move in moves}) == len(moves)
     assert len({id(cast(llir.Var, move.args[0])) for move in moves}) == len(moves)
-    assert len({id(dtype) for dtype in dtypes}) == len(dtypes)
-    assert dtypes[0] == dtypes[1]
-    assert hash(dtypes[0]) == hash(dtypes[1])
+    assert len({id(call) for call in calls}) == len(calls)
+    assert calls[0] == calls[1]
+    assert hash(calls[0]) == hash(calls[1])
 
 
 @pytest.mark.parametrize(
@@ -4080,19 +3889,19 @@ def test_final_result_assembly_uses_structured_typed_move_calls() -> None:
         pytest.param(
             "oo",
             "_known_nnz",
-            (("Result0_crd_torch",), ("Result1_crd_torch",)),
+            (("Result0_crd_array",), ("Result1_crd_array",)),
             id="known-nnz-coordinate",
         ),
         pytest.param(
             "ds",
             None,
-            ((), ("Result1_pos_torch", "Result1_crd_torch")),
+            ((), ("Result1_pos_array", "Result1_crd_array")),
             id="dynamic-sparse",
         ),
         pytest.param(
             "oo",
             None,
-            (("Result0_crd_torch",), ("Result1_crd_torch",)),
+            (("Result0_crd_array",), ("Result1_crd_array",)),
             id="dynamic-coordinate",
         ),
         pytest.param(
@@ -4100,8 +3909,8 @@ def test_final_result_assembly_uses_structured_typed_move_calls() -> None:
             None,
             (
                 (),
-                ("Result1_pos_torch", "Result1_crd_torch"),
-                ("Result2_pos_torch", "Result2_crd_torch"),
+                ("Result1_pos_array", "Result1_crd_array"),
+                ("Result2_pos_array", "Result2_crd_array"),
             ),
             id="multi-compressed",
         ),
@@ -4122,83 +3931,48 @@ def test_final_result_storage_assembly_is_structured_typed_and_fresh(
         known_nnz_var=known_nnz_var,
     ).emit_final_assembly()
 
-    def storage_assignments(
+    def hand_over(
         statements: list[llir.Stmt],
-    ) -> tuple[llir.Assign, llir.Assign, llir.Return]:
-        assignments = [
-            cast(llir.Assign, statement)
+    ) -> tuple[llir.FunctionCallStmt, llir.Return]:
+        calls = [
+            cast(llir.FunctionCallStmt, statement)
             for statement in statements
-            if type(statement) is llir.Assign
+            if type(statement) is llir.FunctionCallStmt
         ]
         returns = [
             cast(llir.Return, statement)
             for statement in statements
             if type(statement) is llir.Return
         ]
-        assert len(assignments) == 2
+        assert len(calls) == 1
         assert len(returns) == 1
-        return assignments[0], assignments[1], returns[0]
+        assert statements[-2:] == [calls[0], returns[0]]
+        return calls[0], returns[0]
 
-    first_modes, first_values, first_return = storage_assignments(first_statements)
-    second_modes, second_values, second_return = storage_assignments(second_statements)
-    first_mode_root, first_mode_chain = _assert_tensor_storage_member(
-        first_modes.var,
-        "Result",
-        "storage",
-        "index",
-        "mode_indices",
-    )
-    second_mode_root, second_mode_chain = _assert_tensor_storage_member(
-        second_modes.var,
-        "Result",
-        "storage",
-        "index",
-        "mode_indices",
-    )
-    first_value_root, first_value_chain = _assert_tensor_storage_member(
-        first_values.var,
-        "Result",
-        "storage",
-        "value",
-    )
-    second_value_root, second_value_chain = _assert_tensor_storage_member(
-        second_values.var,
-        "Result",
-        "storage",
-        "value",
-    )
-    first_outer, first_inner, first_children = _assert_mode_index_initializer(
-        first_modes.value,
+    first_call, first_return = hand_over(first_statements)
+    second_call, second_return = hand_over(second_statements)
+    for call in (first_call, second_call):
+        assert call.name == "::scorch_result_assign"
+        assert type(call.args) is tuple
+        assert len(call.args) == 3
+        assert_kernel_call(call.args[0])
+    first_outer, first_inner, first_children = _assert_result_levels_initializer(
+        first_call.args[1],
         mode_index_names,
     )
-    second_outer, second_inner, second_children = _assert_mode_index_initializer(
-        second_modes.value,
+    second_outer, second_inner, second_children = _assert_result_levels_initializer(
+        second_call.args[1],
         mode_index_names,
     )
-    first_value = _assert_torch_tensor_var(
-        first_values.value,
-        "Result_values_torch",
-    )
-    second_value = _assert_torch_tensor_var(
-        second_values.value,
-        "Result_values_torch",
-    )
+    first_value = _assert_scorch_array_var(first_call.args[2], "Result_values_array")
+    second_value = _assert_scorch_array_var(second_call.args[2], "Result_values_array")
 
-    assert first_modes.var == second_modes.var
-    assert hash(first_modes.var) == hash(second_modes.var)
-    assert first_values.var == second_values.var
-    assert hash(first_values.var) == hash(second_values.var)
+    assert first_call == second_call
+    assert hash(first_call) == hash(second_call)
+    assert first_call is not second_call
+    assert first_call.args[0] is not second_call.args[0]
     assert first_outer == second_outer
     assert hash(first_outer) == hash(second_outer)
-    assert first_modes.var is not second_modes.var
-    assert first_values.var is not second_values.var
-    assert first_mode_root is not second_mode_root
-    assert first_value_root is not second_value_root
-    assert first_mode_root is not first_value_root
-    assert second_mode_root is not second_value_root
-    assert {id(node) for node in first_mode_chain + first_value_chain}.isdisjoint(
-        {id(node) for node in second_mode_chain + second_value_chain}
-    )
     assert first_outer is not second_outer
     assert all(first is not second for first, second in zip(first_inner, second_inner))
     assert all(
@@ -4213,44 +3987,31 @@ def test_final_result_storage_assembly_is_structured_typed_and_fresh(
         + ", ".join("{" + ", ".join(names) + "}" for names in mode_index_names)
         + "}"
     )
-    assert LLIRLowerer().lower_llir(first_modes) == (
-        "Result.storage.index.mode_indices = " + expected_initializer + ";"
+    assert LLIRLowerer().lower_llir(first_call) == (
+        f"::scorch_result_assign(scorch_call, {expected_initializer}, "
+        "Result_values_array);"
     )
-    assert LLIRLowerer().lower_llir(first_values) == (
-        "Result.storage.value = Result_values_torch;"
-    )
-    assert type(first_return.value) is llir.Var
-    assert cast(llir.Var, first_return.value).name == "Result"
-    assert cast(llir.Var, first_return.value).type is llir.DataType.TACO_TENSOR
-    assert LLIRLowerer().lower_llir(first_return) == "return Result;"
-    assert LLIRLowerer().lower_llir(second_modes) == LLIRLowerer().lower_llir(
-        first_modes
-    )
-    assert LLIRLowerer().lower_llir(second_values) == LLIRLowerer().lower_llir(
-        first_values
-    )
-    assert LLIRLowerer().lower_llir(second_return) == "return Result;"
+    assert first_return.value is None
+    assert LLIRLowerer().lower_llir(first_return) == "return;"
+    assert LLIRLowerer().lower_llir(second_call) == LLIRLowerer().lower_llir(first_call)
+    assert LLIRLowerer().lower_llir(second_return) == "return;"
 
 
 def test_result_storage_epilogue_is_the_shared_validated_abi_boundary() -> None:
     assembler = _result_tensor_assembler(TensorVar("Result", fmt="dss"))
 
-    declaration = assembler.emit_result_declaration()
     epilogue = assembler.emit_storage_epilogue()
     full_assembly = assembler.emit_final_assembly()
 
     assert [type(statement) for statement in epilogue] == [
-        llir.Assign,
-        llir.Assign,
+        llir.FunctionCallStmt,
         llir.Return,
     ]
-    assert LLIRLowerer().lower_llir(declaration) == "Tensor Result;"
     assert LLIRLowerer().lower_llir(epilogue) == LLIRLowerer().lower_llir(
-        full_assembly[-3:]
+        full_assembly[-2:]
     )
-    assert declaration is not full_assembly[1]
     assert all(
-        shared is not ordinary for shared, ordinary in zip(epilogue, full_assembly[-3:])
+        shared is not ordinary for shared, ordinary in zip(epilogue, full_assembly[-2:])
     )
     assert not any(type(statement) is llir.VarInit for statement in epilogue)
 
@@ -4258,54 +4019,20 @@ def test_result_storage_epilogue_is_the_shared_validated_abi_boundary() -> None:
     with pytest.raises(TypeError, match="immutable LevelType tuple"):
         assembler.validate()
     with pytest.raises(TypeError, match="immutable LevelType tuple"):
-        assembler.emit_result_declaration()
-    with pytest.raises(TypeError, match="immutable LevelType tuple"):
         assembler.emit_storage_epilogue()
     with pytest.raises(TypeError, match="immutable LevelType tuple"):
         assembler.emit_final_assembly()
 
 
-def test_tensor_storage_value_read_is_structured_typed_and_fresh() -> None:
-    tensor = TensorVar("Input", fmt="ds")
-    first = cast(llir.VarInit, CINLowerer.get_value_array_statement(tensor))
-    second = cast(llir.VarInit, CINLowerer.get_value_array_statement(tensor))
-
-    assert first.var.name == "Input_values"
-    assert first.var.type is llir.DataType.TORCH_TENSOR
-    assert first.var.tensor_access is None
-    first_root, first_chain = _assert_tensor_storage_member(
-        first.value,
-        "Input",
-        "storage",
-        "value",
-    )
-    second_root, second_chain = _assert_tensor_storage_member(
-        second.value,
-        "Input",
-        "storage",
-        "value",
-    )
-    assert first.value == second.value
-    assert hash(first.value) == hash(second.value)
-    assert first.value is not second.value
-    assert first_root is not second_root
-    assert all(first is not second for first, second in zip(first_chain, second_chain))
-    assert first_root is not first.var
-    assert LLIRLowerer().lower_llir(first) == (
-        "torch::Tensor Input_values = Input.storage.value;"
-    )
-    assert LLIRLowerer().lower_llir(second) == LLIRLowerer().lower_llir(first)
-
-
 @pytest.mark.parametrize(
-    ("dtype", "scalar_type", "pointer_type", "workspace_type", "torch_name"),
+    ("dtype", "scalar_type", "pointer_type", "workspace_type", "vector_type"),
     (
         pytest.param(
             torch.int8,
             llir.DataType.INT8,
             llir.DataType.PTR_INT8,
             llir.DataType.COO_WORKSPACE_INT8_2,
-            "kInt8",
+            llir.DataType.STD_VECTOR_INT8,
             id="int8",
         ),
         pytest.param(
@@ -4313,7 +4040,7 @@ def test_tensor_storage_value_read_is_structured_typed_and_fresh() -> None:
             llir.DataType.UINT8,
             llir.DataType.PTR_UINT8,
             llir.DataType.COO_WORKSPACE_UINT8_2,
-            "kUInt8",
+            llir.DataType.STD_VECTOR_UINT8,
             id="uint8",
         ),
     ),
@@ -4323,7 +4050,7 @@ def test_production_compressed_where_lowers_narrow_integer_workspace_types(
     scalar_type: llir.DataType,
     pointer_type: llir.DataType,
     workspace_type: llir.DataType,
-    torch_name: str,
+    vector_type: llir.DataType,
 ) -> None:
     statement, _ = _build_outer_workspace_statement("ds", dtype)
     original = str(statement)
@@ -4358,11 +4085,21 @@ def test_production_compressed_where_lowers_narrow_integer_workspace_types(
     assert type(workspace_call.args) is tuple
     assert len(workspace_call.args) == 2
 
-    for pointer_name in ("Left_val", "Right_val", "T_val"):
+    for input_index, pointer_name in enumerate(("Left_val", "Right_val")):
         pointer = by_name[pointer_name]
         assert pointer.var.type is pointer_type
-        data_ptr = _assert_data_ptr_call(pointer.value, scalar_type)
-        assert type(data_ptr.base) is llir.Var
+        _, (index,) = assert_helper_call(
+            pointer.value, "::scorch_input_values", (scalar_type,), 1
+        )
+        _assert_int_literal(index, input_index)
+    temporary = by_name["T_val"]
+    assert temporary.var.type is pointer_type
+    _assert_vector_member_call(temporary.value, "data", "T_val_vec", vector_type)
+    interface = cast(llir.Function, lowered).interface
+    assert interface is not None
+    assert [tensor.dtype for tensor in interface.inputs] == [
+        f"SCORCH_KERNEL_{str(dtype).removeprefix('torch.').upper()}"
+    ] * 2
 
     cpp = LLIRLowerer().lower_llir(lowered)
     assert (
@@ -4370,10 +4107,10 @@ def test_production_compressed_where_lowers_narrow_integer_workspace_types(
         f"coo_workspace<{scalar_type.value}, 2>(1024, result_shape);"
     ) in cpp
     assert (
-        "torch::Tensor Result_values_torch = "
-        "scorch_tensor_from_vector(std::move(Result_values), "
-        f"torch::{torch_name});"
+        "::scorch_array Result_values_array = "
+        "::scorch_array_from_vector(scorch_call, std::move(Result_values));"
     ) in cpp
+    assert f"std::vector<{scalar_type.value}> Result_values;" in cpp
     assert str(statement) == original
 
 
@@ -4481,60 +4218,31 @@ def test_outer_workspace_intermediate_reads_use_structured_pair_members() -> Non
     assert len({id(base) for base in pair_bases}) == len(pair_bases)
     assert all(base is not workspace_loop.var for base in pair_bases)
 
-    assembly_initializers = {
+    # The temporary is read where its vectors hold it: each array's length is the
+    # vector's size, with no move into a result array.
+    assert not [call for node in lowered for call in _collect_move_calls(node)]
+    lengths = {
         node.var.name: node
         for node in lowered
-        if type(node) is llir.VarInit
-        and type(node.value) is llir.FunctionCall
-        and cast(llir.FunctionCall, node.value).name == "scorch_tensor_from_vector"
+        if type(node) is llir.VarInit and node.var.name.endswith("_length")
     }
-    expected_moves = (
-        (
-            "T0_crd_tensor",
-            "T0_crd_vec",
-            llir.DataType.STD_VECTOR_C_INT,
-            "torch::kInt",
-        ),
-        (
-            "T1_crd_tensor",
-            "T1_crd_vec",
-            llir.DataType.STD_VECTOR_C_INT,
-            "torch::kInt",
-        ),
-        (
-            "T_val_tensor",
-            "T_val_vec",
-            llir.DataType.STD_VECTOR_FLOAT32,
-            "torch::kFloat32",
-        ),
+    expected_lengths = (
+        ("T0_crd_length", "T0_crd_vec"),
+        ("T1_crd_length", "T1_crd_vec"),
     )
-    move_and_dtypes = [
-        _assert_vector_move_initialization(
-            assembly_initializers[target_name],
-            target_name=target_name,
-            vector_name=vector_name,
-            vector_type=vector_type,
-            dtype_name=dtype_name,
+    assert set(lengths) == {name for name, _ in expected_lengths}
+    vectors = []
+    for name, vector_name in expected_lengths:
+        assert lengths[name].var.type is llir.DataType.INT64
+        _, vector = _assert_vector_member_call(
+            lengths[name].value, "size", vector_name, llir.DataType.STD_VECTOR_C_INT
         )
-        for target_name, vector_name, vector_type, dtype_name in expected_moves
-    ]
-    moves = [move for move, _ in move_and_dtypes]
-    dtypes = [dtype for _, dtype in move_and_dtypes]
-    assert [
-        LLIRLowerer().lower_llir(assembly_initializers[name])
-        for name, *_ in expected_moves
-    ] == [
-        "torch::Tensor T0_crd_tensor = "
-        "scorch_tensor_from_vector(std::move(T0_crd_vec), torch::kInt);",
-        "torch::Tensor T1_crd_tensor = "
-        "scorch_tensor_from_vector(std::move(T1_crd_vec), torch::kInt);",
-        "torch::Tensor T_val_tensor = "
-        "scorch_tensor_from_vector(std::move(T_val_vec), torch::kFloat32);",
-    ]
-    assert len({id(cast(llir.Var, move.args[0])) for move in moves}) == len(moves)
-    assert len({id(dtype) for dtype in dtypes}) == len(dtypes)
-    assert dtypes[0] == dtypes[1]
-    assert hash(dtypes[0]) == hash(dtypes[1])
+        vectors.append(vector)
+        assert LLIRLowerer().lower_llir(lengths[name]) == (
+            f"int64_t {name} = {vector_name}.size();"
+        )
+    assert vectors[0] is not vectors[1]
+    assert all(vector is not base for vector in vectors for base in pair_bases)
     assert str(statement) == original
 
 
@@ -4564,40 +4272,51 @@ def test_intermediate_tensor_data_ptr_producers_are_typed_and_fresh() -> None:
     first = initializers(first_statements)
     second = initializers(second_statements)
     expected = (
-        ("T0_crd", "T0_crd_tensor", llir.DataType.PTR_INT, llir.DataType.INT),
-        ("T1_crd", "T1_crd_tensor", llir.DataType.PTR_INT, llir.DataType.INT),
+        (
+            "T0_crd",
+            "T0_crd_vec",
+            llir.DataType.STD_VECTOR_C_INT,
+            llir.DataType.PTR_INT,
+        ),
+        (
+            "T1_crd",
+            "T1_crd_vec",
+            llir.DataType.STD_VECTOR_C_INT,
+            llir.DataType.PTR_INT,
+        ),
         (
             "T_val",
-            "T_val_tensor",
+            "T_val_vec",
+            llir.DataType.STD_VECTOR_FLOAT32,
             llir.DataType.PTR_FLOAT32,
-            llir.DataType.FLOAT32,
         ),
     )
-    for name, receiver_name, pointer_type, data_type in expected:
+    for name, vector_name, vector_type, pointer_type in expected:
         first_initializer = first[name]
         second_initializer = second[name]
         assert first_initializer.var.type is pointer_type
         assert first_initializer.var.is_restrict is False
         assert first_initializer.var.tensor_access is None
-        first_call = _assert_data_ptr_call(first_initializer.value, data_type)
-        second_call = _assert_data_ptr_call(second_initializer.value, data_type)
-        first_base = _assert_torch_tensor_var(first_call.base, receiver_name)
-        second_base = _assert_torch_tensor_var(second_call.base, receiver_name)
+        first_call, first_base = _assert_vector_member_call(
+            first_initializer.value, "data", vector_name, vector_type
+        )
+        second_call, second_base = _assert_vector_member_call(
+            second_initializer.value, "data", vector_name, vector_type
+        )
         assert first_call == second_call
         assert hash(first_call) == hash(second_call)
         assert first_call is not second_call
         assert first_base is not second_base
-        assert first_base is not first[receiver_name].var
-        assert second_base is not second[receiver_name].var
+        assert first_base is not first_initializer.var
 
-    assert LLIRLowerer().lower_llir(first["T0_crd"]) == (
-        "int* T0_crd = T0_crd_tensor.data_ptr<int>();"
+    assert (
+        LLIRLowerer().lower_llir(first["T0_crd"]) == "int* T0_crd = T0_crd_vec.data();"
     )
-    assert LLIRLowerer().lower_llir(first["T1_crd"]) == (
-        "int* T1_crd = T1_crd_tensor.data_ptr<int>();"
+    assert (
+        LLIRLowerer().lower_llir(first["T1_crd"]) == "int* T1_crd = T1_crd_vec.data();"
     )
-    assert LLIRLowerer().lower_llir(first["T_val"]) == (
-        "float* T_val = T_val_tensor.data_ptr<float>();"
+    assert (
+        LLIRLowerer().lower_llir(first["T_val"]) == "float* T_val = T_val_vec.data();"
     )
     assert str(statement) == original
 
@@ -4613,12 +4332,9 @@ def test_move_calls_and_qualified_names_survive_with_independent_ownership() -> 
     assert type(second) is llir.Function
     first_calls = _collect_move_calls(cast(llir.Function, first))
     second_calls = _collect_move_calls(cast(llir.Function, second))
-    first_qualified = _collect_qualified_names(cast(llir.Function, first))
-    second_qualified = _collect_qualified_names(cast(llir.Function, second))
+    # Only the result's buffers move, into result arrays; the temporary T stays in its
+    # vectors (test_intermediate_tensor_data_ptr_producers_are_typed_and_fresh).
     expected = [
-        ("T0_crd_vec", llir.DataType.STD_VECTOR_C_INT),
-        ("T1_crd_vec", llir.DataType.STD_VECTOR_C_INT),
-        ("T_val_vec", llir.DataType.STD_VECTOR_FLOAT32),
         ("Result1_pos", llir.DataType.STD_VECTOR_C_INT),
         ("Result1_crd", llir.DataType.STD_VECTOR_C_INT),
         ("Result_values", llir.DataType.STD_VECTOR_FLOAT32),
@@ -4633,42 +4349,20 @@ def test_move_calls_and_qualified_names_survive_with_independent_ownership() -> 
         ]
 
     assert call_values(first_calls) == call_values(second_calls) == expected
-    # The two leading constants are the typed validation-call dtype arguments.
-    expected_qualified = [
-        "torch::kFloat32",
-        "torch::kFloat32",
-        "torch::kInt",
-        "torch::kInt",
-        "torch::kFloat32",
-        "torch::kInt",
-        "torch::kInt",
-        "torch::kFloat32",
-    ]
-    assert (
-        [LLIRLowerer().lower_llir(node) for node in first_qualified]
-        == ([LLIRLowerer().lower_llir(node) for node in second_qualified])
-        == expected_qualified
-    )
-    assert all(
-        node.data_type is llir.DataType.TORCH_SCALAR_TYPE
-        for node in first_qualified + second_qualified
-    )
+    # A kernel names no torch constant: element types are template arguments.
+    assert _collect_qualified_names(cast(llir.Function, first)) == []
+    assert _collect_qualified_names(cast(llir.Function, second)) == []
     assert LLIRLowerer().lower_llir(first) == LLIRLowerer().lower_llir(second)
     assert str(statement) == original
+    assert {id(call) for call in first_calls}.isdisjoint(
+        {id(call) for call in second_calls}
+    )
     assert {id(cast(llir.Var, call.args[0])) for call in first_calls}.isdisjoint(
         {id(cast(llir.Var, call.args[0])) for call in second_calls}
-    )
-    assert {id(node) for node in first_qualified}.isdisjoint(
-        {id(node) for node in second_qualified}
     )
 
     cast(llir.Var, first_calls[0].args[0]).name = "owned_by_first"
     assert call_values(second_calls) == expected
-    with pytest.raises(FrozenInstanceError):
-        first_qualified[0].name = "owned_by_first"
-    assert [LLIRLowerer().lower_llir(node) for node in second_qualified] == (
-        expected_qualified
-    )
     assert str(statement) == original
 
 
@@ -5695,14 +5389,24 @@ def test_production_known_nnz_size_is_structured_typed_owned_and_byte_exact() ->
 
     first = known_nnz_initializer(first_function)
     second = known_nnz_initializer(second_function)
+    # The mask's stored-value count: input 0's values, read through the call.
     expected = llir.VarInit(
         var=llir.Var("_known_nnz", llir.DataType.INT64),
-        value=llir.MemberCall(
-            base=llir.Var("Mask_values", llir.DataType.TORCH_TENSOR),
-            member="size",
-            args=(llir.Literal(0, llir.DataType.INT64),),
+        value=llir.FunctionCall(
+            name="::scorch_input_values_length",
+            args=(
+                llir.Var(llir.KERNEL_CALL, llir.DataType.CONST_PTR_SCORCH_KERNEL_CALL),
+                llir.Literal(0, llir.DataType.INT),
+            ),
         ),
     )
+    first_interface = first_function.interface
+    assert first_interface is not None
+    assert [tensor.name for tensor in first_interface.inputs] == [
+        "Mask",
+        "Query",
+        "Key",
+    ]
 
     assert type(first) is llir.VarInit
     assert first == expected == second
@@ -5717,113 +5421,82 @@ def test_production_known_nnz_size_is_structured_typed_owned_and_byte_exact() ->
     assert first.op == "="
     assert first.cast is False
 
-    assert type(first.value) is llir.MemberCall
-    assert type(second.value) is llir.MemberCall
-    first_call = cast(llir.MemberCall, first.value)
-    second_call = cast(llir.MemberCall, second.value)
+    first_call, (first_index,) = assert_helper_call(
+        first.value, "::scorch_input_values_length", (), 1
+    )
+    second_call, (second_index,) = assert_helper_call(
+        second.value, "::scorch_input_values_length", (), 1
+    )
     assert first_call == second_call
     assert hash(first_call) == hash(second_call)
     assert first_call is not second_call
-    assert first_call.member == "size"
-    assert first_call.template_args == ()
-    assert type(first_call.args) is tuple
-    assert len(first_call.args) == 1
+    _assert_int_literal(first_index, 0)
+    assert first_index is not second_index
     assert first_call.args[0] is not second_call.args[0]
-    assert type(first_call.args[0]) is llir.Literal
-    extent = cast(llir.Literal, first_call.args[0])
-    assert type(extent.value) is int
-    assert extent.value == 0
-    assert extent.data_type is llir.DataType.INT64
-
-    assert type(first_call.base) is llir.Var
-    assert type(second_call.base) is llir.Var
-    first_base = cast(llir.Var, first_call.base)
-    second_base = cast(llir.Var, second_call.base)
-    first_argument = next(
-        argument
-        for argument in first_function.args
-        if type(argument) is llir.Var and argument.name == "Mask_values"
-    )
-    assert first_base is not second_base
-    assert first_base is not first_argument
-    assert first_base.name == "Mask_values"
-    assert first_base.type is first_argument.type is llir.DataType.TORCH_TENSOR
-    assert first_base.tensor_access is None
-    assert first_base.is_ptr is False
-    assert first_base.is_restrict is False
+    assert first_call.args[0] is not first_function.args[0]
 
     first_cpp = LLIRLowerer().lower_llir(first_function)
     second_cpp = LLIRLowerer().lower_llir(second_function)
     assert first_cpp == second_cpp
     assert LLIRLowerer().lower_llir(first) == (
-        "int64_t _known_nnz = Mask_values.size(0);"
+        "int64_t _known_nnz = ::scorch_input_values_length(scorch_call, 0);"
     )
-    assert first_cpp.count("int64_t _known_nnz = Mask_values.size(0);") == 1
+    assert (
+        first_cpp.count(
+            "int64_t _known_nnz = ::scorch_input_values_length(scorch_call, 0);"
+        )
+        == 1
+    )
     for level in range(2):
-        owner_name = f"Sampled{level}_crd_torch"
+        owner_name = f"Sampled{level}_crd_array"
         pointer_name = f"Sampled{level}_crd"
-        first_owner = next(
-            cast(llir.VarInit, candidate)
-            for candidate in first_function.body
-            if type(candidate) is llir.VarInit
-            and cast(llir.VarInit, candidate).var.name == owner_name
-        )
-        second_owner = next(
-            cast(llir.VarInit, candidate)
-            for candidate in second_function.body
-            if type(candidate) is llir.VarInit
-            and cast(llir.VarInit, candidate).var.name == owner_name
-        )
-        first_pointer = next(
-            cast(llir.VarInit, candidate)
-            for candidate in first_function.body
-            if type(candidate) is llir.VarInit
-            and cast(llir.VarInit, candidate).var.name == pointer_name
-        )
-        second_pointer = next(
-            cast(llir.VarInit, candidate)
-            for candidate in second_function.body
-            if type(candidate) is llir.VarInit
-            and cast(llir.VarInit, candidate).var.name == pointer_name
-        )
+
+        def initializer(function: llir.Function, name: str) -> llir.VarInit:
+            return next(
+                cast(llir.VarInit, candidate)
+                for candidate in function.body
+                if type(candidate) is llir.VarInit
+                and cast(llir.VarInit, candidate).var.name == name
+            )
+
+        first_owner = initializer(first_function, owner_name)
+        second_owner = initializer(second_function, owner_name)
+        first_pointer = initializer(first_function, pointer_name)
+        second_pointer = initializer(second_function, pointer_name)
         assert first_owner == second_owner
         assert first_owner is not second_owner
         assert first_owner.var is not second_owner.var
-        assert first_owner.var.type is llir.DataType.TORCH_TENSOR
-        assert type(first_owner.value) is llir.FunctionCall
-        owner_call = cast(llir.FunctionCall, first_owner.value)
-        assert owner_call.name == "torch::empty"
-        assert type(owner_call.args[0]) is llir.Array
-        owner_extent = cast(llir.Array, owner_call.args[0])
-        assert type(owner_extent.values[0]) is llir.Var
-        assert cast(llir.Var, owner_extent.values[0]).name == "_known_nnz"
-        _assert_torch_qualified_name(owner_call.args[1], "torch::kInt")
+        _, _, count = assert_result_array_owner(
+            first_owner, owner_name, llir.DataType.INT
+        )
+        assert type(count) is llir.Var
+        assert cast(llir.Var, count).name == "_known_nnz"
+        assert count is not first.var
 
         assert first_pointer == second_pointer
         assert first_pointer is not second_pointer
         assert first_pointer.var is not second_pointer.var
-        assert first_pointer.var.type is llir.DataType.PTR_INT
-        pointer_call = _assert_data_ptr_call(
-            first_pointer.value,
+        _, pointer_call = assert_result_array_pointer(
+            first_pointer,
+            pointer_name,
+            llir.DataType.PTR_INT,
+            owner_name,
             llir.DataType.INT,
         )
-        receiver = _assert_torch_tensor_var(pointer_call.base, owner_name)
-        assert receiver is not first_owner.var
+        assert pointer_call.base is not first_owner.var
         assert (
             first_cpp.count(
-                f"torch::Tensor {owner_name} = "
-                "torch::empty({_known_nnz}, torch::kInt);"
+                f"::scorch_array {owner_name} = "
+                "::scorch_array_empty<int>(scorch_call, _known_nnz);"
             )
             == 1
         )
-        assert (
-            first_cpp.count(f"int* {pointer_name} = {owner_name}.data_ptr<int>();") == 1
-        )
+        assert first_cpp.count(f"int* {pointer_name} = {owner_name}.data<int>();") == 1
     assert not any(
         type(candidate) is llir.RawStmt
         and (
             candidate.code.startswith("int64_t _known_nnz =")
-            or ("_known_nnz" in candidate.code and "_crd_torch" in candidate.code)
+            or ("_known_nnz" in candidate.code and "_crd_array" in candidate.code)
         )
         for candidate in first_function.body
     )
@@ -5838,10 +5511,11 @@ def test_production_known_nnz_size_is_structured_typed_owned_and_byte_exact() ->
     ]
 
     first.var.name = "owned_target"
-    first_base.name = "owned_receiver"
+    first_call_var = cast(llir.Var, first_call.args[0])
+    first_call_var.name = "owned_call"
     assert second.var.name == "_known_nnz"
-    assert second_base.name == "Mask_values"
-    assert first_argument.name == "Mask_values"
+    assert cast(llir.Var, second_call.args[0]).name == llir.KERNEL_CALL
+    assert cast(llir.Var, first_function.args[0]).name == llir.KERNEL_CALL
     assert str(statement) == statement_before
 
 
@@ -5984,12 +5658,13 @@ def test_dense_level_shape_reads_use_frozen_structured_array_accesses() -> None:
         initializer = initializers[initializer_name]
         assert type(initializer.value) is llir.ArrayAccess
         access = cast(llir.ArrayAccess, initializer.value)
+        # The shapes are spans over the call's arrays (kernel_runtime.h).
         assert access == llir.ArrayAccess(
-            array=llir.Var(shape_name, llir.DataType.STD_VECTOR_INT),
+            array=llir.Var(shape_name, llir.DataType.INT64_SPAN),
             index=llir.Literal(level, data_type=llir.DataType.INT64),
         )
         assert type(access.array) is llir.Var
-        assert cast(llir.Var, access.array).type is llir.DataType.STD_VECTOR_INT
+        assert cast(llir.Var, access.array).type is llir.DataType.INT64_SPAN
         assert type(access.index) is llir.Literal
         assert cast(llir.Literal, access.index).data_type is llir.DataType.INT64
         assert access.tensor_access is None
@@ -6490,9 +6165,11 @@ def _expected_pool_owner_value() -> llir.FunctionCall:
                         data_type=llir.DataType.SIZE_T,
                     ),
                 ],
+                local_callable=False,
             )
         ],
         template_args=(llir.DataType.FLOAT32,),
+        local_callable=False,
     )
 
 
@@ -6504,7 +6181,7 @@ def _expected_pool_borrow_value() -> llir.Add:
         ),
         llir.Mul(
             llir.Cast(
-                expr=llir.FunctionCall("omp_get_thread_num"),
+                expr=llir.FunctionCall("omp_get_thread_num", local_callable=False),
                 data_type=llir.DataType.SIZE_T,
             ),
             llir.Cast(
@@ -6535,6 +6212,7 @@ def test_dense_workspace_pool_ownership_is_structured_and_byte_exact() -> None:
             llir.Literal(-1, llir.DataType.INT),
             llir.Var(name="A0_size", type=llir.DataType.INT),
         ],
+        local_callable=False,
     )
     # The policy, evaluated once for the pool; the region's team is the count.
     assert LLIRLowerer().lower_llir(cast(llir.Expr, count_init.value)) == (
@@ -6645,6 +6323,7 @@ def test_sparse_workspace_pool_policy_is_typed_on_the_atomic_path() -> None:
             ),
             llir.Var(name="A0_size", type=llir.DataType.INT),
         ],
+        local_callable=False,
     )
     assert LLIRLowerer().lower_llir(cast(llir.Expr, count_init.value)) == (
         "scorch_nthreads(A1_pos[A0_size], A0_size)"
@@ -6686,7 +6365,9 @@ def _expected_atomic_chunk_init() -> llir.VarInit:
                             "/",
                             llir.Var(name="_nnz", type=llir.DataType.INT),
                             llir.Mul(
-                                llir.FunctionCall("omp_get_num_threads"),
+                                llir.FunctionCall(
+                                    "omp_get_num_threads", local_callable=False
+                                ),
                                 llir.Literal(128, llir.DataType.INT),
                             ),
                         ),
@@ -6807,7 +6488,7 @@ def _expected_reserve_hint_init() -> llir.VarInit:
                     args=[
                         llir.Var(
                             name="result_shape",
-                            type=llir.DataType.STD_VECTOR_INT,
+                            type=llir.DataType.INT64_SPAN,
                         ),
                         llir.Literal("evaluate", llir.DataType.STRING),
                         llir.Literal("result_shape", llir.DataType.STRING),

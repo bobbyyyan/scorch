@@ -7,10 +7,10 @@
 // llir.DataType's coo_workspace_owner_1d pool types (llir.DataType.packaged_header,
 // LLIRLowerer._type_text).  Every other kernel's source, and so its name and its cached build, is
 // what it would be without this file; a kernel that holds a pool carries this text in its own
-// source, so its name changes when the file does.  The text follows the preamble, so header.h's
-// definitions (coo_workspace_1d, scorch_make_unique_array_pool) are in scope; it includes nothing
-// itself, since load_inline's build directory cannot find the packaged headers
-// (utils.packaged_header_text refuses an include directive).  header.h undefines its
+// source, so its name changes when the file does.  The text follows the preamble, so
+// kernel_support.h's definitions (coo_workspace_1d, scorch_make_unique_array_pool) are in scope; it
+// includes nothing itself, since a kernel's build directory holds no packaged header
+// (utils.packaged_header_text refuses an include directive).  kernel_support.h undefines its
 // SCORCH_FORCE_INLINE and SCORCH_RESTRICT at its end, so this file defines them the same way
 // and undefines them at its own end.
 #ifndef SCORCH_WORKSPACE_POOL_H

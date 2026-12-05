@@ -55,6 +55,7 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
+from scorch.compiler.codegen import KERNEL_INTERFACE_HEADING
 from scorch.compiler.compile_options import CompileOptions
 from scorch.compiler.loopir.levels import LevelTensorStorage
 from scorch.compiler.loopir.lower_cin import LoopIRLoweringError
@@ -239,6 +240,14 @@ def driver_of(case: Case) -> str:
     return case[0][0][0]
 
 
+def known_count_line(case: Case) -> str:
+    """The statement that reads the result's entry count: the driver's stored values,
+    read through the kernel call by the driver's input position."""
+
+    position = [operand[0] for operand in case[0]].index(driver_of(case))
+    return f"int64_t _known_nnz = ::scorch_input_values_length(scorch_call, {position});"
+
+
 def scheduling(arm: int, **fields) -> CompileOptions:
     """Options requesting ``Schedule(**fields)``, with the given register blocking."""
 
@@ -364,17 +373,27 @@ def test_a_named_driver_sizes_the_result_and_writes_by_position(case, arm):
     assert entry_source(kernel.schedule.program) == driver
     leaf = len(result_format) - 1
     source = kernel.cpp_source
-    assert f"int64_t _known_nnz = {driver}_values.size(0);" in source
-    assert "torch::empty({_known_nnz}" in source
+    assert known_count_line(case) in source
+    # Every array of the result holds exactly the driver's entries.
+    for level in range(len(result_format)):
+        assert (
+            f"::scorch_array C{level}_crd_array = "
+            "::scorch_array_empty<int>(scorch_call, _known_nnz);" in source
+        )
+    assert (
+        "::scorch_array C_values_array = "
+        "::scorch_array_empty<double>(scorch_call, _known_nnz);" in source
+    )
     assert f"C_values[p{driver}{leaf}] = " in source
     for level in range(len(result_format)):
         assert f"C{level}_crd[p{driver}{leaf}] = " in source
     assert ".emplace_back(" not in source
     assert "_nonempty" not in source
-    # The kernel's parameters are std::vectors under the native ABI; its body
-    # holds no growable buffer.
-    body = source.split("Tensor evaluate(", 1)[1].split(") {", 1)[1]
-    assert "std::vector<" not in body
+    # Its body, from its signature to the interface table, holds no growable buffer.
+    body = source.split("void evaluate(const ScorchKernelCall* scorch_call) {", 1)[1]
+    body = body.split(KERNEL_INTERFACE_HEADING, 1)
+    assert len(body) == 2
+    assert "std::vector<" not in body[0]
 
 
 @pytest.mark.parametrize("case", DRIVEN, ids=DRIVEN_IDS)
@@ -717,7 +736,7 @@ def test_a_coo_driver_is_walked_by_one_parallel_loop_over_its_entries(case, arm)
     at = next(number for number, line in enumerate(lines) if loop in line)
     assert lines[at - 1].strip().startswith("#pragma omp parallel for")
     assert f"p{driver}1_end" not in source
-    assert f"int64_t _known_nnz = {driver}_values.size(0);" in source
+    assert known_count_line(case) in source
     assert ".emplace_back(" not in source
 
 

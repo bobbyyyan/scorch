@@ -109,7 +109,6 @@ def test_direct_string_encoded_var_expression_budget_is_explicit() -> None:
         "reserve_hint_var",
         "size_var",
         "sparse_pos",
-        "sparse_values_tensor",
         "spec.extent",
         "value_array",
         "wname",
@@ -161,7 +160,18 @@ def test_direct_string_encoded_var_expression_budget_is_explicit() -> None:
         # array and the drained workspace (8); and that workspace made once per
         # worker: its borrow ``<w>``, its pool ``<w>_pool_owner`` and the
         # receiver of its ``clear`` (3).  Plain identifiers throughout.
-        "cin_lowerer.py": 214,
+        # 209 as a kernel library (csrc/kernel_abi.h): a where-statement
+        # temporary is read in place, so the torch tensors its coordinate and
+        # value vectors were moved into (``<T><i>_crd_tensor``,
+        # ``<T>_val_tensor`` and the three sites that read them) go, as do two
+        # methods that named a whole tensor object (``get_value_array_statement``,
+        # which nothing called, and ``lower_TensorVar``'s ``TACO_TENSOR``); the
+        # vector itself and its count ``<T><i>_crd_length`` come in (-7, +2).
+        # 216 after the ten reads written as expression text in a variable's
+        # name became array accesses, a conditional, a difference and a sum: the
+        # eight such Vars go and 15 Vars of the arrays and indices they read come
+        # in, under plain identifiers.
+        "cin_lowerer.py": 216,
         # 31 after the SpGEMM work estimate reads each operand's stored count in
         # bounds: the chain helper's one position-array Var per level replaces the
         # estimate's two fixed ones, under the same plain identifiers.
@@ -172,7 +182,12 @@ def test_direct_string_encoded_var_expression_budget_is_explicit() -> None:
         # parent, the catch-up of a compressed level below a dense one, and
         # the commit of a compressed coordinate above a written dense block.
         "iter_lattice.py": 44,
-        "iterator.py": 23,
+        # 25: a coordinate level's entry count ``<T><level>_crd_length``, bound
+        # beside its array, which an iterator read from a torch tensor before.
+        # 24 after a coordinate level's first and last positions became reads of
+        # its position array (the compressed level's helper): two such Vars go,
+        # the parent position's Var is made on its own.
+        "iterator.py": 24,
         "llir_traversal.py": 1,
         "loop_invariant_factor_pass.py": 3,
         # 15: a serial kernel now declares its dense workspace, which only a
@@ -204,20 +219,27 @@ def test_direct_string_encoded_var_expression_budget_is_explicit() -> None:
         # ``_post_op_position`` and the read of a post-op tensor
         # ``{tensor}_val``; and ``_values_owner`` is now the one Var for
         # ``{name}_values_torch``, which nine sites (the value pass's two among
-        # them) each built before.  Plain identifiers throughout.
-        "torch_cpp_abi.py": 89,
+        # them) each built before.  Plain identifiers throughout.  73 as a kernel
+        # library: the entry binds ``scorch_call``, ``result_shape`` and each
+        # input's ``<X>_shape`` once, the inputs' torch tensors and
+        # ``<X>_mode_indices`` go, and the result's arrays are
+        # ``<R><l>_pos_array``, ``<R><l>_crd_array`` and ``<R>_values_array``
+        # with their lengths ``<X><l>_<pos|crd>_length``.  Plain identifiers.
+        "torch_cpp_abi.py": 73,
     }
-    assert sum(constructor_counts.values()) == 555
+    assert sum(constructor_counts.values()) == 542
     assert unclassified_counts == {
         "cin.py": 9,
-        # 206: item 5's 11, as in constructor_counts above.
-        "cin_lowerer.py": 206,
+        # 206: item 5's 11, as in constructor_counts above.  201 as a kernel
+        # library, as there.
+        "cin_lowerer.py": 216,
         # 31: the work estimate's chain helper, as in constructor_counts above.
         "compressed_where_openmp_pass.py": 31,
         "dense_pointer_hoist_pass.py": 7,
         "dynamic_vector_access_pass.py": 1,
         "iter_lattice.py": 44,
-        "iterator.py": 21,
+        # 23: the two entry counts, as in constructor_counts above.
+        "iterator.py": 24,
         "llir_traversal.py": 1,
         "loop_invariant_factor_pass.py": 3,
         # 21: the pool of sparse workspaces, as in constructor_counts above.
@@ -227,18 +249,18 @@ def test_direct_string_encoded_var_expression_budget_is_explicit() -> None:
         "schedule_lowerer.py": 106,
         "single_iteration_loop_pass.py": 1,
         "sparse_prefetch_pass.py": 1,
-        # 89: as in constructor_counts above.
-        "torch_cpp_abi.py": 89,
+        # 89, then 73: as in constructor_counts above.
+        "torch_cpp_abi.py": 73,
     }
-    assert sum(unclassified_counts.values()) == 545
+    assert sum(unclassified_counts.values()) == 542
     assert known_indirect == {
         ("cin_lowerer.py", "actual_size"): 2,
         ("cin_lowerer.py", "expr.name.replace(old, new)"): 1,
         ("cin_lowerer.py", "outer_end_bound.name"): 1,
-        ("cin_lowerer.py", "outer_end_var"): 3,
+        # 4: the group count's condition reads the coordinate run's end too.
+        ("cin_lowerer.py", "outer_end_var"): 4,
         ("cin_lowerer.py", "reserve_hint_var"): 1,
         ("cin_lowerer.py", "size_var"): 2,
-        ("cin_lowerer.py", "sparse_values_tensor"): 1,
         # 5: the borrow of a scattered workspace's per-worker pool (item 5).
         ("cin_lowerer.py", "wname"): 5,
         ("compressed_where_openmp_pass.py", "bound.name"): 3,
@@ -269,18 +291,16 @@ def test_direct_string_encoded_var_expression_budget_is_explicit() -> None:
         ("torch_cpp_abi.py", "pointer_name"): 4,
         ("torch_cpp_abi.py", "bound_name"): 1,
     }
+    # 53 as a kernel library: ``sparse_values_tensor``, the torch tensor a
+    # where-statement temporary's values were moved into, is gone.
     assert sum(known_indirect.values()) == 54
 
-    assert totals == {
-        "subscript": 9,
-        "ternary": 1,
-    }
-    assert sum(totals.values()) == 10
-    assert per_file == {
-        ("cin_lowerer.py", "subscript"): 7,
-        ("cin_lowerer.py", "ternary"): 1,
-        ("iterator.py", "subscript"): 2,
-    }
+    # None left: a name written as an expression is text that the renaming of C++
+    # variables cannot reach (codegen._NameAnalysis), so an index inside it kept a
+    # macro's meaning while the index's declaration was renamed.
+    assert totals == {}
+    assert sum(totals.values()) == 0
+    assert per_file == {}
 
 
 def test_generic_workspace_reads_have_no_opaque_value_fallback() -> None:
@@ -379,20 +399,32 @@ def test_free_move_calls_cannot_return_to_var_names() -> None:
                 structured_moves[path.name] += 1
 
     assert violations == []
+    # As a kernel library (csrc/kernel_abi.h) a vector reaches a result array
+    # through the one helper ``result_array_from_vector``, which builds the
+    # move; a where-statement temporary is read in place and moved nowhere.
     assert structured_moves == {
-        "cin_lowerer.py": 2,
-        "torch_cpp_abi.py": 3,
+        "torch_cpp_abi.py": 1,
     }
     assert remaining_opaque_calls == {}
 
 
 def test_expression_producer_budgets_are_explicit() -> None:
+    # The helpers that build a generated kernel's reads through its call and its
+    # result arrays (scorch.compiler.torch_cpp_abi, as csrc/kernel_runtime.h
+    # spells them).  Before the kernel library these were tensor_storage_member,
+    # mode_index_tensor and tensor_data_ptr, which read torch tensors.
     helper_calls: Counter[tuple[str, str]] = Counter()
     for path in sorted(_COMPILER_ROOT.glob("*.py")):
         for helper in (
-            "mode_index_tensor",
-            "tensor_data_ptr",
-            "tensor_storage_member",
+            "kernel_call",
+            "input_level_array",
+            "input_level_length",
+            "input_values",
+            "input_values_length",
+            "mode_position_length",
+            "result_array_data",
+            "result_array_empty",
+            "result_array_from_vector",
         ):
             helper_calls[(path.name, helper)] += len(_function_calls(path, helper))
     helper_calls += Counter()
@@ -406,35 +438,47 @@ def test_expression_producer_budgets_are_explicit() -> None:
     member_call_constructors += Counter()
 
     assert helper_calls == {
-        ("cin_lowerer.py", "tensor_data_ptr"): 2,
-        ("cin_lowerer.py", "tensor_storage_member"): 1,
-        # The fifth: mode_position_length, the position array's entry count that
-        # caps a deeper read of the SpGEMM work estimate (row 15b).
-        ("torch_cpp_abi.py", "mode_index_tensor"): 5,
-        # The thirteenth: the value post-ops' pointer into ``{name}_values_torch``
-        # (row 16).  On the appended-vector path that tensor first exists in
-        # ``emit_final_assembly`` (moved out of the values vector), so the pass,
-        # which every path reaches through ``emit_storage_epilogue``, can only take
-        # its pointer there.
-        ("torch_cpp_abi.py", "tensor_data_ptr"): 13,
-        ("torch_cpp_abi.py", "tensor_storage_member"): 2,
+        # The position array's entry count that caps a deeper read of the SpGEMM
+        # work estimate (row 15b).
+        ("compressed_where_openmp_pass.py", "mode_position_length"): 1,
+        # One per input read: a level array, its length, the values, their count.
+        ("torch_cpp_abi.py", "input_level_array"): 1,
+        ("torch_cpp_abi.py", "input_level_length"): 1,
+        ("torch_cpp_abi.py", "input_values"): 1,
+        ("torch_cpp_abi.py", "input_values_length"): 1,
+        # The kernel function's one parameter, the result hand-over's first
+        # argument, and the helper every read through the call goes through.
+        ("torch_cpp_abi.py", "kernel_call"): 3,
+        # Each result array's pointer.  The eighth is the value post-ops' pointer
+        # into ``{name}_values_array`` (row 16): on the appended-vector path that
+        # array first exists in ``emit_final_assembly`` (moved out of the values
+        # vector), so the pass, which every path reaches through
+        # ``emit_storage_epilogue``, can only take its pointer there.
+        ("torch_cpp_abi.py", "result_array_data"): 8,
+        ("torch_cpp_abi.py", "result_array_empty"): 7,
+        # A level's positions, its coordinates, and the values.
+        ("torch_cpp_abi.py", "result_array_from_vector"): 3,
     }
     assert member_call_constructors == {
         # 3: a scattered workspace's worker view, ``make_region_view()`` of its
-        # owner (item 5 v5).
-        "cin_lowerer.py": 3,
+        # owner (item 5 v5).  5 as a kernel library: a where-statement
+        # temporary is read in place, its coordinates' ``data()`` and ``size()``
+        # and its values' ``data()``, where one read took a torch tensor's
+        # pointer before.
+        "cin_lowerer.py": 5,
         "compressed_where_openmp_pass.py": 1,
         "llir_traversal.py": 1,
         # 2 (item 5 v5): the skip's ``failed()`` of a worker's view, and the
         # serial kernel's ``make_view()`` in place of ``make_region_view()``.
         "parallel_marking_pass.py": 2,
         "schedule_lowerer.py": 2,
-        # data_ptr's, mode_position_length's numel() (row 15b), and the value
-        # post-ops' numel() of ``{name}_values_torch`` (row 16): the pass's loop
-        # bound, the one count every assembly path's values tensor carries.
-        "torch_cpp_abi.py": 3,
+        # 2: result_array_data's ``data<T>()``, and the value post-ops' numel()
+        # of ``{name}_values_array`` (row 16): the pass's loop bound, the one
+        # count every assembly path's values array carries.
+        # mode_position_length's numel() is a Var bound at entry now.
+        "torch_cpp_abi.py": 2,
     }
-    assert sum(member_call_constructors.values()) == 12
+    assert sum(member_call_constructors.values()) == 13
 
 
 def test_panel_lower_bound_calls_cannot_return_to_var_names() -> None:
@@ -463,20 +507,45 @@ def test_panel_lower_bound_calls_cannot_return_to_var_names() -> None:
     assert structured_calls == {"schedule_lowerer.py": 1}
 
 
-def test_torch_empty_extents_cannot_return_to_var_names() -> None:
-    source = (_COMPILER_ROOT / "torch_cpp_abi.py").read_text()
+def test_result_array_counts_cannot_return_to_var_names() -> None:
+    # The dense and known-count value arrays are each one scorch_array_empty call
+    # whose count is a plain variable, never an initializer list spelled in a name.
+    path = _COMPILER_ROOT / "torch_cpp_abi.py"
+    source = path.read_text()
     value_initialization = source.split("def emit_value_array_init", 1)[1].split(
         "def emit_level_indices_init", 1
     )[0]
-
     assert 'name=f"{{{self.name}_capacity}}"' not in value_initialization
     assert 'name=f"{{{self.known_nnz_var}}}"' not in value_initialization
-    assert value_initialization.count("llir.Array(") == 2
+
+    method = next(
+        node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.FunctionDef) and node.name == "emit_value_array_init"
+    )
+    allocations = [
+        node
+        for node in ast.walk(method)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "result_array_empty"
+    ]
+    counts = []
+    for allocation in allocations:
+        count = allocation.args[0]
+        assert _is_llir_constructor(count, "Var"), ast.unparse(count)
+        assert isinstance(count, ast.Call)
+        name = _var_name_expression(count)
+        assert name is not None, ast.unparse(count)
+        counts.append(ast.unparse(name))
+    assert sorted(counts) == ["f'{self.name}_capacity'", "self.known_nnz_var"]
 
 
-def test_torch_dtype_constants_cannot_return_to_var_names() -> None:
+def test_torch_spellings_cannot_return_to_the_compiler() -> None:
+    # A generated kernel includes no torch header (csrc/kernel_runtime.h), so no
+    # name, string or dtype constant the compiler emits may spell torch: not a
+    # Var name, and not any string constant in the compiler's modules.
     violations: list[tuple[str, int, str]] = []
-    structured_counts: Counter[str] = Counter()
     for path in sorted(_COMPILER_ROOT.glob("*.py")):
         for call in _llir_constructor_calls(path, "Var"):
             name_expression = _var_name_expression(call)
@@ -488,43 +557,29 @@ def test_torch_dtype_constants_cannot_return_to_var_names() -> None:
                 or "get_pytorch_c_dtype_str(" in spelling
             ):
                 violations.append((path.name, call.lineno, spelling))
-
-        structured_counts[path.name] = len(
-            _llir_constructor_calls(path, "QualifiedName")
-        )
-    structured_counts += Counter()
-
     assert violations == []
-    assert structured_counts == {
-        "cin_lowerer.py": 2,
-        "llir_traversal.py": 1,
-        "torch_cpp_abi.py": 12,
-    }
 
-    producers = []
-    for filename in ("cin_lowerer.py", "torch_cpp_abi.py"):
-        producers.extend(
-            _llir_constructor_calls(_COMPILER_ROOT / filename, "QualifiedName")
-        )
-    name_expressions: Counter[str] = Counter()
-    for producer in producers:
-        fields = {
-            keyword.arg: keyword.value
-            for keyword in producer.keywords
-            if keyword.arg is not None
+    spellings = ("torch::", "at::", "c10::", "TORCH_CHECK", "data_ptr")
+    for path in sorted(
+        [*_COMPILER_ROOT.glob("*.py"), *_COMPILER_ROOT.glob("loopir/*.py")]
+    ):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if any(spelling in node.value for spelling in spellings):
+                    violations.append((path.name, node.lineno, node.value[:80]))
+    assert violations == []
+
+    # The one QualifiedName constructor left is the rewriter's copy of a node it
+    # is given; the compiler builds none (the torch dtype constants were its only
+    # producers).
+    structured_counts = Counter(
+        {
+            path.name: len(_llir_constructor_calls(path, "QualifiedName"))
+            for path in sorted(_COMPILER_ROOT.glob("*.py"))
         }
-        assert ast.unparse(fields["namespace"]) == "'torch'"
-        assert ast.unparse(fields["data_type"]) == ("llir.DataType.TORCH_SCALAR_TYPE")
-        name_expressions[ast.unparse(fields["name"])] += 1
-
-    assert name_expressions == {
-        "'kInt'": 7,
-        "dtype_name": 1,
-        "get_pytorch_c_dtype_name(self.dtype)": 3,
-        "get_pytorch_c_dtype_name(self.extra_tensor_dtype)": 1,
-        "get_pytorch_c_dtype_name(intermediate_tensor_var.dtype)": 1,
-        "get_pytorch_c_dtype_name(tensor.dtype)": 1,
-    }
+    )
+    structured_counts += Counter()
+    assert structured_counts == {"llir_traversal.py": 1}
 
 
 def test_result_tensor_assembler_is_owned_by_the_torch_cpp_abi_module() -> None:
@@ -622,13 +677,26 @@ def test_kernel_signature_and_prologue_are_owned_by_the_torch_cpp_abi_module() -
     assert len(_llir_constructor_calls(abi_path, "Function")) == 1
     assert "def get_level_arrays" not in lowerer_source
     assert "def get_val_ptr_stmt" not in lowerer_source
-    for validator in (
-        "validate_jit_result_shape",
-        "validate_jit_tensor",
-        "validate_jit_extra_tensor",
+    # scorch_ops validates each call against the kernel's interface table
+    # (csrc/generated_kernel.cpp), which the ABI module alone builds; and the
+    # ABI module alone names each csrc/kernel_runtime.h helper the kernel reads
+    # its call and hands over its result with.
+    for constructor in ("KernelInterface", "KernelTensorInterface"):
+        assert _llir_constructor_calls(lowerer_path, constructor) == []
+        assert len(_llir_constructor_calls(abi_path, constructor)) == 1
+    for helper in (
+        "::scorch_result_shape",
+        "::scorch_input_shape",
+        "::scorch_input_level",
+        "::scorch_input_level_length",
+        "::scorch_input_values",
+        "::scorch_input_values_length",
+        "::scorch_array_empty",
+        "::scorch_array_from_vector",
+        "::scorch_result_assign",
     ):
-        assert validator not in lowerer_source
-        assert abi_source.count(validator) == 1
+        assert helper not in lowerer_source
+        assert abi_source.count(f'"{helper}"') == 1
 
 
 def test_workspace_pair_reads_cannot_return_to_var_names() -> None:
@@ -650,8 +718,8 @@ def test_workspace_pair_reads_cannot_return_to_var_names() -> None:
 def test_tiled_workspace_copy_read_cannot_return_to_a_var_name() -> None:
     source = (_COMPILER_ROOT / "cin_lowerer.py").read_text()
 
-    # The one remaining spelling belongs to the separate non-tiled fallback.
-    assert source.count('name=f"{wksp.get_name()}[{loop_var.name}]"') == 1
+    # The non-tiled fallback reads the workspace through an array access too.
+    assert source.count('name=f"{wksp.get_name()}[{loop_var.name}]"') == 0
     assert source.count("type=llir.DataType.ptr_type(wksp.dtype)") == 1
 
 
@@ -662,7 +730,9 @@ def test_all_coo_coordinate_initializers_cannot_return_to_var_names() -> None:
     )[0]
 
     assert transform.count('name=f"{crd_array}[{iter_var}]"') == 0
-    assert transform.count("name=crd_array,") == 2
+    assert transform.count('name=f"{crd_array}[_p]"') == 0
+    # 4: the two initializers, and the run scan's reads crd[_p] and crd[_p - 1].
+    assert transform.count("name=crd_array,") == 4
     assert transform.count("name=cast(str, iter_var),") == 2
 
 
@@ -1045,8 +1115,10 @@ def test_reserve_hint_declaration_is_structured() -> None:
     assert "template_args" not in product_fields
     product_args = product_fields["args"]
     assert isinstance(product_args, ast.List)
+    # result_shape is a span over the call's shape (csrc/kernel_runtime.h, which
+    # gives checked_product a span overload).
     assert [ast.unparse(argument) for argument in product_args.elts] == [
-        "llir.Var(name='result_shape', type=llir.DataType.STD_VECTOR_INT)",
+        "llir.Var(name='result_shape', type=llir.DataType.INT64_SPAN)",
         "llir.Literal('evaluate', llir.DataType.STRING)",
         "llir.Literal('result_shape', llir.DataType.STRING)",
         "llir.Literal(True, llir.DataType.BOOL)",
@@ -1199,16 +1271,16 @@ def test_compressed_result_assembly_is_owned_by_the_typed_abi_epilogue() -> None
         "def _transform_compressed_where_for_openmp_managed", 1
     )[0]
     abi_source = (_COMPILER_ROOT / "torch_cpp_abi.py").read_text()
-    declaration = abi_source.split("def emit_result_declaration", 1)[1].split(
-        "def emit_storage_epilogue", 1
-    )[0]
     epilogue = abi_source.split("def emit_storage_epilogue", 1)[1].split(
         "def emit_final_assembly", 1
     )[0]
     final = abi_source.split("def emit_final_assembly", 1)[1]
 
     assert "llir.RawStmt(" not in final_assembly
-    assert "context.result_assembler.emit_result_declaration()" in final_assembly
+    # As a kernel library (csrc/kernel_abi.h) the kernel declares no result
+    # object: the epilogue hands each level's arrays and the values to
+    # scorch_ops in one scorch_result_assign call, then returns.
+    assert "emit_result_declaration" not in abi_source
     assert "context.result_assembler.emit_storage_epilogue()" in final_assembly
     assert "result.extend(_final_assembly(context))" in build
     for marker in (
@@ -1219,11 +1291,10 @@ def test_compressed_result_assembly_is_owned_by_the_typed_abi_epilogue() -> None
     ):
         assert marker not in final_assembly
 
-    assert declaration.count("llir.VarDecl(") == 1
-    assert declaration.count("llir.Var(") == 1
-    assert epilogue.count("llir.Assign(") == 2
+    assert epilogue.count("llir.FunctionCallStmt(") == 1
+    assert "name=RESULT_ASSIGN_HELPER" in epilogue
+    assert epilogue.count("llir.Assign(") == 0
     assert epilogue.count("llir.Return(") == 1
-    assert "tensor_storage_member(" in epilogue
     assert "self._get_mode_index_set(i, level_type)" in epilogue
     assert "stmts.extend(self.emit_storage_epilogue())" in final
 
@@ -1289,7 +1360,9 @@ def test_every_lowered_result_assembler_decides_its_post_ops() -> None:
             return node.func.attr
         return None
 
-    helpers = [node for node in functions if node.name == "_result_tensor_abi_assembler"]
+    helpers = [
+        node for node in functions if node.name == "_result_tensor_abi_assembler"
+    ]
     assert len(helpers) == 1
     constructions = [
         node for node in ast.walk(tree) if called(node) == "ResultTensorAssembler"
@@ -1413,12 +1486,12 @@ def test_direct_initialization_budget_and_live_owners_are_explicit() -> None:
     assert "type=llir.DataType.INT64" in level_initialization
 
 
-def test_known_nnz_coordinate_torch_allocation_is_structured() -> None:
+def test_known_nnz_coordinate_result_array_is_structured() -> None:
     path = _COMPILER_ROOT / "torch_cpp_abi.py"
     raw_violations = [
         (call.lineno, ast.unparse(call))
         for call in _llir_constructor_calls(path, "RawStmt")
-        if "known_nnz_var" in ast.unparse(call) and "_crd_torch" in ast.unparse(call)
+        if "known_nnz_var" in ast.unparse(call) and "_crd_array" in ast.unparse(call)
     ]
     coordinate_owner_initializers: list[ast.Call] = []
     for call in _llir_constructor_calls(path, "VarInit"):
@@ -1433,39 +1506,49 @@ def test_known_nnz_coordinate_torch_allocation_is_structured() -> None:
         assert isinstance(target, ast.Call)
         name_expression = _var_name_expression(target)
         value = fields.get("value")
-        value_name_expression = (
-            _var_name_expression(value) if isinstance(value, ast.Call) else None
-        )
         if (
             name_expression is not None
-            and "_crd_torch" in _static_string_fragments(name_expression)
-            and value is not None
-            and _is_llir_constructor(value, "FunctionCall")
-            and value_name_expression is not None
-            and ast.unparse(value_name_expression) == "'torch::empty'"
+            and "_crd_array" in _static_string_fragments(name_expression)
+            and isinstance(value, ast.Call)
+            and isinstance(value.func, ast.Name)
+            and value.func.id == "result_array_empty"
         ):
-            coordinate_owner_initializers.append(call)
+            coordinate_owner_initializers.append(value)
 
     assert raw_violations == []
-    assert len(coordinate_owner_initializers) == 1
+    # One result array of the known entry count for a coordinate level, sized
+    # by a plain variable.
+    assert [ast.unparse(value) for value in coordinate_owner_initializers] == [
+        "result_array_empty(llir.Var(name=self.known_nnz_var, "
+        "type=llir.DataType.INT64), llir.DataType.INT)"
+    ]
     assert (
         sum(
             len(_llir_constructor_calls(path, constructor))
             for constructor in ("VarInit", "Array", "FunctionCall", "QualifiedName")
         )
-        == 71
+        == 38
     )
     # 32 with the value post-ops' three declarations (row 16): the pointer into
-    # ``{name}_values_torch``, the value count the loop runs to, and the loop's
-    # position.
+    # ``{name}_values_array``, the value count the loop runs to, and the loop's
+    # position.  Still 32 as a kernel library: each torch tensor and its
+    # pointer became a result array and its pointer, and the entry's shape
+    # bindings and the input level lengths took the place of the inputs'
+    # tensors.
     assert len(_llir_constructor_calls(path, "VarInit")) == 32
-    # 12 with the index-extent check's argument names and index names.
-    assert len(_llir_constructor_calls(path, "Array")) == 12
-    # 14 with the coordinate count ``emit_position_tail_close`` reads.  15 with
-    # the value post-ops' ``scorch_<kind>`` call, which applies a unary post-op
-    # (csrc/header.h) to one value (row 16).
-    assert len(_llir_constructor_calls(path, "FunctionCall")) == 15
-    assert len(_llir_constructor_calls(path, "QualifiedName")) == 12
+    # 2 as a kernel library: a level's result arrays and the list of levels
+    # scorch_result_assign takes.  The ten that went were the torch::empty
+    # extents (seven) and the index-extent check's names and values, which the
+    # kernel's interface table now carries to scorch_ops (three).
+    assert len(_llir_constructor_calls(path, "Array")) == 2
+    # 4 as a kernel library: the value post-ops' ``scorch_<kind>`` call (row
+    # 16), the coordinate count ``emit_position_tail_close`` reads, the move
+    # result_array_from_vector builds and the call every kernel_runtime.h
+    # helper is built by; the seven torch::empty, three
+    # scorch_tensor_from_vector and three std::move calls went.
+    assert len(_llir_constructor_calls(path, "FunctionCall")) == 4
+    # None: the torch dtype constants were the only ones.
+    assert len(_llir_constructor_calls(path, "QualifiedName")) == 0
 
 
 def test_first_compressed_position_allocation_is_structured() -> None:
@@ -1499,10 +1582,14 @@ def test_first_compressed_position_allocation_is_structured() -> None:
         "RawStmt": 0,
         "VarInit": 3,
         "Var": 5,
-        "Array": 1,
-        "FunctionCall": 1,
-        "QualifiedName": 1,
-        "tensor_data_ptr": 1,
+        # As a kernel library (csrc/kernel_abi.h) the owner is one
+        # scorch_array_empty call and the borrow one data<T>() read, where
+        # torch::empty took an initializer list and a dtype constant.
+        "Array": 0,
+        "FunctionCall": 0,
+        "QualifiedName": 0,
+        "result_array_empty": 1,
+        "result_array_data": 1,
         "ForLoop": 1,
         "Assign": 1,
         "ArrayAccess": 2,
@@ -1520,7 +1607,7 @@ def test_first_compressed_position_allocation_is_structured() -> None:
     compressed_source = compressed_path.read_text()
     position_allocations = compressed_source.split(
         "def _position_and_coordinate_allocations", 1
-    )[1].split("_CTYPE_TO_TORCH", 1)[0]
+    )[1].split("def _legacy_value_allocation", 1)[0]
     assert position_allocations.count("llir.RawStmt(") == 0
     assert (
         position_allocations.count(
@@ -1532,13 +1619,14 @@ def test_first_compressed_position_allocation_is_structured() -> None:
     assert "_offset_reference(first_level)" in position_allocations
     for opaque_spelling in (
         "{first_level}_pos_torch",
+        "{first_level}_pos_array",
         "{first_level}_pos_data",
         "for (int _i = 0; _i <= {loop_bound}; _i++)",
     ):
         assert opaque_spelling not in position_allocations
 
 
-def test_compressed_coordinate_torch_allocations_are_structured() -> None:
+def test_compressed_coordinate_result_arrays_are_structured() -> None:
     """Lock W12 on typed ABI nodes beside typed W10/W11 and W13 owners."""
 
     abi_path = _COMPILER_ROOT / "torch_cpp_abi.py"
@@ -1568,16 +1656,18 @@ def test_compressed_coordinate_torch_allocations_are_structured() -> None:
     assert emitter_calls("RawStmt") == []
     assert len(emitter_calls("VarInit")) == 2
     assert len(emitter_calls("Var")) == 4
-    assert len(emitter_calls("Array")) == 1
-    assert len(emitter_calls("FunctionCall")) == 1
-    assert len(emitter_calls("QualifiedName")) == 1
-    assert len(emitter_calls("tensor_data_ptr")) == 1
+    # As a kernel library: one scorch_array_empty owner and one data<T>() borrow.
+    assert len(emitter_calls("Array")) == 0
+    assert len(emitter_calls("FunctionCall")) == 0
+    assert len(emitter_calls("QualifiedName")) == 0
+    assert len(emitter_calls("result_array_empty")) == 1
+    assert len(emitter_calls("result_array_data")) == 1
 
     compressed_path = _COMPILER_ROOT / "compressed_where_openmp_pass.py"
     compressed_source = compressed_path.read_text()
     position_allocations = compressed_source.split(
         "def _position_and_coordinate_allocations", 1
-    )[1].split("_CTYPE_TO_TORCH", 1)[0]
+    )[1].split("def _legacy_value_allocation", 1)[0]
     assert (
         position_allocations.count(
             "context.result_assembler.emit_compressed_coordinate_allocations("
@@ -1585,6 +1675,7 @@ def test_compressed_coordinate_torch_allocations_are_structured() -> None:
         == 1
     )
     assert "_crd_torch" not in position_allocations
+    assert "_crd_array" not in position_allocations
     assert "_crd_data" not in position_allocations
 
     assert position_allocations.count("llir.RawStmt(") == 0
@@ -1601,7 +1692,7 @@ def test_compressed_coordinate_torch_allocations_are_structured() -> None:
     assert "_total{parent_level}" not in position_allocations
 
 
-def test_deeper_compressed_position_torch_allocations_are_structured() -> None:
+def test_deeper_compressed_position_result_arrays_are_structured() -> None:
     """Lock W13's typed template and its single shared total-tuple handoff."""
 
     abi_path = _COMPILER_ROOT / "torch_cpp_abi.py"
@@ -1632,10 +1723,13 @@ def test_deeper_compressed_position_torch_allocations_are_structured() -> None:
         "RawStmt": 0,
         "VarInit": 2,
         "Var": 5,
-        "Array": 1,
-        "FunctionCall": 1,
-        "QualifiedName": 1,
-        "tensor_data_ptr": 1,
+        # As a kernel library: one scorch_array_empty owner and one data<T>()
+        # borrow per level.
+        "Array": 0,
+        "FunctionCall": 0,
+        "QualifiedName": 0,
+        "result_array_empty": 1,
+        "result_array_data": 1,
         "Assign": 1,
         "ArrayAccess": 1,
         "Add": 1,
@@ -1748,15 +1842,19 @@ def test_compressed_value_allocation_has_typed_and_legacy_paths() -> None:
     expected_template_inventory = {
         "RawStmt": 0,
         "VarInit": 2,
-        # The total and the pointer.  The owner ``{name}_values_torch`` is
+        # The total and the pointer.  The owner ``{name}_values_array`` is
         # ``_values_owner()``, the one Var every reference to it is built by
         # (row 16d), called for its declaration and for its data pointer.
         "Var": 2,
         "_values_owner": 2,
-        "Array": 1,
-        "FunctionCall": 1,
-        "QualifiedName": 1,
-        "tensor_data_ptr": 1,
+        # As a kernel library (csrc/kernel_abi.h): one scorch_array_empty owner
+        # and one data<T>() borrow, where torch::empty took an initializer list
+        # and a dtype constant.
+        "Array": 0,
+        "FunctionCall": 0,
+        "QualifiedName": 0,
+        "result_array_empty": 1,
+        "result_array_data": 1,
         "Cast": 0,
         "Add": 0,
         "Literal": 0,
@@ -1816,49 +1914,31 @@ def test_compressed_value_allocation_has_typed_and_legacy_paths() -> None:
         for keyword in legacy_raw.keywords
         if keyword.arg is not None
     }
-    assert set(legacy_fields) == {"code", "add_semicolon"}
+    assert set(legacy_fields) == {"code", "add_semicolon", "declares"}
     assert ast.unparse(legacy_fields["add_semicolon"]) == "False"
+    # The two variables the code declares, for codegen's check of hidden names.
+    assert ast.unparse(legacy_fields["declares"]) == (
+        "(f'{result_name}_values_array', f'{result_name}_values_data')"
+    )
     legacy_code = ast.unparse(legacy_fields["code"])
     for spelling in (
-        "(long long)_total{leaf}",
-        "{ctype}* {result_name}_values_data",
-        "data_ptr<{ctype}>()",
+        "::scorch_array {result_name}_values_array = ",
+        "::scorch_array_empty<{ctype}>(",
+        "{llir.RAW_KERNEL_CALL}, (int64_t)_total{leaf});",
+        "{ctype}* {result_name}_values_data = ",
+        "{result_name}_values_array.data<{ctype}>();",
     ):
         assert spelling in legacy_code
 
-    torch_dtype_assignments = [
+    # The array takes the spelled type as its template argument, and
+    # csrc/kernel_runtime.h numbers it by kind and width (scorch_dtype_code).  The
+    # torch dtype table this path used, whose default made an unlisted type a
+    # float32 tensor, is gone: a type with no number does not compile.
+    assert not [
         node
-        for node in legacy.body
-        if isinstance(node, ast.Assign)
-        and any(
-            isinstance(target, ast.Name) and target.id == "torch_dtype"
-            for target in node.targets
-        )
+        for node in ast.walk(compressed_tree)
+        if isinstance(node, ast.Name) and node.id in {"_CTYPE_TO_TORCH", "torch_dtype"}
     ]
-    assert len(torch_dtype_assignments) == 1
-    assert ast.unparse(torch_dtype_assignments[0].value) == (
-        "_CTYPE_TO_TORCH.get(ctype, 'torch::kFloat32')"
-    )
-
-    ctype_maps = [
-        node
-        for node in compressed_tree.body
-        if isinstance(node, ast.AnnAssign)
-        and isinstance(node.target, ast.Name)
-        and node.target.id == "_CTYPE_TO_TORCH"
-    ]
-    assert len(ctype_maps) == 1
-    assert ctype_maps[0].value is not None
-    assert ast.literal_eval(ctype_maps[0].value) == {
-        "float": "torch::kFloat32",
-        "double": "torch::kFloat64",
-        "int": "torch::kInt32",
-        "int32_t": "torch::kInt32",
-        "long long": "torch::kInt64",
-        "int64_t": "torch::kInt64",
-        "int8_t": "torch::kInt8",
-        "uint8_t": "torch::kUInt8",
-    }
 
     canonical_assignments = [
         statement
@@ -1906,7 +1986,7 @@ def test_compressed_value_allocation_has_typed_and_legacy_paths() -> None:
     assert len(builder_parents) == 1
 
 
-def test_known_nnz_tensor_size_cannot_return_to_raw_statements() -> None:
+def test_known_nnz_count_cannot_return_to_raw_statements() -> None:
     path = _COMPILER_ROOT / "cin_lowerer.py"
     raw_violations: list[tuple[int, str]] = []
     for call in _llir_constructor_calls(path, "RawStmt"):
@@ -1926,22 +2006,35 @@ def test_known_nnz_tensor_size_cannot_return_to_raw_statements() -> None:
             member_calls.append(fields)
 
     assert raw_violations == []
+    # As a kernel library (csrc/kernel_abi.h) no torch tensor is sized: the one
+    # ``size`` member call left is a where-statement temporary's coordinate
+    # count, read from its vector in place.
     assert len(member_calls) == 1
     fields = member_calls[0]
-    assert set(fields) == {"base", "member", "args"}
-    assert _is_llir_constructor(fields["base"], "Var")
-    base = fields["base"]
-    assert isinstance(base, ast.Call)
-    base_fields = {
-        keyword.arg: keyword.value
-        for keyword in base.keywords
-        if keyword.arg is not None
-    }
-    assert ast.unparse(base_fields["name"]) == "sparse_values_tensor"
-    assert ast.unparse(base_fields["type"]) == "llir.DataType.TORCH_TENSOR"
-    assert ast.unparse(fields["args"]) == (
-        "(llir.Literal(value=0, data_type=llir.DataType.INT64),)"
+    assert set(fields) == {"base", "member"}
+    assert ast.unparse(fields["base"]) == (
+        "llir.Var(name=crd_vec.name, type=crd_vec.type)"
     )
+
+    # The known entry count is the driving input's value count, read through
+    # the call (scorch_input_values_length), bound once.
+    known_counts = []
+    for call in _llir_constructor_calls(path, "VarInit"):
+        fields = {
+            keyword.arg: keyword.value
+            for keyword in call.keywords
+            if keyword.arg is not None
+        }
+        target = fields.get("var")
+        if (
+            target is not None
+            and _is_llir_constructor(target, "Var")
+            and isinstance(target, ast.Call)
+            and (name := _var_name_expression(target)) is not None
+            and ast.unparse(name) == "'_known_nnz'"
+        ):
+            known_counts.append(ast.unparse(fields["value"]))
+    assert known_counts == ["kernel_abi.input_values_length(sparse_values_tensor)"]
 
 
 def test_loop_invariant_factor_materialization_cannot_return_to_raw_statements() -> (

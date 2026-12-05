@@ -554,7 +554,7 @@ def _scheduled_source(statement, result_shape, operand_shapes):
     lowered = CINLowerer(
         compile_options=options, compilation_context=context
     )._lower_owned_IndexStmt(scheduled)
-    return _lower_generated_llir(lowered, options, context)
+    return _lower_generated_llir(lowered, options, context).text
 
 
 def _matrix_product_source(a_fmt):
@@ -592,8 +592,8 @@ def test_two_pass_rows_are_numbered_by_coordinate_under_a_stored_outer_loop():
     assert "std::vector<int64_t> _offset1((size_t)C0_size + 1);" in source
     assert "int64_t _base1 = _offset1[A0_crd[pA0]];" in source
     assert (
-        "torch::Tensor C1_pos_torch = torch::empty({(int64_t)(C0_size + 1)}, "
-        "torch::kInt);" in source
+        "::scorch_array C1_pos_array = "
+        "::scorch_array_empty<int>(scorch_call, (int64_t)(C0_size + 1));" in source
     )
     # The loop's own variable and bound, which is what the defect used.
     assert "_count1[pA0]" not in source

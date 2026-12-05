@@ -16,7 +16,6 @@ with references computed from the stored entries, never from a dense array of th
 
 from __future__ import annotations
 
-import hashlib
 import itertools
 import os
 import re
@@ -27,12 +26,11 @@ from pathlib import Path
 
 import pytest
 import torch
-from torch.utils.cpp_extension import load_inline
+from tests.test_scorch.native_test_extension import load_native_test_extension
 
 import scorch
 import scorch_ops
 from scorch import STensor
-from scorch.compiler import llir
 from scorch.compiler.cin import TensorVar
 from scorch.compiler.codegen import LLIRLowerer
 from scorch.compiler.torch_cpp_abi import (
@@ -55,7 +53,6 @@ from tests.test_scorch.peak_rss import assert_peak_rise_below
 M = MAX_INDEX_POSITION
 CODE = "index_position_exceeds_int32"
 NATIVE_CODE = " [index_position_exceeds_int32]"
-_CSRC = Path(__file__).resolve().parents[2] / "src" / "scorch" / "csrc"
 _KIND = {"d": LevelType.DENSE, "s": LevelType.COMPRESSED, "o": LevelType.COORDINATE}
 _KIND_CODE = {"d": 0, "s": 1, "o": 2}
 
@@ -90,7 +87,11 @@ RESULT_TABLE = [
     ("ddd", (1290, 1290, 1290), False),  # 2,146,689,000
     ("dd", (0, M), False),
     ("dd", (M, 0), False),
-    ("ddd", (M, 5, 0), True),  # the kernel forms row * 5 + column before the empty level
+    (
+        "ddd",
+        (M, 5, 0),
+        True,
+    ),  # the kernel forms row * 5 + column before the empty level
     ("ddd", (0, M, M), False),
     # a dense prefix: only the prefix, and one position entry more than it has parents
     ("ds", (64000, 64000), False),
@@ -104,7 +105,11 @@ RESULT_TABLE = [
     # no dense level: nothing is known before the kernel runs
     ("ss", (M, M), False),
     ("oo", (M, M), False),
-    ("sss", (M, M, 2), False),  # the largest: (M, M, 3) has more elements than int64 counts
+    (
+        "sss",
+        (M, M, 2),
+        False,
+    ),  # the largest: (M, M, 3) has more elements than int64 counts
     ("s", (M,), False),
     # a dense level below a sparse one: the logical size down to that level
     ("sd", (46340, 46340), False),
@@ -186,6 +191,16 @@ def _operand(letters, shape, name="A"):
     )
 
 
+def _emitted_table(abi):
+    """The kernel library's emitted interface table, which scorch_ops' entry check reads
+    (csrc/kernel_abi.h): each array's definition line, by array name."""
+    text = LLIRLowerer().lower_llir(abi.assemble_function([]))
+    found = re.findall(
+        r"^\s*(const \w+ (scorch_interface_\w+)\[\] = \{.*\};)$", text, re.M
+    )
+    return {name: line for line, name in found}
+
+
 def test_the_emitted_result_check_carries_the_result_layout():
     abi = TorchCppKernelABI(
         result_shape=(64000, 64000),
@@ -193,24 +208,27 @@ def test_the_emitted_result_check_carries_the_result_layout():
         input_tensors=(_operand("ds", (64000, 64000)),),
     )
     assert abi.result_rank == 2
-    lines = LLIRLowerer().lower_llir(abi.emit_validation()).split("\n")
-    assert lines[0] == (
-        "scorch_native::validate_jit_result_shape(result_shape, {64000, 64000}, "
-        '{0, 1}, "evaluate");'
+    interface = abi.interface()
+    assert interface.function_name == "evaluate"
+    assert interface.result_shape == (64000, 64000)
+    assert interface.result_level_kinds == (0, 1)
+    assert all(type(kind) is int for kind in interface.result_level_kinds)
+    table = _emitted_table(abi)
+    assert table["scorch_interface_result_shape"] == (
+        "const int64_t scorch_interface_result_shape[] = {64000, 64000};"
     )
-    kinds = abi.emit_validation()[0].args[2]
-    assert kinds == llir.Array(
-        values=(
-            llir.Literal(value=0, data_type=llir.DataType.INT),
-            llir.Literal(value=1, data_type=llir.DataType.INT),
-        ),
-        data_type=llir.DataType.INT,
+    assert table["scorch_interface_result_level_kinds"] == (
+        "const int32_t scorch_interface_result_level_kinds[] = {0, 1};"
     )
     unknown = TorchCppKernelABI(
         result_shape=(), result_level_types=_levels("oo"), input_tensors=()
     )
-    assert LLIRLowerer().lower_llir(unknown.emit_validation()) == (
-        'scorch_native::validate_jit_result_shape(result_shape, {}, {2, 2}, "evaluate");'
+    assert unknown.interface().result_shape == ()
+    assert unknown.interface().result_level_kinds == (2, 2)
+    table = _emitted_table(unknown)
+    assert "scorch_interface_result_shape" not in table  # none: a null pointer
+    assert table["scorch_interface_result_level_kinds"] == (
+        "const int32_t scorch_interface_result_level_kinds[] = {2, 2};"
     )
 
 
@@ -258,19 +276,25 @@ def test_a_kernel_abi_of_unknown_shapes_leaves_the_bound_to_the_kernel():
 
 def test_both_compilers_build_the_abi_with_the_result_layout():
     """The shipped lowering's snapshot and the new compiler's go through one class, so one
-    test of the class's field covers both construction sites' emitted text; this pins that
-    the shipped snapshot reads the layout of the result it is given."""
+    test of the class's field covers both construction sites' emitted interface table;
+    this pins that the shipped snapshot reads the layout of the result it is given."""
     from scorch.compiler.cin_lowerer import _torch_cpp_kernel_abi
 
-    for letters, kinds in (("ds", (0, 1)), ("oo", (2, 2)), ("sd", (1, 0)), ("dd", (0, 0))):
+    for letters, kinds in (
+        ("ds", (0, 1)),
+        ("oo", (2, 2)),
+        ("sd", (1, 0)),
+        ("dd", (0, 0)),
+    ):
         result = TensorVar("Result", shape=(5, 3), fmt=letters, dtype=torch.float64)
         operand = TensorVar("A", shape=(5, 3), fmt="ds", dtype=torch.float64)
         abi = _torch_cpp_kernel_abi(result, [operand], None)
         assert abi.result_level_types == _levels(letters)
-        text = LLIRLowerer().lower_llir(abi.emit_validation()[:1])
-        assert text == (
-            "scorch_native::validate_jit_result_shape(result_shape, {5, 3}, "
-            f'{{{kinds[0]}, {kinds[1]}}}, "evaluate");'
+        interface = abi.interface()
+        assert (interface.result_shape, interface.result_level_kinds) == ((5, 3), kinds)
+        assert _emitted_table(abi)["scorch_interface_result_level_kinds"] == (
+            "const int32_t scorch_interface_result_level_kinds[] = "
+            f"{{{kinds[0]}, {kinds[1]}}};"
         )
 
 
@@ -444,15 +468,10 @@ int64_t append_at(int64_t size) {
   return static_cast<int64_t>(values.size());
 }
 """
-    digest = hashlib.sha256(
-        (_CSRC / "header.h").read_bytes()
-        + (_CSRC / "native_abi.h").read_bytes()
-        + source.encode()
-    ).hexdigest()[:12]
-    return load_inline(
-        name=f"scorch_index_position_bound_{digest}",
-        cpp_sources=source,
-        functions=[
+    return load_native_test_extension(
+        "scorch_index_position_bound",
+        source,
+        [
             "result_positions",
             "known_result_positions",
             "braced_result_positions",
@@ -463,9 +482,6 @@ int64_t append_at(int64_t size) {
             "merged_positions",
             "append_at",
         ],
-        extra_include_paths=[str(_CSRC)],
-        extra_cflags=["-O0"],
-        verbose=False,
     )
 
 
@@ -497,10 +513,13 @@ def test_the_native_result_rule_is_the_python_one(letters, shape, refused, known
 
 
 @pytest.mark.parametrize("letters, shape, refused", RESULT_TABLE)
-def test_a_braced_level_list_is_checked_as_a_vector_of_kinds_is(letters, shape, refused):
+def test_a_braced_level_list_is_checked_as_a_vector_of_kinds_is(
+    letters, shape, refused
+):
     """A generated kernel names its result's levels with a braced list, ``{0, 1}``, which
     the check takes without constructing a ``std::vector``; the tests above pass a vector.
-    Both reach one rule, so they accept the same shapes and refuse with the same text."""
+    Both reach one rule, so they accept the same shapes and refuse with the same text.
+    """
     native = _native()
     if not refused:
         native.braced_result_positions(list(shape), letters)
@@ -529,7 +548,8 @@ def test_the_yes_or_no_form_of_the_result_rule_follows_the_table(
     letters, shape, refused, known
 ):
     """A kernel call asks the rule as a yes or no first, which builds no vector and no
-    message, and only a no reaches the worded form.  Each form alone, against the table."""
+    message, and only a no reaches the worded form.  Each form alone, against the table.
+    """
     native = _native()
     kinds = [_KIND_CODE[letter] for letter in letters]
     expected = list(shape) if known else []
@@ -617,7 +637,8 @@ def _int32(values):
 def test_a_dense_level_under_a_sparse_level_counts_the_end_position():
     """``sd`` with c stored rows of extent n: a kernel that merges this operand with
     another leaves its row cursor at c when it is exhausted and may still form c * n + j,
-    so (c + 1) * n positions must fit, one unit more than the positions that are read."""
+    so (c + 1) * n positions must fit, one unit more than the positions that are read.
+    """
     native = _native()
     values = torch.zeros(4, dtype=torch.float64)
 
@@ -655,15 +676,22 @@ def test_an_operand_with_a_sparse_level_is_not_bounded_by_its_logical_size():
     )
     native.operand(
         [M, M],
-        [[_int32([0, 3]), _int32([0, 7, M - 1])], [_int32([0, 1, 2, 3]), _int32([4, 4, 4])]],
+        [
+            [_int32([0, 3]), _int32([0, 7, M - 1])],
+            [_int32([0, 1, 2, 3]), _int32([4, 4, 4])],
+        ],
         values,
         [1, 1],
     )
-    native.operand([M, M], [[_int32([0, 7, M - 1])], [_int32([4, 4, 4])]], values, [2, 2])
+    native.operand(
+        [M, M], [[_int32([0, 7, M - 1])], [_int32([4, 4, 4])]], values, [2, 2]
+    )
     # An all-dense operand is: its last level's positions are its elements.
     with pytest.raises(RuntimeError) as dense:
         native.operand([46341, 46341], [[], []], values, [0, 0])
-    assert _native_line(dense.value).startswith("evaluate: A dense level 1 of extent 46341")
+    assert _native_line(dense.value).startswith(
+        "evaluate: A dense level 1 of extent 46341"
+    )
 
 
 def test_the_chunk_merges_refuse_a_position_past_the_bound():
@@ -709,18 +737,8 @@ int64_t entry(std::vector<int64_t> result_shape) {
   return result_shape[0];
 }
 """
-    digest = hashlib.sha256(
-        (_CSRC / "header.h").read_bytes()
-        + (_CSRC / "native_abi.h").read_bytes()
-        + source.encode()
-    ).hexdigest()[:12]
-    return load_inline(
-        name=f"scorch_result_check_call_{digest}",
-        cpp_sources=source,
-        functions=["entry"],
-        extra_include_paths=[str(_CSRC)],
-        extra_cflags=["-O3"],
-        verbose=False,
+    return load_native_test_extension(
+        "scorch_result_check_call", source, ["entry"], extra_cflags=["-O3"]
     )
 
 
@@ -793,7 +811,9 @@ def test_the_prebuilt_csr_product_is_bounded_by_its_stored_entries(extent):
     row_a, col_a, values_a = _sparse_entries(extent, extent, 4000, seed=extent + 1)
     row_b, col_b, values_b = _sparse_entries(extent, extent, 4000, seed=extent + 2)
     # Rows of B that A's columns reach, so that the product is not empty at any extent.
-    row_b = col_a[torch.randperm(col_a.numel(), generator=torch.Generator().manual_seed(3))]
+    row_b = col_a[
+        torch.randperm(col_a.numel(), generator=torch.Generator().manual_seed(3))
+    ]
     row_b, order = torch.sort(row_b[: col_b.numel()], stable=True)
     flat = torch.unique(row_b * extent + col_b[order][: row_b.numel()])
     row_b, col_b = flat // extent, flat % extent
@@ -961,14 +981,21 @@ def test_an_elementwise_product_of_two_64000_square_matrices():
     # Half of the right operand's entries are the left's, so the product is not empty.
     shared = _csr_operand(8, seed=21)
     other = _csr_operand(8, seed=22)
-    right = (shared.to_sparse_coo() * 2.0 + other.to_sparse_coo()).coalesce().to_sparse_csr()
+    right = (
+        (shared.to_sparse_coo() * 2.0 + other.to_sparse_coo())
+        .coalesce()
+        .to_sparse_csr()
+    )
     result = scorch.einsum(
         "ij,ij->ij", STensor.from_csr(left), STensor.from_csr(right), format="ds"
     )
     product = (left.to_sparse_coo() * right.to_sparse_coo()).coalesce()
     keep = product.values() != 0
     _assert_entries(
-        result, product.indices()[0][keep], product.indices()[1][keep], product.values()[keep]
+        result,
+        product.indices()[0][keep],
+        product.indices()[1][keep],
+        product.values()[keep],
     )
 
 
@@ -1057,8 +1084,10 @@ def test_a_dense_block_result_is_bounded_where_each_block_opens(monkeypatch):
     )
     assert "scorch_check_dense_block(" in source
     assert re.search(
-        r"validate_jit_result_shape\(result_shape, \{[^}]*\}, \{1, 3\}, ", source
-    )
+        r"^const int32_t scorch_interface_result_level_kinds\[\] = \{1, 3\};$",
+        source,
+        re.M,
+    ), source
 
 
 # --------------------------------------------------------------------------------------

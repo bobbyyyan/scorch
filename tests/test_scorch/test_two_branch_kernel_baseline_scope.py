@@ -34,6 +34,7 @@ import torch
 import scorch
 from scorch import ops
 from scorch.compiler import llir
+from scorch.compiler.codegen import KERNEL_INTERFACE_HEADING, LLIRLowerer
 from tests.test_scorch.level_array_support import (
     assert_matches,
     emitted_einsum_cpp,
@@ -53,14 +54,16 @@ _NOT_A_TYPE = {"return", "else", "delete", "case", "goto", "throw", "new"}
 def uses_outside_scope(source):
     """Uses of a name the kernel declares, at a point where no declaration is in scope.
 
-    Walks the kernel by brace depth.  A name counts if some statement of the kernel
-    declares it; a use is in scope when a declaration of the name sits in a block that
-    is still open.  Returns (line number, name, line) for every use that is not.
+    Walks the kernel's function, up to the interface table the library exports after
+    it, by brace depth.  A name counts if some statement of the kernel declares it; a
+    use is in scope when a declaration of the name sits in a block that is still open.
+    Returns (line number, name, line) for every use that is not.
     """
 
+    function = source[source.index("evaluate(") :].split(KERNEL_INTERFACE_HEADING)[0]
     lines = [
         re.sub(r'"[^"]*"', '""', line.split("//")[0]).strip()
-        for line in source[source.index("evaluate(") :].splitlines()
+        for line in function.splitlines()
     ]
     lines = [line for line in lines if line and not line.startswith("#")]
 
@@ -388,7 +391,16 @@ def test_a_declaration_the_first_function_makes_differently_is_carried():
 
     else_body, base_loop = _stitched_else([extent], rb_before=[_declare("extent", 8)])
 
-    assert else_body[0] is extent and else_body[1] is base_loop
+    # Carried with the baseline's value, renamed apart from the register-block
+    # function's ``extent``, which is in scope at the branch (codegen.rename_apart).
+    # Renaming copies the branch, so the loop is compared by the C++ it renders as.
+    carried = else_body[0]
+    assert type(carried) is llir.VarInit and carried.value.value == 32
+    assert carried.var.type is extent.var.type
+    assert carried.var.name not in ("extent", "rows")
+    assert len(else_body) == 2
+    render = LLIRLowerer().lower_llir
+    assert render(else_body[1]) == render(base_loop)
 
 
 def _constant(name, value):

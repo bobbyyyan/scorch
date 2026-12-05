@@ -62,6 +62,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    FrozenSet,
     List,
     Mapping,
     NamedTuple,
@@ -79,6 +80,7 @@ from weakref import ReferenceType, ref as weakref_ref
 
 import torch
 
+from ...exceptions import _PicklableError
 from ...format import LevelType
 from ..identity import AccessId, IndexId, SymbolId, new_access_id
 from .. import llir
@@ -132,6 +134,10 @@ from ..schedule_lowerer import (
     _unique_name,
 )
 from ..torch_cpp_abi import (
+    ARRAY_EMPTY_HELPER,
+    INPUT_SHAPE_HELPER,
+    RESULT_ASSIGN_HELPER,
+    RESULT_SHAPE_HELPER,
     KernelTensorABI,
     ResultTensorAssembler,
     TorchCppKernelABI,
@@ -493,9 +499,13 @@ def _partitionable_receiver(decl: TensorDecl) -> bool:
 
 
 _CPP_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+# The identifiers a kernel's code names unqualified. The kernel interface's helpers and its
+# result array type are named from the global namespace (torch_cpp_abi.RESULT_SHAPE_HELPER,
+# llir.DataType.SCORCH_ARRAY), and codegen spells the kernel's parameter with an identifier
+# nothing else in the function uses (llir.KERNEL_CALL), so no variable can hide them and
+# none of them is here.
 _TARGET_RESERVED_NAMES = frozenset(
     {
-        "Tensor",
         "__restrict__",
         "evaluate",
         "int32_t",
@@ -504,14 +514,24 @@ _TARGET_RESERVED_NAMES = frozenset(
         "scorch_chunk",
         "scorch_native",
         "scorch_nthreads",
-        "scorch_tensor_from_vector",
         "scorch_vector_set",
         "scorch_zero_dense",
         "size_t",
         "std",
-        "torch",
     }
 )
+
+
+def _is_kernel_call_var(var: object) -> bool:
+    """Whether ``var`` is the kernel's parameter. Its LLIR name is no identifier, because
+    codegen spells it with one nothing else in the function uses (llir.KERNEL_CALL), and
+    only it has its type."""
+
+    return (
+        type(var) is llir.Var
+        and getattr(var, "name", None) == llir.KERNEL_CALL
+        and getattr(var, "type", None) is llir.DataType.CONST_PTR_SCORCH_KERNEL_CALL
+    )
 
 
 def _safe_cpp_display_identifier(name: object) -> bool:
@@ -551,7 +571,7 @@ class LoopIRTargetDefect:
     message: str
 
 
-class LoopIRTargetError(Exception):
+class LoopIRTargetError(_PicklableError):
     """A verified LoopIR program is outside this target lowering's surface."""
 
     def __init__(self, defect: LoopIRTargetDefect) -> None:
@@ -1780,8 +1800,6 @@ class _TargetLowering:
             for name in (
                 decl.name,
                 f"{decl.name}_shape",
-                f"{decl.name}_mode_indices",
-                f"{decl.name}_values",
                 f"{decl.name}_val",
                 f"_{decl.name}_val_ptr",
             ):
@@ -1791,11 +1809,13 @@ class _TargetLowering:
                 reserve(f"p{decl.name}{level}", owner)
                 if level_decl.kind is LevelKind.COMPRESSED:
                     reserve(f"{decl.name}{level}_pos", owner)
+                    reserve(f"{decl.name}{level}_pos_length", owner)
                     reserve(f"{decl.name}{level}_crd", owner)
+                    reserve(f"{decl.name}{level}_crd_length", owner)
                     reserve(f"p{decl.name}{level}_end", owner)
                 if level_decl.kind is LevelKind.COORDINATE:
                     reserve(f"{decl.name}{level}_crd", owner)
-                    reserve(f"{decl.name}{level}_crd_tensor", owner)
+                    reserve(f"{decl.name}{level}_crd_length", owner)
                     reserve(f"p{decl.name}{level}_end", owner)
 
         output = self.result_decl
@@ -1804,7 +1824,7 @@ class _TargetLowering:
             output.name,
             f"{output.name}_capacity",
             f"{output.name}_values",
-            f"{output.name}_values_torch",
+            f"{output.name}_values_array",
         ):
             reserve(name, output_owner)
         for level, level_decl in enumerate(output.levels):
@@ -1814,8 +1834,8 @@ class _TargetLowering:
                 reserve(f"{output.name}{level}_pos", output_owner)
                 reserve(f"{output.name}{level}_crd", output_owner)
                 reserve(f"{output.name}{level}_pos_index", output_owner)
-                reserve(f"{output.name}{level}_pos_torch", output_owner)
-                reserve(f"{output.name}{level}_crd_torch", output_owner)
+                reserve(f"{output.name}{level}_pos_array", output_owner)
+                reserve(f"{output.name}{level}_crd_array", output_owner)
 
     def _reserve_merge_names(self) -> None:
         """Reserve the per-cursor coordinate temporaries merges generate."""
@@ -5369,9 +5389,8 @@ class _TargetLowering:
                     name=f"{self._cursor_position_name(cursor)}_end",
                     type=llir.DataType.INT,
                 ),
-                value=llir.FunctionCall(
-                    name=f"{decl.name}0_crd_tensor.size",
-                    args=[llir.Literal(0)],
+                value=llir.Var(
+                    name=f"{decl.name}0_crd_length", type=llir.DataType.INT64
                 ),
             )
         ]
@@ -6041,7 +6060,7 @@ class _TargetLowering:
         return llir.ArrayAccess(
             array=llir.Var(
                 name=f"{self.decls[first.tensor].name}_shape",
-                type=llir.DataType.STD_VECTOR_INT,
+                type=llir.DataType.INT64_SPAN,
             ),
             index=llir.Literal(first.level, llir.DataType.INT),
         )
@@ -6946,7 +6965,7 @@ class _TargetLowering:
                     value=llir.ArrayAccess(
                         array=llir.Var(
                             name="result_shape",
-                            type=llir.DataType.STD_VECTOR_INT,
+                            type=llir.DataType.INT64_SPAN,
                         ),
                         index=llir.Literal(
                             value=level,
@@ -8607,6 +8626,69 @@ def _sparse_completion_enum_state_matches_once(
     return True
 
 
+_KERNEL_INTERFACE_FIELDS = tuple(
+    field.name for field in dataclass_fields(llir.KernelInterface)
+)
+_KERNEL_TENSOR_INTERFACE_FIELDS = tuple(
+    field.name for field in dataclass_fields(llir.KernelTensorInterface)
+)
+
+
+def _interface_leaf_matches(actual: object, expected: object) -> bool:
+    """Exact-type equality of an interface table's values: ``str``, ``int`` (not
+    ``bool``), ``None``, tuples of them, and the inputs' ``KernelTensorInterface``."""
+
+    if type(actual) is not type(expected):
+        return False
+    if actual is None:
+        return True
+    if type(actual) is str or type(actual) is int:
+        return actual == expected
+    if type(actual) is tuple:
+        actual_items = cast(Tuple[object, ...], actual)
+        expected_items = cast(Tuple[object, ...], expected)
+        return len(actual_items) == len(expected_items) and all(
+            _interface_leaf_matches(actual_items[index], expected_items[index])
+            for index in range(len(actual_items))
+        )
+    if type(actual) is llir.KernelTensorInterface:
+        return _interface_state_matches(
+            actual, expected, _KERNEL_TENSOR_INTERFACE_FIELDS
+        )
+    return False
+
+
+def _interface_state_matches(
+    actual: object, expected: object, field_names: Tuple[str, ...]
+) -> bool:
+    """Compare two frozen interface values field by exact field, every declared
+    field and no other, through ``object.__getattribute__``."""
+
+    actual_state = object.__getattribute__(actual, "__dict__")
+    expected_state = object.__getattribute__(expected, "__dict__")
+    if (
+        type(actual_state) is not dict
+        or type(expected_state) is not dict
+        or len(actual_state) != len(field_names)
+        or len(expected_state) != len(field_names)
+        or any(type(key) is not str for key in actual_state)
+        or any(type(key) is not str for key in expected_state)
+        or any(field not in actual_state for field in field_names)
+        or any(field not in expected_state for field in field_names)
+    ):
+        return False
+    return all(
+        _interface_leaf_matches(actual_state[field], expected_state[field])
+        for field in field_names
+    )
+
+
+def _kernel_interface_state_matches(actual: object, expected: object) -> bool:
+    """Compare two kernel interface tables (``llir.KernelInterface``) exactly."""
+
+    return _interface_state_matches(actual, expected, _KERNEL_INTERFACE_FIELDS)
+
+
 def _metadata_state_matches(
     actual: object,
     expected: object,
@@ -8810,6 +8892,7 @@ def _exact_sparse_completion_matches(actual: object, expected: object) -> bool:
     identity_types = _COMPLETION_IDENTITY_TYPES
     metadata_type = llir.TensorAccessMetadata
     result_storage_type = llir.ResultStorageMetadata
+    interface_type = llir.KernelInterface
     read_state = object.__getattribute__
     enum_state_matches = _sparse_completion_enum_state_matches_once
     metadata_matches = _metadata_state_matches
@@ -8893,6 +8976,13 @@ def _exact_sparse_completion_matches(actual: object, expected: object) -> bool:
             if not result_storage_matches(
                 actual_value, expected_value, validated_enum_states
             ):
+                return False
+            continue
+        if value_type is interface_type:
+            # The function's interface table (ABI assembly attaches it): frozen
+            # strings and integers, compared exactly by stored state and, like the
+            # access provenance above, outside the ownership census.
+            if not _kernel_interface_state_matches(actual_value, expected_value):
                 return False
             continue
         if value_type in identity_types:
@@ -9784,6 +9874,7 @@ class _SparseWorkspaceLowering(_TargetLowering):
                 (RESULT_POS, 0, STORAGE_WRITE),
                 (RESULT_CRD, 0, STORAGE_READ),
             ),
+            local_callable=False,
         )
 
     def _completed_position_init_statement(
@@ -9831,6 +9922,7 @@ class _SparseWorkspaceLowering(_TargetLowering):
                 llir.Literal(value=0, data_type=llir.DataType.INT32),
             ],
             result_storage=self._result_storage((RESULT_POS, level, STORAGE_WRITE)),
+            local_callable=False,
         )
 
     def _outer_row_loop(self, body: List[llir.Stmt]) -> llir.ForLoop:
@@ -9939,6 +10031,7 @@ class _SparseWorkspaceLowering(_TargetLowering):
                     (RESULT_CRD, 0, STORAGE_READ),
                     (RESULT_CRD, 1, STORAGE_READ),
                 ),
+                local_callable=False,
             )
             expected_row_body: List[llir.Stmt] = [
                 *self._row_prologue_statements(),
@@ -9955,7 +10048,7 @@ class _SparseWorkspaceLowering(_TargetLowering):
                 *expected_row_tail,
             ]
             expected_body: List[llir.Stmt] = [
-                *expected_kernel_abi.emit_validation(),
+                *expected_kernel_abi.emit_entry_bindings(),
                 *expected_size_stmts,
                 *expected_kernel_abi.emit_input_prologue(),
                 llir.BlankLine(),
@@ -10119,6 +10212,7 @@ class _RowScopeSparseWorkspaceLowering(_SparseWorkspaceLowering):
                 llir.FunctionCall(name=f"{result_name}1_crd.size", args=[]),
             ],
             result_storage=self._row_close_result_storage(),
+            local_callable=False,
         )
 
     def _row_catch_up_loop(self, bound: llir.Expr, *, completed: bool) -> llir.ForLoop:
@@ -10247,7 +10341,7 @@ class _RowScopeSparseWorkspaceLowering(_SparseWorkspaceLowering):
                 *expected_row_tail,
             ]
             expected_body: List[llir.Stmt] = [
-                *expected_kernel_abi.emit_validation(),
+                *expected_kernel_abi.emit_entry_bindings(),
                 *expected_size_stmts,
                 *expected_kernel_abi.emit_input_prologue(),
                 llir.BlankLine(),
@@ -10481,7 +10575,7 @@ class _OrderedKeyRegionEmission(_TargetLowering):
         return llir.ArrayAccess(
             array=llir.Var(
                 name="result_shape",
-                type=llir.DataType.STD_VECTOR_INT,
+                type=llir.DataType.INT64_SPAN,
             ),
             index=llir.Literal(
                 value=self.prefix_depth + component,
@@ -11577,6 +11671,7 @@ class _OrderedKeySparseWorkspaceLowering(_OrderedKeyRegionEmission):
                         (RESULT_CRD, level, STORAGE_READ),
                         (RESULT_CRD, level + 1, STORAGE_READ),
                     ),
+                    local_callable=False,
                 )
             )
         return [
@@ -11779,6 +11874,7 @@ class _OrderedKeySparseWorkspaceLowering(_OrderedKeyRegionEmission):
                     (RESULT_CRD, level, STORAGE_READ),
                     (RESULT_CRD, level + 1, STORAGE_READ),
                 ),
+                local_callable=False,
             ),
         ]
 
@@ -11825,6 +11921,7 @@ class _OrderedKeySparseWorkspaceLowering(_OrderedKeyRegionEmission):
                 (RESULT_POS, level, STORAGE_WRITE),
                 (RESULT_CRD, level, STORAGE_READ),
             ),
+            local_callable=False,
         )
 
     def complete_sparse_workspace(self, function: llir.Function) -> llir.Function:
@@ -11919,7 +12016,7 @@ class _ParallelSparseWorkspaceLowering(_TargetLowering):
     the per-thread ``linked_list_workspace_1d`` pool sized by the derived
     thread count, the borrowed per-worker ``make_view()`` lifetimes, the
     two-phase count/fill parallel regions with the derived SpGEMM
-    work-estimate/chunk policy, exact Torch-owned output allocation, and
+    work-estimate/chunk policy, exact result-array output allocation, and
     honest final assembly — so the generated C++ is byte-identical to the
     legacy pipeline's output for both automatic policy arms.  All runtime
     spellings live in the target layer; the semantic program carries only
@@ -12713,6 +12810,7 @@ class _ParallelSparseWorkspaceLowering(_TargetLowering):
                             type=llir.DataType.NO_TYPE,
                         ),
                     ],
+                    local_callable=False,
                 ),
             ),
             llir.VarDecl(var=llir.Var(name=f"{workspace_name}_pool", type=pool_type)),
@@ -12753,7 +12851,7 @@ class _ParallelSparseWorkspaceLowering(_TargetLowering):
                             llir.ArrayAccess(
                                 array=llir.Var(
                                     name="result_shape",
-                                    type=llir.DataType.STD_VECTOR_INT,
+                                    type=llir.DataType.INT64_SPAN,
                                 ),
                                 index=llir.Literal(1, llir.DataType.INT64),
                             ),
@@ -12778,7 +12876,9 @@ class _ParallelSparseWorkspaceLowering(_TargetLowering):
                 base=llir.ArrayAccess(
                     array=llir.Var(name=f"{workspace_name}_pool", type=pool_type),
                     index=llir.Cast(
-                        expr=llir.FunctionCall(name="omp_get_thread_num", args=()),
+                        expr=llir.FunctionCall(
+                            name="omp_get_thread_num", args=(), local_callable=False
+                        ),
                         data_type=llir.DataType.SIZE_T,
                     ),
                 ),
@@ -12956,7 +13056,7 @@ class _ParallelSparseWorkspaceLowering(_TargetLowering):
         return self._completed_phase_loop(body)
 
     def _completed_interlude_statements(self) -> List[llir.Stmt]:
-        """The serial prefix sum and exact Torch-owned output allocation."""
+        """The serial prefix sum and exact result-array output allocation."""
 
         _, rows_text, _, _ = self._policy_work_and_rows()
         rows_int = llir.Var(name=rows_text, type=llir.DataType.INT)
@@ -13061,7 +13161,7 @@ class _ParallelSparseWorkspaceLowering(_TargetLowering):
             counter_var = llir.Var(name="_count1", type=llir.DataType.STD_VECTOR_C_INT)
             _, rows_text, _, _ = self._policy_work_and_rows()
             expected_body: List[llir.Stmt] = [
-                *expected_kernel_abi.emit_validation(),
+                *expected_kernel_abi.emit_entry_bindings(),
                 *expected_size_stmts,
                 *expected_kernel_abi.emit_input_prologue(),
                 llir.BlankLine(),
@@ -13082,7 +13182,6 @@ class _ParallelSparseWorkspaceLowering(_TargetLowering):
                 self._completed_count_loop(),
                 *self._completed_interlude_statements(),
                 self._completed_fill_loop(),
-                assembler.emit_result_declaration(),
                 *assembler.emit_storage_epilogue(),
             ]
             expected_function = expected_kernel_abi.assemble_function(expected_body)
@@ -13302,7 +13401,7 @@ class _DenseDomainMixedLowering(_TargetLowering):
                 value=llir.ArrayAccess(
                     array=llir.Var(
                         name="result_shape",
-                        type=llir.DataType.STD_VECTOR_INT,
+                        type=llir.DataType.INT64_SPAN,
                     ),
                     index=llir.Literal(
                         value=level,
@@ -13753,12 +13852,12 @@ class _RelabelledCopyAssemblyLowering(_TargetLowering):
             *super().result_size_inits(),
             llir.VarInit(
                 llir.Var(name=self._entry_count_name(), type=llir.DataType.INT64),
-                value=llir.FunctionCall(name=f"{source_name}_values.numel", args=[]),
+                value=self.kernel_abi().input_values_length(source_name),
             ),
         ]
 
     def result_assembler(self) -> ResultTensorAssembler:
-        # The values are a Torch tensor of the known entry count, written by
+        # The values are a result array of the known entry count, written by
         # position; an append-built vector would turn every indexed store into
         # an append (the dynamic-vector pass), which a scatter cannot be.
         return ResultTensorAssembler(
@@ -14188,6 +14287,7 @@ class _RelabelledCopyAssemblyLowering(_TargetLowering):
                             llir.Literal(1, data_type=llir.DataType.INT),
                             llir.Literal(1, data_type=llir.DataType.INT64),
                         ),
+                        local_callable=False,
                     ),
                     data_type=llir.DataType.INT64,
                 ),
@@ -17395,6 +17495,7 @@ class _MultiCompressedAssemblyLowering(_OrderedKeyRegionEmission):
                             (RESULT_CRD, level - 1, STORAGE_READ),
                             (RESULT_CRD, level, STORAGE_READ),
                         ),
+                        local_callable=False,
                     )
                 )
         return [
@@ -17858,6 +17959,7 @@ class _MultiCompressedAssemblyLowering(_OrderedKeyRegionEmission):
                 (RESULT_CRD, level, STORAGE_READ),
                 (RESULT_CRD, level + 1, STORAGE_READ),
             ),
+            local_callable=False,
         )
         return [
             llir.IfThenElse(
@@ -18241,6 +18343,7 @@ class _MultiCompressedAssemblyLowering(_OrderedKeyRegionEmission):
                 result_storage=self._result_storage(
                     (RESULT_VALUES, None, STORAGE_WRITE)
                 ),
+                local_callable=False,
             ),
         ]
 
@@ -19076,6 +19179,7 @@ class _MultiCompressedAssemblyLowering(_OrderedKeyRegionEmission):
             # it carries ``raw``'s marker rather than a rebuilt one.  Asking the
             # base builder for the fact keeps the two spellings from drifting.
             result_storage=raw.result_storage,
+            local_callable=False,
         )
 
     def _checked_position_init_statement(self, level: int) -> llir.FunctionCallStmt:
@@ -19099,6 +19203,7 @@ class _MultiCompressedAssemblyLowering(_OrderedKeyRegionEmission):
                 llir.Literal(value=0, data_type=llir.DataType.INT32),
             ],
             result_storage=self._result_storage((RESULT_POS, level, STORAGE_WRITE)),
+            local_callable=False,
         )
 
     def prepare_result_level_indices(
@@ -19400,8 +19505,8 @@ class _CoordinateResultAssemblyLowering(_MultiCompressedAssemblyLowering):
             llir.Comment("Initialize iterators"),
             llir.VarInit(
                 var=end,
-                value=llir.FunctionCall(
-                    name=f"{driver.name}0_crd_tensor.size", args=[llir.Literal(0)]
+                value=llir.Var(
+                    name=f"{driver.name}0_crd_length", type=llir.DataType.INT64
                 ),
             ),
             llir.BlankLine(),
@@ -19458,20 +19563,14 @@ class _CoordinateResultAssemblyLowering(_MultiCompressedAssemblyLowering):
             *statements,
             llir.VarInit(
                 var=llir.Var(name=_KNOWN_ENTRY_COUNT, type=llir.DataType.INT64),
-                value=llir.MemberCall(
-                    base=llir.Var(
-                        name=f"{driver}_values", type=llir.DataType.TORCH_TENSOR
-                    ),
-                    member="size",
-                    args=(llir.Literal(value=0, data_type=llir.DataType.INT64),),
-                ),
+                value=self.kernel_abi().input_values_length(driver),
             ),
         ]
 
     def result_assembler(self) -> ResultTensorAssembler:
         if self._driver_entry is None:
             return super().result_assembler()
-        # Torch-owned arrays of the known entry count, written by position: the
+        # Result arrays of the known entry count, written by position: the
         # shared assembler's known-count spelling, which the shipped compiler
         # uses for the same results.
         return ResultTensorAssembler(
@@ -19671,52 +19770,123 @@ def _dense_zero_candidates(function: llir.Function) -> List[llir.FunctionCallStm
     return _named_call_candidates(function, "scorch_zero_dense")
 
 
-def _require_canonical_result_shape_validation(
+def _require_canonical_entry_bindings(
     lowering: "_TargetLowering", function: llir.Function
 ) -> None:
-    """Pin the complete ABI validation block to its canonical prologue.
+    """Pin the complete entry-binding block to its canonical prologue.
 
-    Heap completion must not merely census the result-shape call by name:
-    moving the exact call after allocation or compute would let invalid
-    runtime shape state drive writes before validation.  Function assembly
-    owns the complete validation block at offset zero; panel completion is
-    the sole predecessor that prepends statements, and owns exactly its
-    comment/width/blank prefix at offset three.  The whole freshly
-    reconstructed block is compared structurally before any heap mutation.
+    scorch_ops validates the call's shapes before the kernel runs
+    (csrc/generated_kernel.cpp); the kernel binds them first, and heap
+    completion must not merely census the result-shape binding by name: a
+    second binding, or one moved after allocation or compute, would let shape
+    state the validation did not see drive writes.  Function assembly owns the
+    complete block at offset zero; panel completion is the sole predecessor
+    that prepends statements, and owns exactly its comment/width/blank prefix
+    at offset three.  The whole freshly reconstructed block is compared
+    structurally before any heap mutation.
     """
 
-    expected_validations = lowering.kernel_abi().emit_validation()
+    expected_bindings = lowering.kernel_abi().emit_entry_bindings()
     offset = 3 if lowering.panel is not None else 0
     if (
         type(function.body) is not list
-        or len(function.body) < offset + len(expected_validations)
+        or len(function.body) < offset + len(expected_bindings)
         or any(
             not lowering._exact_panel_state_matches(actual, expected)
             for actual, expected in zip(
-                function.body[offset : offset + len(expected_validations)],
-                expected_validations,
+                function.body[offset : offset + len(expected_bindings)],
+                expected_bindings,
             )
         )
     ):
         _fail(
             _RESULT_TILE_LOST,
-            "heap accumulation requires the complete canonical ABI "
-            "validation block before allocation and compute",
+            "heap accumulation requires the complete canonical entry "
+            "binding block before allocation and compute",
         )
-    validation_candidates = _named_call_candidates(
-        function,
-        "scorch_native::validate_jit_result_shape",
-    )
+    result_shape_bindings = _named_var_init_candidates(function, "result_shape")
     if (
-        not expected_validations
-        or len(validation_candidates) != 1
-        or validation_candidates[0] is not function.body[offset]
+        not expected_bindings
+        or len(result_shape_bindings) != 1
+        or result_shape_bindings[0] is not function.body[offset]
     ):
         _fail(
             _RESULT_TILE_LOST,
-            "heap accumulation requires exactly one canonical ABI "
-            "result-shape validation",
+            "heap accumulation requires exactly one canonical result-shape binding",
         )
+    # Every read of the call's shapes is one of the block's own: a second read
+    # under another name, well formed or not, is shape state the block does not
+    # own.
+    block = tuple(function.body[offset : offset + len(expected_bindings)])
+    owned = {
+        id(call)
+        for call in _named_call_expression_candidates(block, _ENTRY_SHAPE_READS)
+    }
+    found = _named_call_expression_candidates(function, _ENTRY_SHAPE_READS)
+    if len(owned) != len(expected_bindings) or {id(call) for call in found} != owned:
+        _fail(
+            _RESULT_TILE_LOST,
+            "heap accumulation requires every shape read of the call in the "
+            "canonical entry binding block",
+        )
+
+
+# The csrc/kernel_runtime.h helpers that read the call's shapes; the entry
+# binding block (KernelABI.emit_entry_bindings) holds one call per binding.
+_ENTRY_SHAPE_READS = frozenset({RESULT_SHAPE_HELPER, INPUT_SHAPE_HELPER})
+
+
+def _named_call_expression_candidates(
+    root: Union[llir.Function, Tuple[llir.Stmt, ...]], call_names: FrozenSet[str]
+) -> List[llir.FunctionCall]:
+    """Collect every call expression under ``root`` whose name is one of
+    ``call_names``."""
+
+    class _Collector(LLIRWalker):
+        def __init__(self) -> None:
+            super().__init__(
+                LLIRTraversalContext(
+                    stage="LoopIR target lowering",
+                    pass_name="locate_result_tile_entry_reads",
+                )
+            )
+            self.matches: List[llir.FunctionCall] = []
+
+        def leave_node(self, node: llir.Node, path: Tuple[str, ...]) -> None:
+            if type(node) is llir.FunctionCall and node.name in call_names:
+                self.matches.append(cast(llir.FunctionCall, node))
+
+    collector = _Collector()
+    collector.walk(root)
+    return collector.matches
+
+
+def _named_var_init_candidates(
+    function: llir.Function, var_name: str
+) -> List[llir.VarInit]:
+    """Collect every initialization of one exact variable name recursively."""
+
+    class _Collector(LLIRWalker):
+        def __init__(self) -> None:
+            super().__init__(
+                LLIRTraversalContext(
+                    stage="LoopIR target lowering",
+                    pass_name="locate_result_tile_named_binding",
+                )
+            )
+            self.matches: List[llir.VarInit] = []
+
+        def leave_node(self, node: llir.Node, path: Tuple[str, ...]) -> None:
+            if (
+                type(node) is llir.VarInit
+                and type(node.var) is llir.Var
+                and node.var.name == var_name
+            ):
+                self.matches.append(cast(llir.VarInit, node))
+
+    collector = _Collector()
+    collector.walk(function)
+    return collector.matches
 
 
 _RESULT_TILE_POLICY_TOKEN = re.compile(
@@ -19761,11 +19931,12 @@ _RESULT_TILE_BINARY_OPERATORS = {
 
 
 def _safe_cpp_qualified_name(name: object) -> bool:
-    """Whether ``name`` is one or more exact ASCII C++ identifiers."""
+    """Whether ``name`` is one or more exact ASCII C++ identifiers joined by ``::``,
+    optionally qualified from the global namespace (a leading ``::``)."""
 
     if type(name) is not str:
         return False
-    parts = name.split("::")
+    parts = (name[2:] if name.startswith("::") else name).split("::")
     return bool(parts) and all(
         _CPP_IDENTIFIER.fullmatch(part) is not None and part not in _CPP_KEYWORDS
         for part in parts
@@ -19912,18 +20083,18 @@ def _result_tile_protected_uses(
     return collector.names
 
 
-def _protected_torch_empty_candidates(
+def _protected_array_empty_candidates(
     function: llir.Function,
     protected_names: Set[str],
 ) -> List[llir.FunctionCall]:
-    """Collect every ``torch::empty`` expression fed protected result state."""
+    """Collect every ``scorch_array_empty`` expression fed protected result state."""
 
     class _Collector(LLIRWalker):
         def __init__(self) -> None:
             super().__init__(
                 LLIRTraversalContext(
                     stage="LoopIR target lowering",
-                    pass_name="locate_result_tile_torch_allocations",
+                    pass_name="locate_result_tile_array_allocations",
                 )
             )
             self.matches: List[llir.FunctionCall] = []
@@ -19931,7 +20102,7 @@ def _protected_torch_empty_candidates(
         def leave_node(self, node: llir.Node, path: Tuple[str, ...]) -> None:
             if (
                 type(node) is llir.FunctionCall
-                and node.name == "torch::empty"
+                and node.name == ARRAY_EMPTY_HELPER
                 and _result_tile_protected_uses(node.args, protected_names)
             ):
                 self.matches.append(cast(llir.FunctionCall, node))
@@ -19971,7 +20142,9 @@ class _ResultTileTextValidator(LLIRWalker):
         return value
 
     def _declare_name(self, value: object, owner: str) -> str:
-        name = self._identifier(value, owner)
+        return self._claim(self._identifier(value, owner), owner)
+
+    def _claim(self, name: str, owner: str) -> str:
         previous = self.declared_names.get(name)
         if previous is not None:
             raise ValueError(
@@ -19984,6 +20157,8 @@ class _ResultTileTextValidator(LLIRWalker):
     def _declare_var(self, value: object, owner: str) -> str:
         if type(value) is not llir.Var:
             raise ValueError(f"{owner} must declare an exact Var")
+        if _is_kernel_call_var(value):
+            return self._claim(llir.KERNEL_CALL, owner)
         return self._declare_name(getattr(value, "name", None), owner)
 
     def leave_node(self, node: llir.Node, path: Tuple[str, ...]) -> None:
@@ -19995,7 +20170,8 @@ class _ResultTileTextValidator(LLIRWalker):
             checker(self, node)
 
     def _check_var(self, node: llir.Node) -> None:
-        self._identifier(getattr(node, "name", None), "Var.name")
+        if not _is_kernel_call_var(node):
+            self._identifier(getattr(node, "name", None), "Var.name")
         if type(getattr(node, "type", None)) is not llir.DataType:
             raise ValueError("Var.type must be a DataType")
         if type(getattr(node, "is_ptr", None)) is not bool:
@@ -20026,7 +20202,7 @@ class _ResultTileTextValidator(LLIRWalker):
                 getattr(node, "args", None),
                 self.protected_names,
             )
-            and name != "torch::empty"
+            and name != ARRAY_EMPTY_HELPER
         ):
             raise ValueError(
                 "FunctionCall exposes protected result state to an unowned call"
@@ -20050,7 +20226,7 @@ class _ResultTileTextValidator(LLIRWalker):
         # protected result state may not escape through its arguments even
         # when the receiver itself is unprotected (a non-const reference
         # parameter could mutate the forwarded state).  The canonical owned
-        # ``data_ptr`` acquisition carries no arguments, so no production
+        # ``data`` acquisition carries no arguments, so no production
         # spelling is affected.
         if _result_tile_protected_uses(
             getattr(node, "args", None),
@@ -20064,11 +20240,11 @@ class _ResultTileTextValidator(LLIRWalker):
         if root_name not in self.protected_names:
             return
         data_pointer_roots = {
-            name for name in self.protected_names if name.endswith("_values_torch")
+            name for name in self.protected_names if name.endswith("_values_array")
         }
         if (
             type(node) is llir.MemberCall
-            and member == "data_ptr"
+            and member == "data"
             and root_name in data_pointer_roots
         ):
             return
@@ -20282,6 +20458,8 @@ class _ResultTileBindingValidator:
     def _name(var: object, owner: str) -> str:
         if type(var) is not llir.Var:
             raise ValueError(f"{owner} must be an exact Var")
+        if _is_kernel_call_var(var):
+            return llir.KERNEL_CALL
         name = getattr(var, "name", None)
         return _ResultTileTextValidator._identifier(name, owner)
 
@@ -20373,8 +20551,9 @@ class _ResultTileBindingValidator:
                 statement.args,
                 self.protected_names,
             )
+            # The result's hand-off to scorch_ops names its arrays.
             allowed_calls = {
-                "scorch_native::validate_jit_result_shape",
+                RESULT_ASSIGN_HELPER,
                 "scorch_zero_dense",
             }
             if protected_uses and statement.name not in allowed_calls:
@@ -20679,7 +20858,8 @@ class _ResultTileBindingValidator:
             self._bind_expression(increment.var, visible_names)
         elif statement_type is llir.Return:
             return_statement = cast(llir.Return, statement)
-            self._bind_expression(return_statement.value, visible_names)
+            if return_statement.value is not None:
+                self._bind_expression(return_statement.value, visible_names)
         elif statement_type in (
             llir.FunctionCallStmt,
             llir.MemberCallStmt,
@@ -20939,10 +21119,9 @@ def _complete_result_tile_impl(
             result_name,
             "result_shape",
             f"{result_name}_values",
-            f"{result_name}_values_torch",
+            f"{result_name}_values_array",
             f"{result_name}_capacity",
             f"{result_name}_shape",
-            f"{result_name}_mode_indices",
         }
         for level in range(len(lowering.result_decl.levels)):
             protected_names.update(
@@ -20967,7 +21146,7 @@ def _complete_result_tile_impl(
         ValueError,
     ) as error:
         _fail(_RESULT_TILE_LOST, str(error))
-    _require_canonical_result_shape_validation(lowering, function)
+    _require_canonical_entry_bindings(lowering, function)
 
     # 1. Re-identify the chain.  A panel chain hands over the loops its
     # completion already re-identified (retained object identity); the bare
@@ -21140,10 +21319,11 @@ def _complete_result_tile_impl(
             lowering.result_symbol,
             (RESULT_VALUES, None, STORAGE_WRITE),
         ),
+        local_callable=False,
     )
     # DELIBERATELY UNMARKED, matching the emitted side.  This DECLARES
     # ``{R}_values`` as a pointer rather than reading or writing the storage's
-    # contents, and its value expression names ``{R}_values_torch``, a different
+    # contents, and its value expression names ``{R}_values_array``, a different
     # thing; ``ResultStorageArray``'s docstring excludes the two-phase pass's
     # ``_data`` pointers and the ``p{R}{L}`` cursor on the same ground.  The
     # reason for the emitted side is at ``ResultTensorAssembler``'s own
@@ -21157,10 +21337,10 @@ def _complete_result_tile_impl(
         ),
         value=llir.MemberCall(
             base=llir.Var(
-                f"{result_name}_values_torch",
-                llir.DataType.TORCH_TENSOR,
+                f"{result_name}_values_array",
+                llir.DataType.SCORCH_ARRAY,
             ),
-            member="data_ptr",
+            member="data",
             template_args=(scalar_type,),
         ),
     )
@@ -21171,15 +21351,18 @@ def _complete_result_tile_impl(
             for stmt in expected_value_init
             if type(stmt) is llir.VarInit
             and type(stmt.var) is llir.Var
-            and stmt.var.name == f"{result_name}_values_torch"
+            and stmt.var.name == f"{result_name}_values_array"
         ]
         expected_final_assembly = lowering.result_assembler().emit_final_assembly()
+        # The hand-off names the values array as its last argument
+        # (``ResultTensorAssembler.emit_storage_epilogue``).
         expected_storage_positions = [
             index
             for index, stmt in enumerate(expected_final_assembly)
-            if type(stmt) is llir.Assign
-            and type(stmt.value) is llir.Var
-            and stmt.value.name == f"{result_name}_values_torch"
+            if type(stmt) is llir.FunctionCallStmt
+            and stmt.name == RESULT_ASSIGN_HELPER
+            and type(stmt.args[-1]) is llir.Var
+            and stmt.args[-1].name == f"{result_name}_values_array"
         ]
         if (
             len(expected_result_tensor_inits) != 1
@@ -21189,7 +21372,7 @@ def _complete_result_tile_impl(
             _fail(
                 _RESULT_TILE_LOST,
                 "the dense result assembler no longer has one canonical "
-                "Torch allocation and final storage owner",
+                "result-array allocation and final storage owner",
             )
         actual_final_assembly = function.body[-len(expected_final_assembly) :]
         if not lowering._exact_panel_state_matches(
@@ -21202,14 +21385,15 @@ def _complete_result_tile_impl(
                 "canonical terminal state",
             )
         actual_storage_assign = actual_final_assembly[expected_storage_positions[0]]
-        assert type(actual_storage_assign) is llir.Assign
-        assert type(actual_storage_assign.value) is llir.Var
+        assert type(actual_storage_assign) is llir.FunctionCallStmt
+        actual_storage_values = actual_storage_assign.args[-1]
+        assert type(actual_storage_values) is llir.Var
         result_tensor_inits = [
             stmt
             for stmt in function.body
             if type(stmt) is llir.VarInit
             and type(stmt.var) is llir.Var
-            and stmt.var.name == f"{result_name}_values_torch"
+            and stmt.var.name == f"{result_name}_values_array"
         ]
         if len(result_tensor_inits) != 1 or not lowering._exact_panel_state_matches(
             result_tensor_inits[0],
@@ -21218,10 +21402,10 @@ def _complete_result_tile_impl(
             _fail(
                 _RESULT_TILE_LOST,
                 "heap accumulation requires exactly one canonical generated "
-                "dense-result Torch allocation",
+                "dense-result array allocation",
             )
         canonical_allocation = result_tensor_inits[0].value
-        protected_allocations = _protected_torch_empty_candidates(
+        protected_allocations = _protected_array_empty_candidates(
             function,
             protected_names,
         )
@@ -21233,7 +21417,7 @@ def _complete_result_tile_impl(
             _fail(
                 _RESULT_TILE_LOST,
                 "protected result shape state may reach only the one "
-                "canonical dense-result Torch allocation",
+                "canonical dense-result array allocation",
             )
         result_pointer_inits = [
             stmt
@@ -21258,16 +21442,16 @@ def _complete_result_tile_impl(
         ):
             _fail(
                 _RESULT_TILE_LOST,
-                "the canonical dense-result pointer lost its Torch storage " "owner",
+                "the canonical dense-result pointer lost its result array",
             )
         result_tensor_vars = _named_var_candidates(
             function.body,
-            f"{result_name}_values_torch",
+            f"{result_name}_values_array",
         )
         owned_result_tensor_vars = (
             result_tensor_inits[0].var,
             pointer_value.base,
-            actual_storage_assign.value,
+            actual_storage_values,
         )
         if (
             len(result_tensor_vars) != 3
@@ -21277,7 +21461,7 @@ def _complete_result_tile_impl(
         ):
             _fail(
                 _RESULT_TILE_LOST,
-                "an unowned use of the dense result's Torch storage "
+                "an unowned use of the dense result's array "
                 "survived heap completion",
             )
         zero_candidates = _dense_zero_candidates(function)
@@ -21842,6 +22026,7 @@ class _OrderedKeyExpectedBody:
                 value,
             ],
             result_storage=detached_marker,
+            local_callable=False,
         )
 
     def _value(self, value: object, depth: int) -> object:
@@ -21936,14 +22121,16 @@ class _OrderedKeyExpectedBody:
 class _OrderedKeyCompletionReference:
     """Everything the function this family returns is required to carry.
 
-    The body is the detaching mirror's output.  The other three members are the
+    The body is the detaching mirror's output.  The other four members are the
     ``llir.Function`` fields a body-only reference leaves unverified, and
     leaving them unverified was measured rather than supposed: after the
     reference is captured, dropping one argument, renaming the function, or
     rewriting the return type each reaches the emitted C++ with a corrupted
     public signature.  Every completion stage hands back the object it was
-    given, so no identity requirement in the window observes any of the three,
-    and the body comparison never reads them.
+    given, so no identity requirement in the window observes any of them, and
+    the body comparison never reads them.  The interface table, which scorch_ops
+    validates every call with, is the fourth: captured from the same frozen ABI
+    metadata as the signature.
 
     The signature is a pure function of the frozen ABI metadata, so it is
     captured from that same authority before the pass manager runs and compared
@@ -21958,6 +22145,7 @@ class _OrderedKeyCompletionReference:
     return_type: llir.DataType
     name: str
     args: List[llir.Var]
+    interface: llir.KernelInterface
 
 
 def _ordered_key_expected_checkpoint(
@@ -22005,6 +22193,7 @@ def _ordered_key_expected_checkpoint(
         )
     try:
         signature = kernel_abi.signature()
+        interface = kernel_abi.interface()
     except (AttributeError, TypeError, ValueError) as error:
         _fail(_SPARSE_WORKSPACE_LOST, str(error))
     if (
@@ -22012,11 +22201,12 @@ def _ordered_key_expected_checkpoint(
         or len(signature) != 3
         or type(signature[1]) is not str
         or type(signature[2]) is not list
+        or type(interface) is not llir.KernelInterface
     ):
         _fail(
             _SPARSE_WORKSPACE_LOST,
             "the ordered workspace checkpoint could not capture an exact ABI "
-            "signature to require of the assembled function",
+            "signature and interface table to require of the assembled function",
         )
     return_type, name, args = signature
     return _OrderedKeyCompletionReference(
@@ -22024,6 +22214,7 @@ def _ordered_key_expected_checkpoint(
         return_type=return_type,
         name=name,
         args=args,
+        interface=interface,
     )
 
 
@@ -22033,7 +22224,7 @@ def _require_ordered_key_completion_checkpoint(
 ) -> None:
     """Require exact final structure and fresh managed-pass ownership.
 
-    ``actual`` is the assembled function's four stored fields in the reference's
+    ``actual`` is the assembled function's five stored fields in the reference's
     own order.  Wrapping them in one sequence keeps this a **single** comparator
     entry -- the property §51.7 measured as free and a committed test locks --
     and the comparator pops from the tail, so the O(#args) signature members are
@@ -22045,7 +22236,13 @@ def _require_ordered_key_completion_checkpoint(
     try:
         matches = _exact_sparse_completion_matches(
             actual,
-            [expected.body, expected.return_type, expected.name, expected.args],
+            [
+                expected.body,
+                expected.return_type,
+                expected.name,
+                expected.args,
+                expected.interface,
+            ],
         )
     except Exception as error:  # noqa: BLE001
         _fail(_SPARSE_WORKSPACE_LOST, str(error))
@@ -22053,7 +22250,8 @@ def _require_ordered_key_completion_checkpoint(
         _fail(
             _SPARSE_WORKSPACE_LOST,
             "the managed pipeline or a completion stage changed the ordered "
-            "workspace body, its ABI signature, or returned shared ownership",
+            "workspace body, its ABI signature or interface table, or returned "
+            "shared ownership",
         )
 
 
@@ -22082,8 +22280,8 @@ def _require_ordered_key_completed_body(
     reachability argument about what happens to run inside it.
 
     What the comparison covers is the function's **whole** stored state, not
-    only its body.  A body-only reference leaves ``return_type``, ``name`` and
-    ``args`` verified by nothing, and that gap is measured rather than
+    only its body.  A body-only reference leaves ``return_type``, ``name``,
+    ``args`` and ``interface`` verified by nothing, and that gap is measured rather than
     hypothetical: after the reference is captured, renaming the function,
     rewriting the return type, or dropping one argument each compiles, with the
     corrupted public signature in the emitted C++.  Codegen type-checks the
@@ -22133,16 +22331,17 @@ def _require_ordered_key_completed_body(
         )
     try:
         state = object.__getattribute__(assembled, "__dict__")
-        if type(state) is not dict or len(state) != 4:
+        if type(state) is not dict or len(state) != 5:
             _fail(
                 _SPARSE_WORKSPACE_LOST,
                 "an ordered workspace plan's assembled function does not carry "
-                "exactly the four declared LLIR function fields",
+                "exactly the five declared LLIR function fields",
             )
         body = state["body"]
         return_type = state["return_type"]
         name = state["name"]
         args = state["args"]
+        interface = state["interface"]
     except (AttributeError, KeyError, TypeError) as error:
         _fail(_SPARSE_WORKSPACE_LOST, str(error))
     if type(body) is not list or len(body) != len(pipeline_body):
@@ -22159,7 +22358,7 @@ def _require_ordered_key_completed_body(
                 f"workspace statement {index}",
             )
     _require_ordered_key_completion_checkpoint(
-        [body, return_type, name, args], expected
+        [body, return_type, name, args, interface], expected
     )
 
 
@@ -22849,7 +23048,7 @@ def _lower_loopir_to_llir_owned(
         )
     _require_no_coordinate_operand_positions(lowering, raw_statements)
 
-    validation_stmts = kernel_abi.emit_validation()
+    entry_stmts = kernel_abi.emit_entry_bindings()
     size_stmts = lowering.result_size_inits()
     if size_stmts:
         # An all-compressed result has no dense level sizes; the legacy
@@ -22874,7 +23073,7 @@ def _lower_loopir_to_llir_owned(
         lowering,
         kernel_abi,
         [
-            *validation_stmts,
+            *entry_stmts,
             *size_stmts,
             *prologue_stmts,
             llir.BlankLine(),
@@ -22919,7 +23118,7 @@ def _lower_loopir_to_llir_owned(
             # composition exactly.
             return LLIRRewriteArtifact(
                 [
-                    *validation_stmts,
+                    *entry_stmts,
                     *size_stmts,
                     *prologue_stmts,
                     llir.BlankLine(),
@@ -22929,7 +23128,7 @@ def _lower_loopir_to_llir_owned(
                 ]
             )
         body_stmts: List[llir.Stmt] = [
-            *validation_stmts,
+            *entry_stmts,
             *size_stmts,
             *prologue_stmts,
             llir.BlankLine(),

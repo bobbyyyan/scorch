@@ -1549,29 +1549,29 @@ def test_codegen_rejects_unknown_binary_children() -> None:
 
 def test_qualified_name_is_frozen_typed_and_structurally_equal() -> None:
     expression = llir.QualifiedName(
-        namespace="torch",
-        name="kInt",
-        data_type=llir.DataType.TORCH_SCALAR_TYPE,
+        namespace="std",
+        name="dynamic_extent",
+        data_type=llir.DataType.SIZE_T,
     )
     equal = llir.QualifiedName(
-        namespace="torch",
-        name="kInt",
-        data_type=llir.DataType.TORCH_SCALAR_TYPE,
+        namespace="std",
+        name="dynamic_extent",
+        data_type=llir.DataType.SIZE_T,
     )
 
-    assert expression.namespace == "torch"
-    assert expression.name == "kInt"
-    assert expression.data_type is llir.DataType.TORCH_SCALAR_TYPE
-    assert llir.DataType.TORCH_SCALAR_TYPE.value == "torch::ScalarType"
+    assert expression.namespace == "std"
+    assert expression.name == "dynamic_extent"
+    assert expression.data_type is llir.DataType.SIZE_T
+    assert llir.DataType.SIZE_T.value == "size_t"
     assert expression == equal
     assert hash(expression) == hash(equal)
     assert expression != llir.QualifiedName(
-        "at", "kInt", llir.DataType.TORCH_SCALAR_TYPE
+        "pmr", "dynamic_extent", llir.DataType.SIZE_T
     )
     assert expression != llir.QualifiedName(
-        "torch", "kFloat32", llir.DataType.TORCH_SCALAR_TYPE
+        "std", "hardware_destructive_interference_size", llir.DataType.SIZE_T
     )
-    assert expression != llir.QualifiedName("torch", "kInt", llir.DataType.INT)
+    assert expression != llir.QualifiedName("std", "dynamic_extent", llir.DataType.INT)
     assert get_type_hints(llir.QualifiedName) == {
         "namespace": str,
         "name": str,
@@ -1579,9 +1579,9 @@ def test_qualified_name_is_frozen_typed_and_structurally_equal() -> None:
     }
 
     with pytest.raises(FrozenInstanceError):
-        expression.namespace = "at"
+        expression.namespace = "pmr"
     with pytest.raises(FrozenInstanceError):
-        expression.name = "kFloat32"
+        expression.name = "hardware_destructive_interference_size"
     with pytest.raises(FrozenInstanceError):
         expression.data_type = llir.DataType.INT
 
@@ -1589,23 +1589,23 @@ def test_qualified_name_is_frozen_typed_and_structurally_equal() -> None:
 @pytest.mark.parametrize(
     ("namespace", "name", "data_type", "message"),
     (
-        (1, "kInt", llir.DataType.TORCH_SCALAR_TYPE, "QualifiedName.namespace"),
-        ("", "kInt", llir.DataType.TORCH_SCALAR_TYPE, "QualifiedName.namespace"),
+        (1, "dynamic_extent", llir.DataType.SIZE_T, "QualifiedName.namespace"),
+        ("", "dynamic_extent", llir.DataType.SIZE_T, "QualifiedName.namespace"),
         (
-            "torch::detail",
-            "kInt",
-            llir.DataType.TORCH_SCALAR_TYPE,
+            "std::ranges",
+            "dynamic_extent",
+            llir.DataType.SIZE_T,
             "QualifiedName.namespace",
         ),
-        ("torch", 1, llir.DataType.TORCH_SCALAR_TYPE, "QualifiedName.name"),
-        ("torch", "", llir.DataType.TORCH_SCALAR_TYPE, "QualifiedName.name"),
+        ("std", 1, llir.DataType.SIZE_T, "QualifiedName.name"),
+        ("std", "", llir.DataType.SIZE_T, "QualifiedName.name"),
         (
-            "torch",
+            "std",
             "k-Int",
-            llir.DataType.TORCH_SCALAR_TYPE,
+            llir.DataType.SIZE_T,
             "QualifiedName.name",
         ),
-        ("torch", "kInt", "torch::ScalarType", "QualifiedName.data_type"),
+        ("std", "dynamic_extent", "std::size_t", "QualifiedName.data_type"),
     ),
 )
 def test_qualified_name_rejects_malformed_constructor_fields(
@@ -1626,50 +1626,54 @@ def test_qualified_name_rejects_malformed_constructor_fields(
     ("expression", "expected"),
     (
         (
-            llir.QualifiedName("torch", "kInt", llir.DataType.TORCH_SCALAR_TYPE),
-            "torch::kInt",
+            llir.QualifiedName("std", "dynamic_extent", llir.DataType.SIZE_T),
+            "std::dynamic_extent",
         ),
         (
             llir.FunctionCall(
                 "consume",
                 (
                     llir.QualifiedName(
-                        "torch", "kFloat32", llir.DataType.TORCH_SCALAR_TYPE
+                        "std",
+                        "hardware_destructive_interference_size",
+                        llir.DataType.SIZE_T,
                     ),
                 ),
             ),
-            "consume(torch::kFloat32)",
+            "consume(std::hardware_destructive_interference_size)",
         ),
         (
             llir.BinOp(
                 "==",
-                llir.QualifiedName("torch", "kInt", llir.DataType.TORCH_SCALAR_TYPE),
+                llir.QualifiedName("std", "dynamic_extent", llir.DataType.SIZE_T),
                 llir.QualifiedName(
-                    "torch", "kFloat32", llir.DataType.TORCH_SCALAR_TYPE
+                    "std",
+                    "hardware_destructive_interference_size",
+                    llir.DataType.SIZE_T,
                 ),
             ),
-            "torch::kInt == torch::kFloat32",
+            "std::dynamic_extent == std::hardware_destructive_interference_size",
         ),
         (
             llir.Cast(
-                llir.QualifiedName("torch", "kInt", llir.DataType.TORCH_SCALAR_TYPE),
+                llir.QualifiedName("std", "dynamic_extent", llir.DataType.SIZE_T),
                 llir.DataType.INT,
             ),
-            "(int)torch::kInt",
+            "(int)std::dynamic_extent",
         ),
         (
             llir.MemberAccess(
-                llir.QualifiedName("torch", "kInt", llir.DataType.TORCH_SCALAR_TYPE),
+                llir.QualifiedName("std", "dynamic_extent", llir.DataType.SIZE_T),
                 "value",
             ),
-            "torch::kInt.value",
+            "std::dynamic_extent.value",
         ),
         (
             llir.ArrayAccess(
-                llir.QualifiedName("torch", "kInt", llir.DataType.TORCH_SCALAR_TYPE),
+                llir.QualifiedName("std", "dynamic_extent", llir.DataType.SIZE_T),
                 llir.Literal(0),
             ),
-            "torch::kInt[0]",
+            "std::dynamic_extent[0]",
         ),
     ),
 )
@@ -1683,9 +1687,9 @@ def test_qualified_name_codegen_is_byte_exact_and_precedence_safe(
 @pytest.mark.parametrize(
     ("field", "invalid", "message"),
     (
-        ("namespace", "torch::detail", "QualifiedName.namespace"),
+        ("namespace", "std::ranges", "QualifiedName.namespace"),
         ("name", "k-Int", "QualifiedName.name"),
-        ("data_type", "torch::ScalarType", "QualifiedName.data_type"),
+        ("data_type", "std::size_t", "QualifiedName.data_type"),
     ),
 )
 def test_codegen_rejects_forged_qualified_name_fields(
@@ -1694,12 +1698,12 @@ def test_codegen_rejects_forged_qualified_name_fields(
     message: str,
 ) -> None:
     expression = object.__new__(llir.QualifiedName)
-    object.__setattr__(expression, "namespace", "torch")
-    object.__setattr__(expression, "name", "kInt")
+    object.__setattr__(expression, "namespace", "std")
+    object.__setattr__(expression, "name", "dynamic_extent")
     object.__setattr__(
         expression,
         "data_type",
-        llir.DataType.TORCH_SCALAR_TYPE,
+        llir.DataType.SIZE_T,
     )
     object.__setattr__(expression, field, invalid)
 
@@ -1713,7 +1717,7 @@ def test_codegen_rejects_unknown_qualified_name_subclass() -> None:
 
     expression = llir.FunctionCall(
         "consume",
-        (UnknownQualifiedName("torch", "kInt", llir.DataType.TORCH_SCALAR_TYPE),),
+        (UnknownQualifiedName("std", "dynamic_extent", llir.DataType.SIZE_T),),
     )
 
     with pytest.raises(CodegenError, match="UnknownQualifiedName"):
@@ -1745,10 +1749,19 @@ def test_function_call_is_frozen_typed_owned_and_structurally_equal() -> None:
     templated = llir.FunctionCall("std::move", (_var("values"),), template_list)
     template_list.append(llir.DataType.INT)
     assert templated.template_args == (llir.DataType.INT64,)
+    # A call of a callable the function declares, one of the function outside of the
+    # same name and one left to C++'s lookup are three calls.
+    assert call.local_callable is None
+    calls = [
+        llir.FunctionCall("body", (_var("values"),), local_callable=flag)
+        for flag in (None, True, False)
+    ]
+    assert len(set(calls)) == 3
     assert get_type_hints(llir.FunctionCall) == {
         "name": str,
         "template_args": Tuple[llir.DataType, ...],
         "args": Tuple[llir.Expr, ...],
+        "local_callable": Optional[bool],
     }
 
     with pytest.raises(FrozenInstanceError):
@@ -1757,6 +1770,8 @@ def test_function_call_is_frozen_typed_owned_and_structurally_equal() -> None:
         call.template_args = ()
     with pytest.raises(FrozenInstanceError):
         call.args = ()
+    with pytest.raises(FrozenInstanceError):
+        call.local_callable = True
 
 
 @pytest.mark.parametrize("name", ("", "   ", 1, None))
@@ -1869,10 +1884,17 @@ def test_function_call_stmt_is_frozen_typed_owned_and_structurally_equal() -> No
         (_var("values"),),
         template_args=(llir.DataType.INT64,),
     )
+    assert call.local_callable is None
+    statements = [
+        llir.FunctionCallStmt("body", (_var("values"),), local_callable=flag)
+        for flag in (None, True, False)
+    ]
+    assert len(set(statements)) == 3
     assert get_type_hints(llir.FunctionCallStmt) == {
         "name": str,
         "template_args": Tuple[llir.DataType, ...],
         "args": Tuple[llir.Expr, ...],
+        "local_callable": Optional[bool],
         # The statement-level result-storage marker.  It is one of the node's
         # declared fields and so belongs in this lock; it is ``compare=False``,
         # which is why the equality assertions above are unaffected by it.
@@ -1885,6 +1907,20 @@ def test_function_call_stmt_is_frozen_typed_owned_and_structurally_equal() -> No
         call.template_args = ()
     with pytest.raises(FrozenInstanceError):
         call.args = ()
+    with pytest.raises(FrozenInstanceError):
+        call.local_callable = True
+
+
+@pytest.mark.parametrize("node", (llir.FunctionCall, llir.FunctionCallStmt))
+@pytest.mark.parametrize("flag", (1, 0, "yes", "None"))
+def test_a_call_s_local_callable_flag_is_none_or_a_bool(
+    node: type, flag: object
+) -> None:
+    with pytest.raises(
+        TypeError,
+        match=f"{node.__name__}.local_callable must be None, True or False",
+    ):
+        node("body", (), local_callable=flag)
 
 
 @pytest.mark.parametrize("name", ("", "   ", 1, None))
@@ -2009,19 +2045,19 @@ def test_member_call_stmt_rejects_malformed_template_and_call_arguments() -> Non
 
 
 def test_member_call_is_frozen_typed_owned_and_structurally_equal() -> None:
-    base = llir.Var("tensor", llir.DataType.TORCH_TENSOR)
+    base = llir.Var("tensor", llir.DataType.SCORCH_ARRAY)
     argument = llir.Var("offset", llir.DataType.INT64)
     caller_template_args = [llir.DataType.FLOAT32]
     caller_args = [argument]
     call = llir.MemberCall(
         base=base,
-        member="data_ptr",
+        member="data",
         template_args=caller_template_args,
         args=caller_args,
     )
     equal = llir.MemberCall(
-        base=llir.Var("tensor", llir.DataType.TORCH_TENSOR),
-        member="data_ptr",
+        base=llir.Var("tensor", llir.DataType.SCORCH_ARRAY),
+        member="data",
         template_args=(llir.DataType.FLOAT32,),
         args=(llir.Var("offset", llir.DataType.INT64),),
     )
@@ -2030,7 +2066,7 @@ def test_member_call_is_frozen_typed_owned_and_structurally_equal() -> None:
     caller_args.append(_var("later"))
 
     assert call.base is base
-    assert call.member == "data_ptr"
+    assert call.member == "data"
     assert type(call.template_args) is tuple
     assert call.template_args == (llir.DataType.FLOAT32,)
     assert type(call.args) is tuple
@@ -2038,14 +2074,14 @@ def test_member_call_is_frozen_typed_owned_and_structurally_equal() -> None:
     assert call == equal
     assert hash(call) == hash(equal)
     assert call != llir.MemberCall(
-        llir.Var("other", llir.DataType.TORCH_TENSOR),
-        "data_ptr",
+        llir.Var("other", llir.DataType.SCORCH_ARRAY),
+        "data",
         (llir.DataType.FLOAT32,),
         (llir.Var("offset", llir.DataType.INT64),),
     )
     assert call != llir.MemberCall(
-        llir.Var("tensor", llir.DataType.TORCH_TENSOR),
-        "data_ptr",
+        llir.Var("tensor", llir.DataType.SCORCH_ARRAY),
+        "data",
         (llir.DataType.FLOAT64,),
         (llir.Var("offset", llir.DataType.INT64),),
     )
@@ -2095,7 +2131,7 @@ def test_member_call_rejects_malformed_template_argument_containers(
     with pytest.raises(TypeError, match="template_args must be a list or tuple"):
         llir.MemberCall(
             _var("tensor"),
-            "data_ptr",
+            "data",
             template_args=cast(Any, template_args),
         )
 
@@ -2104,7 +2140,7 @@ def test_member_call_rejects_malformed_template_arguments_and_call_arguments() -
     with pytest.raises(TypeError, match="contain only DataType values"):
         llir.MemberCall(
             _var("tensor"),
-            "data_ptr",
+            "data",
             template_args=[cast(llir.DataType, "float")],
         )
     with pytest.raises(TypeError, match="args must be a list or tuple"):
@@ -2540,7 +2576,9 @@ def test_nested_function_call_codegen_is_byte_exact_and_postfix_correct() -> Non
                 "std::move",
                 [llir.Var("Result_values", llir.DataType.STD_VECTOR_FLOAT32)],
             ),
-            llir.Var("torch::kFloat32", llir.DataType.NO_TYPE),
+            llir.Var(
+                "std::hardware_destructive_interference_size", llir.DataType.NO_TYPE
+            ),
         ],
     )
     indexed_call = llir.ArrayAccess(
@@ -2549,7 +2587,7 @@ def test_nested_function_call_codegen_is_byte_exact_and_postfix_correct() -> Non
     )
 
     assert LLIRLowerer().lower_llir(conversion) == (
-        "scorch_tensor_from_vector(std::move(Result_values), torch::kFloat32)"
+        "scorch_tensor_from_vector(std::move(Result_values), std::hardware_destructive_interference_size)"
     )
     assert LLIRLowerer().lower_llir(indexed_call) == "factory(a + b)[0]"
 
@@ -2566,19 +2604,19 @@ def test_nested_function_call_codegen_is_byte_exact_and_postfix_correct() -> Non
         ),
         (
             llir.MemberCall(
-                llir.Var("tensor", llir.DataType.TORCH_TENSOR),
-                "data_ptr",
+                llir.Var("tensor", llir.DataType.SCORCH_ARRAY),
+                "data",
                 template_args=(llir.DataType.FLOAT32,),
             ),
-            "tensor.data_ptr<float>()",
+            "tensor.data<float>()",
         ),
         (
             llir.MemberCall(
                 llir.ArrayAccess(_var("tensors"), _var("i")),
-                "data_ptr",
+                "data",
                 template_args=(llir.DataType.INT,),
             ),
-            "tensors[i].data_ptr<int>()",
+            "tensors[i].data<int>()",
         ),
         (
             llir.MemberCall(
@@ -2812,7 +2850,7 @@ def test_assign_target_is_narrowly_typed_frozen_and_structurally_equal() -> None
             "exact Var, MemberAccess, or ArrayAccess",
         ),
         (
-            llir.QualifiedName("torch", "kInt", llir.DataType.TORCH_SCALAR_TYPE),
+            llir.QualifiedName("std", "dynamic_extent", llir.DataType.SIZE_T),
             "exact Var, MemberAccess, or ArrayAccess",
         ),
         (_var("values[i]"), "assignment Var.name must be an identifier or member path"),
@@ -2973,7 +3011,7 @@ def test_nested_member_assignment_target_is_structured_and_byte_exact() -> None:
     target = llir.MemberAccess(
         llir.MemberAccess(
             llir.MemberAccess(
-                llir.Var("Result", llir.DataType.TACO_TENSOR),
+                llir.Var("Result", llir.DataType.AUTO),
                 "storage",
             ),
             "index",
@@ -2982,23 +3020,23 @@ def test_nested_member_assignment_target_is_structured_and_byte_exact() -> None:
     )
     value = llir.Array(
         (
-            llir.Array((), llir.DataType.STD_VECTOR_TORCH_TENSOR),
+            llir.Array((), llir.DataType.SCORCH_ARRAY),
             llir.Array(
                 (
-                    llir.Var("Result1_pos_torch", llir.DataType.TORCH_TENSOR),
-                    llir.Var("Result1_crd_torch", llir.DataType.TORCH_TENSOR),
+                    llir.Var("Result1_pos_array", llir.DataType.SCORCH_ARRAY),
+                    llir.Var("Result1_crd_array", llir.DataType.SCORCH_ARRAY),
                 ),
-                llir.DataType.STD_VECTOR_TORCH_TENSOR,
+                llir.DataType.SCORCH_ARRAY,
             ),
         ),
-        llir.DataType.STD_VECTOR_2D_TORCH_TENSOR,
+        llir.DataType.SCORCH_RESULT_LEVEL,
     )
     assignment = llir.Assign(target, value)
 
     assert assignment.var is target
     assert LLIRLowerer().lower_llir(assignment) == (
         "Result.storage.index.mode_indices = "
-        "{{}, {Result1_pos_torch, Result1_crd_torch}};"
+        "{{}, {Result1_pos_array, Result1_crd_array}};"
     )
 
     # The transitional grammar still accepts an existing dotted Var lvalue;
@@ -3006,10 +3044,10 @@ def test_nested_member_assignment_target_is_structured_and_byte_exact() -> None:
     # reintroducing one.
     compatibility_assignment = llir.Assign(
         _var("Result.storage.value"),
-        _var("Result_values_torch"),
+        _var("Result_values_array"),
     )
     assert LLIRLowerer().lower_llir(compatibility_assignment) == (
-        "Result.storage.value = Result_values_torch;"
+        "Result.storage.value = Result_values_array;"
     )
 
 
@@ -3026,12 +3064,12 @@ def test_nested_member_assignment_rejects_invalid_roots_and_bases() -> None:
             "storage",
         ),
         llir.MemberAccess(
-            UnknownVar("Result", llir.DataType.TACO_TENSOR),
+            UnknownVar("Result", llir.DataType.AUTO),
             "storage",
         ),
         llir.MemberAccess(
             UnknownMemberAccess(
-                llir.Var("Result", llir.DataType.TACO_TENSOR),
+                llir.Var("Result", llir.DataType.AUTO),
                 "storage",
             ),
             "value",
@@ -3382,14 +3420,14 @@ def test_codegen_rejects_forged_member_access_fields(malformation: str) -> None:
 def test_codegen_rejects_forged_member_call_fields(malformation: str) -> None:
     call = object.__new__(llir.MemberCall)
     object.__setattr__(call, "base", _var("tensor"))
-    object.__setattr__(call, "member", "data_ptr")
+    object.__setattr__(call, "member", "data")
     object.__setattr__(call, "template_args", (llir.DataType.FLOAT32,))
     object.__setattr__(call, "args", (_var("argument"),))
     if malformation == "base":
         object.__setattr__(call, "base", "tensor")
         expected = "MemberCall.base"
     elif malformation == "member":
-        object.__setattr__(call, "member", "tensor.data_ptr")
+        object.__setattr__(call, "member", "tensor.data")
         expected = "MemberCall.member"
     elif malformation == "template_args":
         object.__setattr__(call, "template_args", [llir.DataType.FLOAT32])
@@ -3600,3 +3638,66 @@ def test_each_function_carries_only_the_headers_its_own_types_need() -> None:
     assert emitted.endswith("void without_pool() {\n  int n;\n}")
     lowerer.lower_llir(llir.VarDecl(var=llir.Var(name="p", type=_POOL)))
     assert lowerer.lower_llir(plain) == "void without_pool() {\n  int n;\n}"
+
+
+def _pool_function(name: str) -> llir.Function:
+    return llir.Function(
+        llir.DataType.VOID,
+        name,
+        [],
+        [llir.VarDecl(var=llir.Var(name="w_pool_owner", type=_POOL))],
+    )
+
+
+def _lines_of(text: str, first: int, last: int) -> str:
+    return "\n".join(text.split("\n")[first - 1 : last])
+
+
+def test_the_lines_of_each_placed_header_are_recorded_as_the_text_is_joined() -> None:
+    """A kernel's build request names the lines of a packaged header from what code
+    generation recorded when it placed it (``GeneratedSource``), not from the header's
+    file: each function records its headers' lines, and a statement sequence shifts
+    them past the lines of the parts before them."""
+
+    header = _pool_text().rstrip("\n")
+    plain = llir.Function(
+        llir.DataType.VOID, "plain", [], [llir.VarDecl(var=_var("n"))]
+    )
+    lowerer = LLIRLowerer()
+    generated = lowerer.lower_generated_source(
+        [llir.Comment("first"), plain, _pool_function("one"), [_pool_function("two")]]
+    )
+    assert generated.text == lowerer.lower_llir(
+        [llir.Comment("first"), plain, _pool_function("one"), [_pool_function("two")]]
+    )
+    spans = generated.packaged_header_lines
+    assert [name for name, _, _ in spans] == ["workspace_pool.h"] * 2
+    for _, first, last in spans:
+        assert _lines_of(generated.text, first, last) == header
+    assert _lines_of(generated.text, spans[0][2] + 2, spans[0][2] + 2) == (
+        "void one() {"
+    )
+
+    # One function alone, rendered directly, and a text without a header.
+    direct = LLIRLowerer()
+    text = direct.lower_function_definition(_pool_function("alone"))
+    assert direct.packaged_header_lines == (
+        ("workspace_pool.h", 1, header.count("\n") + 1),
+    )
+    assert _lines_of(text, 1, header.count("\n") + 1) == header
+    assert lowerer.lower_generated_source(plain).packaged_header_lines == ()
+
+
+def test_a_function_inside_another_construct_is_refused() -> None:
+    """Only a statement sequence counts the lines ahead of a function's headers: a
+    function inside a loop or another function's body would have text ahead of its
+    headers that nothing counts, so its headers' lines would be wrong."""
+
+    in_loop = llir.WhileLoop(_var("n"), [_pool_function("inner")])
+    with pytest.raises(CodegenError):
+        LLIRLowerer().lower_llir(in_loop)
+    in_function = llir.Function(
+        llir.DataType.VOID, "outer", [], [_pool_function("inner")]
+    )
+    with pytest.raises(CodegenError):
+        LLIRLowerer().lower_llir(in_function)

@@ -2,10 +2,103 @@
 
 import re
 from dataclasses import FrozenInstanceError
-from typing import Optional, Sequence, Tuple, Type, TypeVar
+from typing import Dict, Optional, Sequence, Tuple, Type, TypeVar, cast
 
 
-class ScorchError(Exception):
+def _rebuild_error(
+    error_type: Type[BaseException],
+    args: Tuple[object, ...],
+    state: Dict[str, object],
+    init_args: Optional[Tuple[object, ...]] = None,
+) -> BaseException:
+    """An error of ``error_type`` with ``args`` and the attributes ``state``, made
+    without calling its ``__init__``: how pickle and ``copy`` rebuild a ``ScorchError``
+    or a compiler error (``diagnostics.CompilerError``).
+
+    Python rebuilds an exception by calling its class with its ``args``. A class whose
+    constructor takes other values than the message it passes on (keyword-only fields,
+    operand ranks, diagnostic objects) is not rebuilt by that call: the call raises, or
+    formats a new message from the characters of the old one. The object is made and
+    its arguments and attributes are restored instead. The built-in base's own
+    ``__init__`` runs with ``init_args``, the arguments that base's own reduction
+    gives (``_error_reduction``): an ``OSError`` sets its ``errno``, ``strerror``,
+    ``filename`` and ``filename2`` there, from more arguments than it keeps in
+    ``args``. Each attribute of ``state`` is set through the type, so one the built-in
+    base stores itself (``ImportError.name``) is set where the base reads it.
+    """
+
+    initial = args if init_args is None else init_args
+    error = error_type.__new__(error_type, *initial)
+    _builtin_base(error_type).__init__(error, *initial)  # type: ignore[misc]
+    error.args = args
+    for name, value in state.items():
+        object.__setattr__(error, name, value)
+    return error
+
+
+def _builtin_base(error_type: Type[BaseException]) -> Type[BaseException]:
+    return next(c for c in error_type.__mro__ if c.__module__ == "builtins")
+
+
+# Whether this Python's ``AttributeError`` stores the name of the missing attribute in a
+# field of its own (``name``, added in Python 3.10), outside the instance dictionary.
+# Before 3.10 an ``AttributeError`` has no ``name`` unless one is assigned, and an
+# assigned one is an ordinary attribute, kept with the instance dictionary.
+_ATTRIBUTE_ERROR_HAS_NAME_FIELD = "name" in vars(AttributeError)
+
+
+def _error_reduction(error: BaseException) -> Tuple[object, ...]:
+    """How pickle and ``copy`` take ``error`` apart (``__reduce__``), for
+    ``_rebuild_error``: its ``args``, its attributes, and the state its built-in base
+    keeps outside ``args`` and ``__dict__``, as that base's own reduction reports it
+    (an ``OSError``'s file names, as constructor arguments; an ``ImportError``'s
+    ``name`` and ``path``). An ``AttributeError``'s ``name`` field, on a Python that
+    has one, is kept as well; the object it names (``obj``) is not, as Python's own
+    reduction keeps neither. Notes added with ``add_note`` (Python 3.11 and later) are
+    in the instance dictionary, and are kept with it.
+    """
+
+    builtin = _builtin_base(type(error))
+    reduced = builtin.__reduce__(error)
+    init_args = cast(Tuple[object, ...], reduced[1])
+    state: Dict[str, object] = {}
+    if (
+        _ATTRIBUTE_ERROR_HAS_NAME_FIELD
+        and isinstance(error, AttributeError)
+        and error.name is not None
+    ):
+        state["name"] = error.name
+    if len(reduced) > 2 and reduced[2]:
+        state.update(cast(Dict[str, object], reduced[2]))
+    state.update(error.__dict__)
+    return _rebuild_error, (
+        type(error),
+        error.args,
+        state,
+        None if init_args == error.args else init_args,
+    )
+
+
+class _PicklableError(Exception):
+    """Base class of Scorch's errors that pickle, ``copy`` and ``deepcopy`` rebuild
+    without calling their constructor: ``ScorchError``, the compiler's errors and the
+    new compiler's errors.
+
+    Python rebuilds an exception by calling its class with its ``args``. An error whose
+    constructor takes other values than the message it passes on (a defect record,
+    keyword-only fields, operand ranks) is not rebuilt by that call: the call raises,
+    or formats a new message from the old one. An error of this class is rebuilt from
+    its ``args`` and attributes (``_rebuild_error``), and keeps its message, its fields
+    and the notes added to it (``add_note``). A subclass keeps this reduction: one that
+    calls the constructor again restores only what the constructor sets, and drops the
+    notes.
+    """
+
+    def __reduce__(self) -> Tuple[object, ...]:
+        return _error_reduction(self)
+
+
+class ScorchError(_PicklableError):
     """Base class for errors reported by Scorch.
 
     ``code`` names the defect.  A class with one cause sets it on the class.  A raise
@@ -13,6 +106,10 @@ class ScorchError(Exception):
     instance's code is then the one passed; with none passed it stays ``None``, so a
     raise names its own cause.  Read a code with :func:`defect_code`, which also reads
     a compiler error's diagnostics and the exception an error was raised from.
+
+    Every subclass survives pickle, ``copy`` and ``deepcopy`` with its message, code
+    and fields, whatever its constructor takes, and with the notes added to it
+    (``add_note``): see ``_PicklableError``.
     """
 
     code: Optional[str] = None
@@ -48,6 +145,54 @@ class ScorchNotImplementedError(ScorchError, NotImplementedError):
 
 class ScorchRuntimeError(ScorchError, RuntimeError):
     """A ``RuntimeError`` raised by Scorch, with a ``code``."""
+
+
+class KernelBuildError(ScorchRuntimeError):
+    """A generated kernel's library failed to build (``jit_build_failed``).
+
+    The message is the failed step's command and output, as before this class existed.
+    The fields say which step failed and how, so a caller can tell a compiler that
+    refused the kernel's C++ from a build that could not run:
+
+    ``step``
+        ``"write"`` (writing the build's files), ``"compile"`` (the compiler, on
+        ``main.cpp``) or ``"link"`` (the linker driver).
+    ``exit_status``
+        The step's program's exit status as ``subprocess`` reports it (negative: the
+        signal that ended it), or ``None`` when no program ran to an exit: a file
+        could not be written, or the program could not be started.
+    ``output``
+        The program's output, or the ``OSError``'s message when there was none.
+    ``source_lines``
+        The first and last line of each of the kernel's sources in ``main.cpp``, in
+        order (the preamble, then the generated code), so a compiler message's line
+        names the source it is in.
+    ``source_parts``
+        Each run of lines of ``main.cpp`` with one origin, in order, as ``(origin,
+        first line, last line)``: ``"preamble"``, ``"packaged header <file>"`` for a
+        header code generation places ahead of a function, or ``"generated code"``.
+        A compiler message's line then names the text it is in, so an error in a
+        header that several kernels share is not taken for one kernel's own code.
+    """
+
+    code = "jit_build_failed"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        step: str,
+        exit_status: Optional[int],
+        output: str,
+        source_lines: Tuple[Tuple[int, int], ...],
+        source_parts: Tuple[Tuple[str, int, int], ...],
+    ) -> None:
+        super().__init__(message)
+        self.step = step
+        self.exit_status = exit_status
+        self.output = output
+        self.source_lines = source_lines
+        self.source_parts = source_parts
 
 
 class ScorchLookupError(ScorchError, LookupError):
@@ -159,10 +304,6 @@ class EinsumRepeatedIndexError(CompileSpecError):
         super().__init__(message)
         self.operand = operand
         self.index = index
-
-    def __reduce__(self):  # type: ignore[no-untyped-def]
-        # ``args`` holds the message alone, so the default reduction would drop the rest.
-        return (type(self), (str(self), self.operand, self.index))
 
 
 class EinsumScalarResultError(CompileSpecError):
@@ -329,10 +470,6 @@ class RepeatedCoordinateError(TensorIndexError):
         super().__init__(message)
         self.position = position
         self.coordinate = coordinate
-
-    def __reduce__(self):  # type: ignore[no-untyped-def]
-        # ``args`` holds the message alone, so the default reduction would drop the rest.
-        return (type(self), (str(self), self.position, self.coordinate))
 
 
 class IndexCapacityError(TensorValidationError, RuntimeError):

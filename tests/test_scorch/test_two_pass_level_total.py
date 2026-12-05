@@ -36,7 +36,6 @@ Now (csrc/header.h):
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -48,7 +47,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import pytest
 import torch
-from torch.utils.cpp_extension import load_inline
+from tests.test_scorch.native_test_extension import load_native_test_extension
 
 import scorch
 from scorch.compiler import llir
@@ -92,7 +91,6 @@ from tests.test_scorch.test_index_position_bound import (
 from tests.test_scorch.test_sparse_assembly_strategy import auto_options
 
 _ROOT = Path(__file__).resolve().parents[2]
-_CSRC = _ROOT / "src" / "scorch" / "csrc"
 
 # --------------------------------------------------------------------------------------
 # 1. The two native checks alone.
@@ -110,18 +108,8 @@ void level_total(int64_t total, bool compressed_below, int64_t level) {
 
 void drained_entries(int64_t entries) { scorch_check_drained_entries(entries); }
 """
-    digest = hashlib.sha256(
-        (_CSRC / "header.h").read_bytes()
-        + (_CSRC / "native_abi.h").read_bytes()
-        + source.encode()
-    ).hexdigest()[:12]
-    return load_inline(
-        name=f"scorch_level_total_check_{digest}",
-        cpp_sources=source,
-        functions=["level_total", "drained_entries"],
-        extra_include_paths=[str(_CSRC)],
-        extra_cflags=["-O0"],
-        verbose=False,
+    return load_native_test_extension(
+        "scorch_level_total_check", source, ["level_total", "drained_entries"]
     )
 
 
@@ -204,7 +192,7 @@ def test_the_builders_take_only_the_int64_counts_they_check():
 # --------------------------------------------------------------------------------------
 
 _WALK = LLIRTraversalContext(stage="test", pass_name="two_pass_level_total")
-_ALLOCATION = re.compile(r"\w+(?:\d+_pos|\d+_crd|_values)_torch")
+_ALLOCATION = re.compile(r"\w+(?:\d+_pos|\d+_crd|_values)_array")
 _STATE = re.compile(r"_(?:cnt|pos|prev)(\d+)")
 
 
@@ -226,10 +214,16 @@ class _Events(LLIRWalker):
             elif name == "pT0_end":
                 self.events.append(("read_back", name))
             elif type(value) is llir.FunctionCall:
-                if value.name == "torch::empty" and _ALLOCATION.fullmatch(name):
+                if value.name == "::scorch_array_empty" and _ALLOCATION.fullmatch(name):
                     self.events.append(("allocate", name))
-                elif value.name == "scorch_tensor_from_vector" and name.startswith("T"):
-                    self.events.append(("move", name))
+            elif (
+                type(value) is llir.MemberCall
+                and value.member in ("data", "size")
+                and type(value.base) is llir.Var
+                and re.fullmatch(r"T\w*_vec", value.base.name)
+            ):
+                # The temporary's arrays and lengths, read from its vectors.
+                self.events.append(("bind", name))
         elif kind is llir.DirectInit and re.fullmatch(r"_count\d+", node.var.name):
             level = int(node.var.name[len("_count") :])
             self.events.append(("count_vector", (level, node.var.type)))
@@ -403,7 +397,7 @@ def test_the_parallel_sparse_workspace_family_checks_its_total():
         source = kernel.cpp_source
         load = "  int64_t _total1 = _offset1[A0_size];\n"
         assert load + "  scorch_check_level_total(_total1, false, 1);\n" in source
-        assert source.index(load) < source.index("C1_pos_torch = torch::empty(")
+        assert source.index(load) < source.index("C1_pos_array = ::scorch_array_empty<")
 
 
 def test_the_shipped_drain_is_checked_before_it_is_read_back():
@@ -416,9 +410,16 @@ def test_the_shipped_drain_is_checked_before_it_is_read_back():
     (drain,) = _positions(events, "drain")
     (check,) = _positions(events, "drain_check")
     assert events[check][1] == "pT"
-    moves = _positions(events, "move")
+    binds = _positions(events, "bind")
     (read_back,) = _positions(events, "read_back")
-    assert moves and drain < check < min(moves) and max(moves) < read_back
+    assert [events[position][1] for position in binds] == [
+        "T0_crd",
+        "T0_crd_length",
+        "T1_crd",
+        "T1_crd_length",
+        "T_val",
+    ]
+    assert drain < check < min(binds) and max(binds) < read_back
 
 
 # --------------------------------------------------------------------------------------

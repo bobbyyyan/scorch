@@ -34,7 +34,10 @@ expression and formats, into `~/.cache/scorch-codex/merge-grid/pairs.json` (306 
    kernel calls. It judges the result against float64 `torch.einsum`. Only correct routes are
    timed.
 2. `time_cells.py` loads every variant's kernels, plus a copy of each (the A/A control), into
-   one process that imports no Scorch tree. One counted call of an arm runs every kernel call
+   one process that imports no Scorch tree. Each kernel is loaded as its tree loads it: a
+   library with the C interface of `csrc/kernel_abi.h` through the new tree's
+   `scorch_ops.load_generated_kernel`, a Torch extension module from an older tree through
+   Python's extension import (`kind` in the capture). One counted call of an arm runs every kernel call
    of its route. It interleaves them in random order, 21 rounds per
    cell, with a batch of calls per arm that lasts at least 2 ms and is the same for every arm
    in the cell. It runs in several processes, one after another.

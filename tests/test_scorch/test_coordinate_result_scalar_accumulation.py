@@ -214,7 +214,16 @@ def test_driven_reduction_keeps_scalar_accumulation(
             monkeypatch, expr, formats, extents, format=result_format
         )
         assert "_accum" in source
-        assert re.search(r"_known_nnz = A_values\.size\(0\)", source)
+        # The known count is the driver A's stored values: its input's values length,
+        # the input A's values are read from.
+        known = re.search(
+            r"_known_nnz = ::scorch_input_values_length\(scorch_call, (\d+)\);", source
+        )
+        assert known
+        assert re.search(
+            rf"\bA_val = ::scorch_input_values<\w+>\(scorch_call, {known.group(1)}\);",
+            source,
+        )
         monkeypatch.undo()
     dense = [
         _operand(tuple(extents[name] for name in term), 0.5, 30 + position)

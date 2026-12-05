@@ -206,11 +206,13 @@ def test_float32_all_coordinate_sddmm_still_hoists_a_float_factor() -> None:
     assert factor_declarations[0].var == llir.Var("_inv_17", llir.DataType.FLOAT32)
     assert "    float _inv_17 = Mask_val[pMask0];\n" in float32_cpp
     assert "double" not in float32_cpp
-    # The two kernels are the same text with the scalar type respelled.
+    # The two kernels are the same text with the scalar type respelled, the interface
+    # table's dtype names (csrc/kernel_abi.h) included.
     assert float64_cpp == (
         float32_cpp.replace("0.0f", "0.0")
         .replace("float", "double")
         .replace("kFloat32", "kFloat64")
+        .replace("SCORCH_KERNEL_FLOAT32", "SCORCH_KERNEL_FLOAT64")
     )
 
 

@@ -150,7 +150,7 @@ def seen(monkeypatch: pytest.MonkeyPatch) -> _Seen:
     def counted_build(cin_stmt, options, context, filter_zeros):
         record.build_options.append(options)
         module = build(cin_stmt, options, context, filter_zeros)
-        record.builds.append(module.__name__)
+        record.builds.append(module.path)
         return module
 
     monkeypatch.setattr(stensor_module, "_compile_generated_cin", counted_build)
@@ -159,7 +159,7 @@ def seen(monkeypatch: pytest.MonkeyPatch) -> _Seen:
     def counted_spmv_build(cin_stmt, options, context):
         record.build_options.append(options)
         module = spmv_build(cin_stmt, options, context)
-        record.builds.append(module.__name__)
+        record.builds.append(module.path)
         return module
 
     monkeypatch.setattr(ops, "_compile_spmv_cin", counted_spmv_build)

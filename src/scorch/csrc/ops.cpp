@@ -876,18 +876,17 @@ void bind_sddmm_variants(py::module_& m) {
 int register_sealed_values(PyObject* module);
 // schedule_key.cpp: the memo key of a schedule's stored state (scorch.compiler.scheduler).
 int register_schedule_key(PyObject* module);
+// generated_kernel.cpp: loading and calling generated kernel libraries (kernel_abi.h).
+void bind_generated_kernels(py::module_& m);
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     if (register_sealed_values(m.ptr()) < 0) throw py::error_already_set();
     if (register_schedule_key(m.ptr()) < 0) throw py::error_already_set();
 
     // The caller's thread setting (scorch_policy.h, "The caller's thread setting"): read here,
-    // once, before any kernel can run. The capsule is how a JIT-compiled kernel module reads the
-    // same state; the functions are scorch.set_num_threads's and the tests'.
+    // once, before any kernel can run. A generated kernel gets the ceiling it gives from the
+    // call (generated_kernel.cpp); the functions are scorch.set_num_threads's and the tests'.
     scorch_thread_policy_record_load();
-    m.attr("_thread_policy") =
-        py::capsule(static_cast<void*>(&scorch_thread_policy_owner_state()),
-                    "scorch_ops._thread_policy");
     m.def("thread_policy_record_setting", &scorch_thread_policy_record_setting,
           "Record that the caller set a thread count (scorch.set_num_threads): from now on every "
           "team stays within torch's count");
@@ -912,16 +911,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #endif
 
     bind_prebuilt_kernel_family(m);
+    bind_generated_kernels(m);
     bind_experimental_spmm_variants(m);
     bind_fused_spmm_variants(m);
     bind_sddmm_variants(m);
 
     // The ABI validation memo, reachable from Python so tests can force the cold
     // path and so a caller under memory pressure can drop the narrowed int32 copies.
-    // Scope: every memo this extension can reach. Under gcc on Linux that is the one
-    // memo of the process, shared with every JIT-compiled kernel module; where each
-    // module has its own, it is this extension's only (see the note on abi_memo_clear in
-    // native_abi.h).
+    // The one memo of the process: generated kernels are validated here too
+    // (generated_kernel.cpp).
     m.def("abi_memo_clear", &scorch_native::abi_memo_clear,
           "Drop every cached index-validation verdict and narrowed index copy");
     m.def("abi_memo_size", &scorch_native::abi_memo_size,
@@ -945,12 +943,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           [] { return scorch_native::abi_csr_panelled_calls().load(); },
           "Calls run as row panels since the module loaded. For tests");
 
-    // Write witnesses (native_abi.h). The capsule is how a JIT-compiled kernel module, which
-    // compiles its own copy of native_abi.h, reads the epochs this module keeps; the functions
-    // are what Python's caches over a torch sparse operand's index arrays use.
-    m.attr("_abi_watch_api") =
-        py::capsule(static_cast<const void*>(scorch_native::abi_watch_owner_api()),
-                    "scorch_ops._abi_watch_api");
+    // Write witnesses (native_abi.h): what Python's caches over a torch sparse operand's index
+    // arrays use.
     m.def("torch_sparse_index_members", &scorch_native::torch_sparse_index_members,
           "A torch sparse CSR or COO operand's index arrays as caches must key them: the "
           "caller's own arrays (detached), with the operand recorded as a witness of their "

@@ -87,6 +87,7 @@ from ..cin_analysis import (
     verify_cin_structure,
 )
 from ..cin_lowerer import CINLowerer
+from ..codegen import GeneratedSource
 from ..compilation_context import CompilationContext, CompilerStageId
 from ..compile_options import CompileOptions
 from ..diagnostics import (
@@ -123,7 +124,7 @@ from .assembly_selection import (
 from .lower_llir import assembles_sparse_result, lower_loopir_to_llir
 from .operand_conversion import (
     conversion_format,
-    conversion_source,
+    conversion_generated_source,
     converted_shape,
     level_letters,
 )
@@ -156,14 +157,20 @@ class LoopIRCompiledKernel:
     bindings, and exact canonical CompileOptions state; no cache consumes
     them yet, and the release source-derived cache is untouched.
 
+    ``generated_source`` is the kernel's C++ as code generation gave it, with
+    the lines of the packaged headers it placed (``cpp_source`` is its text).
+
     ``conversions`` are the operand conversions the plan records: the kernel
     reads each converted operand in its converted layout.
-    ``conversion_sources`` holds, in the same order, the C++ of the kernel
-    that converts each one from the layout the program declares for it
-    (:mod:`.operand_conversion`); it is part of the compiled program, and
-    :func:`execute_cin_via_loopir` runs it before the main kernel.  An
-    operand stored in another mode order is converted from that order
-    instead, and the kernel execution returns holds the source that ran.
+    ``conversion_generated_sources`` holds, in the same order, the C++ of the
+    kernel that converts each one from the layout the program declares for it
+    (:mod:`.operand_conversion`), as code generation gave it, with the lines of
+    the packaged headers it placed; ``conversion_sources`` is their text, as
+    ``cpp_source`` is the main kernel's.  The conversion kernels are part of the
+    compiled program, and :func:`execute_cin_via_loopir` runs them before the
+    main kernel.  An operand stored in another mode order is converted from
+    that order instead, and the kernel execution returns holds the sources
+    that ran.
 
     ``result_mode_order`` is the logical mode each storage level of the
     kernel's result holds, as the program declares it: what a caller passes
@@ -186,17 +193,17 @@ class LoopIRCompiledKernel:
     program_text: str
     program_dump: str
     llir_function: llir.Function
-    cpp_source: str
+    generated_source: GeneratedSource
     schedule: Optional[ScheduledLoopIR]
     request_dump: str
     request_identity: str
     conversions: Tuple[OperandConversion, ...] = ()
-    conversion_sources: Tuple[str, ...] = ()
+    conversion_generated_sources: Tuple[GeneratedSource, ...] = ()
     result_mode_order: Tuple[int, ...] = ()
     assembly_decision: Optional[AssemblyDecision] = None
 
     def __post_init__(self) -> None:
-        if len(self.conversion_sources) != len(self.conversions):
+        if len(self.conversion_generated_sources) != len(self.conversions):
             raise TypeError("each conversion needs its conversion kernel source")
         if type(self.request_dump) is not str or not self.request_dump:
             raise TypeError("request_dump must be a non-empty canonical string")
@@ -212,6 +219,17 @@ class LoopIRCompiledKernel:
         expected = hashlib.sha256(self.request_dump.encode("utf-8")).hexdigest()
         if self.request_identity != expected:
             raise TypeError("request_identity must hash the retained request_dump")
+
+    @property
+    def cpp_source(self) -> str:
+        """The kernel's C++ (``generated_source.text``)."""
+        return self.generated_source.text
+
+    @property
+    def conversion_sources(self) -> Tuple[str, ...]:
+        """The C++ of each conversion kernel (``conversion_generated_sources``'
+        text), in the order of ``conversions``."""
+        return tuple(source.text for source in self.conversion_generated_sources)
 
 
 @dataclass(frozen=True)
@@ -1114,7 +1132,7 @@ def _compile_normalized_cin_via_loopir_owned(
     # loops and tensors there.
     lowered_cin = normalized
     lowered_plan = plan
-    conversion_sources: Tuple[str, ...] = ()
+    conversion_generated_sources: Tuple[GeneratedSource, ...] = ()
     if plan is not None and plan.conversions:
         lowered_cin = converted_cin(normalized, plan.conversions)
         lowered_plan = replace(plan, conversions=())
@@ -1137,7 +1155,9 @@ def _compile_normalized_cin_via_loopir_owned(
                 ),
             )
         if plan is not None and plan.conversions:
-            conversion_sources = _conversion_sources(normalized, plan, options)
+            conversion_generated_sources = _conversion_generated_sources(
+                normalized, plan, options
+            )
     except Exception:
         context.fail_stage(lowering_token)
         raise
@@ -1223,7 +1243,7 @@ def _compile_normalized_cin_via_loopir_owned(
 
     from ...ops import _lower_generated_llir
 
-    cpp_source = _lower_generated_llir(llir_function, options, context)
+    generated_source = _lower_generated_llir(llir_function, options, context)
     if declared_result_order is None:
         declared_result_order = tuple(
             level.mode
@@ -1236,20 +1256,20 @@ def _compile_normalized_cin_via_loopir_owned(
         program_text=program_text,
         program_dump=program_dump,
         llir_function=llir_function,
-        cpp_source=cpp_source,
+        generated_source=generated_source,
         schedule=schedule,
         request_dump=request_dump,
         request_identity=request_identity,
         conversions=() if plan is None else plan.conversions,
-        conversion_sources=conversion_sources,
+        conversion_generated_sources=conversion_generated_sources,
         result_mode_order=declared_result_order,
         assembly_decision=assembly_decision,
     )
 
 
-def _conversion_sources(
+def _conversion_generated_sources(
     normalized: IndexStmt, plan: LoopPlan, options: CompileOptions
-) -> Tuple[str, ...]:
+) -> Tuple[GeneratedSource, ...]:
     """The conversion kernel of each operand the plan converts, in plan order.
 
     ``normalized`` is the unconverted program with its runtime shapes bound:
@@ -1268,7 +1288,7 @@ def _conversion_sources(
                 "conversion kernel for",
             )
         sources.append(
-            conversion_source(
+            conversion_generated_source(
                 letters,
                 conversion,
                 tensor.dtype,
@@ -1351,7 +1371,7 @@ def legacy_generated_cpp(
 
     from ...ops import _lower_generated_llir
 
-    return _lower_generated_llir(lowered, options, context)
+    return _lower_generated_llir(lowered, options, context).text
 
 
 def compare_generated_sources(
@@ -1511,7 +1531,7 @@ def execute_cin_via_loopir(
     header_cpp_code = options.build.preamble_source
     prepared_build = _prepare_generated_kernel_build(
         header_cpp_code,
-        kernel.cpp_source,
+        kernel.generated_source,
         options,
         context,
     )
@@ -1522,8 +1542,8 @@ def execute_cin_via_loopir(
         runtime_args, sources_run = _run_conversions(
             kernel, normalized, runtime_args, options
         )
-        if sources_run != kernel.conversion_sources:
-            kernel = replace(kernel, conversion_sources=sources_run)
+        if sources_run != kernel.conversion_generated_sources:
+            kernel = replace(kernel, conversion_generated_sources=sources_run)
         if time_dict is not None:
             time_dict["conversion_time"] = time.time() - start_time
 
@@ -1542,6 +1562,7 @@ def execute_cin_via_loopir(
     end_time = time.time()
     if time_dict is not None:
         time_dict["eval_time"] = end_time - start_time
+        time_dict["kernel_path"] = module.path
 
     result_decl = next(
         decl
@@ -1683,15 +1704,16 @@ def _run_conversions(
     normalized: IndexStmt,
     runtime_args: tuple,
     options: CompileOptions,
-) -> Tuple[tuple, Tuple[str, ...]]:
+) -> Tuple[tuple, Tuple[GeneratedSource, ...]]:
     """Convert each operand the plan converts.
 
     Returns the operands' snapshots and the source of each conversion kernel
     that ran.  A conversion kernel reads its operand as the caller stores it
     and returns the converted tensor, which is wrapped like any kernel
     result: with kernel-result validation on, its index arrays are walked.
-    The compiled program's kernel (``kernel.conversion_sources``) reads the
-    mode order the program declares; an operand stored in another mode order
+    The compiled program's conversion kernel
+    (``kernel.conversion_generated_sources``) reads the mode order the program
+    declares; an operand stored in another mode order
     (the alignment leaves a converted operand as stored) is converted by a
     kernel built for its stored order, the same copy reading its levels in
     that order, so no relayout runs before it.  The kernels are built
@@ -1712,15 +1734,17 @@ def _run_conversions(
     operands = normalized.get_rhs_tensor_vars()
     position_of = {tensor.symbol_id: n for n, tensor in enumerate(operands)}
     tensors = [snapshot.tensor for snapshot in runtime_args]
-    sources_run: List[str] = []
-    for conversion, source in zip(kernel.conversions, kernel.conversion_sources):
+    sources_run: List[GeneratedSource] = []
+    for conversion, source in zip(
+        kernel.conversions, kernel.conversion_generated_sources
+    ):
         position = position_of[conversion.operand_id]
         snapshot = runtime_args[position]
         operand = operands[position]
         rank = len(snapshot.shape)
         stored, declared = _stored_and_declared_orders(snapshot, operand)
         if stored != declared:
-            source = conversion_source(
+            source = conversion_generated_source(
                 _conversion_letters(operand),
                 conversion,
                 snapshot.dtype,

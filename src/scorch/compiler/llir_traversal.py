@@ -1373,7 +1373,8 @@ class LLIRWalker:
         self._walk_var_child(node.var, path + ("var",))
 
     def visit_return(self, node: llir.Return, path: LLIRPath) -> None:
-        self._walk_expr(node.value, path + ("value",))
+        if node.value is not None:
+            self._walk_expr(node.value, path + ("value",))
 
     def visit_var_decl(self, node: llir.VarDecl, path: LLIRPath) -> None:
         self._walk_var_child(node.var, path + ("var",))
@@ -2127,6 +2128,7 @@ class LLIRRewriter:
                 List[llir.Expr],
                 self._rewrite_expr_sequence(node.args, path + ("args",)),
             ),
+            local_callable=getattr(node, "local_callable", None),
         )
 
     def _validated_call_template_args(
@@ -2310,6 +2312,8 @@ class LLIRRewriter:
         return llir.Increment(self._rewrite_var_child(node.var, path + ("var",)))
 
     def rewrite_return(self, node: llir.Return, path: LLIRPath) -> llir.Return:
+        if node.value is None:
+            return llir.Return()
         return llir.Return(self._rewrite_expr(node.value, path + ("value",)))
 
     def rewrite_var_decl(self, node: llir.VarDecl, path: LLIRPath) -> llir.VarDecl:
@@ -2441,7 +2445,11 @@ class LLIRRewriter:
         return llir.BlankLine()
 
     def rewrite_raw_stmt(self, node: llir.RawStmt, path: LLIRPath) -> llir.RawStmt:
-        return llir.RawStmt(code=node.code, add_semicolon=node.add_semicolon)
+        return llir.RawStmt(
+            code=node.code,
+            add_semicolon=node.add_semicolon,
+            declares=node.declares,
+        )
 
     def rewrite_continue(self, node: llir.Continue, path: LLIRPath) -> llir.Continue:
         return llir.Continue()
@@ -2457,6 +2465,7 @@ class LLIRRewriter:
             name=node.name,
             args=args,
             body=cast(List[llir.Stmt], body),
+            interface=node.interface,
         )
 
     def rewrite_function_call_stmt(
@@ -2496,6 +2505,7 @@ class LLIRRewriter:
                 self._rewrite_expr_sequence(node.args, path + ("args",)),
             ),
             result_storage=cast(Optional[llir.ResultStorageMetadata], result_storage),
+            local_callable=getattr(node, "local_callable", None),
         )
 
     def rewrite_member_call_stmt(

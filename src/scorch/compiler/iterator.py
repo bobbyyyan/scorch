@@ -337,14 +337,14 @@ class ModeIterator:
             # if this is the parent-most coordinate level,
             # initialize the bounds using the size of the crd array
             if self.level == 0 and self.level_type == LevelType.COORDINATE:
-                # int pB0_end = B0_crd.size(0);
+                # int pB0_end = B0_crd_length;
                 if self.iterator_var_end_value_llir:
                     stmts.append(
                         llir.VarInit(
                             var=self.get_iterator_var_end_var_llir(),
-                            value=llir.FunctionCall(
-                                name=f"{self.tensor_var.name}{self.level}_crd_tensor.size",
-                                args=[llir.Literal(0)],
+                            value=llir.Var(
+                                name=f"{self.tensor_var.name}{self.level}_crd_length",
+                                type=llir.DataType.INT64,
                             ),
                         )
                     )
@@ -390,14 +390,14 @@ class ModeIterator:
                         value=llir.Literal(0),
                     )
                 )
-                # int pB0_end = B0_crd.size(0);
+                # int pB0_end = B0_crd_length;
                 if self.iterator_var_end_value_llir:
                     stmts.append(
                         llir.VarInit(
                             var=self.get_iterator_var_end_var_llir(),
-                            value=llir.FunctionCall(
-                                name=f"{self.tensor_var.name}{self.level}_crd_tensor.size",
-                                args=[llir.Literal(0)],
+                            value=llir.Var(
+                                name=f"{self.tensor_var.name}{self.level}_crd_length",
+                                type=llir.DataType.INT64,
                             ),
                         )
                     )
@@ -528,23 +528,20 @@ class ModeIterator:
                 )
 
         if self.level_type == LevelType.COORDINATE:
-            self.iterator_var_begin_value_llir = llir.Var(
-                name=(
-                    f"p{self._tensor_var.name}{self._level - 1}"
-                    if self.parent_index_var
-                    else f"{self._tensor_var.name}{self._level}_pos[0]"
-                ),
-                type=llir.DataType.INT,
+            self.iterator_var_begin_value_llir = (
+                llir.Var(
+                    name=f"p{self._tensor_var.name}{self._level - 1}",
+                    type=llir.DataType.INT,
+                )
+                if self.parent_index_var
+                else self._compressed_position_access(0)
             )
             self.iterator_var_end_var_llir = llir.Var(
                 name=f"p{self._tensor_var.name}{self._level}_end",
                 type=llir.DataType.INT,
             )
             if not self.parent_index_var:
-                self.iterator_var_end_value_llir = llir.Var(
-                    f"{self._tensor_var.name}{self._level}_pos[1]",
-                    type=llir.DataType.INT,
-                )
+                self.iterator_var_end_value_llir = self._compressed_position_access(1)
             self.coord_var_llir = llir.Var(
                 name=merged_coordinate_name(self.index_var.name, self._tensor_var.name),
                 type=llir.DataType.INT,

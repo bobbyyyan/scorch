@@ -12,6 +12,11 @@ from scorch.compiler.llir_traversal import (
     LLIRStatementValue,
     LLIRTraversalError,
 )
+from scorch.compiler.torch_cpp_abi import (
+    result_array_data,
+    result_array_empty,
+    result_array_from_vector,
+)
 
 
 def _var(name: str, data_type: llir.DataType = llir.DataType.NO_TYPE) -> llir.Var:
@@ -358,30 +363,20 @@ def test_fill_base_offset_loads_are_detached_and_never_deduplicated() -> None:
 
 
 def test_known_nnz_coordinate_owner_pair_is_detached_without_lexical_rewrite() -> None:
+    # A coordinate level's result array and its pointer, as the result assembler
+    # emits them (scorch.compiler.torch_cpp_abi).
     source: List[llir.Stmt] = [
         llir.VarInit(
-            _var("Result0_crd_torch", llir.DataType.TORCH_TENSOR),
-            llir.FunctionCall(
-                "torch::empty",
-                (
-                    llir.Array(
-                        (_var("_known_nnz", llir.DataType.INT64),),
-                        llir.DataType.INT64,
-                    ),
-                    llir.QualifiedName(
-                        "torch",
-                        "kInt",
-                        llir.DataType.TORCH_SCALAR_TYPE,
-                    ),
-                ),
+            _var("Result0_crd_array", llir.DataType.SCORCH_ARRAY),
+            result_array_empty(
+                _var("_known_nnz", llir.DataType.INT64), llir.DataType.INT
             ),
         ),
         llir.VarInit(
             _var("Result0_crd", llir.DataType.PTR_INT),
-            llir.MemberCall(
-                _var("Result0_crd_torch", llir.DataType.TORCH_TENSOR),
-                "data_ptr",
-                template_args=(llir.DataType.INT,),
+            result_array_data(
+                _var("Result0_crd_array", llir.DataType.SCORCH_ARRAY),
+                llir.DataType.INT,
             ),
         ),
     ]
@@ -396,45 +391,38 @@ def test_known_nnz_coordinate_owner_pair_is_detached_without_lexical_rewrite() -
     assert first is not source
     assert second is not first
     assert all(rewritten is not original for rewritten, original in zip(first, source))
-    first_owner = cast(llir.VarInit, first[0])
-    second_owner = cast(llir.VarInit, second[0])
-    source_owner = cast(llir.VarInit, source[0])
-    first_extent = cast(
-        llir.Array,
-        cast(llir.FunctionCall, first_owner.value).args[0],
+
+    def allocation(statements: List[llir.Stmt]) -> llir.FunctionCall:
+        return cast(llir.FunctionCall, cast(llir.VarInit, statements[0]).value)
+
+    def receiver(statements: List[llir.Stmt]) -> llir.Var:
+        pointer = cast(llir.VarInit, statements[1])
+        return cast(llir.Var, cast(llir.MemberCall, pointer.value).base)
+
+    first_call, second_call, source_call = (
+        allocation(first),
+        allocation(second),
+        allocation(source),
     )
-    second_extent = cast(
-        llir.Array,
-        cast(llir.FunctionCall, second_owner.value).args[0],
-    )
-    source_extent = cast(
-        llir.Array,
-        cast(llir.FunctionCall, source_owner.value).args[0],
-    )
-    first_pointer = cast(llir.VarInit, first[1])
-    second_pointer = cast(llir.VarInit, second[1])
-    source_pointer = cast(llir.VarInit, source[1])
-    first_receiver = cast(llir.Var, cast(llir.MemberCall, first_pointer.value).base)
-    second_receiver = cast(llir.Var, cast(llir.MemberCall, second_pointer.value).base)
-    source_receiver = cast(llir.Var, cast(llir.MemberCall, source_pointer.value).base)
-    assert first_extent is not source_extent
-    assert second_extent is not first_extent
-    assert first_extent.values[0] is not source_extent.values[0]
-    assert second_extent.values[0] is not first_extent.values[0]
-    assert first_receiver is not source_receiver
-    assert second_receiver is not first_receiver
+    assert first_call is not source_call
+    assert second_call is not first_call
+    for index in (0, 1):  # scorch_call, then the count
+        assert first_call.args[index] is not source_call.args[index]
+        assert second_call.args[index] is not first_call.args[index]
+    assert receiver(first) is not receiver(source)
+    assert receiver(second) is not receiver(first)
     assert _cpp(first) == (
-        "torch::Tensor Result0_crd_torch = "
-        "torch::empty({_known_nnz}, torch::kInt);\n"
-        "int* Result0_crd = Result0_crd_torch.data_ptr<int>();"
+        "::scorch_array Result0_crd_array = "
+        "::scorch_array_empty<int>(scorch_call, _known_nnz);\n"
+        "int* Result0_crd = Result0_crd_array.data<int>();"
     )
 
-    cast(llir.Var, first_extent.values[0]).name = "owned_extent"
-    first_receiver.name = "owned_receiver"
-    assert cast(llir.Var, source_extent.values[0]).name == "_known_nnz"
-    assert cast(llir.Var, second_extent.values[0]).name == "_known_nnz"
-    assert source_receiver.name == "Result0_crd_torch"
-    assert second_receiver.name == "Result0_crd_torch"
+    cast(llir.Var, first_call.args[1]).name = "owned_extent"
+    receiver(first).name = "owned_receiver"
+    assert cast(llir.Var, source_call.args[1]).name == "_known_nnz"
+    assert cast(llir.Var, second_call.args[1]).name == "_known_nnz"
+    assert receiver(source).name == "Result0_crd_array"
+    assert receiver(second).name == "Result0_crd_array"
 
 
 def _independent_single_step_add() -> llir.Add:
@@ -675,22 +663,18 @@ def test_direct_initialized_vector_is_detached_but_not_classified_as_dynamic() -
     assert cast(llir.DirectInit, source[0]).var.name == "packed_storage"
 
 
-def test_dynamic_vector_pass_detaches_without_rewriting_qualified_dtype() -> None:
+def test_dynamic_vector_pass_detaches_vector_moves_and_qualified_names() -> None:
+    # A vector moved into a result array (scorch.compiler.torch_cpp_abi) and a
+    # namespace-qualified constant: the pass copies both and rewrites neither.
     source: List[llir.Stmt] = [
         llir.VarInit(
-            _var("tensor", llir.DataType.TORCH_TENSOR),
-            llir.FunctionCall(
-                "scorch_tensor_from_vector",
-                (
-                    llir.FunctionCall("std::move", (_var("values"),)),
-                    llir.QualifiedName(
-                        "torch",
-                        "kFloat32",
-                        llir.DataType.TORCH_SCALAR_TYPE,
-                    ),
-                ),
-            ),
-        )
+            _var("values_array", llir.DataType.SCORCH_ARRAY),
+            result_array_from_vector(_var("values", llir.DataType.STD_VECTOR_FLOAT32)),
+        ),
+        llir.VarInit(
+            _var("extent", llir.DataType.SIZE_T),
+            llir.QualifiedName("std", "dynamic_extent", llir.DataType.SIZE_T),
+        ),
     ]
 
     first = rewrite_dynamic_vector_accesses(
@@ -702,20 +686,23 @@ def test_dynamic_vector_pass_detaches_without_rewriting_qualified_dtype() -> Non
         DYNAMIC_VECTOR_ACCESS_CONTEXT,
     )
 
-    def dtype_leaf(statements: List[llir.Stmt]) -> llir.QualifiedName:
-        initializer = cast(llir.VarInit, statements[0])
-        call = cast(llir.FunctionCall, initializer.value)
-        return cast(llir.QualifiedName, call.args[1])
+    def moved_vector(statements: List[llir.Stmt]) -> llir.Var:
+        call = cast(llir.FunctionCall, cast(llir.VarInit, statements[0]).value)
+        move = cast(llir.FunctionCall, call.args[1])
+        return cast(llir.Var, move.args[0])
 
-    original_dtype = dtype_leaf(source)
-    first_dtype = dtype_leaf(first)
-    second_dtype = dtype_leaf(second)
-    assert original_dtype == first_dtype == second_dtype
-    assert original_dtype is not first_dtype
-    assert first_dtype is not second_dtype
+    def qualified_leaf(statements: List[llir.Stmt]) -> llir.QualifiedName:
+        return cast(llir.QualifiedName, cast(llir.VarInit, statements[1]).value)
+
+    assert first == second == source
+    for leaf in (moved_vector, qualified_leaf):
+        assert leaf(source) == leaf(first) == leaf(second)
+        assert leaf(source) is not leaf(first)
+        assert leaf(first) is not leaf(second)
     assert _cpp(first) == (
-        "torch::Tensor tensor = "
-        "scorch_tensor_from_vector(std::move(values), torch::kFloat32);"
+        "::scorch_array values_array = "
+        "::scorch_array_from_vector(scorch_call, std::move(values));\n"
+        "size_t extent = std::dynamic_extent;"
     )
 
 

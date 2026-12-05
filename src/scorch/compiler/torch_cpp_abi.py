@@ -1,4 +1,10 @@
-"""Structured Torch/C++ ABI construction shared by compiler lowering stages."""
+"""The interface of a generated kernel (csrc/kernel_abi.h), built for both compilers' lowering.
+
+A generated kernel includes no torch: its function takes the call scorch_ops passes, binds
+its inputs from it, and hands its result arrays back through it
+(csrc/kernel_runtime.h).  scorch_ops validates each call against the interface table
+the kernel exports (:meth:`TorchCppKernelABI.interface`).
+"""
 
 import math
 from dataclasses import dataclass, replace
@@ -25,10 +31,7 @@ from ..exceptions import (
     shape_capacity_error,
 )
 from ..format import MAX_INDEX_POSITION, LevelType
-from ..utils import (
-    dtype_to_c_datatype,
-    get_pytorch_c_dtype_name,
-)
+from ..utils import dtype_to_c_datatype
 
 _MAX_INT64 = (1 << 63) - 1
 _MAX_KERNEL_RANK = 64
@@ -53,18 +56,18 @@ _DENSE_BOUNDED_IN_KERNEL_CODE = 3
 #: Post-op kinds (``cin.PostOp``) that combine a value with a post-op tensor's entry at
 #: the same position, and the update each one emits.
 BINARY_POST_OPS = {"add": llir.AssignOp.ADD_ASSIGN, "mul": llir.AssignOp.MUL_ASSIGN}
-#: Post-op kinds applied to the value alone, by csrc/header.h's ``scorch_<kind>``.
+#: Post-op kinds applied to the value alone, by csrc/kernel_support.h's ``scorch_<kind>``.
 UNARY_POST_OPS = frozenset({"relu", "gelu", "tanh", "sigmoid"})
 #: The unary kinds whose function maps zero to zero (``sigmoid(0)`` is 1/2), the only
 #: ones a sparse result can take: its unstored entries are zero and stay so.
 ZERO_PRESERVING_POST_OPS = frozenset({"relu", "gelu", "tanh"})
 
-#: csrc/header.h: the call that holds one dense block of the result to the position bound.
+#: csrc/kernel_support.h: the call that holds one dense block of the result to the position bound.
 DENSE_BLOCK_CHECK = "scorch_check_dense_block"
-#: csrc/header.h: the call that holds a compressed level the two-pass assembly counted to
+#: csrc/kernel_support.h: the call that holds a compressed level the two-pass assembly counted to
 #: the position bound, before the level is allocated (:func:`level_total_check`).
 LEVEL_TOTAL_CHECK = "scorch_check_level_total"
-#: csrc/header.h: the call that holds a drained sparse workspace to the position bound
+#: csrc/kernel_support.h: the call that holds a drained sparse workspace to the position bound
 #: before the kernel reads it back (:func:`drained_entries_check`).
 DRAINED_ENTRIES_CHECK = "scorch_check_drained_entries"
 
@@ -79,7 +82,7 @@ def level_total_check(
     allocated: the fill pass stores every prefix-sum entry, and every position it fills,
     as ``int``.  ``compressed_below`` is whether a compressed level follows, whose
     position array has one entry more.  The call refuses with
-    ``index_position_exceeds_int32`` (csrc/header.h, ``scorch_check_level_total``).  Both
+    ``index_position_exceeds_int32`` (csrc/kernel_support.h, ``scorch_check_level_total``).  Both
     compilers emit it from here: the shipped two-pass pass
     (compressed_where_openmp_pass.py) and the new compiler's reconstruction of the same
     function (``_ParallelSparseWorkspaceLowering`` in its lower_llir.py).
@@ -102,6 +105,7 @@ def level_total_check(
             llir.Literal(bool(compressed_below), llir.DataType.BOOL),
             llir.Literal(level, llir.DataType.INT),
         ],
+        local_callable=False,
     )
 
 
@@ -110,8 +114,8 @@ def drained_entries_check(entries: llir.Var) -> llir.FunctionCallStmt:
 
     Emitted after a drain that fills a coordinate tensor's arrays through the int64_t
     counter ``entries``, before the kernel reads that tensor back with ``int`` positions
-    (``int pT0_end = T0_crd_tensor.size(0)``).  The call refuses with
-    ``index_position_exceeds_int32`` (csrc/header.h, ``scorch_check_drained_entries``).
+    (``int pT0_end = T0_crd_length``).  The call refuses with
+    ``index_position_exceeds_int32`` (csrc/kernel_support.h, ``scorch_check_drained_entries``).
     """
 
     if type(entries) is not llir.Var or entries.type is not llir.DataType.INT64:
@@ -122,6 +126,7 @@ def drained_entries_check(entries: llir.Var) -> llir.FunctionCallStmt:
     return llir.FunctionCallStmt(
         name=DRAINED_ENTRIES_CHECK,
         args=[llir.Var(name=entries.name, type=entries.type)],
+        local_callable=False,
     )
 
 
@@ -168,7 +173,7 @@ def dense_block_check(
     pending position ``p<result><first_level - 1>`` -- and narrowed to ``int`` as they
     are formed, before anything is stored.  The call refuses, with
     ``index_position_exceeds_int32``, a block whose end would pass the bound
-    (csrc/header.h, ``scorch_check_dense_block``).
+    (csrc/kernel_support.h, ``scorch_check_dense_block``).
 
     Every site that grows a dense block calls this, and nothing else emits the call.  The
     shipped lowering keeps a record of the levels its body bounds and passes it as
@@ -214,6 +219,7 @@ def dense_block_check(
             llir.Literal(first, llir.DataType.INT),
             llir.Literal(last, llir.DataType.INT),
         ],
+        local_callable=False,
     )
 
 
@@ -397,87 +403,175 @@ def _refuse_unaddressable_dense_prefix(
         positions *= extent
 
 
-def tensor_storage_member(tensor_name: str, *members: str) -> llir.MemberAccess:
-    """Build a fresh nested member path rooted at one generated ``Tensor``."""
+#: csrc/kernel_abi.h, ``ScorchKernelDtype``: the element types a kernel's interface names.
+_KERNEL_DTYPE_NAME = {
+    torch.float32: "SCORCH_KERNEL_FLOAT32",
+    torch.float64: "SCORCH_KERNEL_FLOAT64",
+    torch.int32: "SCORCH_KERNEL_INT32",
+    torch.int64: "SCORCH_KERNEL_INT64",
+    torch.int8: "SCORCH_KERNEL_INT8",
+    torch.uint8: "SCORCH_KERNEL_UINT8",
+}
 
-    if type(tensor_name) is not str or not tensor_name.isidentifier():
-        raise ScorchTypeError(
-            "tensor storage root must be a non-empty identifier",
-            code="kernel_identifier_invalid",
-        )
-    if not members:
-        raise ScorchTypeError(
-            "tensor storage member path cannot be empty",
-            code="internal_argument_type_invalid",
-        )
-    expression: llir.Expr = llir.Var(
-        name=tensor_name,
-        type=llir.DataType.TACO_TENSOR,
-    )
-    for member in members:
-        expression = llir.MemberAccess(base=expression, member=member)
-    return cast(llir.MemberAccess, expression)
+#: The parameter of every generated kernel's function: the call scorch_ops passes
+#: (csrc/kernel_abi.h, ``ScorchKernelCall``). Its LLIR name is no C++ identifier, and
+#: codegen spells it with one that nothing else in the function uses (``llir.KERNEL_CALL``).
+KERNEL_CALL_NAME = llir.KERNEL_CALL
+
+#: csrc/kernel_runtime.h's helpers, as a kernel's code calls them: qualified from the
+#: global namespace, so that no variable of the kernel hides one, whatever its tensors,
+#: indices and workspaces are named (an input named ``scorch_input`` binds
+#: ``scorch_input_shape``, and an unqualified call would then name that variable).
+RESULT_SHAPE_HELPER = "::scorch_result_shape"
+INPUT_SHAPE_HELPER = "::scorch_input_shape"
+INPUT_LEVEL_HELPER = "::scorch_input_level"
+INPUT_LEVEL_LENGTH_HELPER = "::scorch_input_level_length"
+INPUT_VALUES_HELPER = "::scorch_input_values"
+INPUT_VALUES_LENGTH_HELPER = "::scorch_input_values_length"
+EXTRA_VALUES_HELPER = "::scorch_extra_values"
+ARRAY_EMPTY_HELPER = "::scorch_array_empty"
+ARRAY_FROM_VECTOR_HELPER = "::scorch_array_from_vector"
+RESULT_ASSIGN_HELPER = "::scorch_result_assign"
 
 
-def mode_index_tensor(tensor_name: str, level: int, slot: int) -> llir.ArrayAccess:
-    """Build a fresh access to one Torch tensor in the mode-index ABI argument."""
+def kernel_call() -> llir.Var:
+    """A fresh reference to the kernel function's parameter (``llir.KERNEL_CALL``)."""
 
-    if type(tensor_name) is not str or not tensor_name.isidentifier():
-        raise ScorchTypeError(
-            "mode-index tensor root must be a non-empty identifier",
-            code="kernel_identifier_invalid",
-        )
-    if type(level) is not int or level < 0:
-        raise ScorchTypeError(
-            "mode-index level must be a non-negative int",
-            code="internal_argument_type_invalid",
-        )
-    if type(slot) is not int or slot < 0:
-        raise ScorchTypeError(
-            "mode-index slot must be a non-negative int",
-            code="internal_argument_type_invalid",
-        )
-    return llir.ArrayAccess(
-        array=llir.ArrayAccess(
-            array=llir.Var(
-                name=f"{tensor_name}_mode_indices",
-                type=llir.DataType.STD_VECTOR_2D_TORCH_TENSOR,
-            ),
-            index=llir.Literal(level, llir.DataType.INT),
-        ),
-        index=llir.Literal(slot, llir.DataType.INT),
+    return llir.Var(
+        name=KERNEL_CALL_NAME, type=llir.DataType.CONST_PTR_SCORCH_KERNEL_CALL
     )
 
 
-def tensor_data_ptr(receiver: llir.Expr, data_type: llir.DataType) -> llir.MemberCall:
-    """Build a typed ``receiver.data_ptr<T>()`` expression."""
-
-    if not isinstance(receiver, llir.Expr):
+def _position(value: int, what: str) -> llir.Literal:
+    if type(value) is not int or value < 0:
         raise ScorchTypeError(
-            "tensor data_ptr receiver must be an LLIR Expr",
+            f"{what} must be a non-negative int",
+            code="internal_argument_type_invalid",
+        )
+    return llir.Literal(value, llir.DataType.INT)
+
+
+def _call_helper(
+    name: str,
+    args: Sequence[llir.Expr],
+    template_args: Sequence[llir.DataType] = (),
+) -> llir.FunctionCall:
+    """``name<template_args>(scorch_call, args...)``: a csrc/kernel_runtime.h helper,
+    ``name`` one of the ``*_HELPER`` spellings above."""
+
+    for data_type in template_args:
+        if type(data_type) is not llir.DataType:
+            raise ScorchTypeError(
+                f"{name}'s template argument must be a DataType",
+                code="internal_argument_type_invalid",
+            )
+    return llir.FunctionCall(
+        name=name,
+        args=(kernel_call(), *args),
+        template_args=tuple(template_args),
+    )
+
+
+def input_level_array(
+    input_index: int, slot: int, data_type: llir.DataType
+) -> llir.FunctionCall:
+    """``::scorch_input_level<T>(scorch_call, input, slot)``: one of an input's index
+    arrays; level ``l``'s arrays are slots ``2l`` (positions, or the coordinates of a
+    coordinate level) and ``2l + 1`` (a compressed level's coordinates)."""
+
+    return _call_helper(
+        INPUT_LEVEL_HELPER,
+        (_position(input_index, "input index"), _position(slot, "level slot")),
+        (data_type,),
+    )
+
+
+def input_level_length(input_index: int, slot: int) -> llir.FunctionCall:
+    """``::scorch_input_level_length(scorch_call, input, slot)``: that array's
+    entries."""
+
+    return _call_helper(
+        INPUT_LEVEL_LENGTH_HELPER,
+        (_position(input_index, "input index"), _position(slot, "level slot")),
+    )
+
+
+def input_values(input_index: int, data_type: llir.DataType) -> llir.FunctionCall:
+    """``::scorch_input_values<T>(scorch_call, input)``."""
+
+    return _call_helper(
+        INPUT_VALUES_HELPER, (_position(input_index, "input index"),), (data_type,)
+    )
+
+
+def input_values_length(input_index: int) -> llir.FunctionCall:
+    """``::scorch_input_values_length(scorch_call, input)``: the input's stored
+    values."""
+
+    return _call_helper(
+        INPUT_VALUES_LENGTH_HELPER, (_position(input_index, "input index"),)
+    )
+
+
+def result_array_empty(count: llir.Expr, element: llir.DataType) -> llir.FunctionCall:
+    """``::scorch_array_empty<T>(scorch_call, count)``: a new uninitialized result array of
+    ``count`` elements, from torch's CPU allocator in scorch_ops."""
+
+    if not isinstance(count, llir.Expr):
+        raise ScorchTypeError(
+            "a result array's count must be an LLIR expression",
+            code="internal_argument_type_invalid",
+        )
+    return _call_helper(ARRAY_EMPTY_HELPER, (count,), (element,))
+
+
+def result_array_from_vector(vector: llir.Var) -> llir.FunctionCall:
+    """``::scorch_array_from_vector(scorch_call, std::move(vector))``: a result array that
+    takes over a ``std::vector``'s buffer without a copy."""
+
+    if type(vector) is not llir.Var:
+        raise ScorchTypeError(
+            "a result array is moved from a named vector",
+            code="internal_argument_type_invalid",
+        )
+    return _call_helper(
+        ARRAY_FROM_VECTOR_HELPER,
+        (llir.FunctionCall(name="std::move", args=(vector,)),),
+    )
+
+
+def result_array_data(array: llir.Expr, data_type: llir.DataType) -> llir.MemberCall:
+    """``array.data<T>()``: a result array's first element."""
+
+    if not isinstance(array, llir.Expr):
+        raise ScorchTypeError(
+            "a result array's data receiver must be an LLIR expression",
             code="internal_argument_type_invalid",
         )
     if type(data_type) is not llir.DataType:
         raise ScorchTypeError(
-            "tensor data_ptr template argument must be a DataType",
+            "a result array's data template argument must be a DataType",
             code="internal_argument_type_invalid",
         )
-    return llir.MemberCall(
-        base=receiver,
-        member="data_ptr",
-        template_args=(data_type,),
-    )
+    return llir.MemberCall(base=array, member="data", template_args=(data_type,))
 
 
-def mode_position_length(tensor_name: str, level: int) -> llir.MemberCall:
-    """Build ``<tensor>_mode_indices[level][0].numel()``: the entry count of the
-    position array :meth:`KernelTensorABI.emit_level_array_bindings` binds as
-    ``<tensor><level>_pos`` for a compressed level."""
+def mode_position_length(tensor_name: str, level: int) -> llir.Var:
+    """``<tensor><level>_pos_length``: the entry count of the position array
+    :meth:`KernelTensorABI.emit_level_array_bindings` binds as ``<tensor><level>_pos``
+    for a compressed level, bound beside it."""
 
-    return llir.MemberCall(
-        base=mode_index_tensor(tensor_name, level, 0),
-        member="numel",
-    )
+    if type(tensor_name) is not str or not tensor_name.isidentifier():
+        raise ScorchTypeError(
+            "position array owner must be a non-empty identifier",
+            code="kernel_identifier_invalid",
+        )
+    if type(level) is not int or level < 0:
+        raise ScorchTypeError(
+            "position array level must be a non-negative int",
+            code="internal_argument_type_invalid",
+        )
+    return llir.Var(name=f"{tensor_name}{level}_pos_length", type=llir.DataType.INT64)
 
 
 @dataclass(frozen=True)
@@ -575,11 +669,33 @@ class KernelTensorABI:
         self._validate()
         return tuple(_LEVEL_KIND_CODE[level] for level in self.level_types)
 
-    def emit_level_array_bindings(self) -> List[llir.Stmt]:
-        """Build fresh dense extents and sparse mode-index pointer bindings."""
+    def emit_level_array_bindings(self, input_index: int) -> List[llir.Stmt]:
+        """Build fresh dense extents and sparse index-array bindings for the call's input
+        ``input_index``: each index array as a pointer and, beside it, its entry count.
+        """
 
         self._validate()
         stmts: List[llir.Stmt] = []
+
+        def array(level: int, slot: int, suffix: str) -> List[llir.Stmt]:
+            return [
+                llir.VarInit(
+                    var=llir.Var(
+                        name=f"{self.name}{level}_{suffix}",
+                        type=llir.DataType.PTR_INT,
+                        is_restrict=True,
+                    ),
+                    value=input_level_array(input_index, slot, llir.DataType.INT),
+                ),
+                llir.VarInit(
+                    var=llir.Var(
+                        name=f"{self.name}{level}_{suffix}_length",
+                        type=llir.DataType.INT64,
+                    ),
+                    value=input_level_length(input_index, slot),
+                ),
+            ]
+
         for level, level_type in enumerate(self.level_types):
             if level_type == LevelType.DENSE:
                 stmts.append(
@@ -591,7 +707,7 @@ class KernelTensorABI:
                         value=llir.ArrayAccess(
                             array=llir.Var(
                                 name=f"{self.name}_shape",
-                                type=llir.DataType.STD_VECTOR_INT,
+                                type=llir.DataType.INT64_SPAN,
                             ),
                             index=llir.Literal(
                                 value=level,
@@ -601,75 +717,34 @@ class KernelTensorABI:
                     )
                 )
             elif level_type == LevelType.COMPRESSED:
-                stmts.append(
-                    llir.VarInit(
-                        var=llir.Var(
-                            name=f"{self.name}{level}_pos",
-                            type=llir.DataType.PTR_INT,
-                            is_restrict=True,
-                        ),
-                        value=tensor_data_ptr(
-                            mode_index_tensor(self.name, level, 0),
-                            llir.DataType.INT,
-                        ),
-                    )
-                )
-                stmts.append(
-                    llir.VarInit(
-                        var=llir.Var(
-                            name=f"{self.name}{level}_crd",
-                            type=llir.DataType.PTR_INT,
-                            is_restrict=True,
-                        ),
-                        value=tensor_data_ptr(
-                            mode_index_tensor(self.name, level, 1),
-                            llir.DataType.INT,
-                        ),
-                    )
-                )
+                stmts.extend(array(level, 2 * level, "pos"))
+                stmts.extend(array(level, 2 * level + 1, "crd"))
             elif level_type == LevelType.COORDINATE:
-                stmts.append(
-                    llir.VarInit(
-                        var=llir.Var(
-                            name=f"{self.name}{level}_crd_tensor",
-                            type=llir.DataType.TORCH_TENSOR,
-                        ),
-                        value=mode_index_tensor(self.name, level, 0),
-                    )
-                )
-                stmts.append(
-                    llir.VarInit(
-                        var=llir.Var(
-                            name=f"{self.name}{level}_crd",
-                            type=llir.DataType.PTR_INT,
-                            is_restrict=True,
-                        ),
-                        value=tensor_data_ptr(
-                            mode_index_tensor(self.name, level, 0),
-                            llir.DataType.INT,
-                        ),
-                    )
-                )
+                stmts.extend(array(level, 2 * level, "crd"))
         return stmts
 
-    def emit_value_pointer(self) -> llir.VarInit:
+    def emit_value_pointer(self, input_index: int) -> llir.VarInit:
         """Build a fresh typed pointer binding for this tensor's values."""
 
         self._validate()
-        data_type = dtype_to_c_datatype(self.dtype)
         return llir.VarInit(
             var=llir.Var(
                 name=f"{self.name}_val",
                 type=llir.DataType.ptr_type(self.dtype),
                 is_restrict=True,
             ),
-            value=tensor_data_ptr(
-                llir.Var(
-                    name=f"{self.name}_values",
-                    type=llir.DataType.TORCH_TENSOR,
-                ),
-                data_type,
-            ),
+            value=input_values(input_index, dtype_to_c_datatype(self.dtype)),
+        )
+
+    def interface(self) -> llir.KernelTensorInterface:
+        """This input in the kernel's interface table (csrc/kernel_abi.h)."""
+
+        return llir.KernelTensorInterface(
+            name=self.name,
+            dtype=_KERNEL_DTYPE_NAME[self.dtype],
+            level_kinds=self._level_kind_codes(),
+            mode_order=self.mode_order,
+            shape=self.shape,
         )
 
 
@@ -711,30 +786,6 @@ def index_extent_bindings(
         for argument, level in sorted(dimensions[key])
     )
     return index_names, bindings
-
-
-def _int_initializer_list(
-    values: Tuple[int, ...],
-    element_type: llir.DataType,
-) -> llir.Array:
-    """Build one typed initializer list from validated ABI integer metadata."""
-
-    if type(values) is not tuple or any(type(value) is not int for value in values):
-        raise ScorchTypeError(
-            "initializer-list values must be an immutable int tuple",
-            code="internal_argument_type_invalid",
-        )
-    if type(element_type) is not llir.DataType:
-        raise ScorchTypeError(
-            "initializer-list element type must be a DataType",
-            code="internal_argument_type_invalid",
-        )
-    return llir.Array(
-        values=tuple(
-            llir.Literal(value=value, data_type=element_type) for value in values
-        ),
-        data_type=element_type,
-    )
 
 
 @dataclass(frozen=True)
@@ -1084,206 +1135,94 @@ class TorchCppKernelABI:
             )
 
     def emit_arguments(self) -> List[llir.Var]:
-        """Build a fresh ordered public function-argument list."""
+        """The function's parameters: the call alone (csrc/kernel_abi.h)."""
 
         self._validate()
-        arguments = [
-            llir.Var(
-                name="result_shape",
-                type=llir.DataType.STD_VECTOR_INT,
-            )
-        ]
-        for tensor in self.input_tensors:
-            arguments.extend(
-                [
-                    llir.Var(
-                        name=f"{tensor.name}_shape",
-                        type=llir.DataType.STD_VECTOR_INT,
-                    ),
-                    llir.Var(
-                        name=f"{tensor.name}_mode_indices",
-                        type=llir.DataType.STD_VECTOR_2D_TORCH_TENSOR,
-                    ),
-                    llir.Var(
-                        name=f"{tensor.name}_values",
-                        type=llir.DataType.TORCH_TENSOR,
-                    ),
-                ]
-            )
-        for name in self.extra_tensor_names:
-            arguments.append(
-                llir.Var(
-                    name=f"{name}_values",
-                    type=llir.DataType.TORCH_TENSOR,
-                )
-            )
-        return arguments
+        return [kernel_call()]
 
-    def emit_validation(self) -> List[llir.FunctionCallStmt]:
-        """Build fresh validation calls in exact public-argument order."""
+    def emit_entry_bindings(self) -> List[llir.Stmt]:
+        """Bind the call's shapes under the names the body reads: ``result_shape`` and
+        ``<input>_shape``, in storage-level order.
+
+        First in the body, where the entry validation was when the kernel validated its own
+        arguments; scorch_ops now runs that validation, with the constants of
+        :meth:`interface`, before it calls the kernel (csrc/generated_kernel.cpp).
+        """
 
         self._validate()
-        validation = [
-            llir.FunctionCallStmt(
-                name="scorch_native::validate_jit_result_shape",
-                args=(
-                    llir.Var(
-                        name="result_shape",
-                        type=llir.DataType.STD_VECTOR_INT,
-                    ),
-                    _int_initializer_list(
-                        self.result_shape,
-                        llir.DataType.INT64,
-                    ),
-                    # The result's layout: its bound depends on which levels are dense,
-                    # and on which dense blocks the body bounds itself
-                    # (csrc/native_abi.h, check_result_positions).
-                    _int_initializer_list(
-                        self._result_level_kinds(),
-                        llir.DataType.INT,
-                    ),
-                    llir.Literal(
-                        value=self.function_name,
-                        data_type=llir.DataType.STRING,
-                    ),
+        # The interface is read here so that a kernel whose body record is missing fails
+        # at the same point as when this method emitted the entry checks.
+        self.interface()
+        bindings: List[llir.Stmt] = [
+            llir.VarInit(
+                var=llir.Var(name="result_shape", type=llir.DataType.INT64_SPAN),
+                value=_call_helper(
+                    RESULT_SHAPE_HELPER,
+                    (_position(self.result_rank, "result rank"),),
                 ),
             )
         ]
-        for tensor in self.input_tensors:
-            validation.append(
-                llir.FunctionCallStmt(
-                    name="scorch_native::validate_jit_tensor",
-                    args=(
-                        llir.Literal(
-                            value=self.function_name,
-                            data_type=llir.DataType.STRING,
-                        ),
-                        llir.Literal(
-                            value=tensor.name,
-                            data_type=llir.DataType.STRING,
-                        ),
-                        llir.Var(
-                            name=f"{tensor.name}_shape",
-                            type=llir.DataType.STD_VECTOR_INT,
-                        ),
-                        llir.Var(
-                            name=f"{tensor.name}_mode_indices",
-                            type=llir.DataType.STD_VECTOR_2D_TORCH_TENSOR,
-                        ),
-                        llir.Var(
-                            name=f"{tensor.name}_values",
-                            type=llir.DataType.TORCH_TENSOR,
-                        ),
-                        llir.QualifiedName(
-                            namespace="torch",
-                            name=get_pytorch_c_dtype_name(tensor.dtype),
-                            data_type=llir.DataType.TORCH_SCALAR_TYPE,
-                        ),
-                        _int_initializer_list(
-                            tensor._level_kind_codes(),
-                            llir.DataType.INT,
-                        ),
-                        _int_initializer_list(
-                            tensor.mode_order,
-                            llir.DataType.INT,
-                        ),
-                        _int_initializer_list(
-                            tensor.shape,
-                            llir.DataType.INT64,
+        for input_index, tensor in enumerate(self.input_tensors):
+            bindings.append(
+                llir.VarInit(
+                    var=llir.Var(
+                        name=f"{tensor.name}_shape", type=llir.DataType.INT64_SPAN
+                    ),
+                    value=_call_helper(
+                        INPUT_SHAPE_HELPER,
+                        (
+                            _position(input_index, "input index"),
+                            _position(len(tensor.level_types), "input rank"),
                         ),
                     ),
                 )
             )
-        if self.extra_tensor_names:
-            if self.extra_tensor_dtype is None:
-                raise ScorchAssertionError(
-                    "self.extra_tensor_dtype is not None",
-                    code="extra_tensor_dtype_missing",
-                )
-            for name in self.extra_tensor_names:
-                validation.append(
-                    llir.FunctionCallStmt(
-                        name="scorch_native::validate_jit_extra_tensor",
-                        args=(
-                            llir.Var(
-                                name=f"{name}_values",
-                                type=llir.DataType.TORCH_TENSOR,
-                            ),
-                            llir.QualifiedName(
-                                namespace="torch",
-                                name=get_pytorch_c_dtype_name(self.extra_tensor_dtype),
-                                data_type=llir.DataType.TORCH_SCALAR_TYPE,
-                            ),
-                            llir.Literal(
-                                value=self.function_name,
-                                data_type=llir.DataType.STRING,
-                            ),
-                            llir.Literal(
-                                value=f"{name}_values",
-                                data_type=llir.DataType.STRING,
-                            ),
-                            # Read at the result's cell: it must hold that many values.
-                            llir.Var(
-                                name="result_shape",
-                                type=llir.DataType.STD_VECTOR_INT,
-                            ),
-                        ),
-                    )
-                )
-        extent_check = self._emit_index_extent_check()
-        if extent_check is not None:
-            validation.append(extent_check)
-        return validation
+        return bindings
 
-    def _emit_index_extent_check(self) -> Optional[llir.FunctionCallStmt]:
-        """The entry's comparison of the extents its indices are bound to, or ``None``
-        when every such extent was compared at construction.  Last of the entry checks:
-        each shape argument's rank has been checked by then (the call checks it too)."""
+    def interface(self) -> llir.KernelInterface:
+        """The kernel's interface table: the constants scorch_ops validates a call with, in
+        the order and with the messages the kernel's own entry checks had."""
 
+        self._validate()
         bindings = self._entry_checked_bindings()
-        if not bindings:
-            return None
         indices = sorted({index for index, _, _ in bindings})
         renumbered = {index: position for position, index in enumerate(indices)}
-        # Each argument's shape parameter is "<argument>_shape" (emit_arguments).
-        argument_names = ["result"] + [tensor.name for tensor in self.input_tensors]
-        # The shape arguments go last and by reference (the helper is variadic), so the
-        # call takes no address.
-        return llir.FunctionCallStmt(
-            name="scorch_native::validate_jit_index_extents",
-            args=(
-                llir.Literal(value=self.function_name, data_type=llir.DataType.STRING),
-                llir.Array(
-                    values=tuple(
-                        llir.Literal(value=name, data_type=llir.DataType.STRING)
-                        for name in argument_names
-                    ),
-                    data_type=llir.DataType.STRING,
-                ),
-                llir.Array(
-                    values=tuple(
-                        llir.Literal(
-                            value=self.index_names[index],
-                            data_type=llir.DataType.STRING,
-                        )
-                        for index in indices
-                    ),
-                    data_type=llir.DataType.STRING,
-                ),
-                _int_initializer_list(
-                    tuple(
-                        part
-                        for index, argument, level in bindings
-                        for part in (renumbered[index], argument, level)
-                    ),
-                    llir.DataType.INT,
-                ),
-                *(
-                    llir.Var(
-                        name=f"{argument}_shape", type=llir.DataType.STD_VECTOR_INT
-                    )
-                    for argument in argument_names
-                ),
+        extra_dtype = (
+            _KERNEL_DTYPE_NAME[self.extra_tensor_dtype]
+            if self.extra_tensor_names and self.extra_tensor_dtype is not None
+            else None
+        )
+        if self.extra_tensor_names and extra_dtype is None:
+            raise ScorchAssertionError(
+                "self.extra_tensor_dtype is not None",
+                code="extra_tensor_dtype_missing",
+            )
+        return llir.KernelInterface(
+            function_name=self.function_name,
+            result_level_types=tuple(
+                _LEVEL_KIND_CODE[level_type] for level_type in self.result_level_types
+            ),
+            # The result's layout: its bound depends on which levels are dense, and on
+            # which dense blocks the body bounds itself (csrc/native_abi.h,
+            # check_result_positions).
+            result_level_kinds=self._result_level_kinds(),
+            result_shape=self.result_shape,
+            inputs=tuple(tensor.interface() for tensor in self.input_tensors),
+            # Read at the result's cell: each must hold that many values.
+            extra_names=tuple(f"{name}_values" for name in self.extra_tensor_names),
+            extra_dtype=extra_dtype,
+            # The comparison of the extents the indices are bound to, when an extent
+            # was unknown at construction (each known one was compared then).
+            extent_argument_names=(
+                ("result", *(tensor.name for tensor in self.input_tensors))
+                if bindings
+                else ()
+            ),
+            extent_index_names=tuple(self.index_names[index] for index in indices),
+            extent_bindings=tuple(
+                part
+                for index, argument, level in bindings
+                for part in (renumbered[index], argument, level)
             ),
         )
 
@@ -1292,17 +1231,28 @@ class TorchCppKernelABI:
 
         self._validate()
         stmts: List[llir.Stmt] = []
-        for tensor in self.input_tensors:
+        for input_index, tensor in enumerate(self.input_tensors):
             stmts.append(llir.BlankLine())
             stmts.append(llir.Comment(f"Get {tensor.name}'s level & value arrays"))
-            stmts.extend(tensor.emit_level_array_bindings())
-            stmts.append(tensor.emit_value_pointer())
+            stmts.extend(tensor.emit_level_array_bindings(input_index))
+            stmts.append(tensor.emit_value_pointer(input_index))
         return stmts
 
+    def input_values_length(self, tensor_name: str) -> llir.FunctionCall:
+        """The number of values input ``tensor_name`` stores."""
+
+        self._validate()
+        for input_index, tensor in enumerate(self.input_tensors):
+            if tensor.name == tensor_name:
+                return input_values_length(input_index)
+        raise ScorchValueError(
+            f"{tensor_name!r} is not an input of this kernel",
+            code="kernel_identifier_invalid",
+        )
+
     def bound_position_arrays(self) -> FrozenSet[str]:
-        """The ``<tensor><level>_pos`` names the input prologue binds from a
-        mode-index argument, whose entry count :func:`mode_position_length`
-        reads."""
+        """The ``<tensor><level>_pos`` names the input prologue binds from the call,
+        whose entry count :func:`mode_position_length` reads."""
 
         self._validate()
         return frozenset(
@@ -1331,32 +1281,33 @@ class TorchCppKernelABI:
                     type=ptr_type,
                     is_restrict=True,
                 ),
-                value=tensor_data_ptr(
-                    llir.Var(
-                        name=f"{name}_values",
-                        type=llir.DataType.TORCH_TENSOR,
-                    ),
-                    c_dtype,
+                value=_call_helper(
+                    EXTRA_VALUES_HELPER,
+                    (_position(extra_index, "post-op tensor index"),),
+                    (c_dtype,),
                 ),
             )
-            for name in self.extra_tensor_names
+            for extra_index, name in enumerate(self.extra_tensor_names)
         ]
 
     def signature(self) -> Tuple[llir.DataType, str, List[llir.Var]]:
-        """The frozen public signature: return type, name, fresh arguments.
+        """The frozen signature: return type, name, fresh arguments.
 
         One source for the spelling :meth:`assemble_function` emits, so a
         boundary that needs to state what the signature *must* be can ask for
         it rather than restating the policy.  Every call is a pure function of
         this frozen metadata and returns freshly built, unshared arguments, so
-        asking twice cannot alias the assembled function's own state.
+        asking twice cannot alias the assembled function's own state.  The
+        function returns nothing: it hands its result to scorch_ops
+        (:meth:`ResultTensorAssembler.emit_storage_epilogue`).
         """
 
         self._validate()
-        return (llir.DataType.TACO_TENSOR, self.function_name, self.emit_arguments())
+        return (llir.DataType.VOID, self.function_name, self.emit_arguments())
 
     def assemble_function(self, body: List[llir.Stmt]) -> llir.Function:
-        """Wrap one verified body in a fresh ABI-owned function signature.
+        """Wrap one verified body in a fresh ABI-owned function signature, with the
+        interface table the kernel library exports beside it.
 
         :meth:`signature` validates this frozen metadata before doing anything,
         so it is the single validation of one assembly; the body type-check does
@@ -1376,6 +1327,7 @@ class TorchCppKernelABI:
             name=name,
             args=args,
             body=list(body),
+            interface=self.interface(),
         )
 
 
@@ -1519,7 +1471,7 @@ class ResultTensorAssembler:
                 )
 
     def _values_owner(self) -> llir.Var:
-        """A reference to ``{name}_values_torch``, the tensor every assembly path
+        """A reference to ``{name}_values_array``, the tensor every assembly path
         stores as the result's values.
 
         Every reference to it in this file is built here.  A fresh node per call:
@@ -1527,7 +1479,7 @@ class ResultTensorAssembler:
         """
 
         return llir.Var(
-            name=f"{self.name}_values_torch", type=llir.DataType.TORCH_TENSOR
+            name=f"{self.name}_values_array", type=llir.DataType.SCORCH_ARRAY
         )
 
     def _decided_value_post_ops(
@@ -1558,7 +1510,7 @@ class ResultTensorAssembler:
         (``validate``).
 
         The values are read through a fresh pointer into
-        ``{name}_values_torch``, the tensor every assembly path stores as the
+        ``{name}_values_array``, the tensor every assembly path stores as the
         result's values.  The loop's thread count is chosen from its length,
         as for the parallel initialization loops.
         """
@@ -1615,8 +1567,7 @@ class ResultTensorAssembler:
                     llir.Assign(
                         var=target(),
                         value=llir.FunctionCall(
-                            name=f"scorch_{kind}",
-                            args=[target()],
+                            name=f"scorch_{kind}", args=[target()], local_callable=False
                         ),
                         op=llir.AssignOp.ASSIGN,
                     )
@@ -1625,7 +1576,7 @@ class ResultTensorAssembler:
             llir.Comment("Apply the post-ops to every stored value"),
             llir.VarInit(
                 var=values_reference(is_restrict=True),
-                value=tensor_data_ptr(self._values_owner(), c_datatype),
+                value=result_array_data(self._values_owner(), c_datatype),
             ),
             llir.VarInit(
                 var=count_reference(),
@@ -1849,7 +1800,7 @@ class ResultTensorAssembler:
                 code="internal_argument_type_invalid",
             )
 
-        owner_name = f"{self.name}1_pos_torch"
+        owner_name = f"{self.name}1_pos_array"
         pointer_name = f"{self.name}1_pos_data"
 
         def bound_reference() -> llir.Var:
@@ -1859,7 +1810,7 @@ class ResultTensorAssembler:
             return llir.Var(name=offsets_name, type=offsets_type)
 
         def owner_reference() -> llir.Var:
-            return llir.Var(name=owner_name, type=llir.DataType.TORCH_TENSOR)
+            return llir.Var(name=owner_name, type=llir.DataType.SCORCH_ARRAY)
 
         def pointer_reference() -> llir.Var:
             return llir.Var(name=pointer_name, type=llir.DataType.PTR_INT)
@@ -1870,32 +1821,20 @@ class ResultTensorAssembler:
         return [
             llir.VarInit(
                 var=owner_reference(),
-                value=llir.FunctionCall(
-                    name="torch::empty",
-                    args=(
-                        llir.Array(
-                            values=(
-                                llir.Cast(
-                                    expr=llir.Add(
-                                        bound_reference(),
-                                        llir.Literal(1, llir.DataType.INT),
-                                    ),
-                                    data_type=llir.DataType.INT64,
-                                ),
-                            ),
-                            data_type=llir.DataType.INT64,
+                value=result_array_empty(
+                    llir.Cast(
+                        expr=llir.Add(
+                            bound_reference(),
+                            llir.Literal(1, llir.DataType.INT),
                         ),
-                        llir.QualifiedName(
-                            namespace="torch",
-                            name="kInt",
-                            data_type=llir.DataType.TORCH_SCALAR_TYPE,
-                        ),
+                        data_type=llir.DataType.INT64,
                     ),
+                    llir.DataType.INT,
                 ),
             ),
             llir.VarInit(
                 var=pointer_reference(),
-                value=tensor_data_ptr(
+                value=result_array_data(
                     owner_reference(),
                     llir.DataType.INT,
                 ),
@@ -2010,32 +1949,20 @@ class ResultTensorAssembler:
                     code="internal_argument_type_invalid",
                 )
 
-            owner_name = f"{self.name}{level}_crd_torch"
+            owner_name = f"{self.name}{level}_crd_array"
             statements.extend(
                 (
                     llir.VarInit(
                         var=llir.Var(
                             name=owner_name,
-                            type=llir.DataType.TORCH_TENSOR,
+                            type=llir.DataType.SCORCH_ARRAY,
                         ),
-                        value=llir.FunctionCall(
-                            name="torch::empty",
-                            args=(
-                                llir.Array(
-                                    values=(
-                                        llir.Var(
-                                            name=total_name,
-                                            type=total_type,
-                                        ),
-                                    ),
-                                    data_type=llir.DataType.INT64,
-                                ),
-                                llir.QualifiedName(
-                                    namespace="torch",
-                                    name="kInt",
-                                    data_type=llir.DataType.TORCH_SCALAR_TYPE,
-                                ),
+                        value=result_array_empty(
+                            llir.Var(
+                                name=total_name,
+                                type=total_type,
                             ),
+                            llir.DataType.INT,
                         ),
                     ),
                     llir.VarInit(
@@ -2043,10 +1970,10 @@ class ResultTensorAssembler:
                             name=f"{self.name}{level}_crd_data",
                             type=llir.DataType.PTR_INT,
                         ),
-                        value=tensor_data_ptr(
+                        value=result_array_data(
                             llir.Var(
                                 name=owner_name,
-                                type=llir.DataType.TORCH_TENSOR,
+                                type=llir.DataType.SCORCH_ARRAY,
                             ),
                             llir.DataType.INT,
                         ),
@@ -2148,36 +2075,24 @@ class ResultTensorAssembler:
 
         statements: List[llir.Stmt] = []
         for level, parent_total in zip(range(2, self.levels), total_vars[:-1]):
-            owner_name = f"{self.name}{level}_pos_torch"
+            owner_name = f"{self.name}{level}_pos_array"
             pointer_name = f"{self.name}{level}_pos_data"
             statements.extend(
                 (
                     llir.VarInit(
                         var=llir.Var(
                             name=owner_name,
-                            type=llir.DataType.TORCH_TENSOR,
+                            type=llir.DataType.SCORCH_ARRAY,
                         ),
-                        value=llir.FunctionCall(
-                            name="torch::empty",
-                            args=(
-                                llir.Array(
-                                    values=(
-                                        llir.Add(
-                                            llir.Var(
-                                                name=parent_total.name,
-                                                type=parent_total.type,
-                                            ),
-                                            llir.Literal(1, llir.DataType.INT),
-                                        ),
-                                    ),
-                                    data_type=llir.DataType.INT64,
+                        value=result_array_empty(
+                            llir.Add(
+                                llir.Var(
+                                    name=parent_total.name,
+                                    type=parent_total.type,
                                 ),
-                                llir.QualifiedName(
-                                    namespace="torch",
-                                    name="kInt",
-                                    data_type=llir.DataType.TORCH_SCALAR_TYPE,
-                                ),
+                                llir.Literal(1, llir.DataType.INT),
                             ),
+                            llir.DataType.INT,
                         ),
                     ),
                     llir.VarInit(
@@ -2185,10 +2100,10 @@ class ResultTensorAssembler:
                             name=pointer_name,
                             type=llir.DataType.PTR_INT,
                         ),
-                        value=tensor_data_ptr(
+                        value=result_array_data(
                             llir.Var(
                                 name=owner_name,
-                                type=llir.DataType.TORCH_TENSOR,
+                                type=llir.DataType.SCORCH_ARRAY,
                             ),
                             llir.DataType.INT,
                         ),
@@ -2211,7 +2126,7 @@ class ResultTensorAssembler:
         self,
         total_var: llir.Var,
     ) -> List[llir.Stmt]:
-        """Build Torch-owned values from one exact compressed cardinality."""
+        """Build the result values from one exact compressed cardinality."""
 
         if type(self) is not ResultTensorAssembler:
             raise ScorchTypeError(
@@ -2289,7 +2204,6 @@ class ResultTensorAssembler:
 
         try:
             c_datatype = dtype_to_c_datatype(self.dtype)
-            dtype_name = get_pytorch_c_dtype_name(self.dtype)
             pointer_type = llir.DataType.ptr_type(c_datatype)
         except (KeyError, ValueError) as failure:
             raise ScorchValueError(
@@ -2305,29 +2219,19 @@ class ResultTensorAssembler:
         return [
             llir.VarInit(
                 var=self._values_owner(),
-                value=llir.FunctionCall(
-                    name="torch::empty",
-                    args=(
-                        llir.Array(
-                            values=(total_reference(),),
-                            data_type=llir.DataType.INT64,
-                        ),
-                        llir.QualifiedName(
-                            namespace="torch",
-                            name=dtype_name,
-                            data_type=llir.DataType.TORCH_SCALAR_TYPE,
-                        ),
-                    ),
+                value=result_array_empty(
+                    total_reference(),
+                    c_datatype,
                 ),
             ),
             llir.VarInit(
                 var=llir.Var(name=pointer_name, type=pointer_type),
-                value=tensor_data_ptr(self._values_owner(), c_datatype),
+                value=result_array_data(self._values_owner(), c_datatype),
             ),
         ]
 
     def emit_value_array_init(self) -> List[llir.Stmt]:
-        """Emit Torch-owned known-size storage or a dynamic ``std::vector``."""
+        """Emit known-size result storage or a dynamic ``std::vector``."""
         if type(self) is not ResultTensorAssembler:
             raise ScorchTypeError(
                 "value array initialization requires an exact " "ResultTensorAssembler",
@@ -2373,31 +2277,19 @@ class ResultTensorAssembler:
             stmts.append(
                 llir.VarInit(
                     var=self._values_owner(),
-                    value=llir.FunctionCall(
-                        name="torch::empty",
-                        args=[
-                            llir.Array(
-                                values=(
-                                    llir.Var(
-                                        name=f"{self.name}_capacity",
-                                        type=llir.DataType.INT64,
-                                    ),
-                                ),
-                                data_type=llir.DataType.INT64,
-                            ),
-                            llir.QualifiedName(
-                                namespace="torch",
-                                name=get_pytorch_c_dtype_name(self.dtype),
-                                data_type=llir.DataType.TORCH_SCALAR_TYPE,
-                            ),
-                        ],
+                    value=result_array_empty(
+                        llir.Var(
+                            name=f"{self.name}_capacity",
+                            type=llir.DataType.INT64,
+                        ),
+                        dtype_to_c_datatype(self.dtype),
                     ),
                 )
             )
             # DELIBERATELY UNMARKED, and it is a vocabulary question rather than
             # an oversight.  This DECLARES ``{R}_values`` as a pointer into the
-            # Torch tensor; it neither reads nor writes the storage's contents,
-            # and its value expression names ``{R}_values_torch``, a different
+            # result array; it neither reads nor writes the storage's contents,
+            # and its value expression names ``{R}_values_array``, a different
             # thing.  ``ResultStorageArray``'s docstring excludes the two-phase
             # pass's ``_data`` pointers and the ``p{R}{L}`` cursor on the same
             # ground, so a marker here would claim an access the statement does
@@ -2412,7 +2304,7 @@ class ResultTensorAssembler:
                         type=llir.DataType.ptr_type(c_datatype),
                         is_restrict=True,
                     ),
-                    value=tensor_data_ptr(
+                    value=result_array_data(
                         self._values_owner(),
                         c_datatype,
                     ),
@@ -2422,7 +2314,7 @@ class ResultTensorAssembler:
             # Zero the whole dense buffer before the parallel += accumulate. The
             # generated kernel accumulates into C, so it needs the full buffer
             # zeroed (not empty-rows-only like the prebuilt SpMM). scorch_zero_dense
-            # (scorch/csrc/header.h) parallelizes that zero across cores for large
+            # (scorch/csrc/kernel_support.h) parallelizes that zero across cores for large
             # outputs — where the serial memset was a big fraction of runtime — and
             # falls back to a single memset below SCORCH_MEMSET_GRAIN_BYTES. Takes
             # the element count; it computes the byte span internally.
@@ -2449,6 +2341,7 @@ class ResultTensorAssembler:
                     result_storage=self.result_storage_marker(
                         (llir.ResultStorageArray.VALUES, None, True)
                     ),
+                    local_callable=False,
                 )
             )
         elif self.known_nnz_var:
@@ -2456,24 +2349,12 @@ class ResultTensorAssembler:
             stmts.append(
                 llir.VarInit(
                     var=self._values_owner(),
-                    value=llir.FunctionCall(
-                        name="torch::empty",
-                        args=[
-                            llir.Array(
-                                values=(
-                                    llir.Var(
-                                        name=self.known_nnz_var,
-                                        type=llir.DataType.INT64,
-                                    ),
-                                ),
-                                data_type=llir.DataType.INT64,
-                            ),
-                            llir.QualifiedName(
-                                namespace="torch",
-                                name=get_pytorch_c_dtype_name(self.dtype),
-                                data_type=llir.DataType.TORCH_SCALAR_TYPE,
-                            ),
-                        ],
+                    value=result_array_empty(
+                        llir.Var(
+                            name=self.known_nnz_var,
+                            type=llir.DataType.INT64,
+                        ),
+                        dtype_to_c_datatype(self.dtype),
                     ),
                 )
             )
@@ -2483,7 +2364,7 @@ class ResultTensorAssembler:
                         name=f"{self.name}_values",
                         type=llir.DataType.ptr_type(c_datatype),
                     ),
-                    value=tensor_data_ptr(
+                    value=result_array_data(
                         self._values_owner(),
                         c_datatype,
                     ),
@@ -2527,7 +2408,7 @@ class ResultTensorAssembler:
             if level_type == LevelType.COMPRESSED:
                 if self._has_fixed_position_count(i):
                     # A dense parent fixes the exact position-array length.
-                    # Size a standard vector once, then transfer it to Torch
+                    # Size a standard vector once, then transfer it to scorch_ops
                     # without a copy. Parent coordinates are ABI-validated
                     # against this same extent before the generated loop.
                     stmts.append(
@@ -2639,32 +2520,20 @@ class ResultTensorAssembler:
 
             elif level_type == LevelType.COORDINATE:
                 if self.known_nnz_var:
-                    # Known-size coordinate arrays are Torch-owned from creation.
+                    # Known-size coordinate arrays are result arrays from creation.
                     stmts.extend(
                         [
                             llir.VarInit(
                                 var=llir.Var(
-                                    name=f"{self.name}{i}_crd_torch",
-                                    type=llir.DataType.TORCH_TENSOR,
+                                    name=f"{self.name}{i}_crd_array",
+                                    type=llir.DataType.SCORCH_ARRAY,
                                 ),
-                                value=llir.FunctionCall(
-                                    name="torch::empty",
-                                    args=(
-                                        llir.Array(
-                                            values=(
-                                                llir.Var(
-                                                    name=self.known_nnz_var,
-                                                    type=llir.DataType.INT64,
-                                                ),
-                                            ),
-                                            data_type=llir.DataType.INT64,
-                                        ),
-                                        llir.QualifiedName(
-                                            namespace="torch",
-                                            name="kInt",
-                                            data_type=(llir.DataType.TORCH_SCALAR_TYPE),
-                                        ),
+                                value=result_array_empty(
+                                    llir.Var(
+                                        name=self.known_nnz_var,
+                                        type=llir.DataType.INT64,
                                     ),
+                                    llir.DataType.INT,
                                 ),
                             ),
                             llir.VarInit(
@@ -2672,10 +2541,10 @@ class ResultTensorAssembler:
                                     name=f"{self.name}{i}_crd",
                                     type=llir.DataType.PTR_INT,
                                 ),
-                                value=tensor_data_ptr(
+                                value=result_array_data(
                                     llir.Var(
-                                        name=f"{self.name}{i}_crd_torch",
-                                        type=llir.DataType.TORCH_TENSOR,
+                                        name=f"{self.name}{i}_crd_array",
+                                        type=llir.DataType.SCORCH_ARRAY,
                                     ),
                                     llir.DataType.INT,
                                 ),
@@ -2725,51 +2594,34 @@ class ResultTensorAssembler:
         elif level_type == LevelType.COMPRESSED:
             values = (
                 llir.Var(
-                    name=f"{tensor_level_name}_pos_torch",
-                    type=llir.DataType.TORCH_TENSOR,
+                    name=f"{tensor_level_name}_pos_array",
+                    type=llir.DataType.SCORCH_ARRAY,
                 ),
                 llir.Var(
-                    name=f"{tensor_level_name}_crd_torch",
-                    type=llir.DataType.TORCH_TENSOR,
+                    name=f"{tensor_level_name}_crd_array",
+                    type=llir.DataType.SCORCH_ARRAY,
                 ),
             )
         elif level_type == LevelType.COORDINATE:
             values = (
                 llir.Var(
-                    name=f"{tensor_level_name}_crd_torch",
-                    type=llir.DataType.TORCH_TENSOR,
+                    name=f"{tensor_level_name}_crd_array",
+                    type=llir.DataType.SCORCH_ARRAY,
                 ),
             )
         else:
             raise ScorchValueError(
                 f"unsupported result level type {level_type}", code="level_type_unknown"
             )
-        return llir.Array(
-            values=values,
-            data_type=llir.DataType.STD_VECTOR_TORCH_TENSOR,
-        )
-
-    def emit_result_declaration(self) -> llir.VarDecl:
-        """Declare one fresh ABI result owner from this frozen snapshot."""
-
-        if type(self) is not ResultTensorAssembler:
-            raise ScorchTypeError(
-                "result declaration requires an exact ResultTensorAssembler",
-                code="internal_argument_type_invalid",
-            )
-        self.validate()
-        return llir.VarDecl(
-            var=llir.Var(
-                name=self.name,
-                type=llir.DataType.TACO_TENSOR,
-            )
-        )
+        return llir.Array(values=values, data_type=llir.DataType.SCORCH_ARRAY)
 
     def emit_storage_epilogue(self) -> List[llir.Stmt]:
-        """Assign result storage and return without moving dynamic buffers.
+        """Hand the result to scorch_ops and return.
 
-        Every assembly path ends here, the compressed two-phase one included, so
-        the value post-ops (``emit_value_post_ops``) are emitted here first.
+        ``::scorch_result_assign(scorch_call, {{...}, ...}, values)`` names each level's
+        arrays and the values (csrc/kernel_runtime.h).  Every assembly path ends here, the
+        compressed two-phase one included, so the value post-ops
+        (``emit_value_post_ops``) are emitted here first.
         """
 
         if type(self) is not ResultTensorAssembler:
@@ -2781,35 +2633,25 @@ class ResultTensorAssembler:
         self._decided_value_post_ops("emit_storage_epilogue")
         return [
             *self.emit_value_post_ops(),
-            llir.Assign(
-                var=tensor_storage_member(
-                    self.name,
-                    "storage",
-                    "index",
-                    "mode_indices",
-                ),
-                value=llir.Array(
-                    values=tuple(
-                        self._get_mode_index_set(i, level_type)
-                        for i, level_type in enumerate(self.level_types)
+            llir.FunctionCallStmt(
+                name=RESULT_ASSIGN_HELPER,
+                args=[
+                    kernel_call(),
+                    llir.Array(
+                        values=tuple(
+                            self._get_mode_index_set(i, level_type)
+                            for i, level_type in enumerate(self.level_types)
+                        ),
+                        data_type=llir.DataType.SCORCH_RESULT_LEVEL,
                     ),
-                    data_type=llir.DataType.STD_VECTOR_2D_TORCH_TENSOR,
-                ),
+                    self._values_owner(),
+                ],
             ),
-            llir.Assign(
-                var=tensor_storage_member(self.name, "storage", "value"),
-                value=self._values_owner(),
-            ),
-            llir.Return(
-                value=llir.Var(
-                    name=self.name,
-                    type=llir.DataType.TACO_TENSOR,
-                )
-            ),
+            llir.Return(),
         ]
 
     def emit_final_assembly(self) -> List[llir.Stmt]:
-        """Move dynamic buffers to Torch, assign indices/values, and return."""
+        """Move dynamic buffers into result arrays, hand the result over, and return."""
         if type(self) is not ResultTensorAssembler:
             raise ScorchTypeError(
                 "final assembly requires an exact ResultTensorAssembler",
@@ -2819,16 +2661,10 @@ class ResultTensorAssembler:
         self._decided_value_post_ops("emit_final_assembly")
         stmts: List[llir.Stmt] = []
 
-        # TacoTensor decl
-        stmts.extend(
-            [
-                llir.Comment("Assemble final result"),
-                self.emit_result_declaration(),
-            ]
-        )
+        stmts.append(llir.Comment("Assemble final result"))
 
-        # Move dynamic index vectors into Torch storage contexts. Known-size
-        # coordinate tensors were allocated before the compute loop.
+        # Move dynamic index vectors into result arrays, without a copy. Known-size
+        # coordinate arrays were allocated before the compute loop.
         for i, level_type in enumerate(self.level_types):
             tensor_level_name = f"{self.name}{i}"
 
@@ -2837,27 +2673,14 @@ class ResultTensorAssembler:
                     stmts.append(
                         llir.VarInit(
                             var=llir.Var(
-                                name=f"{tensor_level_name}_pos_torch",
-                                type=llir.DataType.TORCH_TENSOR,
+                                name=f"{tensor_level_name}_pos_array",
+                                type=llir.DataType.SCORCH_ARRAY,
                             ),
-                            value=llir.FunctionCall(
-                                name="scorch_tensor_from_vector",
-                                args=[
-                                    llir.FunctionCall(
-                                        name="std::move",
-                                        args=[
-                                            llir.Var(
-                                                name=f"{tensor_level_name}_pos",
-                                                type=llir.DataType.STD_VECTOR_C_INT,
-                                            )
-                                        ],
-                                    ),
-                                    llir.QualifiedName(
-                                        namespace="torch",
-                                        name="kInt",
-                                        data_type=llir.DataType.TORCH_SCALAR_TYPE,
-                                    ),
-                                ],
+                            value=result_array_from_vector(
+                                llir.Var(
+                                    name=f"{tensor_level_name}_pos",
+                                    type=llir.DataType.STD_VECTOR_C_INT,
+                                ),
                             ),
                         )
                     )
@@ -2868,27 +2691,14 @@ class ResultTensorAssembler:
                     stmts.append(
                         llir.VarInit(
                             var=llir.Var(
-                                name=f"{tensor_level_name}_crd_torch",
-                                type=llir.DataType.TORCH_TENSOR,
+                                name=f"{tensor_level_name}_crd_array",
+                                type=llir.DataType.SCORCH_ARRAY,
                             ),
-                            value=llir.FunctionCall(
-                                name="scorch_tensor_from_vector",
-                                args=[
-                                    llir.FunctionCall(
-                                        name="std::move",
-                                        args=[
-                                            llir.Var(
-                                                name=f"{tensor_level_name}_crd",
-                                                type=llir.DataType.STD_VECTOR_C_INT,
-                                            )
-                                        ],
-                                    ),
-                                    llir.QualifiedName(
-                                        namespace="torch",
-                                        name="kInt",
-                                        data_type=llir.DataType.TORCH_SCALAR_TYPE,
-                                    ),
-                                ],
+                            value=result_array_from_vector(
+                                llir.Var(
+                                    name=f"{tensor_level_name}_crd",
+                                    type=llir.DataType.STD_VECTOR_C_INT,
+                                ),
                             ),
                         )
                     )
@@ -2897,26 +2707,13 @@ class ResultTensorAssembler:
             stmts.append(
                 llir.VarInit(
                     var=self._values_owner(),
-                    value=llir.FunctionCall(
-                        name="scorch_tensor_from_vector",
-                        args=[
-                            llir.FunctionCall(
-                                name="std::move",
-                                args=[
-                                    llir.Var(
-                                        name=f"{self.name}_values",
-                                        type=llir.DataType.std_vector_type(
-                                            dtype_to_c_datatype(self.dtype)
-                                        ),
-                                    )
-                                ],
+                    value=result_array_from_vector(
+                        llir.Var(
+                            name=f"{self.name}_values",
+                            type=llir.DataType.std_vector_type(
+                                dtype_to_c_datatype(self.dtype)
                             ),
-                            llir.QualifiedName(
-                                namespace="torch",
-                                name=get_pytorch_c_dtype_name(self.dtype),
-                                data_type=llir.DataType.TORCH_SCALAR_TYPE,
-                            ),
-                        ],
+                        ),
                     ),
                 )
             )

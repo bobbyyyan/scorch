@@ -1185,16 +1185,24 @@ def _all_raw_codes(value: object) -> List[str]:
     return codes
 
 
-def _all_call_stmt_names(value: object) -> List[str]:
+#: The calls the kernel's entry makes to bind its shapes, and only the entry
+#: (``TorchCppKernelABI.emit_entry_bindings``): they mark it, as the entry validation
+#: calls did when the kernel validated its own arguments.
+_ENTRY_CALLS = frozenset({"::scorch_result_shape", "::scorch_input_shape"})
+
+
+def _all_call_names(value: object) -> List[str]:
+    """Every call's name, statement or expression."""
+
     names: List[str] = []
-    if type(value) is llir.FunctionCallStmt:
-        names.append(cast(llir.FunctionCallStmt, value).name)
+    if type(value) in (llir.FunctionCallStmt, llir.FunctionCall):
+        names.append(cast(llir.FunctionCall, value).name)
     if isinstance(value, llir.Node):
         for child in vars(value).values():
-            names.extend(_all_call_stmt_names(child))
+            names.extend(_all_call_names(child))
     elif isinstance(value, (list, tuple)):
         for child in value:
-            names.extend(_all_call_stmt_names(child))
+            names.extend(_all_call_names(child))
     return names
 
 
@@ -1299,12 +1307,11 @@ def test_production_routes_the_detached_list_at_the_original_optimization_seam(
         pass_spec: SparsePrefetchPassSpec = SparsePrefetchPassSpec(),
     ) -> LLIRStatementListPassResult:
         events.append("sparse_prefetch")
+        assert _ENTRY_CALLS.isdisjoint(_all_call_names(artifact.statements))
         assert not any(
-            "validate_jit_tensor" in marker
-            for marker in (
-                *_all_raw_codes(artifact.statements),
-                *_all_call_stmt_names(artifact.statements),
-            )
+            entry in code
+            for code in _all_raw_codes(artifact.statements)
+            for entry in _ENTRY_CALLS
         )
         result = original_sparse(manager, artifact, pass_spec)
         assert _mutable_ir_ids(artifact.statements).isdisjoint(
@@ -1356,12 +1363,11 @@ def test_production_routes_the_detached_list_at_the_original_optimization_seam(
     ) -> LLIRStatementListPassResult:
         events.append("factor_hoist")
         assert artifact.statements is detached_single_output[-1]
+        assert _ENTRY_CALLS.isdisjoint(_all_call_names(artifact.statements))
         assert not any(
-            "validate_jit_tensor" in marker
-            for marker in (
-                *_all_raw_codes(artifact.statements),
-                *_all_call_stmt_names(artifact.statements),
-            )
+            entry in code
+            for code in _all_raw_codes(artifact.statements)
+            for entry in _ENTRY_CALLS
         )
         result = original_factor(manager, artifact, pass_spec)
         assert _mutable_ir_ids(artifact.statements).isdisjoint(
@@ -1376,12 +1382,11 @@ def test_production_routes_the_detached_list_at_the_original_optimization_seam(
         pass_spec: DynamicVectorAccessPassSpec = DynamicVectorAccessPassSpec(),
     ) -> LLIRRewritePassResult[List[llir.Stmt]]:
         events.append("dynamic_vector")
-        assert any(
-            "validate_jit_tensor" in name
-            for name in _all_call_stmt_names(artifact.value)
-        )
+        assert _ENTRY_CALLS <= set(_all_call_names(artifact.value))
         assert not any(
-            "validate_jit_tensor" in code for code in _all_raw_codes(artifact.value)
+            entry in code
+            for code in _all_raw_codes(artifact.value)
+            for entry in _ENTRY_CALLS
         )
         assert all(
             any(statement is candidate for candidate in artifact.value)
@@ -1440,9 +1445,16 @@ def test_production_routes_the_detached_list_at_the_original_optimization_seam(
     assert second_lowerer.llir_pass_run_records == lowerer.llir_pass_run_records
     # The result check names the level kinds, {0, 0}, where it named the rank (0038).
     # 2694 with the entry's index-extent check (validate_jit_index_extents), one line.
-    assert len(cpp) == 2694
+    # As a kernel library (csrc/kernel_abi.h) the body takes the call and binds its
+    # arguments through csrc/kernel_runtime.h; the entry checks' constants, the
+    # index-extent bindings included, are the interface table after it.  The loop
+    # nest is main's, byte for byte.  3955.
+    # 4009 with the kernel-runtime helpers and the result array type named from the
+    # global namespace (::scorch_result_shape, ::scorch_array) and scorch_native::span
+    # for std::span (C++17); with those spellings reverted the text is the 3955 above.
+    assert len(cpp) == 4009
     assert hashlib.sha256(cpp.encode()).hexdigest() == (
-        "2fe1cd7d2f4207dda09e42a0af100ed3cb57b06a0d485db59366ac4da9574f40"
+        "bfa55ef20a6169ab1fe590ff156dd67291ba5db568d4ea0f40bf6f9acee8b784"
     )
     assert "int pA1_end = A1_pos[pA0 + 1];" in cpp
     assert "pA1 < pA1_end; pA1++" in cpp
@@ -1593,16 +1605,27 @@ def test_production_all_coo_sddmm_activates_single_iteration_and_factor_hoist() 
     # the mask entry's own position (pMask0).  This is the text whose loop
     # test_loop_invariant_factor_hoist_validity.py pins for the coordinate mask.  3734
     # with the entry's index-extent check (validate_jit_index_extents), one line.
-    assert len(cpp) == 3734
+    # As a kernel library (csrc/kernel_abi.h) the body takes the call and binds its
+    # arguments through csrc/kernel_runtime.h; the entry checks' constants, the
+    # index-extent bindings included, are the interface table after it.  The loop
+    # nest is main's, byte for byte.  4898.
+    # 4976 with the kernel-runtime helpers and the result array type named from the
+    # global namespace (::scorch_result_shape, ::scorch_array) and scorch_native::span
+    # for std::span (C++17); with those spellings reverted the text is the 4898 above.
+    assert len(cpp) == 4976
     assert hashlib.sha256(cpp.encode()).hexdigest() == (
-        "e19d82f5fd4a03323e7361e6cbf69c399669d0d19e4617c295742d16d1c2b828"
+        "a1ea5534c4a7ea6c742684a64bcb4da2d8fa9fde83005e5062ae68eb992b3cd3"
     )
     assert shared_scalar_writes(cpp) == []
     assert "pMask1_end" not in cpp
     assert "pMask1 = pMask0" not in cpp
     assert "pMask1 <" not in cpp
     assert "pMask1++" not in cpp
-    assert "int pMask0_end = Mask0_crd_tensor.size(0);" in cpp
+    assert (
+        "int64_t Mask0_crd_length = ::scorch_input_level_length(scorch_call, 0, 0);"
+        in cpp
+    )
+    assert "int pMask0_end = Mask0_crd_length;" in cpp
     assert "pMask0 < pMask0_end; pMask0++" in cpp
     assert "Mask1_crd[pMask0]" in cpp
     assert "Mask_val[pMask0]" in cpp

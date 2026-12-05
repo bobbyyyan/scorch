@@ -333,6 +333,7 @@ def _body_lambda(
                     context,
                     (llir.ResultStorageArray.POS, level, _WRITE),
                 ),
+                local_callable=False,
             )
         )
     for level in context.compressed_levels:
@@ -376,7 +377,10 @@ def _body_call(
     high: llir.Expr,
     buffers: List[llir.Expr],
 ) -> llir.FunctionCallStmt:
-    return llir.FunctionCallStmt(name="_assembly_body", args=[low, high, *buffers])
+    # The lambda _body_lambda declares, in scope at both call sites.
+    return llir.FunctionCallStmt(
+        name="_assembly_body", args=[low, high, *buffers], local_callable=True
+    )
 
 
 def _merge_statements(
@@ -413,6 +417,7 @@ def _merge_statements(
                 context,
                 (llir.ResultStorageArray.POS, shared, _WRITE),
             ),
+            local_callable=False,
         )
     ]
     for level in context.compressed_levels:
@@ -430,6 +435,7 @@ def _merge_statements(
                         context,
                         (llir.ResultStorageArray.POS, level, _WRITE),
                     ),
+                    local_callable=False,
                 )
             )
         statements.append(
@@ -448,6 +454,7 @@ def _merge_statements(
                     context,
                     (llir.ResultStorageArray.CRD, level, _WRITE),
                 ),
+                local_callable=False,
             )
         )
     statements.append(
@@ -462,6 +469,7 @@ def _merge_statements(
                 context,
                 (llir.ResultStorageArray.VALUES, None, _WRITE),
             ),
+            local_callable=False,
         )
     )
     return statements
@@ -484,6 +492,7 @@ def _parallel_branch(
             value=llir.FunctionCall(
                 name="scorch_chunk_rows",
                 args=[_detach(policy.rows), _detach(policy.work)],
+                local_callable=False,
             ),
         ),
         llir.VarInit(
@@ -525,6 +534,7 @@ def _parallel_branch(
                     _WRITE,
                 ),
             ),
+            local_callable=False,
         )
     )
 
@@ -537,6 +547,7 @@ def _parallel_branch(
             llir.FunctionCall(
                 name="scorch_chunk_end",
                 args=[_detach(low), _detach(width), _detach(policy.rows)],
+                local_callable=False,
             ),
             [
                 llir.ArrayAccess(array=_var(buffer_name(name)), index=_detach(chunk))
@@ -592,6 +603,7 @@ def build_parallel_chunk_assembly(
             value=llir.FunctionCall(
                 name="scorch_nthreads",
                 args=[_detach(policy.work), _detach(policy.rows)],
+                local_callable=False,
             ),
         ),
         llir.IfThenElse(

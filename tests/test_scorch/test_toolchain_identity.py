@@ -227,7 +227,7 @@ import scorch.utils as utils
 from scorch import STensor
 
 built = []
-run = utils._run_jit_build_child_privately
+run = utils._build_kernel_privately
 
 
 def counted(request, **arguments):
@@ -235,7 +235,7 @@ def counted(request, **arguments):
     return run(request, **arguments)
 
 
-utils._run_jit_build_child_privately = counted
+utils._build_kernel_privately = counted
 torch.manual_seed(0)
 dense = torch.rand(30, 20, dtype=torch.float64) * (torch.rand(30, 20) < 0.3)
 vector = torch.rand(20, dtype=torch.float64)
@@ -601,12 +601,12 @@ def test_a_build_refuses_programs_changed_since_its_snapshot(
         lambda build: (("changed",), toolchain_identity.PROBED),
     )
 
-    def no_child(*arguments: object, **keywords: object) -> None:
-        raise AssertionError("a build child ran")
+    def no_program(*arguments: object, **keywords: object) -> None:
+        raise AssertionError("the compiler or the linker ran")
 
-    monkeypatch.setattr(utils.subprocess, "run", no_child)
+    monkeypatch.setattr(utils.subprocess, "run", no_program)
     with pytest.raises(ScorchRuntimeError) as raised:
-        utils._run_jit_build_child_privately(request, toolchain_directory=None)
+        utils._build_kernel_privately(request, toolchain_directory=None)
     assert raised.value.code == "jit_build_runtime_mismatch"
     assert "toolchain_identity" in str(raised.value)
 

@@ -245,14 +245,6 @@ def _validate_context(context: object) -> ResultWriteContext:
         llir.DataType.PTR_UINT8,
         llir.DataType.PTR_FLOAT32,
         llir.DataType.PTR_FLOAT64,
-        llir.DataType.PTR_TORCH_FLOAT32,
-        llir.DataType.PTR_TORCH_FLOAT64,
-        llir.DataType.PTR_TORCH_INT32,
-        llir.DataType.PTR_TORCH_INT64,
-        llir.DataType.PTR_TORCH_INT8,
-        llir.DataType.PTR_TORCH_UINT8,
-        llir.DataType.PTR_TORCH_TENSOR,
-        llir.DataType.PTR_TENSOR,
         llir.DataType.PTR_VOID,
     }:
         _raise_result_write_error(

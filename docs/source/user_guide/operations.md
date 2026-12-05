@@ -100,7 +100,10 @@ sparse COO inputs are promoted to CSR).
 
 `time_dict` (dict)
 : If supplied, `time_dict["eval_time"]` is filled with the kernel execution wall
-  time in seconds.
+  time in seconds. `time_dict["kernel_path"]` is the path of the generated kernel
+  library the call ran, or `None` when it ran none (a prebuilt kernel or torch's own
+  product), so that timings of several calls can be matched to the kernels they
+  ran. Other keys of the dictionary are left as they are.
 
 **Returns.** A dense `torch.Tensor` when the result format is dense (the common
 SpMM case, `ds @ dd -> dd`), or an {class}`~scorch.STensor` when the result is

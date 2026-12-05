@@ -62,6 +62,7 @@ from scorch.compiler.loopir.nodes import (
 )
 from scorch.compiler.loopir.operand_conversion import (
     conversion_format,
+    conversion_generated_source,
     conversion_program,
     conversion_source,
     converted_shape,
@@ -300,7 +301,7 @@ def run_conversion(
         TensorVar("A", fmt=fmt, dtype=dtype).symbol_id, order, target
     )
     extra = {} if forms is None else {"forms": forms}
-    source = conversion_source(
+    source = conversion_generated_source(
         fmt, conversion, dtype, shape, compile_options=compile_options, **extra
     )
     module = _load_validated_prepared_kernel(
@@ -326,7 +327,7 @@ def run_conversion(
             mode_order=tuple(range(len(fmt))),
         )
 
-    return source, run
+    return source.text, run
 
 
 def expected_arrays(values, keep, fmt, order, target):

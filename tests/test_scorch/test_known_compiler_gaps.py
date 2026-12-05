@@ -1,3 +1,5 @@
+import re
+
 import pytest
 import torch
 
@@ -255,3 +257,91 @@ def test_known_gap_torch_spsolve_of_an_stensor():
     with pytest.raises(SparseSolveUnsupportedError) as caught:
         torch.sparse.spsolve(STensor.from_torch(dense.to_sparse_csr()), rhs)
     assert defect_code(caught.value) == "spsolve_unsupported"
+
+
+def _with_scheduler_workspace(cin_stmt):
+    """``cin_stmt`` with the dense workspace the scheduler inserts for its loop order
+    (as tools/tune_scheduler.py builds each candidate)."""
+
+    from scorch.compiler.scheduler import Scheduler
+
+    loop_order_vars, _ = Scheduler._extract_loop_chain(cin_stmt)
+    assert Scheduler.should_insert_workspace(cin_stmt, loop_order_vars)
+    return Scheduler.insert_workspace(cin_stmt, allow_dense=True)
+
+
+def _broadcast_rhs_csr_operands():
+    torch.manual_seed(3)
+    n = 16
+    a_torch = torch.rand(n, n) * (torch.rand(n, n) > 0.8)
+    b_torch = torch.rand(n)
+    a = STensor.from_torch(a_torch, "A").to_sparse("ds")
+    b = STensor.from_torch(b_torch, "b")
+    statement = _build_broadcast_rhs_vec_cin(
+        fmt_out="dd", fmt_a="ds", fmt_b="d", mode_order_out=[0, 1], mode_order_a=[0, 1]
+    )
+    return statement, (a, b), n
+
+
+def _transposed_rhs_operands():
+    torch.manual_seed(4)
+    n = 16
+    a_torch = torch.rand(n, n) * (torch.rand(n, n) > 0.8)
+    b_torch = torch.rand(n, n) * (torch.rand(n, n) > 0.8)
+    a = STensor.from_torch(a_torch, "A", mode_order=[1, 0]).to_sparse("ds")
+    b = STensor.from_torch(b_torch, "B").to_sparse("oo")
+    i, j, k = IndexVar("i"), IndexVar("j"), IndexVar("k")
+    C = TensorVar("C", fmt="dd", mode_order=[0, 1])
+    A = TensorVar("A", fmt="ds", mode_order=[1, 0])
+    B = TensorVar("B", fmt="oo", mode_order=[0, 1])
+    statement = ForAll(
+        i,
+        ForAll(
+            j, ForAll(k, TensorAssign(C[i, k], A[i, j] * B[k, j], op=Operation.ADD))
+        ),
+    )
+    return statement, (a, b), n
+
+
+# A name the compiler reports as used and never declared: clang's wording, then GCC's
+# (which quotes with ASCII apostrophes in the C locale and with U+2018/U+2019 otherwise).
+_UNDECLARED_NAME = re.compile(
+    r"use of undeclared identifier '(\w+)'"
+    r"|[\u2018'](\w+)[\u2019'] was not declared in this scope"
+)
+
+
+def _undeclared_names(message: str) -> set:
+    return {clang or gcc for clang, gcc in _UNDECLARED_NAME.findall(message)}
+
+
+@pytest.mark.xfail(
+    raises=scorch.exceptions.ScorchRuntimeError,
+    strict=True,
+    reason="the shipped lowering of a statement with the dense workspace "
+    "Scheduler.insert_workspace(allow_dense=True) inserts emits C++ that uses position "
+    "and size variables it never declares (wksp0_size; pA0, pB0, pB1_end), so the "
+    "kernel does not compile (jit_build_failed). "
+    "tools/tune_scheduler.py records these loop orders as refused builds",
+)
+@pytest.mark.parametrize(
+    "operands, undeclared",
+    (
+        (_broadcast_rhs_csr_operands, {"wksp0_size"}),
+        (_transposed_rhs_operands, {"pA0", "pB0", "pB1_end"}),
+    ),
+    ids=("broadcast_rhs_csr_ijk", "transposed_rhs_csr_10_coo_ijk"),
+)
+def test_known_gap_a_scheduler_inserted_dense_workspace_emits_undeclared_names(
+    operands, undeclared
+):
+    statement, inputs, n = operands()
+    try:
+        lower_and_exec_cin(_with_scheduler_workspace(statement), (n, n), *inputs)
+    except scorch.exceptions.ScorchRuntimeError as error:
+        assert defect_code(error) == "jit_build_failed"
+        # The compiler names some of the undeclared variables, and nothing else as
+        # undeclared, in either compiler's wording.
+        named = _undeclared_names(str(error))
+        assert named and named <= undeclared, named
+        raise

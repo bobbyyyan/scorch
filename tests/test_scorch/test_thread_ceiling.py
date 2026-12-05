@@ -90,8 +90,6 @@ if route.startswith("torch_before_1"):
 load_count = torch.get_num_threads()
 import scorch
 import scorch_ops
-if route.endswith("_nocapsule"):
-    del scorch_ops._thread_policy  # no kernel module can find scorch_ops' state from here on
 # Threads that exist before the route applies. If importing scorch had run a parallel region, its
 # workers would already be in the pool and a kernel's team could reuse them without adding any; the
 # parent refuses such a reading instead of passing it.
@@ -330,8 +328,9 @@ def test_positive_control_uncapped_team_is_seen(kernel):
 
     This is what makes the zero readings below evidence: the count can see a team wider than
     torch's pool, and for the generated kernel, a first-ever generated call that runs a threaded
-    region in a fresh process finds scorch_ops' state through the capsule (a module that could not
-    would cap at torch's count of 1 and add nothing).
+    region in a fresh process sizes its team by scorch_ops' ceiling, which the call carries
+    (ScorchKernelRuntime.thread_ceiling, csrc/kernel_abi.h), not by torch's count of 1. A kernel
+    library reads no other state of scorch_ops, so there is no library that misses the ceiling.
     """
     if not _wide_enough():
         pytest.skip("fewer than 4 processors: a capped team cannot be told from an uncapped one")
@@ -340,22 +339,6 @@ def test_positive_control_uncapped_team_is_seen(kernel):
         assert r["added"] >= 1, r
     else:
         assert r["added"] == 0, r
-
-
-@pytest.mark.skipif(not _COUNTABLE, reason="threads are counted from /proc or ps -M")
-def test_kernel_module_without_the_capsule_stays_within_torchs_count():
-    """A generated kernel module that cannot import scorch_ops._thread_policy caps at torch's count.
-
-    The same process as the positive control -- torch's pool 1 before import, so no setting is in
-    force and a module that finds the state runs a wide team -- with the capsule removed before the
-    first generated call. The module must then take min(torch's count, processors) = 1, add no
-    thread, and still return the right values.
-    """
-    if not _wide_enough():
-        pytest.skip("fewer than 4 processors: a capped team cannot be told from an uncapped one")
-    r = _team("torch_before_1_nocapsule", "jit")
-    assert r["error"] <= 1e-12
-    assert r["added"] == 0, r
 
 
 @pytest.mark.skipif(not _COUNTABLE, reason="threads are counted from /proc or ps -M")

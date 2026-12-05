@@ -17,6 +17,7 @@ from dataclasses import replace
 import pytest
 import torch
 
+from scorch.compiler.codegen import GeneratedSource
 from scorch.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
@@ -212,7 +213,7 @@ def execute_legacy_module(cpp_source, result_shape, st_a, st_b, options):
     context = CompilationContext(options)
     prepared = _prepare_generated_kernel_build(
         options.build.preamble_source,
-        independently_keyed_source,
+        GeneratedSource(independently_keyed_source),
         options,
         context,
     )
@@ -240,13 +241,13 @@ def test_legacy_execution_marker_changes_every_native_build_identity():
     )
     candidate = _prepare_generated_kernel_build(
         options.build.preamble_source,
-        cpp_source,
+        GeneratedSource(cpp_source),
         options,
         CompilationContext(options),
     )
     legacy = _prepare_generated_kernel_build(
         options.build.preamble_source,
-        f"{cpp_source}\n{_INDEPENDENT_LEGACY_MARKER}\n",
+        GeneratedSource(f"{cpp_source}\n{_INDEPENDENT_LEGACY_MARKER}\n"),
         options,
         CompilationContext(options),
     )
@@ -640,9 +641,14 @@ def test_sparse_workspace_census_rejects_hidden_duplicate_effects(
             return result
         assert type(rewritten) is list
         if tamper == "missing_validation":
+            # The body's first statement: the binding of the call's result shape, in the
+            # place of the entry validation scorch_ops now runs from the kernel's
+            # interface before the call (torch_cpp_abi.emit_entry_bindings).
             removed = rewritten.pop(0)
-            assert type(removed) is llir.FunctionCallStmt
-            assert removed.name == "scorch_native::validate_jit_result_shape"
+            assert type(removed) is llir.VarInit
+            assert removed.var.name == "result_shape"
+            assert type(removed.value) is llir.FunctionCall
+            assert removed.value.name == "::scorch_result_shape"
         elif tamper == "partial_child_position":
             assert replace_position_write(
                 rewritten,
@@ -1762,7 +1768,7 @@ def test_hand_built_b1_program_lowers_and_matches_pipeline_source():
     from scorch.ops import _lower_generated_llir
 
     options = CompileOptions.from_environment(environ={})
-    cpp = _lower_generated_llir(function, options, CompilationContext(options))
+    cpp = _lower_generated_llir(function, options, CompilationContext(options)).text
     kernel = compile_cin_via_loopir(
         build_spmspm_cin(),
         (4, 5),
@@ -2331,7 +2337,7 @@ def test_mixed_leaf_hand_built_program_matches_pipeline_source():
     from scorch.ops import _lower_generated_llir
 
     options = CompileOptions.from_environment(environ={})
-    cpp = _lower_generated_llir(function, options, CompilationContext(options))
+    cpp = _lower_generated_llir(function, options, CompilationContext(options)).text
     kernel = compile_cin_via_loopir(
         build_mixed_leaf_cin(),
         (4, 5),

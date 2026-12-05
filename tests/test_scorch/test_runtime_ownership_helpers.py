@@ -1,16 +1,12 @@
 from __future__ import annotations
 
-import hashlib
 from functools import lru_cache
-from pathlib import Path
 
 import pytest
 import torch
-from torch.utils.cpp_extension import load_inline
+from tests.test_scorch.native_test_extension import load_native_test_extension
 
 from tests.test_scorch.allocation_failure_support import run_with_null_allocator
-
-_CSRC = Path(__file__).resolve().parents[2] / "src" / "scorch" / "csrc"
 
 
 @lru_cache(maxsize=1)
@@ -207,15 +203,10 @@ void coo_owner_negative_capacity() {
   coo_workspace_owner_1d<double> owner(-1, true);
 }
 """
-    header_digest = hashlib.sha256(
-        (_CSRC / "header.h").read_bytes()
-        + (_CSRC / "workspace_pool.h").read_bytes()
-        + source.encode()
-    ).hexdigest()[:12]
-    return load_inline(
-        name=f"scorch_runtime_ownership_{header_digest}",
-        cpp_sources=source,
-        functions=[
+    return load_native_test_extension(
+        "scorch_runtime_ownership",
+        source,
+        [
             "vector_float_roundtrip",
             "unique_array_float_roundtrip",
             "vector_dtype_mismatch",
@@ -234,9 +225,6 @@ void coo_owner_negative_capacity() {
             "coo_eager_owner_capacity_past_size_t",
             "coo_owner_negative_capacity",
         ],
-        extra_include_paths=[str(_CSRC)],
-        extra_cflags=["-O0"],
-        verbose=False,
     )
 
 

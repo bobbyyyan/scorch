@@ -87,12 +87,35 @@ class LoopIRDefect:
     message: str
 
 
+def _rebuild_verification_error(
+    error_type: type[LoopIRVerificationError],
+    args: Tuple[object, ...],
+    state: Dict[str, object],
+) -> LoopIRVerificationError:
+    """An error of ``error_type`` with ``args`` and the attributes ``state``, made
+    without calling its constructor: how pickle and ``copy`` rebuild a
+    ``LoopIRVerificationError``."""
+
+    error = error_type.__new__(error_type, *args)
+    Exception.__init__(error, *args)
+    error.__dict__.update(state)
+    return error
+
+
 class LoopIRVerificationError(Exception):
     """A spike program violated a structural invariant."""
 
     def __init__(self, defect: LoopIRDefect) -> None:
         super().__init__(f"{defect.code} at {defect.path}: {defect.message}")
         self.defect = defect
+
+    def __reduce__(self) -> Tuple[object, ...]:
+        # Python rebuilds an exception by calling its class with its args, here the
+        # formatted message, which this constructor does not take. The error is rebuilt
+        # from its args and attributes instead, which keeps the defect and the notes
+        # added with add_note. The spike imports only the standard library and
+        # ``identity``, so it does not share ``scorch.exceptions``' reduction.
+        return _rebuild_verification_error, (type(self), self.args, dict(vars(self)))
 
 
 class _ExprType:

@@ -72,6 +72,7 @@ from scorch.compiler.loopir.plan_identity import canonical_plan_dump
 from scorch.compiler.loopir.schedule_passes import SchedulePassError
 from scorch.compiler.scheduler import Schedule, Scheduler
 from scorch.compiler.cin_analysis import normalize_cin
+from scorch.compiler.codegen import GeneratedSource
 
 REFUSALS = (
     LoopIRLoweringError,
@@ -383,6 +384,69 @@ def test_the_cheaper_operand_is_converted():
     assert names[conversion.operand_id] == min(costs, key=costs.get), costs
 
 
+def test_conversion_sources_are_text_a_caller_can_save(tmp_path):
+    """A CSR operand ``ij`` times a doubly compressed operand ``ji`` converts one of
+    them. ``conversion_sources`` is the conversion kernel's C++ as text, as
+    ``cpp_source`` is the main kernel's, so a caller can write it to a file;
+    ``conversion_generated_sources`` keeps what the build reads besides the text
+    (the lines of the packaged headers code generation placed), and execution builds
+    the conversion kernel from it."""
+
+    operands = (("A", "ds", "ij"), ("B", "ss", "ji"))
+    kernel, error, _ = plan_of(operands, "ij", "dd", 0)
+    assert kernel is not None, error
+    assert len(kernel.conversions) == 1
+    (text,) = kernel.conversion_sources
+    saved = tmp_path / "conversion.cpp"
+    assert saved.write_text(text) == len(text)
+    assert saved.read_text() == text
+    (generated,) = kernel.conversion_generated_sources
+    assert type(text) is str and type(generated) is GeneratedSource
+    assert text == generated.text and "evaluate" in text
+
+    tensors = []
+    for position, (name, fmt, indices) in enumerate(operands):
+        shape = tuple(EXTENT[letter] for letter in indices)
+        values, keep = operand_values("random", shape, position)
+        tensors.append(stored(values, keep, fmt, name))
+    result_shape, _ = shapes(operands, "ij")
+    out, ran = execute_cin_via_loopir(
+        program(operands, "ij", "dd"),
+        result_shape,
+        *tensors,
+        compile_options=options(0),
+    )
+    assert ran.conversion_sources == kernel.conversion_sources
+    assert ran.conversion_generated_sources == kernel.conversion_generated_sources
+    assert all(type(source) is str for source in ran.conversion_sources)
+    reference = torch.einsum("ij,ji->ij", *(t.to_torch() for t in tensors))
+    assert torch.allclose(out.to_torch(), reference, rtol=1e-12, atol=1e-12)
+
+
+def test_conversion_source_is_the_text_of_the_generated_source():
+    """``operand_conversion.conversion_source`` gives the conversion kernel's C++ as
+    text; ``conversion_generated_source`` gives the same text with the packaged
+    header lines the build reads."""
+
+    from scorch.compiler.loopir.operand_conversion import (
+        conversion_generated_source,
+        conversion_source,
+    )
+
+    compile_options = CompileOptions.from_environment()
+    conversion = OperandConversion(
+        TensorVar("B", fmt="ss", dtype=DTYPE).symbol_id, (1, 0), "ss"
+    )
+    text = conversion_source(
+        "ss", conversion, DTYPE, (4, 5), compile_options=compile_options
+    )
+    generated = conversion_generated_source(
+        "ss", conversion, DTYPE, (4, 5), compile_options=compile_options
+    )
+    assert type(text) is str and type(generated) is GeneratedSource
+    assert text == generated.text
+
+
 def test_a_requested_order_converts_the_operands_it_breaks():
     operands = (("A", "ds", "ij"), ("B", "dd", "jk"))
     kernel, error, cin = plan_of(operands, "ik", "dd", 0, loop_order=("j", "i", "k"))
@@ -497,7 +561,7 @@ def run_emitted(kernel, result_shape, tensors, arm):
     compile_options = options(arm)
     prepared = _prepare_generated_kernel_build(
         compile_options.build.preamble_source,
-        kernel.cpp_source,
+        kernel.generated_source,
         compile_options,
         CompilationContext(compile_options),
     )
@@ -896,7 +960,7 @@ def test_a_conversion_kernel_keeps_every_stored_entry():
     )
     from scorch.compiler.loopir.operand_conversion import (
         conversion_format,
-        conversion_source,
+        conversion_generated_source,
         converted_shape,
     )
 
@@ -915,7 +979,7 @@ def test_a_conversion_kernel_keeps_every_stored_entry():
     conversion = OperandConversion(
         TensorVar("A", fmt=fmt, dtype=DTYPE).symbol_id, order, "ssss"
     )
-    source = conversion_source(
+    source = conversion_generated_source(
         fmt, conversion, DTYPE, shape, compile_options=compile_options
     )
     module = _load_validated_prepared_kernel(

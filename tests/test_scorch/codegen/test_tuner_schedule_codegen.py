@@ -293,9 +293,17 @@ def test_tuner_free_k_stack_workspace_is_structured_owned_and_byte_exact() -> No
     assert first_cpp.count("float wksp[kTile_k] = {};") == 1
     # The result check names the level kinds, {0, 0}, where it named the rank (0038).
     # 3249 with the entry's index-extent check (validate_jit_index_extents), one line.
-    assert len(first_cpp) == 3249
+    # 4510 as a kernel library (csrc/kernel_abi.h): the body takes the call, binds its
+    # arguments through csrc/kernel_runtime.h, and hands the result over as arrays; the
+    # entry checks' constants, the index-extent bindings included, are the interface
+    # table after the body.  The loop nest is main's, byte for byte.
+    # 4564 with the kernel-runtime helpers and the result array type named from the
+    # global namespace (::scorch_input_shape, ::scorch_array) and the C++17 span
+    # (scorch_native::span); with those spellings reverted the text is the 4510 one
+    # (sha256 35a2cdcd...).
+    assert len(first_cpp) == 4564
     assert hashlib.sha256(first_cpp.encode()).hexdigest() == (
-        "02000ea4326b73bd88e4d330a1b0def72cbae233b877dfb3d5dcd18e173e05be"
+        "71268fb98359475e675ff884176cca2e3278baf6f8b0bdaf37693f18942ddbf9"
     )
 
     assert ownership_state(statement) == original_state

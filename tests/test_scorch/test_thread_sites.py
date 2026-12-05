@@ -26,8 +26,8 @@ TORCH_COUNT = "at::get_num_threads(), or 4 when fewer suit the input: the caller
 PASSED = "the count its generated caller passes, the region's own team count"
 
 SITES = {
-    ("header.h", "#pragma omp parallel for num_threads(threads) schedule(dynamic)"): (2, PASSED),
-    ("header.h", "#pragma omp parallel num_threads(thread_count)"): (1, CEILING),
+    ("kernel_support.h", "#pragma omp parallel for num_threads(threads) schedule(dynamic)"): (2, PASSED),
+    ("kernel_support.h", "#pragma omp parallel num_threads(thread_count)"): (1, CEILING),
     ("kernels.h", "#pragma omp parallel"): (1, RUNTIME),
     ("kernels.h", "#pragma omp parallel for schedule(static)"): (1, RUNTIME),
     ("kernels.h", "#pragma omp parallel num_threads(nthreads)"): (5, CEILING),

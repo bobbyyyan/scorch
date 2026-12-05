@@ -111,13 +111,10 @@ from .torch_cpp_abi import (
     dense_block_check,
     drained_entries_check,
     index_extent_bindings,
-    tensor_data_ptr,
-    tensor_storage_member,
 )
 from ..format import LevelType, TensorFormat, LevelFormat
 from ..utils import (
     dtype_to_c_datatype,
-    get_pytorch_c_dtype_name,
 )
 from ..exceptions import (
     ScorchAssertionError,
@@ -339,6 +336,7 @@ def dense_block_leaf_store(
                 value,
             ],
             result_storage=result_storage,
+            local_callable=False,
         )
     return [grow, store]
 
@@ -491,7 +489,6 @@ class CINLowerer:
         self.llir_stmt: Optional[llir.Stmt] = None
 
         self.need_compute: List[TensorVar] = []
-        self.tensor_var_to_llir: Dict[TensorVar, llir.Expr] = {}
         self._value_array_ctypes: Dict[str, str] = {}
         # The position arrays the kernel ABI binds from mode-index arguments, set
         # with the ABI snapshot before the body is lowered; the compressed-Where
@@ -751,9 +748,12 @@ class CINLowerer:
                 stmts.append(
                     llir.Assign(
                         var=target(),
-                        value=llir.Var(
-                            name=f"{op.tensor_name}_val[{index_expr}]",
-                            type=llir.DataType.NO_TYPE,
+                        value=llir.ArrayAccess(
+                            array=llir.Var(
+                                name=f"{op.tensor_name}_val",
+                                type=llir.DataType.NO_TYPE,
+                            ),
+                            index=llir.Var(name=index_expr, type=llir.DataType.INT64),
                         ),
                         op=AssignOp.ADD_ASSIGN,
                     )
@@ -762,9 +762,12 @@ class CINLowerer:
                 stmts.append(
                     llir.Assign(
                         var=target(),
-                        value=llir.Var(
-                            name=f"{op.tensor_name}_val[{index_expr}]",
-                            type=llir.DataType.NO_TYPE,
+                        value=llir.ArrayAccess(
+                            array=llir.Var(
+                                name=f"{op.tensor_name}_val",
+                                type=llir.DataType.NO_TYPE,
+                            ),
+                            index=llir.Var(name=index_expr, type=llir.DataType.INT64),
                         ),
                         op=AssignOp.MUL_ASSIGN,
                     )
@@ -776,21 +779,12 @@ class CINLowerer:
                         value=llir.FunctionCall(
                             name=f"scorch_{op.kind}",
                             args=[target()],
+                            local_callable=False,
                         ),
                         op=AssignOp.ASSIGN,
                     )
                 )
         return stmts
-
-    @staticmethod
-    def get_value_array_statement(tensor: TensorVar) -> llir.Stmt:
-        """
-        Get the value array for a tensor
-        """
-        return llir.VarInit(
-            var=llir.Var(name=f"{tensor.name}_values", type=llir.DataType.TORCH_TENSOR),
-            value=tensor_storage_member(tensor.name, "storage", "value"),
-        )
 
     def lower_TensorAccess(self, tensor_access: TensorAccess) -> llir.Expr:
         """
@@ -1605,7 +1599,8 @@ class CINLowerer:
                                         llir.Mul(
                                             llir.Cast(
                                                 expr=llir.FunctionCall(
-                                                    "omp_get_thread_num"
+                                                    "omp_get_thread_num",
+                                                    local_callable=False,
                                                 ),
                                                 data_type=llir.DataType.SIZE_T,
                                             ),
@@ -1653,6 +1648,7 @@ class CINLowerer:
                                         llir.Sizeof(data_type=wksp_ctype),
                                     ),
                                 ],
+                                local_callable=False,
                             )
                         )
                 else:
@@ -1692,7 +1688,8 @@ class CINLowerer:
                                         ),
                                         index=llir.Cast(
                                             expr=llir.FunctionCall(
-                                                "omp_get_thread_num"
+                                                "omp_get_thread_num",
+                                                local_callable=False,
                                             ),
                                             data_type=llir.DataType.SIZE_T,
                                         ),
@@ -1798,7 +1795,7 @@ class CINLowerer:
         the first insert.
         """
 
-        result_shape = llir.Var(name="result_shape", type=llir.DataType.STD_VECTOR_INT)
+        result_shape = llir.Var(name="result_shape", type=llir.DataType.INT64_SPAN)
         results = [
             access
             for access in stmt.consumer.get_result_tensor_accesses()
@@ -2074,43 +2071,17 @@ class CINLowerer:
                 loop_stmt,
             ]
 
-        # Move intermediate vectors into Torch storage contexts.
-        assembly_stmts = []
-        intermediate_crd_tensors = []
-
+        # Read the drained vectors back in place: each coordinate array as a pointer
+        # and its entry count, and the values as a pointer.  T is the intermediate
+        # coordinate tensor this method builds, not the declared result, so its arrays
+        # stay local vectors and never become result arrays.
+        assembly_stmts: List[llir.Stmt] = []
         for i in range(len(wksp_index_vars)):
-            crd_tensor = llir.Var(
-                name=f"{intermediate_tensor_var.get_name()}{i}_crd_tensor",
-                type=llir.DataType.TORCH_TENSOR,
+            crd_vec = llir.Var(
+                name=intermediate_crd_vecs[i].name,
+                type=intermediate_crd_vecs[i].type,
             )
-            intermediate_crd_tensors.append(crd_tensor)
-
-            assembly_stmts.append(
-                llir.VarInit(
-                    var=crd_tensor,
-                    value=llir.FunctionCall(
-                        name="scorch_tensor_from_vector",
-                        args=[
-                            llir.FunctionCall(
-                                name="std::move",
-                                args=[
-                                    llir.Var(
-                                        name=intermediate_crd_vecs[i].name,
-                                        type=intermediate_crd_vecs[i].type,
-                                    )
-                                ],
-                            ),
-                            llir.QualifiedName(
-                                namespace="torch",
-                                name="kInt",
-                                data_type=llir.DataType.TORCH_SCALAR_TYPE,
-                            ),
-                        ],
-                    ),
-                )
-            )
-
-            # int* T0_crd = T0_crd_tensor.data_ptr<int>();
+            # int* T0_crd = T0_crd_vec.data();
             #
             # DELIBERATELY UNMARKED.  ``T`` is the intermediate COO tensor this
             # method builds, not the declared result, so its coordinate array is
@@ -2125,49 +2096,24 @@ class CINLowerer:
                         name=f"{intermediate_tensor_var.get_name()}{i}_crd",
                         type=llir.DataType.PTR_INT,
                     ),
-                    value=tensor_data_ptr(
-                        llir.Var(
-                            name=crd_tensor.name,
-                            type=llir.DataType.TORCH_TENSOR,
-                        ),
-                        llir.DataType.INT,
+                    value=llir.MemberCall(base=crd_vec, member="data"),
+                )
+            )
+            # int64_t T0_crd_length = T0_crd_vec.size();
+            assembly_stmts.append(
+                llir.VarInit(
+                    var=llir.Var(
+                        name=f"{intermediate_tensor_var.get_name()}{i}_crd_length",
+                        type=llir.DataType.INT64,
+                    ),
+                    value=llir.MemberCall(
+                        base=llir.Var(name=crd_vec.name, type=crd_vec.type),
+                        member="size",
                     ),
                 )
             )
 
-        val_tensor = llir.Var(
-            name=f"{intermediate_tensor_var.get_name()}_val_tensor",
-            type=llir.DataType.TORCH_TENSOR,
-        )
-        assembly_stmts.append(
-            llir.VarInit(
-                var=val_tensor,
-                value=llir.FunctionCall(
-                    name="scorch_tensor_from_vector",
-                    args=[
-                        llir.FunctionCall(
-                            name="std::move",
-                            args=[
-                                llir.Var(
-                                    name=intermediate_val_vec.name,
-                                    type=intermediate_val_vec.type,
-                                )
-                            ],
-                        ),
-                        llir.QualifiedName(
-                            namespace="torch",
-                            name=get_pytorch_c_dtype_name(
-                                intermediate_tensor_var.dtype
-                            ),
-                            data_type=llir.DataType.TORCH_SCALAR_TYPE,
-                        ),
-                    ],
-                ),
-            )
-        )
-
-        # float* T_val = T_val_tensor.data_ptr<float>();
-        data_type = dtype_to_c_datatype(intermediate_tensor_var.dtype)
+        # float* T_val = T_val_vec.data();
         ptr_type = llir.DataType.ptr_type(intermediate_tensor_var.dtype)
         assembly_stmts.append(
             llir.VarInit(
@@ -2175,12 +2121,12 @@ class CINLowerer:
                     name=f"{intermediate_tensor_var.get_name()}_val",
                     type=ptr_type,
                 ),
-                value=tensor_data_ptr(
-                    llir.Var(
-                        name=val_tensor.name,
-                        type=llir.DataType.TORCH_TENSOR,
+                value=llir.MemberCall(
+                    base=llir.Var(
+                        name=intermediate_val_vec.name,
+                        type=intermediate_val_vec.type,
                     ),
-                    data_type,
+                    member="data",
                 ),
             )
         )
@@ -2212,8 +2158,8 @@ class CINLowerer:
             wksp_sort_stmt,
             loop_stmt,
             # The conversion below reads T back with `int` positions
-            # (`int pT0_end = T0_crd_tensor.size(0)`): hold the drained count to the
-            # 32-bit position bound first (csrc/header.h, scorch_check_drained_entries).
+            # (`int pT0_end = T0_crd_length`): hold the drained count to the
+            # 32-bit position bound first (csrc/kernel_support.h, scorch_check_drained_entries).
             drained_entries_check(intermediate_tensor_iterator),
             llir.BlankLine(),
             *assembly_stmts,
@@ -2326,6 +2272,7 @@ class CINLowerer:
                     ),
                 ],
                 result_storage=values_write,
+                local_callable=False,
             ),
         ]
         if parent_level_type == LevelType.COMPRESSED:
@@ -3010,6 +2957,7 @@ class CINLowerer:
                                 result_tensor_access,
                                 (RESULT_VALUES, None, STORAGE_WRITE),
                             ),
+                            local_callable=False,
                         ),
                     ]
 
@@ -3038,9 +2986,14 @@ class CINLowerer:
                             index=cell,
                             tensor_access=result_value_metadata,
                         ),
-                        value=llir.Var(
-                            name=f"{wksp.get_name()}[{loop_var.name}]",
-                            type=llir.DataType.NO_TYPE,
+                        value=llir.ArrayAccess(
+                            array=llir.Var(
+                                name=wksp.get_name(),
+                                type=llir.DataType.NO_TYPE,
+                            ),
+                            index=llir.Var(
+                                name=loop_var.name, type=llir.DataType.INT64
+                            ),
                         ),
                         op=(
                             AssignOp.ADD_ASSIGN
@@ -4917,9 +4870,6 @@ class CINLowerer:
 
         rhs_tensor_vars: List[TensorVar] = stmt.get_rhs_tensor_vars()
         rhs_tensor_accesses: List[TensorAccess] = stmt.get_rhs_tensor_accesses()
-        # rhs_tensor_vars_llir: List[llir.Expr] = [
-        #     self.lower_TensorVar(tv) for tv in rhs_tensor_vars
-        # ]
 
         tile_size_vars = stmt.get_tile_size_vars()
         tile_size_vars_init_stmts: List[llir.Stmt] = (
@@ -4993,9 +4943,6 @@ class CINLowerer:
             reserve_hint_var = "_dynamic_reserve"
 
         for result_tensor_var in non_workspace_result_tensor_vars:
-            self.tensor_var_to_llir[result_tensor_var] = self.lower_TensorVar(
-                result_tensor_var
-            )
             assembler = _result_tensor_abi_assembler(
                 result_tensor_var,
                 exact_dense_parent_positions=exact_dense_parent_positions,
@@ -5027,7 +4974,7 @@ class CINLowerer:
                         value=llir.ArrayAccess(
                             array=llir.Var(
                                 name="result_shape",
-                                type=llir.DataType.STD_VECTOR_INT,
+                                type=llir.DataType.INT64_SPAN,
                             ),
                             index=llir.Literal(
                                 value=i,
@@ -5055,7 +5002,7 @@ class CINLowerer:
                                 args=[
                                     llir.Var(
                                         name="result_shape",
-                                        type=llir.DataType.STD_VECTOR_INT,
+                                        type=llir.DataType.INT64_SPAN,
                                     ),
                                     llir.Literal("evaluate", llir.DataType.STRING),
                                     llir.Literal("result_shape", llir.DataType.STRING),
@@ -5148,15 +5095,13 @@ class CINLowerer:
             self.need_compute.extend(result_tensor_vars)
             recurse_result = self._lower_outer_body(stmt)
 
-            # Validate public by-value arguments before any nested mode-index
-            # access or data_ptr call. Validation may replace only these local
-            # handles with checked int32 copies; caller-owned tensors stay intact.
-            # Its result check declares the dense blocks the body just built
-            # bounds itself.
+            # Bind the call's shapes first.  scorch_ops validates the call before the
+            # kernel runs, against the interface the ABI exports; its result check
+            # declares the dense blocks the body just built bounds itself.
             kernel_abi = kernel_abi.with_levels_bounded_in_kernel(
                 self.result_levels_bounded_in_kernel
             )
-            abi_validation_stmts = kernel_abi.emit_validation()
+            abi_entry_stmts = kernel_abi.emit_entry_bindings()
 
             def assemble_body(
                 transformed_body: LLIRStatementListArtifact,
@@ -5168,7 +5113,7 @@ class CINLowerer:
                 assembled_level_indices_stmts = result_level_indices_init_stmts
 
                 # Known-nnz detection: if scalar accumulation was used and output is
-                # sparse, nnz_out == nnz_in. Re-emit init with Torch-owned storage.
+                # sparse, nnz_out == nnz_in. Re-emit init with result arrays of that size.
                 known_nnz_init_stmts: List[llir.Stmt] = []
                 if (
                     self._used_scalar_accum
@@ -5177,7 +5122,7 @@ class CINLowerer:
                 ):
                     # Scalar accumulation stores one result entry per stored
                     # entry of the driving input, so that input's value tensor
-                    # has the exact output cardinality when its leaf is
+                    # count is the exact output cardinality when its leaf is
                     # compressed or coordinate.  It is the input the loops were
                     # checked to walk (``_require_scalar_accumulation_driver``),
                     # not the first input with such a leaf: a compressed
@@ -5192,7 +5137,7 @@ class CINLowerer:
                             LevelType.COMPRESSED,
                             LevelType.COORDINATE,
                         ):
-                            sparse_values_tensor = f"{driver.get_name()}_values"
+                            sparse_values_tensor = driver.get_name()
 
                     if sparse_values_tensor:
                         self._known_nnz_var = "_known_nnz"
@@ -5202,18 +5147,8 @@ class CINLowerer:
                                     name="_known_nnz",
                                     type=llir.DataType.INT64,
                                 ),
-                                value=llir.MemberCall(
-                                    base=llir.Var(
-                                        name=sparse_values_tensor,
-                                        type=llir.DataType.TORCH_TENSOR,
-                                    ),
-                                    member="size",
-                                    args=(
-                                        llir.Literal(
-                                            value=0,
-                                            data_type=llir.DataType.INT64,
-                                        ),
-                                    ),
+                                value=kernel_abi.input_values_length(
+                                    sparse_values_tensor
                                 ),
                             )
                         )
@@ -5243,12 +5178,12 @@ class CINLowerer:
                             ]
 
                 if compressed_output_parallel:
-                    # Two-phase parallel transform already emitted Torch-owned
+                    # Two-phase parallel transform already emitted result-array
                     # output storage, fill loops, and final assembly.
                     # Only emit tensor level arrays (input pointers) and recurse.
                     body_stmts.extend(
                         [
-                            *abi_validation_stmts,
+                            *abi_entry_stmts,
                             *result_tensor_level_sizes,
                             *tensor_level_array_assign_stmts,
                             llir.BlankLine(),
@@ -5261,7 +5196,7 @@ class CINLowerer:
                 else:
                     body_stmts.extend(
                         [
-                            *abi_validation_stmts,
+                            *abi_entry_stmts,
                             *result_tensor_level_sizes,
                             *tensor_level_array_assign_stmts,
                             llir.BlankLine(),
@@ -5976,6 +5911,7 @@ class CINLowerer:
                         for arg in stmt.args
                     ],
                     result_storage=stmt.result_storage,
+                    local_callable=stmt.local_callable,
                 )
             elif isinstance(stmt, llir.ForLoop):
                 CINLowerer._rewrite_val_refs(stmt.body, replacements)
@@ -6657,9 +6593,14 @@ class CINLowerer:
                 ),
                 llir.VarInit(
                     var=llir.Var(name="_n_groups", type=llir.DataType.INT64),
-                    value=llir.Var(
-                        name=f"{outer_end_var} > 0 ? 1 : 0",
-                        type=llir.DataType.INT64,
+                    value=llir.Select(
+                        cond=llir.BinOp(
+                            op=">",
+                            left=llir.Var(name=outer_end_var, type=llir.DataType.INT64),
+                            right=llir.Literal(0),
+                        ),
+                        when_true=llir.Literal(1),
+                        when_false=llir.Literal(0),
                     ),
                 ),
                 # Scan loop
@@ -6680,12 +6621,23 @@ class CINLowerer:
                         llir.IfThenElse(
                             cond=llir.BinOp(
                                 op="!=",
-                                left=llir.Var(
-                                    name=f"{crd_array}[_p]", type=llir.DataType.NO_TYPE
+                                left=llir.ArrayAccess(
+                                    array=llir.Var(
+                                        name=crd_array, type=llir.DataType.NO_TYPE
+                                    ),
+                                    index=llir.Var(name="_p", type=llir.DataType.INT64),
                                 ),
-                                right=llir.Var(
-                                    name=f"{crd_array}[_p - 1]",
-                                    type=llir.DataType.NO_TYPE,
+                                right=llir.ArrayAccess(
+                                    array=llir.Var(
+                                        name=crd_array, type=llir.DataType.NO_TYPE
+                                    ),
+                                    index=llir.BinOp(
+                                        op="-",
+                                        left=llir.Var(
+                                            name="_p", type=llir.DataType.INT64
+                                        ),
+                                        right=llir.Literal(1),
+                                    ),
                                 ),
                             ),
                             then_body=[
@@ -6731,12 +6683,26 @@ class CINLowerer:
             group_body: List[llir.Stmt] = [
                 llir.VarInit(
                     var=llir.Var(name=iter_var, type=llir.DataType.INT64),
-                    value=llir.Var(name="_group_starts[_g]", type=llir.DataType.INT64),
+                    value=llir.ArrayAccess(
+                        array=llir.Var(
+                            name="_group_starts",
+                            type=llir.DataType.STD_VECTOR_C_INT,
+                        ),
+                        index=llir.Var(name="_g", type=llir.DataType.INT64),
+                    ),
                 ),
                 llir.VarInit(
                     var=llir.Var(name=end_var, type=llir.DataType.INT64),
-                    value=llir.Var(
-                        name="_group_starts[_g + 1]", type=llir.DataType.INT64
+                    value=llir.ArrayAccess(
+                        array=llir.Var(
+                            name="_group_starts",
+                            type=llir.DataType.STD_VECTOR_C_INT,
+                        ),
+                        index=llir.BinOp(
+                            op="+",
+                            left=llir.Var(name="_g", type=llir.DataType.INT64),
+                            right=llir.Literal(1),
+                        ),
                     ),
                 ),
                 llir.VarInit(
@@ -7126,16 +7092,6 @@ class CINLowerer:
             )
 
         return _LoweredOuterBody(statements=stmts)
-
-    @staticmethod
-    def lower_TensorVar(tensor_var: TensorVar) -> llir.Expr:
-        """
-        Lower a TensorVar to LLIR
-        """
-        return llir.Var(
-            name=tensor_var.get_name(),
-            type=llir.DataType.TACO_TENSOR,
-        )
 
     @staticmethod
     def add_dependent_tensors(

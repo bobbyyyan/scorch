@@ -1336,6 +1336,9 @@ def _nested_header(field: str) -> llir.ForLoop:
     elif field == "update":
         nested.update = llir.Assign(_access("Array", "ix"), llir.Literal(1))
     else:
+        # Codegen renders these statements only around a parallel loop (a parallel
+        # region holds the prelude and postlude).
+        nested.omp_parallel_for = True
         setattr(nested, field, [llir.RawStmt(old)])
     return nested
 

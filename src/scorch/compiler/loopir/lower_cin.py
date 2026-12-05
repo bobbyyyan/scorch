@@ -51,6 +51,7 @@ from typing import Dict, List, NoReturn, Optional, Sequence, Tuple, cast
 
 import torch
 
+from ...exceptions import _PicklableError
 from ...format import LevelType
 from ..identity import IndexId, SymbolId
 from .. import cin as cin_nodes
@@ -118,7 +119,7 @@ class LoopIRLoweringDefect:
     message: str
 
 
-class LoopIRLoweringError(Exception):
+class LoopIRLoweringError(_PicklableError):
     """Normalized CIN is outside the migrated dense LoopIR families."""
 
     def __init__(self, defect: LoopIRLoweringDefect) -> None:

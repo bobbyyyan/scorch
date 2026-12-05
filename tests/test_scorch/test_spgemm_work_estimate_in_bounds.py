@@ -12,7 +12,8 @@ level ``L - 1`` stores fewer than ``X0_size`` positions (dennis, region scan 828
 Two changes, and no other:
 
 (b) for ``L > 1`` the index is clamped to the array's last entry,
-    ``X{L}_pos[std::min<int64_t>(X0_size, X_mode_indices[L][0].numel() - 1)]``.  It reads
+    ``X{L}_pos[std::min<int64_t>(X0_size, X{L}_pos_length - 1)]``, the array's entry
+    count bound beside it at the kernel's start.  It reads
     the same entry wherever the unclamped read was inside the array, so the estimate,
     and with it the team, the chunk and the pool size, are unchanged there.
 (a) the pool's worker count, one evaluation of the policy, is also the team of both
@@ -93,7 +94,7 @@ def _read(tensor: str, deepest: int) -> str:
         return f"{name}[{tensor}0_size]"
     return (
         f"{name}[std::min<int64_t>({tensor}0_size, "
-        f"{tensor}_mode_indices[{deepest}][0].numel() - 1)]"
+        f"{tensor}{deepest}_pos_length - 1)]"
     )
 
 
@@ -151,7 +152,8 @@ def test_the_clamped_read_is_typed_as_its_text_spells_it():
     outer, last = index.args
     assert outer.name == "A0_size"
     assert type(last) is llir.BinOp and last.op == "-"
-    assert type(last.left) is llir.MemberCall and last.left.member == "numel"
+    assert type(last.left) is llir.Var
+    assert (last.left.name, last.left.type) == ("A2_pos_length", llir.DataType.INT64)
 
 
 def test_a_deeper_array_the_kernel_does_not_bind_takes_the_guarded_estimate():
@@ -182,22 +184,32 @@ HIGH_RANK = [
 HIGH_RANK_IDS = [str(program[0]) for program in HIGH_RANK]
 # A deeper level's position array indexed by the level-0 extent: the unclamped read.
 OLD_READ = re.compile(r"\b(?P<tensor>[A-Z])([2-9])_pos\[(?P=tensor)0_size\]")
-POOL_COUNT = re.compile(r"\bint (\w+)_thread_count = ([^;]*);")
-POOL_TOKEN = re.compile(r"\b(\w+)_pool\b")
+# A name renamed apart ends in "_<number>": the two-branch kernel's baseline branch
+# declares its own pool beside the register-block function's, renamed so that it hides
+# none (codegen.rename_apart), e.g. "wksp_pool_owner_1" beside "wksp_pool_owner".
+RENAMED = r"(?:_\d+)?"
+# (count, workspace, team): the count's own name, renamed apart or not.
+POOL_COUNT = re.compile(rf"\bint ((\w+)_thread_count{RENAMED}) = ([^;]*);")
+# (workspace, the suffix of a pool renamed apart, or "")
+POOL_TOKEN = re.compile(r"\b(\w+)_pool(_\d+)?\b")
 POOL_CONSTRUCTION = re.compile(
     r"\s*\.\s*(reserve|emplace_back|push_back|resize|size)\s*\("
 )
 # parallel_marking_pass's dense per-worker workspaces: one buffer of count x extent
 # elements, each worker's slice taken at omp_get_thread_num() * extent.  Its serial
 # placement (a cluster no parallel loop placed) declares an owner sized for one worker
-# and takes slice zero; a kernel can hold both under one name, in different blocks.
-DENSE_OWNER = re.compile(r"\bauto (\w+)_pool_owner = scorch_make_aligned_buffer<")
+# and takes slice zero; a kernel can hold both under one name, in different blocks, or
+# under two names, one renamed apart.  (owner, workspace): the owner's own name.
+DENSE_OWNER = re.compile(
+    rf"\bauto ((\w+)_pool_owner{RENAMED}) = scorch_make_aligned_buffer<"
+)
+# The count that sizes a dense owner, by its own name.
 DENSE_COUNTED = re.compile(
     r"[\w:<> ]*>\(\s*scorch_checked_size_product\("
-    r"\s*\(size_t\)\s*(\w+)_thread_count\s*,"
+    rf"\s*\(size_t\)\s*(\w+_thread_count{RENAMED})\s*,"
 )
 DENSE_ONE_WORKER = re.compile(r"[\w:<> ]*>\(\s*\(size_t\)\s*\w+\s*\)\s*;")
-DENSE_TOKEN = re.compile(r"\b(\w+)_pool_owner\b")
+DENSE_TOKEN = re.compile(rf"\b((\w+)_pool_owner{RENAMED})\b")
 DENSE_GET = re.compile(r"\s*\.\s*get\s*\(\s*\)")
 DENSE_SLICE = re.compile(r"\s*\+\s*\(size_t\)\s*omp_get_thread_num\s*\(\s*\)\s*\*")
 # The pointer a slice-zero .get() initializes: "<type>* [__restrict__] <name> = ".
@@ -340,15 +352,16 @@ def _dense_index_use(
     declaration: int,
     regions: List[Tuple[int, int, Optional[str]]],
     blocks: List[Tuple[int, int]],
-) -> str:
+) -> Tuple[str, Optional[str]]:
     """The use a ``.get()`` of a dense owner makes, the owner being the declaration at
-    ``declaration`` (resolved by name lookup).  A worker's slice (``+ (size_t)
-    omp_get_thread_num() *``) is "uncounted" on an owner not sized by a count, "outside
-    a region" outside every region, and else its region's team against the owner's
-    count (_team_use).  Slice zero is "slice zero" only outside every region, on an
-    owner sized for one worker, into a pointer no region uses; else "slice zero in a
-    region", "slice zero of a counted pool", "slice zero, unrecognized target" or "a
-    one-worker slice used in a region"."""
+    ``declaration`` (resolved by name lookup), and the count it was checked against.
+    A worker's slice (``+ (size_t) omp_get_thread_num() *``) is "uncounted" on an owner
+    not sized by a count, "outside a region" outside every region, and else its
+    region's team against the count that sizes the owner (_team_use).  Slice zero is
+    "slice zero" only outside every region, on an owner sized for one worker, into a
+    pointer no region uses; else "slice zero in a region", "slice zero of a counted
+    pool", "slice zero, unrecognized target" or "a one-worker slice used in a
+    region"."""
 
     size_at = DENSE_OWNER.match(cpp, declaration)
     assert size_at is not None
@@ -358,14 +371,28 @@ def _dense_index_use(
     assert get is not None
     if DENSE_SLICE.match(cpp, get.end()):
         if counted is None:
-            return "uncounted"
+            return "uncounted", None
         if not enclosing:
-            return "outside a region"
-        return _team_use(counted.group(1), max(enclosing)[2])
+            return "outside a region", None
+        count = counted.group(1)
+        return _team_use(count, max(enclosing)[2]), count
     if enclosing:
-        return "slice zero in a region"
+        return "slice zero in a region", None
     if not DENSE_ONE_WORKER.match(cpp, size_at.end()):
-        return "slice zero of a counted pool"
+        return "slice zero of a counted pool", None
+    return _slice_zero_use(cpp, token, regions, blocks), None
+
+
+def _slice_zero_use(
+    cpp: str,
+    token: "re.Match[str]",
+    regions: List[Tuple[int, int, Optional[str]]],
+    blocks: List[Tuple[int, int]],
+) -> str:
+    """The use slice zero of an owner sized for one worker makes, outside every region:
+    "slice zero" into a pointer no region uses, else "slice zero, unrecognized target"
+    or "a one-worker slice used in a region"."""
+
     line_start = cpp.rfind("\n", 0, token.start()) + 1
     target = SLICE_TARGET.fullmatch(cpp, line_start, token.start())
     if target is None:
@@ -410,8 +437,10 @@ def _min_arguments(team: str) -> Optional[List[str]]:
     return flat
 
 
-def _team_use(workspace: str, team: Optional[str]) -> str:
-    count = f"{workspace}_thread_count"
+def _team_use(count: str, team: Optional[str]) -> str:
+    """``team``, a region's ``num_threads`` operand, against ``count``, the name of the
+    count that sizes the pool the region indexes."""
+
     if team == count:
         return "count"
     if team is not None and count in (_min_arguments(team) or ()):
@@ -419,31 +448,32 @@ def _team_use(workspace: str, team: Optional[str]) -> str:
     return f"team {team}"
 
 
-def _pool_uses(cpp: str) -> List[Tuple[str, str]]:
-    """``(workspace, use)`` for every token of a workspace pool of either family: a
-    linked-list ``<workspace>_pool`` or a dense ``<workspace>_pool_owner``.  An index of
-    a linked-list pool (``[``) is "count" or "min" in a region whose team is the pool's
-    count or a ``std::min`` with the count among its arguments, "team <operand>" (or
-    "team None") in a region with another team, "serial" in a kernel with no region,
-    "outside a region" in a kernel with one, and "undeclared" for a pool with no count.
-    A ``.get()`` of a dense owner is classified against the declaration it names
-    (_dense_index_use).  The declaration and a construction call outside every region
-    are "setup"; any other use is "unrecognized"."""
+def _counted_pool_uses(cpp: str) -> List[Tuple[str, str, Optional[str]]]:
+    """``(workspace, use, count)`` for every token of a workspace pool of either family,
+    ``count`` being the name of the count a region's team was checked against, or
+    None.  See _pool_uses."""
 
-    pools = {workspace for workspace, _ in POOL_COUNT.findall(cpp)}
+    pools = {workspace for _, workspace, _ in POOL_COUNT.findall(cpp)}
+    # Dense owners by their own names: name lookup tells one renamed apart from the
+    # owner it would have hidden.
     owner_at: Dict[str, List[int]] = {}
     for owner in DENSE_OWNER.finditer(cpp):
         owner_at.setdefault(owner.group(1), []).append(owner.start())
     regions = _regions(cpp)
     blocks = _blocks(cpp)
-    uses = []
+    uses: List[Tuple[str, str, Optional[str]]] = []
     for match in POOL_TOKEN.finditer(cpp):
         workspace = match.group(1)
+        if match.group(2):
+            # A linked-list pool's count is found by the pool's name, which a pool
+            # renamed apart no longer gives.
+            uses.append((workspace, "a linked-list pool renamed apart", None))
+            continue
         after = SPACE.match(cpp, match.end()).end()
         indexed = cpp.startswith("[", after)
         if workspace not in pools:
             if indexed:
-                uses.append((workspace, "undeclared"))
+                uses.append((workspace, "undeclared", None))
             continue
         enclosing = [r for r in regions if r[0] <= match.start() < r[1]]
         if not indexed:
@@ -451,15 +481,17 @@ def _pool_uses(cpp: str) -> List[Tuple[str, str]]:
             declared = cpp.startswith(";", after) and before.rstrip().endswith(">")
             constructed = POOL_CONSTRUCTION.match(cpp, match.end()) is not None
             setup = (declared or constructed) and not enclosing
-            uses.append((workspace, "setup" if setup else "unrecognized"))
+            uses.append((workspace, "setup" if setup else "unrecognized", None))
             continue
         if not enclosing:
-            uses.append((workspace, "outside a region" if regions else "serial"))
+            use = "outside a region" if regions else "serial"
+            uses.append((workspace, use, None))
             continue
-        uses.append((workspace, _team_use(workspace, max(enclosing)[2])))
+        count = f"{workspace}_thread_count"
+        uses.append((workspace, _team_use(count, max(enclosing)[2]), count))
     for match in DENSE_TOKEN.finditer(cpp):
-        workspace = match.group(1)
-        if workspace not in owner_at:
+        owner, workspace = match.group(1), match.group(2)
+        if owner not in owner_at:
             continue
         enclosing = [r for r in regions if r[0] <= match.start() < r[1]]
         if not DENSE_GET.match(cpp, match.end()):
@@ -468,31 +500,50 @@ def _pool_uses(cpp: str) -> List[Tuple[str, str]]:
                 " = scorch_make_aligned_buffer<", match.end()
             )
             setup = declared and not enclosing
-            uses.append((workspace, "setup" if setup else "unrecognized"))
+            uses.append((workspace, "setup" if setup else "unrecognized", None))
             continue
-        declaration = _visible(owner_at[workspace], match.start(), blocks)
+        declaration = _visible(owner_at[owner], match.start(), blocks)
         if declaration is None:
-            uses.append((workspace, "undeclared"))
+            uses.append((workspace, "undeclared", None))
             continue
-        uses.append(
-            (workspace, _dense_index_use(cpp, match, declaration, regions, blocks))
-        )
+        use, count = _dense_index_use(cpp, match, declaration, regions, blocks)
+        uses.append((workspace, use, count))
     return uses
+
+
+def _pool_uses(cpp: str) -> List[Tuple[str, str]]:
+    """``(workspace, use)`` for every token of a workspace pool of either family: a
+    linked-list ``<workspace>_pool`` or a dense ``<workspace>_pool_owner``, either
+    possibly renamed apart (``RENAMED``).  An index of a linked-list pool (``[``) is
+    "count" or "min" in a region whose team is the pool's count or a ``std::min`` with
+    the count among its arguments, "team <operand>" (or "team None") in a region with
+    another team, "serial" in a kernel with no region, "outside a region" in a kernel
+    with one, and "undeclared" for a pool with no count; any token of a linked-list
+    pool renamed apart is "a linked-list pool renamed apart".  A ``.get()`` of a dense
+    owner is classified against the declaration it names and the count that sizes it
+    (_dense_index_use).  The declaration and a construction call outside every region
+    are "setup"; any other use is "unrecognized"."""
+
+    return [(workspace, use) for workspace, use, _ in _counted_pool_uses(cpp)]
 
 
 def _assert_teams_within_pool(cpp: str) -> int:
     """Every index of a workspace pool of either family lies in a region that takes the
     pool's count as its team, or a ``std::min`` with it, or is the serial placement's
     slice zero outside every region; every other use is its declaration or a
-    construction call outside every region; and some region indexes each counted pool.
-    Returns the number of counted pools."""
+    construction call outside every region; and some region indexes each counted pool,
+    a region checked against that count by its name.  Returns the number of counted
+    pools."""
 
     pools = POOL_COUNT.findall(cpp)
-    uses = _pool_uses(cpp)
-    assert all(use in ("count", "min", "setup", "slice zero") for _, use in uses), uses
-    indexed = {workspace for workspace, use in uses if use in ("count", "min")}
-    for workspace, _ in pools:
-        assert workspace in indexed, f"no region indexes {workspace}_pool"
+    uses = _counted_pool_uses(cpp)
+    listed = [(workspace, use) for workspace, use, _ in uses]
+    allowed = ("count", "min", "setup", "slice zero")
+    assert all(use in allowed for _, use in listed), listed
+    indexed = {count for _, use, count in uses if use in ("count", "min")}
+    for count, workspace, _ in pools:
+        message = f"no region indexes {workspace}_pool, counted by {count}"
+        assert count in indexed, message
     return len(pools)
 
 
@@ -515,6 +566,12 @@ PLANTED_KERNELS = [
     ("another team, far in", _OTHER, _FAR, "team scorch_nthreads(m, 1)"),
     ("an alias", _COUNT, "  auto& p = wksp_pool;\n", "unrecognized"),
     ("a pointer", _COUNT, "  auto* q = wksp_pool.data();\n", "unrecognized"),
+    (
+        "a pool renamed apart",
+        _COUNT,
+        "  auto v = wksp_pool_1[(size_t)omp_get_thread_num()].make_view();\n",
+        "a linked-list pool renamed apart",
+    ),
 ]
 
 
@@ -570,6 +627,22 @@ def _dense_slice(workspace: str) -> str:
 
 _SERIAL_OWNER = "auto w_pool_owner = scorch_make_aligned_buffer<double>((size_t)m);\n"
 _TWO_COUNTS = "num_threads(std::min(w_thread_count, v_thread_count))"
+
+
+def _renamed_owner(count: str) -> str:
+    """A dense owner of ``w`` renamed apart from ``w_pool_owner``, sized by ``count``."""
+
+    return (
+        "auto w_pool_owner_1 = scorch_make_aligned_buffer<double>("
+        f"scorch_checked_size_product((size_t){count}, (size_t)m));\n"
+    )
+
+
+_RENAMED_COUNT = "int w_thread_count_1 = scorch_nthreads(m, 1);\n"
+_RENAMED_SLICE = (
+    "  double* __restrict__ w_1 = w_pool_owner_1.get() + "
+    "(size_t)omp_get_thread_num() * (size_t)m;\n"
+)
 # (name, setup, the region's clause, the region's body, the use that fails or None)
 PLANTED_DENSE_KERNELS = [
     ("count, far in", _dense_owner("w"), _COUNT.replace("wksp", "w"), _FAR, None),
@@ -583,6 +656,22 @@ PLANTED_DENSE_KERNELS = [
     ("the policy again", _dense_owner("w"), _OTHER, "", "team scorch_nthreads(m, 1)"),
     ("no num_threads", _dense_owner("w"), "", "", "team None"),
     ("an owner for one worker", _SERIAL_OWNER, _OTHER, "", "uncounted"),
+    (
+        "two pools, one renamed apart with its own count",
+        _dense_owner("w") + _RENAMED_COUNT + _renamed_owner("w_thread_count_1"),
+        "num_threads(std::min(w_thread_count, w_thread_count_1))",
+        _RENAMED_SLICE,
+        None,
+    ),
+    (
+        # Each pool is checked against the count that sizes it, by its name: the
+        # renamed pool's team is the other pool's count.
+        "a pool renamed apart, under the other pool's count",
+        _dense_owner("w") + _RENAMED_COUNT + _renamed_owner("w_thread_count_1"),
+        _COUNT.replace("wksp", "w"),
+        _RENAMED_SLICE,
+        "team w_thread_count",
+    ),
     (
         "an alias",
         _dense_owner("w"),
@@ -610,7 +699,7 @@ def test_the_pool_check_reads_planted_dense_workspaces(
         + "}\n"
     )
     if failing_use is None:
-        assert _assert_teams_within_pool(cpp) == setup.count("_thread_count = ")
+        assert _assert_teams_within_pool(cpp) == len(POOL_COUNT.findall(setup))
     else:
         assert ("w", failing_use) in _pool_uses(cpp)
         with pytest.raises(AssertionError, match=re.escape(failing_use)):
@@ -636,6 +725,19 @@ PLANTED_SERIAL_PLACEMENTS = [
         "the serial placement beside a pool of the same name",
         "{\n" + _ONE_WORKER + _SLICE_ZERO + "  w[0] = 1.0;\n}\n{\n" + _dense_owner("w")
         + _counted_loop(_dense_slice("w") + "  w[a] = 2.0;\n") + "}\n",
+        None,
+    ),
+    (
+        # The two-branch kernel of the same program: the baseline branch's pool renamed
+        # apart from the register-block function's serial placement, in scope there.
+        "the serial placement beside a pool renamed apart",
+        _ONE_WORKER
+        + _SLICE_ZERO
+        + "if (n <= 8) {\n  w[0] = 1.0;\n} else {\n"
+        + "int w_thread_count = scorch_nthreads(n, 1);\n"
+        + _renamed_owner("w_thread_count")
+        + _counted_loop(_RENAMED_SLICE + "  w_1[a] = 2.0;\n")
+        + "}\n",
         None,
     ),
     (
@@ -703,9 +805,9 @@ def test_a_dense_workspace_region_takes_its_team_from_the_pool(
     monkeypatch, blocking, name
 ):
     cpp = _emitted(monkeypatch, _population_program(name), blocking)
-    owners = set(DENSE_OWNER.findall(cpp))
+    owners = {workspace for _, workspace in DENSE_OWNER.findall(cpp)}
     assert owners, "the kernel holds a dense per-worker workspace"
-    assert owners <= {workspace for workspace, _ in POOL_COUNT.findall(cpp)}, owners
+    assert owners <= {workspace for _, workspace, _ in POOL_COUNT.findall(cpp)}, owners
     assert _assert_teams_within_pool(cpp) >= len(owners)
 
 
@@ -738,7 +840,7 @@ def test_the_programs_that_read_past_the_end_read_clamped(
     assert re.search(rf"scorch_chunk\([^;]*{clamped}", cpp), "scorch_chunk"
     typed = (
         rf"{tensor}{level}_pos\[std::min<int64_t>\({tensor}0_size, \(?"
-        rf"{tensor}_mode_indices\[{level}\]\[0\]\.numel\(\) - 1\)?\)\]"
+        rf"{tensor}{level}_pos_length - 1\)?\)\]"
     )
     assert re.search(rf"scorch_nthreads\([^;]*{typed}", cpp), "scorch_nthreads"
 
@@ -764,7 +866,7 @@ def test_a_two_level_product_takes_its_team_from_the_pool(monkeypatch, blocking)
         format="ds",
         _compile_options=high_rank._options(blocking),
     )
-    assert "A1_pos[A0_size]" in cpp and "_mode_indices[1][0].numel()" not in cpp
+    assert "A1_pos[A0_size]" in cpp and "_pos_length - 1)]" not in cpp
     assert _assert_teams_within_pool(cpp) == 1
 
 

@@ -25,7 +25,7 @@ trap cleanup EXIT
 
 export SCORCH_SANITIZER_CXX="$real_cxx"
 export SCORCH_SANITIZER_LOG="${SCORCH_SANITIZER_LOG:-$work_dir/compiler.log}"
-# A JIT build child runs its compiler in a closed environment
+# A JIT build runs its compiler and linker in a closed environment
 # (KernelBuildOptions.build_child_environment), which neither variable above
 # reaches. So CXX is a copy of sanitizer_cxx.sh with both written into its text.
 # It lies in this run's work_dir, so the toolchain identity, and with it every JIT
@@ -79,8 +79,9 @@ case "$(uname -s)" in
     fi
     export DYLD_INSERT_LIBRARIES="$asan_runtime${DYLD_INSERT_LIBRARIES:+:$DYLD_INSERT_LIBRARIES}"
     # strip_env=0: by default the runtime removes itself from DYLD_INSERT_LIBRARIES
-    # when a process starts, so a JIT build child, or any child a test starts from
-    # os.environ, would start without it and abort ("Interceptors are not working").
+    # when a process starts, so a child a test starts from os.environ (a Python that
+    # imports scorch_ops) would start without it and abort ("Interceptors are not
+    # working").
     macos_asan_options="detect_stack_use_after_return=1:strict_string_checks=1:halt_on_error=1:strip_env=0"
     export ASAN_OPTIONS="${ASAN_OPTIONS:+$ASAN_OPTIONS:}$macos_asan_options"
     ;;
@@ -104,18 +105,10 @@ if ! grep -q "ubsan_" <<<"$undefined_symbols"; then
   exit 1
 fi
 
-# A JIT build child gets this process's sanitizer runtime only when scorch finds
-# the runtime loaded here (scorch.utils._sanitizer_runtime_loaded); if the lookup
-# missed it, every JIT build child would die at its start.
-runtime_check='import torch, scorch.utils as u; print(u._sanitizer_runtime_loaded())'
-runtime_found="$("$python_bin" -c "$runtime_check")"
-echo "ASan runtime found by scorch.utils._sanitizer_runtime_loaded: $runtime_found"
-if [[ "$runtime_found" != "True" ]]; then
-  echo "scorch does not find the ASan runtime in a sanitizer run" >&2
-  exit 1
-fi
-# On macOS the child gets the runtime through DYLD_INSERT_LIBRARIES read from
-# os.environ, which holds it only while the runtime keeps it (strip_env=0 above).
+# A JIT kernel is built by the compiler alone and loaded into this process, which has
+# the runtime. On macOS a Python child a test starts gets the runtime through
+# DYLD_INSERT_LIBRARIES read from os.environ, which holds it only while the runtime
+# keeps it (strip_env=0 above).
 if [[ "$(uname -s)" == "Darwin" ]]; then
   inherited="$("$python_bin" -c 'import os; print(os.environ.get("DYLD_INSERT_LIBRARIES", ""))')"
   echo "DYLD_INSERT_LIBRARIES in a sanitizer-run python: ${inherited:-unset}"
@@ -134,11 +127,12 @@ fi
   -q \
   -p no:cacheprovider \
   "$repo_root/tests/sanitizers/test_native_ownership.py" \
-  "$repo_root/tests/test_scorch/test_runtime_ownership_helpers.py"
+  "$repo_root/tests/test_scorch/test_runtime_ownership_helpers.py" \
+  "$repo_root/tests/test_scorch/test_generated_kernel_library.py"
 
-# The tests must compile at least one load_inline translation unit. This guards
-# against accidentally exercising only the prebuilt extension while generated
-# kernels remain unsanitized.
+# The tests must compile at least one generated kernel's translation unit (main.cpp).
+# This guards against accidentally exercising only the prebuilt extension while
+# generated kernels remain unsanitized.
 if ! grep -q -- "fsanitize=address.*undefined" "$SCORCH_SANITIZER_LOG"; then
   echo "sanitizer compiler shim was not used" >&2
   exit 1

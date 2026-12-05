@@ -1084,7 +1084,7 @@ def _compile_generated_cin(
         compile_options=compile_options,
     )
     try:
-        cpp_code = llir_lowerer.lower_llir(lowered_llir)
+        generated = llir_lowerer.lower_generated_source(lowered_llir)
     except Exception:
         compilation_context.fail_stage(cpp_token)
         raise
@@ -1099,16 +1099,17 @@ def _compile_generated_cin(
     try:
         kernel_name = _kernel_name(
             header_cpp_code,
-            cpp_code,
+            generated.text,
             compile_options=compile_options,
         )
         prepared_build = _prepare_jit_build(
             name=kernel_name,
-            cpp_sources=[header_cpp_code, cpp_code],
+            cpp_sources=[header_cpp_code, generated.text],
             functions=["evaluate"],
             extra_cflags=list(compile_options.build.extra_cflags),
             extra_ldflags=list(compile_options.build.extra_ldflags),
             compile_options=compile_options,
+            packaged_header_lines=((), generated.packaged_header_lines),
         )
     except Exception:
         compilation_context.fail_stage(kernel_name_token)
@@ -1217,12 +1218,12 @@ def _check_generated_kernel_hit(
 ) -> None:
     """Build a hit's kernel the full way, under a context of its own, and compare them.
 
-    The same module, or one with the same name and shared-object path: the name is the
-    digest of the preamble, the source and the torch version, and the path's directory
-    is the digest of the build options, so together they name one kernel built one way.
-    The path matters because two option sets can emit the same source and build it
-    differently.  It is compared, not the module alone, because a process that clears
-    the build cache (``utils._so_cache``) loads the same file as a new module.
+    The same kernel object, or one loaded from a library of the same name and path: the
+    name is the digest of the preamble, the source and the torch version, and the path's
+    directory is the digest of the build options, so together they name one kernel built
+    one way.  The path matters because two option sets can emit the same source and
+    build it differently.  It is compared, not the object alone, because a process that
+    clears the build cache (``utils._so_cache``) loads the same file as a new object.
     """
 
     compile_options = options.options()
@@ -1266,14 +1267,18 @@ class _DirectCINKernel(NamedTuple):
 def _kept_kernel_identity(kept: Any) -> tuple:
     """What a kept entry and the entry its call builds must share.
 
-    A module's name and shared-object path (see ``_check_generated_kernel_hit``); for a
-    direct CIN entry, its module's and then every lowering output it keeps.
+    The kernel's name and library path (see ``_check_generated_kernel_hit``); for a
+    direct CIN entry, its kernel's and then every lowering output it keeps.  A kernel is
+    a ``scorch_ops.GeneratedKernel``, loaded from ``<build directory>/<name>.so``
+    (``utils._load_kernel_library``), so its name is the library's file name without the
+    suffix.  An object with no library path has neither, and is refused as unnamed.
     """
 
     module = kept.module if type(kept) is _DirectCINKernel else kept
+    path = getattr(module, "path", None)
     identity: tuple = (
-        getattr(module, "__name__", None),
-        getattr(module, "__file__", None),
+        None if path is None else os.path.splitext(os.path.basename(path))[0],
+        path,
     )
     if type(kept) is _DirectCINKernel:
         identity += (
@@ -1287,7 +1292,7 @@ def _kept_kernel_identity(kept: Any) -> tuple:
 
 def _refuse_unlike_kept(key: tuple, kept: Any, built: Any) -> None:
     """Raise ``GeneratedKernelCacheError`` unless ``built`` is the entry kept under
-    ``key``: the same object, or one with the same identity and a named module."""
+    ``key``: the same object, or one with the same identity and a named kernel."""
 
     if built is kept:
         return

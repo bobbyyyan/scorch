@@ -1,13 +1,13 @@
-"""The JIT build child's environment, in a sanitizer run and outside one.
+"""The environment a kernel build's compiler and linker run in.
 
-A kernel builds in a child process (``scorch.utils._build_and_load_extension``) whose
-environment is closed: ``KernelBuildOptions.build_child_environment``, which the
-toolchain identity keys on. Under tests/sanitizers/run_sanitizers.sh the child loads
-the ASan-built scorch_ops and the instrumented kernel it builds, so it needs the
-parent's sanitizer runtime: ``LD_PRELOAD`` (``DYLD_INSERT_LIBRARIES`` on macOS) and the
-``*SAN_OPTIONS``. The parent passes them only when its own process has the runtime
-loaded, and the child deletes them before it starts the compiler, so the toolchain
-always runs in the closed environment.
+A kernel is built by two programs, the compiler and then the linker driver
+(``scorch.utils._compile_generated_kernel``), each started with exactly
+``KernelBuildOptions.build_child_environment``, the closed environment the toolchain
+identity keys on. Nothing of this process's environment reaches them: not a variable the
+snapshot did not take, and not a sanitizer runtime's (``LD_PRELOAD``,
+``DYLD_INSERT_LIBRARIES``, ``*SAN_OPTIONS``) in a sanitizer run, where the kernel is loaded
+into this process, which has the runtime. The compiler here is a wrapper that records its
+arguments and its whole environment on every invocation, then runs the real compiler.
 """
 
 from __future__ import annotations
@@ -18,118 +18,29 @@ import shlex
 import sys
 from pathlib import Path
 
-import pytest
-
 import scorch.utils as utils  # type: ignore[import-untyped]
 from scorch.compiler.compile_options import (  # type: ignore[import-untyped]
     CompileOptions,
 )
 
+# Variables a shell sets for itself, which the wrapper's env reports beside its own.
+_SHELL_VARIABLES = {"PWD", "OLDPWD", "SHLVL", "_"}
 
-def _options() -> CompileOptions:
-    return CompileOptions.from_environment(
-        forced_schedule=None, regblock_override=None, verify_cin_override=False
-    )
-
-
-def _request(tmp_path: Path, build, name: str) -> utils._JITBuildRequest:
-    return utils._JITBuildRequest(
-        name=name,
-        cpp_sources=("int evaluate() { return 0; }",),
-        functions=("evaluate",),
-        extra_cflags=build.extra_cflags,
-        extra_ldflags=build.extra_ldflags,
-        build_directory=str(tmp_path / "build"),
-        build_options=build,
-    )
-
-
-def _child_environment(
-    request: utils._JITBuildRequest,
-) -> tuple[dict[str, str], dict[str, str]]:
-    """``build_child_environment`` and the environment the child is started with."""
-    toolchain_directory = utils._prepare_compiler_toolchain(request)
-    closed = request.build_options.build_child_environment(toolchain_directory)
-    child = utils._jit_build_environment_from_request(
-        request, toolchain_directory=toolchain_directory
-    )
-    return closed, child
-
-
-def test_outside_a_sanitizer_run_the_child_gets_the_closed_environment(
-    tmp_path, monkeypatch
-):
-    # Every runtime variable set in this process, as a user's LD_PRELOAD of an
-    # allocator would be: none reaches the child.
-    for name in utils._SANITIZER_RUNTIME_VARIABLES:
-        monkeypatch.setenv(name, f"planted-{name}")
-    monkeypatch.setattr(utils, "_sanitizer_runtime_loaded", lambda: False)
-    closed, child = _child_environment(
-        _request(tmp_path, _options().build, "jit_child_environment_closed")
-    )
-    assert child == closed
-    assert not set(utils._SANITIZER_RUNTIME_VARIABLES) & set(child)
-
-
-@pytest.mark.parametrize(
-    "parent_asan, child_asan",
-    [
-        # A leak pass's parent: the child's own setting comes last, so it wins.
-        (
-            "halt_on_error=1:detect_leaks=1",
-            "halt_on_error=1:detect_leaks=1:detect_leaks=0",
-        ),
-        # No ASAN_OPTIONS in the parent (ASan's Linux default detects leaks).
-        (None, "detect_leaks=0"),
-    ],
+_LIBRARY = (
+    "SCORCH_KERNEL_EXPORT const ScorchKernelInterface scorch_kernel_interface = "
+    '{SCORCH_KERNEL_ABI_VERSION, "evaluate"};\n'
+    "SCORCH_KERNEL_EXPORT int32_t scorch_kernel_run(const ScorchKernelCall*) "
+    "noexcept { return 0; }\n"
 )
-def test_in_a_sanitizer_run_the_child_also_gets_the_runtime_variables_set(
-    tmp_path, monkeypatch, parent_asan, child_asan
-):
-    for name in utils._SANITIZER_RUNTIME_VARIABLES:
-        monkeypatch.delenv(name, raising=False)
-    planted = {
-        "LD_PRELOAD": "/planted/libasan.so",
-        "LSAN_OPTIONS": "leak_check_at_exit=1",
-        "UBSAN_OPTIONS": "print_stacktrace=1",
-    }
-    if parent_asan is not None:
-        planted["ASAN_OPTIONS"] = parent_asan
-    for name, value in planted.items():
-        monkeypatch.setenv(name, value)
-    monkeypatch.setattr(utils, "_sanitizer_runtime_loaded", lambda: True)
-    closed, child = _child_environment(
-        _request(tmp_path, _options().build, "jit_child_environment_sanitized")
-    )
-    # Exactly the ones set, an unset DYLD_INSERT_LIBRARIES not added, and the child
-    # never running LeakSanitizer.
-    assert child == {**closed, **planted, "ASAN_OPTIONS": child_asan}
 
 
-def test_the_runtime_is_found_only_where_it_was_preloaded(monkeypatch):
-    # This process has the ASan runtime only when the harness preloaded it.
-    preloaded = any(
-        "asan" in os.environ.get(name, "")
-        for name in ("LD_PRELOAD", "DYLD_INSERT_LIBRARIES")
-    )
-    monkeypatch.setattr(utils, "_SANITIZER_RUNTIME_LOADED", None)
-    assert utils._sanitizer_runtime_loaded() is preloaded
+def _recording_compiler(tmp_path: Path, monkeypatch) -> tuple[Path, object]:
+    """CXX is a wrapper that appends ``== <arguments>`` and its environment to a record
+    on every invocation; the build options are snapshotted with it."""
 
-
-def test_the_child_deletes_the_runtime_variables_before_it_starts_the_compiler(
-    tmp_path, monkeypatch
-):
-    # The test plants its own LD_PRELOAD and options for the child, so under a real
-    # ASan parent the child would start without libasan and die. Asked before any
-    # monkeypatch, of the real lookup.
-    if utils._sanitizer_runtime_loaded():
-        pytest.skip("this process has the ASan runtime, which the planted ones replace")
-    # The compiler is a wrapper that records its arguments and its whole environment
-    # on every invocation, then runs the real compiler. Its paths are written into its
-    # text, since no variable reaches it.
     record = tmp_path / "compiler_environment.txt"
     wrapper = tmp_path / "cxx"
-    real = _options().build.cxx_compiler_path
+    real = CompileOptions.from_environment().build.cxx_compiler_path
     wrapper.write_text(
         "#!/bin/sh\n"
         f"{{ printf '== %s\\n' \"$*\"; /usr/bin/env; }} >> {shlex.quote(str(record))}\n"
@@ -137,10 +48,97 @@ def test_the_child_deletes_the_runtime_variables_before_it_starts_the_compiler(
     )
     wrapper.chmod(0o755)
     monkeypatch.setenv("CXX", str(wrapper))
-    build = _options().build
+    build = CompileOptions.from_environment(
+        forced_schedule=None, regblock_override=None, verify_cin_override=False
+    ).build
     assert os.path.samefile(build.cxx_compiler_path, wrapper)
     record.write_text("")  # the toolchain probe ran the wrapper; only the build counts
+    return record, build
 
+
+def _build(tmp_path: Path, build, name: str) -> utils._JITBuildRequest:
+    request = utils._JITBuildRequest(
+        name=name,
+        cpp_sources=(utils.jit_preamble_text(), _LIBRARY),
+        functions=("evaluate",),
+        extra_cflags=build.extra_cflags,
+        extra_ldflags=build.extra_ldflags,
+        build_directory=str(tmp_path / "build"),
+        build_options=build,
+    )
+    utils._build_and_load_kernel(request)
+    return request
+
+
+def _invocations(record: Path) -> list[tuple[str, dict[str, str]]]:
+    """Each recorded invocation's arguments and environment."""
+
+    invocations = []
+    for block in record.read_text().split("== ")[1:]:
+        arguments, _, environment = block.partition("\n")
+        variables = dict(
+            re.findall(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", environment, re.M)
+        )
+        invocations.append((arguments, variables))
+    return invocations
+
+
+def _from_the_probe(environment: dict[str, str]) -> bool:
+    """Whether an invocation is the toolchain probe's: the probe runs the driver with
+    ``TMPDIR`` set to a directory of its own (toolchain_identity._probe)."""
+
+    return os.path.basename(environment.get("TMPDIR", "")).startswith(
+        "scorch-toolchain-probe-"
+    )
+
+
+def _probe_queries_are_dry_runs_or_driver_queries(invocations) -> bool:
+    """Every probe invocation is a dry run (-###) or, where the driver hands linking to
+    collect2 (gcc), one of the two queries that find the linker it runs, each asked
+    once."""
+
+    queries = sorted(
+        arguments
+        for arguments, environment in invocations
+        if _from_the_probe(environment) and not arguments.endswith(" -###")
+    )
+    return queries in ([], ["-print-prog-name=ld", "-print-search-dirs"])
+
+
+def test_the_compiler_and_the_linker_run_in_the_closed_environment(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("SCORCH_TEST_NOT_IN_THE_SNAPSHOT", "1")
+    record, build = _recording_compiler(tmp_path, monkeypatch)
+    request = _build(tmp_path, build, "jit_closed_environment")
+
+    closed = build.build_child_environment(utils._prepare_compiler_toolchain(request))
+    # The build's two; the toolchain probe's invocations (its dry runs, -###, and with
+    # gcc its two linker queries) come first.
+    recorded = _invocations(record)
+    assert _probe_queries_are_dry_runs_or_driver_queries(recorded)
+    invocations = [
+        (arguments, environment)
+        for arguments, environment in recorded
+        if not _from_the_probe(environment)
+    ]
+    assert len(invocations) == 2
+    assert invocations[0][0].endswith(" -c main.cpp -o main.o")
+    # The link: -shared, then (on Linux, with the static C++ runtime) the runtime's link
+    # options, then the object and the library it writes.
+    link = shlex.split(invocations[1][0])
+    assert link[0] == "-shared"
+    after_object = link[link.index("main.o") + 1 :]
+    assert after_object[:2] == ["-o", "jit_closed_environment.so"]
+    for arguments, environment in invocations:
+        assert {name: environment.get(name) for name in closed} == closed, arguments
+        assert set(environment) - set(closed) <= _SHELL_VARIABLES, arguments
+
+
+def test_a_sanitizer_runtimes_variables_do_not_reach_the_toolchain(
+    tmp_path, monkeypatch
+):
+    record, build = _recording_compiler(tmp_path, monkeypatch)
     # LD_PRELOAD of a library every process already has; on macOS no library is
     # inserted, and the options alone are planted.
     planted = {
@@ -150,32 +148,15 @@ def test_the_child_deletes_the_runtime_variables_before_it_starts_the_compiler(
     }
     if sys.platform.startswith("linux"):
         planted["LD_PRELOAD"] = "libc.so.6"
-    for name in utils._SANITIZER_RUNTIME_VARIABLES:
-        monkeypatch.delenv(name, raising=False)
     for name, value in planted.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setattr(utils, "_sanitizer_runtime_loaded", lambda: True)
-    passed: list[dict[str, str]] = []
-    environment_for = utils._jit_build_environment_from_request
+    _build(tmp_path, build, "jit_no_sanitizer_variables")
 
-    def recorded(request, *, toolchain_directory):
-        environment = environment_for(request, toolchain_directory=toolchain_directory)
-        passed.append(environment)
-        return environment
-
-    monkeypatch.setattr(utils, "_jit_build_environment_from_request", recorded)
-
-    utils._build_and_load_extension(
-        _request(tmp_path, build, "jit_child_environment_deleted")
-    )
-
-    # The child got them (ASAN_OPTIONS with detect_leaks=0 added) ...
-    assert len(passed) == 1
-    assert set(planted) <= set(passed[0])
-    # ... and the compiler, which compiled the kernel's main.cpp, saw none of them.
-    invocations = record.read_text().split("== ")[1:]
-    assert any("main.cpp" in invocation.splitlines()[0] for invocation in invocations)
-    for invocation in invocations:
-        names = set(re.findall(r"^([A-Za-z_][A-Za-z0-9_]*)=", invocation, re.M))
-        seen = names & set(utils._SANITIZER_RUNTIME_VARIABLES)
-        assert not seen, (invocation.splitlines()[0], seen)
+    # The toolchain probe's two dry runs (with gcc, also its two linker queries) and the
+    # build's compiler and linker.
+    invocations = _invocations(record)
+    assert sum(arguments.endswith(" -###") for arguments, _ in invocations) == 2
+    assert _probe_queries_are_dry_runs_or_driver_queries(invocations)
+    assert sum(not _from_the_probe(environment) for _, environment in invocations) == 2
+    for arguments, environment in invocations:
+        assert not set(planted) & set(environment), arguments

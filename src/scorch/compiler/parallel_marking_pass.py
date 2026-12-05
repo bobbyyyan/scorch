@@ -76,107 +76,7 @@ _PARALLEL_CLUSTER_STATEMENT_TYPES = (
     llir.VarInit,
     llir.MemberCallStmt,
 )
-_CPP_KEYWORDS = frozenset(
-    {
-        "alignas",
-        "alignof",
-        "and",
-        "and_eq",
-        "asm",
-        "atomic_cancel",
-        "atomic_commit",
-        "atomic_noexcept",
-        "auto",
-        "bitand",
-        "bitor",
-        "bool",
-        "break",
-        "case",
-        "catch",
-        "char",
-        "char8_t",
-        "char16_t",
-        "char32_t",
-        "class",
-        "co_await",
-        "co_return",
-        "co_yield",
-        "compl",
-        "concept",
-        "const",
-        "const_cast",
-        "consteval",
-        "constexpr",
-        "constinit",
-        "continue",
-        "decltype",
-        "default",
-        "delete",
-        "do",
-        "double",
-        "dynamic_cast",
-        "else",
-        "enum",
-        "explicit",
-        "export",
-        "extern",
-        "false",
-        "float",
-        "for",
-        "friend",
-        "goto",
-        "if",
-        "inline",
-        "int",
-        "long",
-        "mutable",
-        "namespace",
-        "new",
-        "noexcept",
-        "not",
-        "not_eq",
-        "nullptr",
-        "operator",
-        "or",
-        "or_eq",
-        "private",
-        "protected",
-        "public",
-        "reflexpr",
-        "register",
-        "reinterpret_cast",
-        "requires",
-        "return",
-        "short",
-        "signed",
-        "sizeof",
-        "static",
-        "static_assert",
-        "static_cast",
-        "struct",
-        "switch",
-        "synchronized",
-        "template",
-        "this",
-        "thread_local",
-        "throw",
-        "true",
-        "try",
-        "typedef",
-        "typeid",
-        "typename",
-        "union",
-        "unsigned",
-        "using",
-        "virtual",
-        "void",
-        "volatile",
-        "wchar_t",
-        "while",
-        "xor",
-        "xor_eq",
-    }
-)
+_CPP_KEYWORDS = llir.CPP_KEYWORDS
 _MISSING_PARALLEL_FIELD = object()
 
 _PARALLEL_POLICY_VALUE_CONTEXT = LLIRTraversalContext(
@@ -821,7 +721,9 @@ def atomic_work_stealing_prelude(
                                 "/",
                                 llir.Var(name="_nnz", type=llir.DataType.INT),
                                 llir.Mul(
-                                    llir.FunctionCall("omp_get_num_threads"),
+                                    llir.FunctionCall(
+                                        "omp_get_num_threads", local_callable=False
+                                    ),
                                     llir.Literal(128, llir.DataType.INT),
                                 ),
                             ),
@@ -886,7 +788,7 @@ def typed_thread_policy_factory(
                 ),
                 cast(llir.Expr, rewriter.rewrite(stride)),
             )
-        return llir.FunctionCall("scorch_nthreads", [work, rows])
+        return llir.FunctionCall("scorch_nthreads", [work, rows], local_callable=False)
 
     return build
 
@@ -920,7 +822,7 @@ def apply_parallel_policy(
 ) -> Optional[Callable[[], llir.Expr]]:
     """Attach a work-aware thread cap (+ adaptive schedule chunk) to a parallel
     ForLoop. codegen.py emits these as num_threads(scorch_nthreads(work,rows)) and
-    schedule(dynamic, scorch_chunk(rows, work)) (helpers in scorch/csrc/header.h).
+    schedule(dynamic, scorch_chunk(rows, work)) (helpers in scorch/csrc/scorch_policy.h).
 
     rows = loop trip count; work = the C++ work estimate. When work_expr is
     given it is used verbatim (e.g. the true SpGEMM flop A_nnz*avg_B_row from
@@ -1069,7 +971,7 @@ def attach_serial_workspace_pools(
                 value=(
                     thread_policy_factory()
                     if thread_policy_factory is not None
-                    else llir.FunctionCall("omp_get_max_threads")
+                    else llir.FunctionCall("omp_get_max_threads", local_callable=False)
                 ),
             )
         )
@@ -1111,9 +1013,11 @@ def attach_serial_workspace_pools(
                                         data_type=llir.DataType.SIZE_T,
                                     ),
                                 ],
+                                local_callable=False,
                             )
                         ],
                         template_args=(spec.scalar_type,),
+                        local_callable=False,
                     ),
                 ),
             ]
@@ -1264,6 +1168,7 @@ def _workspace_pool_check(spec: ParallelWorkspacePoolSpec) -> llir.FunctionCallS
                 type=llir.DataType.coo_workspace_1d_pool_type(spec.scalar_type),
             )
         ],
+        local_callable=False,
     )
 
 
@@ -1340,6 +1245,7 @@ def serial_workspace_cluster_placement(
                         )
                     ],
                     template_args=(spec.scalar_type,),
+                    local_callable=False,
                 ),
             )
         )

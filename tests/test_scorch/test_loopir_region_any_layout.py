@@ -246,7 +246,7 @@ def _execute_program(program, operand, input_symbol, result_shape):
             snapshot.native_mode_indices,
             snapshot.values,
         ),
-        source,
+        source.text,
     )
 
 

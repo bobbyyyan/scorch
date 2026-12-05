@@ -257,7 +257,7 @@ def test_mixed_dtype_sum_matches_torch(expr, fmts, result_fmt, dtypes, compiler,
                 statement,
                 shape,
                 *operands,
-                compile_options=CompileOptions.from_environment().with_regblock_enabled(
+                _compile_options=CompileOptions.from_environment().with_regblock_enabled(
                     arm
                 ),
             )
@@ -279,7 +279,7 @@ def _run(compiler: str, statement, shape, operands, arm: bool):
         statement,
         shape,
         *operands,
-        compile_options=CompileOptions.from_environment().with_regblock_enabled(arm),
+        _compile_options=CompileOptions.from_environment().with_regblock_enabled(arm),
     )
 
 

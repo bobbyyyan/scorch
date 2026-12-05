@@ -439,6 +439,17 @@ def test_a_coo_program_emits_the_shipped_compilers_text(
     )
 
 
+def _reads_a_coordinate_length(source: str) -> bool:
+    """A coordinate array's length is bound from the call and then read."""
+
+    bound = re.findall(
+        r"\b(\w+_crd_length) = ::scorch_input_level_length\(scorch_call(?:_\d+)?, "
+        r"\d+, \d+\);",
+        source,
+    )
+    return any(len(re.findall(rf"\b{name}\b", source)) > 1 for name in bound)
+
+
 def test_every_listed_program_walks_a_coordinate_level():
     for operands, result_indices, result_format, _ in READ:
         kernel, refusal = outcome(operands, result_indices, result_format, 0)
@@ -446,7 +457,7 @@ def test_every_listed_program_walks_a_coordinate_level():
         assert "Find iterator end for coordinate level" in kernel.cpp_source or all(
             len(fmt) == 1 for _, fmt, _ in operands if "o" in fmt
         )
-        assert "_crd_tensor.size(0)" in kernel.cpp_source
+        assert _reads_a_coordinate_length(kernel.cpp_source)
 
 
 # Extents past the affine tile widths the register-blocking plans carry (8 and

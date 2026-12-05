@@ -1,6 +1,7 @@
 import itertools
 import math
 import os
+import functools
 import re
 import string
 import sys
@@ -18,6 +19,7 @@ from typing import (
     Mapping,
     Optional,
     Sequence,
+    Set,
     Tuple,
     Union,
     cast,
@@ -54,7 +56,13 @@ from .compiler.compile_options import (
     environment_reuse_key,
     note_environment_parsed,
 )
-from .compiler.codegen import LLIRLowerer
+from .compiler.codegen import (
+    GeneratedSource,
+    LLIRLowerer,
+    generated_name_conflicts,
+    generated_names,
+    rename_apart,
+)
 from .compiler.diagnostics import (
     CompileOptionsDiagnostic,
     CompileOptionsError,
@@ -95,6 +103,7 @@ from .exceptions import (
     ShapeCapacitySpecError,
     TensorFormatError,
     TensorTypeError,
+    _PicklableError,
     defect_code,
     raise_if_native_coded,
     shape_capacity_error,
@@ -464,8 +473,9 @@ def _lower_generated_llir(
     lowered_llir: Union[llir.Stmt, List[llir.Stmt]],
     compile_options: CompileOptions,
     compilation_context: CompilationContext,
-) -> str:
-    """Render final generated LLIR inside the canonical C++ stage."""
+) -> GeneratedSource:
+    """Render final generated LLIR inside the canonical C++ stage, with the lines of
+    the packaged headers placed in it (``GeneratedSource``)."""
 
     llir_lowerer = LLIRLowerer(compile_options=compile_options)
     cpp_token = compilation_context.begin_stage(
@@ -473,22 +483,30 @@ def _lower_generated_llir(
         compile_options=compile_options,
     )
     try:
-        cpp_code = llir_lowerer.lower_llir(lowered_llir)
+        generated = llir_lowerer.lower_generated_source(lowered_llir)
     except Exception:
         compilation_context.fail_stage(cpp_token)
         raise
     compilation_context.complete_stage(cpp_token)
-    return cpp_code
+    return generated
 
 
 def _prepare_generated_kernel_build(
     header_cpp_code: str,
-    cpp_code: str,
+    generated: GeneratedSource,
     compile_options: CompileOptions,
     compilation_context: CompilationContext,
 ) -> _PreparedJITBuild:
-    """Assemble and validate the generated kernel request before native work."""
+    """Assemble and validate the generated kernel request before native work: the
+    preamble ``header_cpp_code``, then the generated code, whose packaged headers'
+    lines the request takes as code generation recorded them."""
 
+    if type(generated) is not GeneratedSource:
+        raise ScorchTypeError(
+            "a generated kernel's build takes the GeneratedSource code generation "
+            f"gave, not {type(generated).__name__}",
+            code="jit_build_request_invalid",
+        )
     kernel_name_token = compilation_context.begin_stage(
         CompilerStageId.KERNEL_NAME_AND_BUILD_REQUEST_ASSEMBLY,
         compile_options=compile_options,
@@ -496,16 +514,17 @@ def _prepare_generated_kernel_build(
     try:
         kernel_name = _kernel_name(
             header_cpp_code,
-            cpp_code,
+            generated.text,
             compile_options=compile_options,
         )
         prepared_build = _prepare_jit_build(
             name=kernel_name,
-            cpp_sources=[header_cpp_code, cpp_code],
+            cpp_sources=[header_cpp_code, generated.text],
             functions=["evaluate"],
             extra_cflags=list(compile_options.build.extra_cflags),
             extra_ldflags=list(compile_options.build.extra_ldflags),
             compile_options=compile_options,
+            packaged_header_lines=((), generated.packaged_header_lines),
         )
     except Exception:
         compilation_context.fail_stage(kernel_name_token)
@@ -1357,6 +1376,24 @@ _SPARSE_CSC = torch.sparse_csc
 # print(f"Pybind load time: {compile_time:.5f} seconds")
 
 
+def _clear_kernel_path(kwargs: Dict[str, Any]) -> None:
+    """Set ``time_dict["kernel_path"]`` to None and remove ``time_dict["eval_time"]``
+    before the call's route runs.
+
+    A route that runs a generated kernel sets ``kernel_path`` to that kernel's library;
+    every other route (a prebuilt kernel of ``scorch_ops``, torch's own product) leaves
+    it None. Every route that runs a kernel sets ``eval_time`` to that kernel's time. A
+    dictionary reused from an earlier call so never names that call's library or
+    reports its time, and a call that runs no kernel (``compile_only``, a refusal)
+    leaves no time in it.
+    """
+
+    time_dict = kwargs.get("time_dict")
+    if time_dict is not None:
+        time_dict["kernel_path"] = None
+        time_dict.pop("eval_time", None)
+
+
 def spmv(
     a: STensor,
     b: STensor,
@@ -1389,7 +1426,8 @@ def spmv(
         ``format``: ``output_format`` by another name; the two given together must
         name one format (``format_keywords_conflict``).  ``time_dict`` : dict,
         optional -- if given, ``time_dict["eval_time"]`` is set to the kernel
-        wall-clock time in seconds.  ``use_cache`` is accepted, as ``matmul`` takes it,
+        wall-clock time in seconds, and ``time_dict["kernel_path"]`` to the path of
+        the generated kernel library that ran.  ``use_cache`` is accepted, as ``matmul`` takes it,
         and has nothing to bypass here: this function has no prebuilt kernel
         (``matmul`` tries the prebuilt CSR SpMV before it calls this), and a kernel
         already kept for the same call serves it either way.  ``schedule`` is refused:
@@ -1422,6 +1460,9 @@ def spmv(
     # The product entries' keyword rule (patch 0072); format= is output_format= by
     # another name here.
     if kwargs:
+        # A reused time_dict first, so that a refused call leaves no earlier call's
+        # time or library in it.
+        _clear_kernel_path(kwargs)
         _entry_keywords(kwargs, _SPMV_KEYWORDS, "spmv")
         if "format" in kwargs:
             output_format = _format_alias("spmv", kwargs.pop("format"), output_format)
@@ -1601,6 +1642,7 @@ def _spmv_owned(
     if "time_dict" in kwargs:
         time_dict = kwargs["time_dict"]
         time_dict["eval_time"] = eval_time
+        time_dict["kernel_path"] = module.path
     # m
 
     result = _wrap_generated_result(
@@ -2086,6 +2128,10 @@ _TORCH_RESULT_KEYWORDS = frozenset(
     }
 )
 _SPGEMM_SERVED_KEYWORDS = frozenset({"time_dict"})
+# The keyword arguments lower_and_exec_cin takes; any other name is refused, as above.
+_LOWER_AND_EXEC_CIN_KEYWORDS = frozenset(
+    {"time_dict", "schedule", "_schedule", "_compile_options", "_compilation_context"}
+)
 
 # A keyword given this value is dropped at the entry, compared by identity: every reader
 # takes the same value when the keyword is absent.  So a call whose keywords all hold
@@ -3083,7 +3129,9 @@ def matmul(
             forces the generic compiler path even when a prebuilt kernel matches.
         time_dict : dict, optional
             If given, ``time_dict["eval_time"]`` is set to the kernel wall-clock
-            time in seconds.
+            time in seconds, and ``time_dict["kernel_path"]`` to the path of the
+            generated kernel library the product ran, or to None when it ran none
+            (a prebuilt kernel, or torch's product).
 
     Returns
     -------
@@ -3165,6 +3213,7 @@ def matmul(
         # not take and drops what does not change the call, so a call left with no
         # keywords is the plain call from here on: autograd.py, plans, the same value.
         probed = _c_probed(a, b, kwargs)
+        _clear_kernel_path(kwargs)
         if kwargs and (done := _matmul_keyword_call(a, b, kwargs)) is not _PLAIN_CALL:
             return done
     plan_a, plan_b, plan_key = probed
@@ -4374,10 +4423,14 @@ def _stitch_regblock_dual_path(
     so that loop reads every name as its own function declared it
     (`_baseline_statements_for_else_branch`).
 
+    The baseline function's variables declared in the else branch are renamed apart
+    from the register-block function's in scope there (``codegen.rename_apart``).
+
     Returns None (decline) if either function's compute region is ambiguous, the
-    free-dim size expression can't be found, or the baseline function has a
+    free-dim size expression can't be found, the baseline function has a
     function-scope statement the stitched kernel would neither already have nor
-    be able to carry.  The caller then emits the baseline nest alone.
+    be able to carry, or its variables cannot be renamed apart.  The caller then
+    emits the baseline nest alone.
     """
     idx_rb, loop_rb = _find_top_compute_loop(fn_rb.body)
     idx_base, loop_base = _find_top_compute_loop(fn_base.body)
@@ -4392,14 +4445,19 @@ def _stitch_regblock_dual_path(
     if carried is None:
         return None
     before, after = carried
+    # The baseline function's own variables, declared in the else branch, renamed apart
+    # from the register-block function's in scope there: the two functions were lowered
+    # apart and name corresponding variables alike (both bound ``pA0_end`` by
+    # ``A0_pos``), and a declaration in the branch would hide the enclosing one.
+    else_body = rename_apart([*before, loop_base, *after], fn_rb, idx_rb)
+    if else_body is None:
+        return None
     cond = llir.BinOp(
         op="<=",
         left=free_expr,
         right=llir.Literal(value=cutoff_n, data_type=llir.DataType.INT64),
     )
-    branch = llir.IfThenElse(
-        cond=cond, then_body=[loop_rb], else_body=[*before, loop_base, *after]
-    )
+    branch = llir.IfThenElse(cond=cond, then_body=[loop_rb], else_body=else_body)
     new_body = list(fn_rb.body)
     new_body[idx_rb] = branch
     fn_rb.body = new_body
@@ -4733,7 +4791,10 @@ def _einsum_owned(
             complete plan participates in both compiler cache keys.
         time_dict : dict, optional
             If given, ``time_dict["eval_time"]`` is set to the kernel wall-clock
-            time in seconds.
+            time in seconds, and ``time_dict["kernel_path"]`` to the path of the
+            generated kernel library that ran, or to None when the call ran none (a
+            prebuilt kernel, or torch's dense ``einsum``), so that calls timed one
+            after another can be told apart by the kernel each one ran.
         _post_ops, _post_ops_tensors : advanced/internal
             Fused post-op chain (bias/scale/activation) and its extra operand
             tensors, used by ``scorch.compile``. When ``_post_ops`` is set the fast
@@ -4855,6 +4916,8 @@ def _einsum_owned(
             compilation.cancel_frontend()
             S, A, B = tensors
             result_shape = S.shape
+            time_dict = kwargs.get("time_dict")
+            start_time = time.time() if time_dict is not None else 0.0
             result_cpp = _evaluate_native(
                 _sddmm_fn,
                 result_shape,
@@ -4868,6 +4931,8 @@ def _einsum_owned(
                 B._native_mode_indices(),
                 cast(STensor, B)._raw_values,
             )
+            if time_dict is not None:
+                time_dict["eval_time"] = time.time() - start_time
             return _wrap_generated_result(
                 shape=result_shape,
                 tensor_format=S.format,
@@ -4984,6 +5049,7 @@ def _einsum_owned(
 
             if "time_dict" in kwargs:
                 kwargs["time_dict"]["eval_time"] = _eval_time
+                kwargs["time_dict"]["kernel_path"] = _module.path
 
             # Both orders are constants of this cache entry, so compare them here rather
             # than calling a method that has to re-derive the same answer: it validates
@@ -5394,13 +5460,13 @@ def _einsum_owned(
             compile_options,
             compilation_context,
         )
-        level_totals = level_totals_in_source(cpp_code)
+        level_totals = level_totals_in_source(cpp_code.text)
         # After lowering, before the build: the levels the kernel checks itself.
         result_bound = _refuse_einsum_result_past_bound(
             result_bound, level_totals, tensors, compile_only
         )
 
-        # print("\n\n", cpp_code)
+        # print("\n\n", cpp_code.text)
 
         header_cpp_code = compile_options.build.preamble_source
 
@@ -5472,6 +5538,7 @@ def _einsum_owned(
     if "time_dict" in kwargs:
         time_dict = kwargs["time_dict"]
         time_dict["eval_time"] = eval_time
+        time_dict["kernel_path"] = module.path
 
     # Convert to final mode order if it differs from temporary mode order
     if temp_mode_order:
@@ -5669,6 +5736,9 @@ def einsum(
     # is refused, and output_format= is read as format=.  A call with no keywords pays
     # the test alone.
     if kwargs:
+        # A reused time_dict first, so that a refused call leaves no earlier call's
+        # time or library in it.
+        _clear_kernel_path(kwargs)
         _entry_keywords(kwargs, _EINSUM_KEYWORDS, "einsum")
     # Operands and a result that are all dense are torch's computation (drop-in
     # note, section 0.1, step 1): ``_dense_einsum``.  Tested before anything else
@@ -6424,6 +6494,97 @@ def _retire_after_binding_failure(
         compilation_context.fail_stage(failure_token)
 
 
+class _AmbiguousCallerNames(_PicklableError):
+    """Raised by ``_compile_direct_cin_once`` when the lowered program's names are
+    ambiguous (``codegen.generated_name_conflicts``); carries what the next attempt
+    needs to choose other names. Never leaves ``_compile_direct_cin``."""
+
+    def __init__(
+        self,
+        names_in_use: FrozenSet[str],
+        index_names: Tuple[str, ...],
+        workspace_names: Tuple[str, ...],
+        tensor_names: Tuple[str, ...],
+    ) -> None:
+        super().__init__("ambiguous generated names")
+        self.names_in_use = names_in_use
+        self.index_names = index_names
+        self.workspace_names = workspace_names
+        self.tensor_names = tensor_names
+
+
+def _fresh_marker(letter: str, names: FrozenSet[str]) -> str:
+    """The first of ``<letter>_``, ``<letter>1_``, ``<letter>2_``, ... that no name in
+    ``names`` contains."""
+
+    marker = f"{letter}_"
+    number = 0
+    while any(marker in name for name in names):
+        number += 1
+        marker = f"{letter}{number}_"
+    return marker
+
+
+def _symbol_spellings(names: Tuple[str, ...], marker: str) -> Dict[str, str]:
+    """A C++ spelling for each of ``names`` (the caller's names of one kind of symbol,
+    sorted): ``marker``, the name's rank zero-padded to one width, and the name with its
+    runs of underscores made single and its edge underscores removed.
+
+    No spelling is a prefix of another, since they differ in the rank, so the names
+    lowering derives from one symbol (``<index>_in``, ``kTile_<index>``) never equal
+    those of another or another symbol's own; the ranks keep the names' order."""
+
+    width = len(str(max(len(names) - 1, 0)))
+    spellings: Dict[str, str] = {}
+    for rank, name in enumerate(names):
+        tail = re.sub("_+", "_", name).strip("_")
+        spellings[name] = f"{marker}{rank:0{width}d}" + (f"_{tail}" if tail else "")
+    return spellings
+
+
+def _cin_objects(stmt: IndexStmt) -> List[object]:
+    """Every object of the CIN module reachable from ``stmt``, each once."""
+
+    from .compiler import cin as cin_module
+
+    seen: Set[int] = set()
+    stack: List[object] = [stmt]
+    found: List[object] = []
+    while stack:
+        value = stack.pop()
+        if id(value) in seen:
+            continue
+        seen.add(id(value))
+        if isinstance(value, (list, tuple, set, frozenset)):
+            stack.extend(value)
+        elif isinstance(value, dict):
+            stack.extend(value.keys())
+            stack.extend(value.values())
+        elif type(value).__module__ == cin_module.__name__:
+            found.append(value)
+            stack.extend(getattr(value, "__dict__", {}).values())
+    return found
+
+
+def _name_caller_indices_in_interfaces(
+    lowered: Union[llir.Stmt, List[llir.Stmt]], index_spellings: Dict[str, str]
+) -> None:
+    """Give the kernel interfaces in ``lowered`` (a lowering with the indices spelled as
+    ``index_spellings`` maps the caller's names) the caller's index names back: the
+    native extent check names the index whose extents disagree in its message."""
+
+    caller_name = {spelling: name for name, spelling in index_spellings.items()}
+    for statement in lowered if isinstance(lowered, list) else [lowered]:
+        interface = getattr(statement, "interface", None)
+        if type(statement) is llir.Function and interface is not None:
+            statement.interface = replace(
+                interface,
+                extent_index_names=tuple(
+                    caller_name.get(name, name) for name in interface.extent_index_names
+                ),
+            )
+
+
 def _compile_direct_cin(
     cin_stmt: IndexStmt,
     result_shape: Sequence[int],
@@ -6437,13 +6598,82 @@ def _compile_direct_cin(
     its own stage, with the operands' relayouts the alignment plan asks for.  Returns
     the entry to keep, the snapshots of the operands the kernel reads (relaid out where
     the plan says) and the checked result shape.
+
+    Lowering names C++ variables after the caller's indices, tensors and workspaces, so
+    two caller names can give two variables one name: an index named ``out0_size`` over
+    a result ``out`` declares a loop variable that hides the result's extent of that
+    name. When the lowered program's names are ambiguous
+    (``codegen.generated_name_conflicts``), the statement is lowered again with each
+    index and each workspace spelled by a name of its own (``_symbol_spellings``): a
+    marker that no name of the first lowering and no caller name contains
+    (``_fresh_marker``: ``i_``, ``i1_``, ... for indices, ``w_``, ``w1_``, ... for
+    workspaces), the symbol's rank among the caller's names of its kind, and its name.
+    The ranks keep the names' order, which the scheduler breaks ties with, so the
+    program is scheduled as it was; no spelling is a prefix of another, so neither the
+    spellings nor the names lowering derives from them meet any other name. Tensor names
+    are kept: lowering writes no tensor's name alone, and the kernel's interface and
+    messages name the caller's tensors. If that lowering is still ambiguous, the
+    statement is lowered with the caller's names and codegen refuses it
+    (``generated_name_collision``), naming them.
     """
+
+    attempt = functools.partial(
+        _compile_direct_cin_once,
+        cin_stmt,
+        result_shape,
+        args,
+        compile_options,
+        compilation_context,
+    )
+    try:
+        return attempt(spellings=None, check_names=True)
+    except _AmbiguousCallerNames as ambiguous:
+        names = (
+            ambiguous.names_in_use
+            | frozenset(ambiguous.tensor_names)
+            | frozenset(ambiguous.index_names)
+            | frozenset(ambiguous.workspace_names)
+        )
+        spellings = (
+            _symbol_spellings(ambiguous.index_names, _fresh_marker("i", names)),
+            _symbol_spellings(ambiguous.workspace_names, _fresh_marker("w", names)),
+        )
+    try:
+        return attempt(spellings=spellings, check_names=True)
+    except _AmbiguousCallerNames:
+        return attempt(spellings=None, check_names=False)
+
+
+def _compile_direct_cin_once(
+    cin_stmt: IndexStmt,
+    result_shape: Sequence[int],
+    args: tuple,
+    compile_options: CompileOptions,
+    compilation_context: CompilationContext,
+    *,
+    spellings: Optional[Tuple[Dict[str, str], Dict[str, str]]],
+    check_names: bool,
+) -> Tuple[_DirectCINKernel, Tuple[_RuntimeTensorSnapshot, ...], Tuple[int, ...]]:
+    """One attempt of ``_compile_direct_cin``: with each index and each workspace
+    spelled as ``spellings`` (index spellings, workspace spellings) map its name when
+    given, and, when ``check_names``, raising
+    ``_AmbiguousCallerNames`` after lowering if the lowered program's names are
+    ambiguous. No stage is active when it is raised."""
 
     cin_stmt = normalize_cin(
         cin_stmt,
         compile_options=compile_options,
         compilation_context=compilation_context,
     )
+    # Normalization returns a tree of its own objects, which can be renamed in place.
+    cin_objects = _cin_objects(cin_stmt)
+    if spellings is not None:
+        index_spellings, workspace_spellings = spellings
+        for value in cin_objects:
+            if isinstance(value, Workspace):
+                value.name = workspace_spellings[value.name]
+            elif type(value) is IndexVar:
+                value._name = index_spellings[value.name]
     result_shape, runtime_args, alignment_plan = _plan_direct_cin_runtime_binding(
         cin_stmt,
         result_shape,
@@ -6504,12 +6734,54 @@ def _compile_direct_cin(
         compilation_context=compilation_context,
     )
     lowered_llir = lowerer._lower_owned_IndexStmt(cin_stmt)
+    if check_names:
+        functions = [
+            statement
+            for statement in (
+                lowered_llir if isinstance(lowered_llir, list) else [lowered_llir]
+            )
+            if type(statement) is llir.Function
+        ]
+        if any(
+            generated_name_conflicts(function, compile_options)
+            for function in functions
+        ):
+            raise _AmbiguousCallerNames(
+                names_in_use=frozenset().union(
+                    *(generated_names(function) for function in functions)
+                ),
+                index_names=tuple(
+                    sorted(
+                        {value.name for value in cin_objects if type(value) is IndexVar}
+                    )
+                ),
+                workspace_names=tuple(
+                    sorted(
+                        {
+                            value.name
+                            for value in cin_objects
+                            if isinstance(value, Workspace)
+                        }
+                    )
+                ),
+                tensor_names=tuple(
+                    sorted(
+                        {
+                            value.name
+                            for value in cin_objects
+                            if isinstance(value, TensorVar)
+                            and not isinstance(value, Workspace)
+                        }
+                    )
+                ),
+            )
+    if spellings is not None:
+        _name_caller_indices_in_interfaces(lowered_llir, spellings[0])
     cpp_code = _lower_generated_llir(
         lowered_llir,
         compile_options,
         compilation_context,
     )
-    # print(cpp_code)
     header_cpp_code = compile_options.build.preamble_source
 
     prepared_build = _prepare_generated_kernel_build(
@@ -6642,7 +6914,13 @@ def lower_and_exec_cin(
         Input tensors, matched left-to-right against the RHS tensor accesses.
     **kwargs
         ``time_dict`` : dict, optional -- if given, ``time_dict["eval_time"]`` is
-        set to the kernel wall-clock time in seconds.
+        set to the kernel wall-clock time in seconds, and ``time_dict["kernel_path"]``
+        to the path of the generated kernel library that ran.
+        ``schedule`` / ``_schedule``, ``_compile_options`` and
+        ``_compilation_context``, as the product entries take them. Any other name
+        is refused (``KeywordArgumentError``, ``unknown_keyword_argument``): a
+        snapshot passed by another name would otherwise be ignored, and the kernel
+        compiled with the environment's options.
 
     Returns
     -------
@@ -6652,6 +6930,15 @@ def lower_and_exec_cin(
         promoted dtype (``layout.common_value_dtype``, PyTorch's rule): the
         dtype of the statement's result ``TensorVar`` is ignored and replaced.
     """
+    # A reused time_dict first, so that a refused call leaves no earlier call's time or
+    # library in it.
+    _clear_kernel_path(kwargs)
+    for name in kwargs:
+        if name not in _LOWER_AND_EXEC_CIN_KEYWORDS:
+            raise KeywordArgumentError(
+                f"lower_and_exec_cin() got an unexpected keyword argument '{name}'",
+                code="unknown_keyword_argument",
+            )
     # The options holder parses, validates and refuses as the snapshot it stands for
     # did, in the same order: the options, a requested schedule, a context handed in.
     options = _DeferredOptions(kwargs)
@@ -6703,6 +6990,7 @@ def lower_and_exec_cin(
     eval_time = end_time - start_time
     if "time_dict" in kwargs:
         kwargs["time_dict"]["eval_time"] = eval_time
+        kwargs["time_dict"]["kernel_path"] = entry.module.path
 
     result = _wrap_generated_result(
         shape=tuple(result_shape),

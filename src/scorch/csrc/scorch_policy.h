@@ -46,7 +46,10 @@
 // The prebuilt scorch_ops is rebuilt by the autotune, so it picks up new values
 // directly.
 
-#pragma once
+// Include guard, not #pragma once: the kernel preamble expands this file into each
+// kernel's main.cpp (kernel_support.h), where #pragma once draws a warning.
+#ifndef SCORCH_POLICY_H
+#define SCORCH_POLICY_H
 
 #include <omp.h>
 
@@ -72,9 +75,14 @@
 #if defined(__linux__)
 #include <sched.h>    // scorch_phys_cores_avail reads the process's affinity mask
 #endif
+// Two builds hold this file: scorch_ops (SCORCH_ABI_WATCH_OWNER), which reads torch's thread
+// count, and a generated kernel (SCORCH_KERNEL_RUNTIME, kernel_runtime.h), which includes no
+// torch header and takes its ceiling from the call (scorch_thread_ceiling below).
+#if defined(SCORCH_ABI_WATCH_OWNER) == defined(SCORCH_KERNEL_RUNTIME)
+#error "scorch_policy.h is built either into scorch_ops (SCORCH_ABI_WATCH_OWNER) or into a generated kernel (SCORCH_KERNEL_RUNTIME)"
+#endif
+#if defined(SCORCH_ABI_WATCH_OWNER)
 #include <ATen/Parallel.h>  // scorch_thread_ceiling: torch's thread count
-#if !defined(SCORCH_ABI_WATCH_OWNER)
-#include <Python.h>   // a kernel module reaches scorch_ops' thread state through a capsule
 #endif
 
 // The processor count, read once per process. On Linux, libgomp's omp_get_num_procs()
@@ -205,10 +213,8 @@ __attribute__((noinline)) inline bool scorch_omp_is_libgomp() {
 // and one compare.
 //
 // The state lives in scorch_ops, the module SCORCH_ABI_WATCH_OWNER already marks as the owner of
-// the write-witness table. A JIT-compiled kernel module, which compiles its own copy of this
-// header, reaches it through the capsule scorch_ops._thread_policy, the same way it reaches the
-// witness table; see native_abi.h ("Write witnesses") for why the owner's names are ones no kernel
-// module defines and the module's are static.
+// the write-witness table. A generated kernel reads no state: scorch_ops computes the ceiling
+// when it calls the kernel and passes it in (kernel_abi.h, ScorchKernelRuntime::thread_ceiling).
 #ifdef SCORCH_ABI_WATCH_OWNER
 
 inline std::atomic<int>& scorch_thread_policy_owner_state() {
@@ -234,53 +240,9 @@ static inline int scorch_thread_policy_uncapped_at() {
   return scorch_thread_policy_owner_state().load(std::memory_order_relaxed);
 }
 
-#else  // a kernel module: the state is scorch_ops', reached through its capsule
-
-// Imported only by a thread outside every parallel region (omp_get_level() == 0). Importing
-// takes the GIL; a worker of a region whose calling thread holds the GIL and waits at the region's
-// barrier would never get it. A first use deeper than that returns nullptr -- a setting in force,
-// the capped count -- and leaves the import to the next use outside a region. That can change no
-// team only because inner regions are inactive (the default of one active level): whatever an
-// inner num_threads clause asks for, it runs one thread. Making nested regions active means
-// revisiting this.
-//
-// Not a lazily initialized static, for the reason abi_watch_imported_api gives: its
-// initialization guard would be held while waiting for the GIL. Two threads importing at once
-// both find the same capsule.
-//
-// So the import happens once per kernel module, on its first call at level 0, and never again: a
-// later call costs two acquire loads here, the relaxed load of the state, at::get_num_threads()
-// and a compare in scorch_thread_ceiling.
-static inline const std::atomic<int>* scorch_thread_policy_imported() {
-  static std::atomic<const std::atomic<int>*> imported{nullptr};
-  static std::atomic<bool> looked{false};
-  if (looked.load(std::memory_order_acquire)) {
-    return imported.load(std::memory_order_acquire);
-  }
-  if (omp_get_level() != 0) return nullptr;
-  PyGILState_STATE gil = PyGILState_Ensure();
-  const auto* found = static_cast<const std::atomic<int>*>(
-      PyCapsule_Import("scorch_ops._thread_policy", 0));
-  // Not found: the module reads every call as a setting in force, so its teams take
-  // min(torch's count, scorch_num_procs()). torch's count is always readable
-  // (at::get_num_threads() cannot fail), so that bound is always defined. It costs speed, never
-  // correctness, and never exceeds a caller's setting. It can only happen when this header and
-  // the scorch_ops a process loaded disagree: the JIT cache key covers the preamble text, this
-  // header included, but not scorch_ops' binary, so a source tree whose header changed without
-  // rebuilding scorch_ops compiles modules that look for a capsule its scorch_ops lacks.
-  if (found == nullptr) PyErr_Clear();
-  PyGILState_Release(gil);
-  imported.store(found, std::memory_order_release);
-  looked.store(true, std::memory_order_release);
-  return found;
-}
-
-static inline int scorch_thread_policy_uncapped_at() {
-  const std::atomic<int>* state = scorch_thread_policy_imported();
-  return state != nullptr ? state->load(std::memory_order_relaxed) : -1;
-}
-
 #endif  // SCORCH_ABI_WATCH_OWNER
+
+#if defined(SCORCH_ABI_WATCH_OWNER)
 
 // The most workers a team scorch launches may have (see above). noinline for the reason
 // scorch_num_procs gives; static so that no kernel module's copy is merged with scorch_ops'.
@@ -290,6 +252,36 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
   if (pool == scorch_thread_policy_uncapped_at()) return procs;
   return pool < procs ? pool : procs;
 }
+
+#else  // a generated kernel
+
+// A generated kernel's ceiling is scorch_ops' scorch_thread_ceiling(), computed by the caller
+// when the call begins (ScorchKernelRuntime::thread_ceiling) and held here for the whole call.
+// Every thread of every team the kernel starts must read this one value, not only the calling
+// thread: a schedule clause such as `schedule(dynamic, scorch_chunk(...))` is evaluated by each
+// thread of the team, and threads that size their chunks differently take overlapping and
+// missing iterations from the shared counter (a two-pass result then counts its rows under one
+// partition and fills them under another). scorch_ops' ceiling is the processor count when no
+// thread setting is in force, which a worker cannot derive from its own omp_get_max_threads().
+// So the value is one per kernel library, not per thread. One is enough: scorch_ops holds the
+// GIL from the call's start until the kernel returns (generated_kernel.cpp), so no two calls
+// run at once, and nothing changes it during a call (torch.set_num_threads and
+// scorch.set_num_threads need the GIL). kernel_runtime.h sets it on entry and restores the
+// earlier value on exit; a team's start orders the write before every worker's read.
+inline std::atomic<int> scorch_call_thread_ceiling{0};
+
+// With no call in flight (nothing in this library reads it then), the ceiling is the value
+// torch's OpenMP backend reports on this thread, its pool width (omp_get_max_threads()), capped
+// at the processors, which is what a setting in force gives (see above).
+__attribute__((noinline)) static inline int scorch_thread_ceiling() {
+  const int ceiling = scorch_call_thread_ceiling.load(std::memory_order_relaxed);
+  if (ceiling > 0) return ceiling;
+  const int procs = scorch_num_procs();
+  const int pool = omp_get_max_threads();
+  return pool < procs ? pool : procs;
+}
+
+#endif  // SCORCH_ABI_WATCH_OWNER
 
 // --- Per-host autotune overrides (optional, generated, gitignored) -----------
 #if defined(__has_include)
@@ -2074,7 +2066,7 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
 #  define SCORCH_CHUNK_MAX 64L
 #endif
 
-// Dense-output parallel zero-fill threshold (scorch/csrc/header.h scorch_zero_dense,
+// Dense-output parallel zero-fill threshold (scorch/csrc/kernel_support.h scorch_zero_dense,
 // called by the JIT dense-output kernels): minimum OUTPUT BYTES at which the zero
 // is parallelized across all cores. Below this a single memset is used — fork/join
 // would exceed the saving. 256 KB keeps >= 2 pages per thread even at 32 threads
@@ -3366,3 +3358,5 @@ inline bool scorch_spmm_on_torch_pool(bool atparallel, int nthreads_override, in
 // Work costlier per element than a copy repays the wake sooner. The sweep behind it is at its
 // first user, scorch_transpose_2d_float.
 constexpr int64_t SCORCH_POOL_SPLIT_MIN_ELEMS = 393216;
+
+#endif  // SCORCH_POLICY_H

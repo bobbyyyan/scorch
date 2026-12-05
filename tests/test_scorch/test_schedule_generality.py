@@ -1467,11 +1467,14 @@ def test_sddmm_default_scalar_accumulator_and_simd_are_unchanged():
     assert "#pragma omp simd" in cpp
     assert "wksp" not in cpp
     assert "packed_" not in cpp
-    assert "int64_t _known_nnz = Mask_values.size(0);" in cpp
-    assert "torch::Tensor Sampled0_crd_torch = torch::empty" in cpp
+    assert "int64_t _known_nnz = ::scorch_input_values_length(scorch_call, 0);" in cpp
     assert (
-        "torch::Tensor Sampled_values_torch = "
-        "torch::empty({_known_nnz}, torch::kFloat32);"
+        "::scorch_array Sampled0_crd_array = "
+        "::scorch_array_empty<int>(scorch_call, _known_nnz);"
+    ) in cpp
+    assert (
+        "::scorch_array Sampled_values_array = "
+        "::scorch_array_empty<float>(scorch_call, _known_nnz);"
     ) in cpp
     assert "std::vector<float> Sampled_values" not in cpp
 
@@ -1509,7 +1512,7 @@ def test_all_coo_sddmm_has_no_redundant_end_and_remains_correct():
         cpp = _lower_to_cpp(scheduled)
 
     assert "pMask1_end" not in cpp
-    assert "int64_t _known_nnz = Mask_values.size(0);" in cpp
+    assert "int64_t _known_nnz = ::scorch_input_values_length(scorch_call, 0);" in cpp
     assert "int64_t i = Mask0_crd[pMask0];" in cpp
     assert "Mask1_crd[pMask0]" in cpp
     assert "Mask_val[pMask0]" in cpp
@@ -1575,7 +1578,10 @@ def test_spgemm_default_workspace_and_sparse_assembly_are_unchanged():
     assert "std::current_exception()" not in auto_cpp
     assert "for (int _worker = 0" in auto_cpp
     assert ".insert_unchecked(" in auto_cpp
-    assert "torch::Tensor SparseProduct1_crd_torch = torch::empty" in auto_cpp
+    assert (
+        "::scorch_array SparseProduct1_crd_array = ::scorch_array_empty<int>(scorch_call, "
+        in auto_cpp
+    )
     assert "SparseProduct1_pos_data" in auto_cpp
     assert auto_cpp.count("int64_t _base1 = _offset1[r];") == 1
     assert "packed_" not in auto_cpp
@@ -1598,7 +1604,7 @@ def test_spgemm_default_workspace_and_sparse_assembly_are_unchanged():
 
 
 @pytest.mark.parametrize(
-    ("result_format", "expected_pair_reads", "expected_dtype_conversions"),
+    ("result_format", "expected_pair_reads", "expected_typed_arrays"),
     [
         pytest.param(
             "oo",
@@ -1608,12 +1614,15 @@ def test_spgemm_default_workspace_and_sparse_assembly_are_unchanged():
                 "SparseProduct_values.emplace_back(it.second);",
             ),
             (
-                "scorch_tensor_from_vector(std::move(SparseProduct0_crd), "
-                "torch::kInt);",
-                "scorch_tensor_from_vector(std::move(SparseProduct1_crd), "
-                "torch::kInt);",
-                "scorch_tensor_from_vector(std::move(SparseProduct_values), "
-                "torch::kFloat32);",
+                "std::vector<int> SparseProduct0_crd;",
+                "std::vector<int> SparseProduct1_crd;",
+                "std::vector<float> SparseProduct_values;",
+                "::scorch_array SparseProduct0_crd_array = "
+                "::scorch_array_from_vector(scorch_call, std::move(SparseProduct0_crd));",
+                "::scorch_array SparseProduct1_crd_array = "
+                "::scorch_array_from_vector(scorch_call, std::move(SparseProduct1_crd));",
+                "::scorch_array SparseProduct_values_array = "
+                "::scorch_array_from_vector(scorch_call, std::move(SparseProduct_values));",
             ),
             id="all-coordinate",
         ),
@@ -1625,9 +1634,9 @@ def test_spgemm_default_workspace_and_sparse_assembly_are_unchanged():
                 "scorch_vector_set(T_val_vec, pT, it.second);",
             ),
             (
-                "scorch_tensor_from_vector(std::move(T0_crd_vec), torch::kInt);",
-                "scorch_tensor_from_vector(std::move(T1_crd_vec), torch::kInt);",
-                "scorch_tensor_from_vector(std::move(T_val_vec), torch::kFloat32);",
+                "int* T0_crd = T0_crd_vec.data();",
+                "int* T1_crd = T1_crd_vec.data();",
+                "float* T_val = T_val_vec.data();",
             ),
             id="intermediate-coordinate",
         ),
@@ -1636,7 +1645,7 @@ def test_spgemm_default_workspace_and_sparse_assembly_are_unchanged():
 def test_outer_workspace_pair_reads_are_stable_and_remain_correct(
     result_format: str,
     expected_pair_reads: tuple[str, ...],
-    expected_dtype_conversions: tuple[str, ...],
+    expected_typed_arrays: tuple[str, ...],
 ) -> None:
     schedule = Schedule(
         loop_order=("q", "r", "c"),
@@ -1657,7 +1666,7 @@ def test_outer_workspace_pair_reads_are_stable_and_remain_correct(
     assert str(first_statement) == first_original
     assert str(second_statement) == second_original
     assert second_cpp == first_cpp
-    for anchor in (*expected_pair_reads, *expected_dtype_conversions):
+    for anchor in (*expected_pair_reads, *expected_typed_arrays):
         assert anchor in first_cpp
 
     torch.manual_seed(104)

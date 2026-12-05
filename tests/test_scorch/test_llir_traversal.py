@@ -19,6 +19,10 @@ from scorch.compiler.llir_traversal import (
     LLIRWalker,
     SUPPORTED_LLIR_NODE_TYPES,
 )
+from scorch.compiler.torch_cpp_abi import (  # type: ignore[import-untyped]
+    result_array_data,
+    result_array_empty,
+)
 
 _CONTEXT = LLIRTraversalContext(stage="LLIR test", pass_name="identity")
 
@@ -192,7 +196,7 @@ def _node_samples() -> Dict[Type[llir.Node], llir.Node]:
         llir.Mul: llir.Mul(value, literal),
         llir.Literal: literal,
         llir.QualifiedName: llir.QualifiedName(
-            "torch", "kInt", llir.DataType.TORCH_SCALAR_TYPE
+            "std", "dynamic_extent", llir.DataType.SIZE_T
         ),
         llir.Increment: llir.Increment(index),
         llir.Return: llir.Return(value),
@@ -285,7 +289,7 @@ def _node_emissions() -> Dict[Type[llir.Node], str]:
         llir.Add: "value + 1",
         llir.Mul: "value * 1",
         llir.Literal: "1",
-        llir.QualifiedName: "torch::kInt",
+        llir.QualifiedName: "std::dynamic_extent",
         llir.Increment: "index++;",
         llir.Return: "return value;",
         llir.VarDecl: "int value;",
@@ -436,7 +440,9 @@ def test_function_call_walker_has_deterministic_preorder() -> None:
         "scorch_tensor_from_vector",
         [
             llir.FunctionCall("std::move", [_var("values")]),
-            llir.QualifiedName("torch", "kFloat32", llir.DataType.TORCH_SCALAR_TYPE),
+            llir.QualifiedName(
+                "std", "hardware_destructive_interference_size", llir.DataType.SIZE_T
+            ),
         ],
     )
 
@@ -444,7 +450,7 @@ def test_function_call_walker_has_deterministic_preorder() -> None:
         "FunctionCall",
         "FunctionCall",
         "Var:values",
-        "QualifiedName:torch::kFloat32",
+        "QualifiedName:std::hardware_destructive_interference_size",
     ]
 
 
@@ -456,9 +462,9 @@ def test_member_call_walker_visits_base_then_arguments_in_deterministic_order() 
         args=(
             llir.Add(_var("index"), llir.Literal(1)),
             llir.QualifiedName(
-                "torch",
-                "kFloat32",
-                llir.DataType.TORCH_SCALAR_TYPE,
+                "std",
+                "hardware_destructive_interference_size",
+                llir.DataType.SIZE_T,
             ),
         ),
     )
@@ -470,7 +476,7 @@ def test_member_call_walker_visits_base_then_arguments_in_deterministic_order() 
         "Add",
         "Var:index",
         "Literal:1",
-        "QualifiedName:torch::kFloat32",
+        "QualifiedName:std::hardware_destructive_interference_size",
     ]
     assert _record(expression) == expected
     assert _record(expression) == expected
@@ -742,7 +748,7 @@ def test_unknown_qualified_name_subclass_fails_closed(operation: str) -> None:
     class UnknownQualifiedName(llir.QualifiedName):
         pass
 
-    unknown = UnknownQualifiedName("torch", "kInt", llir.DataType.TORCH_SCALAR_TYPE)
+    unknown = UnknownQualifiedName("std", "dynamic_extent", llir.DataType.SIZE_T)
     with pytest.raises(LLIRTraversalError) as raised:
         if operation == "walk":
             LLIRWalker(_CONTEXT).walk(unknown)
@@ -865,7 +871,7 @@ def test_forged_literal_fields_fail_at_traversal_boundary(
     (
         (
             "namespace",
-            "torch::detail",
+            "std::ranges",
             "invalid_qualified_name_namespace",
             ("root", "namespace"),
         ),
@@ -877,7 +883,7 @@ def test_forged_literal_fields_fail_at_traversal_boundary(
         ),
         (
             "data_type",
-            "torch::ScalarType",
+            "std::size_t",
             "invalid_qualified_name_data_type",
             ("root", "data_type"),
         ),
@@ -891,12 +897,12 @@ def test_forged_qualified_name_fields_fail_at_traversal_boundary(
     expected_path: Tuple[str, ...],
 ) -> None:
     expression = object.__new__(llir.QualifiedName)
-    object.__setattr__(expression, "namespace", "torch")
-    object.__setattr__(expression, "name", "kInt")
+    object.__setattr__(expression, "namespace", "std")
+    object.__setattr__(expression, "name", "dynamic_extent")
     object.__setattr__(
         expression,
         "data_type",
-        llir.DataType.TORCH_SCALAR_TYPE,
+        llir.DataType.SIZE_T,
     )
     object.__setattr__(expression, field, invalid)
 
@@ -2016,13 +2022,13 @@ def test_forged_member_call_fields_fail_at_traversal_boundary(
 ) -> None:
     call = object.__new__(llir.MemberCall)
     object.__setattr__(call, "base", _var("tensor"))
-    object.__setattr__(call, "member", "data_ptr")
+    object.__setattr__(call, "member", "data")
     object.__setattr__(call, "template_args", (llir.DataType.FLOAT32,))
     object.__setattr__(call, "args", (_var("argument"),))
     if malformation == "base":
         object.__setattr__(call, "base", "tensor")
     elif malformation == "member":
-        object.__setattr__(call, "member", "tensor.data_ptr")
+        object.__setattr__(call, "member", "tensor.data")
     elif malformation == "template_args":
         object.__setattr__(call, "template_args", [llir.DataType.FLOAT32])
     elif malformation == "template_arg":
@@ -2797,7 +2803,7 @@ def test_arithmetic_rewrite_is_detached_repeatable_and_replacement_owned() -> No
 
 def test_qualified_name_rewrite_is_detached_repeatable_and_replacement_owned() -> None:
     original_qualified = llir.QualifiedName(
-        "torch", "kInt", llir.DataType.TORCH_SCALAR_TYPE
+        "std", "dynamic_extent", llir.DataType.SIZE_T
     )
     original = llir.FunctionCall("consume", (original_qualified,))
     rewriter = LLIRRewriter(_CONTEXT)
@@ -2822,10 +2828,10 @@ def test_qualified_name_rewrite_is_detached_repeatable_and_replacement_owned() -
             path: LLIRPath,
         ) -> llir.QualifiedName:
             rewritten = super().rewrite_qualified_name(node, path)
-            if node.name == "kInt":
+            if node.name == "dynamic_extent":
                 return llir.QualifiedName(
                     rewritten.namespace,
-                    "kFloat32",
+                    "hardware_destructive_interference_size",
                     rewritten.data_type,
                 )
             return rewritten
@@ -2838,11 +2844,11 @@ def test_qualified_name_rewrite_is_detached_repeatable_and_replacement_owned() -
 
     assert replacement is not original
     assert replacement_qualified is not original_qualified
-    assert replacement_qualified.name == "kFloat32"
-    assert replacement_qualified.namespace == "torch"
-    assert replacement_qualified.data_type is llir.DataType.TORCH_SCALAR_TYPE
-    assert original_qualified.name == "kInt"
-    assert first_qualified.name == "kInt"
+    assert replacement_qualified.name == "hardware_destructive_interference_size"
+    assert replacement_qualified.namespace == "std"
+    assert replacement_qualified.data_type is llir.DataType.SIZE_T
+    assert original_qualified.name == "dynamic_extent"
+    assert first_qualified.name == "dynamic_extent"
 
 
 def test_member_access_identity_rewrite_is_detached_idempotent_and_owned() -> None:
@@ -2944,33 +2950,20 @@ def test_fill_base_load_rewrite_is_deterministic_repeatable_and_owned() -> None:
 
 
 def test_known_nnz_coordinate_allocation_rewrite_is_deterministic_and_owned() -> None:
+    # A coordinate level's result array and its pointer, as the result assembler
+    # emits them (scorch.compiler.torch_cpp_abi).
     original: List[llir.Stmt] = [
         llir.VarInit(
-            var=llir.Var("Result0_crd_torch", llir.DataType.TORCH_TENSOR),
-            value=llir.FunctionCall(
-                "torch::empty",
-                (
-                    llir.Array(
-                        (llir.Var("_known_nnz", llir.DataType.INT64),),
-                        llir.DataType.INT64,
-                    ),
-                    llir.QualifiedName(
-                        "torch",
-                        "kInt",
-                        llir.DataType.TORCH_SCALAR_TYPE,
-                    ),
-                ),
+            var=llir.Var("Result0_crd_array", llir.DataType.SCORCH_ARRAY),
+            value=result_array_empty(
+                llir.Var("_known_nnz", llir.DataType.INT64), llir.DataType.INT
             ),
         ),
         llir.VarInit(
             var=llir.Var("Result0_crd", llir.DataType.PTR_INT),
-            value=llir.MemberCall(
-                base=llir.Var(
-                    "Result0_crd_torch",
-                    llir.DataType.TORCH_TENSOR,
-                ),
-                member="data_ptr",
-                template_args=(llir.DataType.INT,),
+            value=result_array_data(
+                llir.Var("Result0_crd_array", llir.DataType.SCORCH_ARRAY),
+                llir.DataType.INT,
             ),
         ),
     ]
@@ -2981,15 +2974,14 @@ def test_known_nnz_coordinate_allocation_rewrite_is_deterministic_and_owned() ->
 
     assert _record(original) == [
         "VarInit",
-        "Var:Result0_crd_torch",
+        "Var:Result0_crd_array",
         "FunctionCall",
-        "Array",
+        f"Var:{llir.KERNEL_CALL}",
         "Var:_known_nnz",
-        "QualifiedName:torch::kInt",
         "VarInit",
         "Var:Result0_crd",
         "MemberCall",
-        "Var:Result0_crd_torch",
+        "Var:Result0_crd_array",
     ]
     assert _record(first) == _record(original)
     assert _record(second) == _record(original)
@@ -3007,42 +2999,26 @@ def test_known_nnz_coordinate_allocation_rewrite_is_deterministic_and_owned() ->
             hash(original_statement) == hash(first_statement) == hash(second_statement)
         )
 
-    original_owner = cast(llir.VarInit, original[0])
-    first_owner = cast(llir.VarInit, first[0])
-    second_owner = cast(llir.VarInit, second[0])
-    original_extent = cast(
-        llir.Array,
-        cast(llir.FunctionCall, original_owner.value).args[0],
-    )
-    first_extent = cast(
-        llir.Array,
-        cast(llir.FunctionCall, first_owner.value).args[0],
-    )
-    second_extent = cast(
-        llir.Array,
-        cast(llir.FunctionCall, second_owner.value).args[0],
-    )
-    original_pointer = cast(llir.VarInit, original[1])
-    first_pointer = cast(llir.VarInit, first[1])
-    second_pointer = cast(llir.VarInit, second[1])
-    original_receiver = cast(
-        llir.Var, cast(llir.MemberCall, original_pointer.value).base
-    )
-    first_receiver = cast(llir.Var, cast(llir.MemberCall, first_pointer.value).base)
-    second_receiver = cast(llir.Var, cast(llir.MemberCall, second_pointer.value).base)
+    def count(statements: List[llir.Stmt]) -> llir.Var:
+        owner = cast(llir.VarInit, statements[0])
+        return cast(llir.Var, cast(llir.FunctionCall, owner.value).args[1])
 
-    cast(llir.Var, first_extent.values[0]).name = "owned_extent"
-    first_receiver.name = "owned_receiver"
-    assert cast(llir.Var, original_extent.values[0]).name == "_known_nnz"
-    assert cast(llir.Var, second_extent.values[0]).name == "_known_nnz"
-    assert original_receiver.name == "Result0_crd_torch"
-    assert second_receiver.name == "Result0_crd_torch"
+    def receiver(statements: List[llir.Stmt]) -> llir.Var:
+        pointer = cast(llir.VarInit, statements[1])
+        return cast(llir.Var, cast(llir.MemberCall, pointer.value).base)
+
+    count(first).name = "owned_extent"
+    receiver(first).name = "owned_receiver"
+    assert count(original).name == "_known_nnz"
+    assert count(second).name == "_known_nnz"
+    assert receiver(original).name == "Result0_crd_array"
+    assert receiver(second).name == "Result0_crd_array"
 
     class ReplaceCoordinateVars(LLIRRewriter):
         def rewrite_var(self, node: llir.Var, path: LLIRPath) -> llir.Var:
             rewritten = super().rewrite_var(node, path)
             rewritten.name = {
-                "Result0_crd_torch": "Replacement0_crd_torch",
+                "Result0_crd_array": "Replacement0_crd_array",
                 "Result0_crd": "Replacement0_crd",
                 "_known_nnz": "replacement_nnz",
             }.get(node.name, node.name)
@@ -3052,27 +3028,17 @@ def test_known_nnz_coordinate_allocation_rewrite_is_deterministic_and_owned() ->
         List[llir.Stmt],
         ReplaceCoordinateVars(_CONTEXT).rewrite(original),
     )
-    replacement_owner = cast(llir.VarInit, replacement[0])
-    replacement_extent = cast(
-        llir.Array,
-        cast(llir.FunctionCall, replacement_owner.value).args[0],
-    )
-    replacement_pointer = cast(llir.VarInit, replacement[1])
-    replacement_receiver = cast(
-        llir.Var,
-        cast(llir.MemberCall, replacement_pointer.value).base,
-    )
-    assert replacement_owner.var.name == "Replacement0_crd_torch"
-    assert cast(llir.Var, replacement_extent.values[0]).name == "replacement_nnz"
-    assert replacement_pointer.var.name == "Replacement0_crd"
-    assert replacement_receiver.name == "Replacement0_crd_torch"
+    assert cast(llir.VarInit, replacement[0]).var.name == "Replacement0_crd_array"
+    assert count(replacement).name == "replacement_nnz"
+    assert cast(llir.VarInit, replacement[1]).var.name == "Replacement0_crd"
+    assert receiver(replacement).name == "Replacement0_crd_array"
     assert _mutable_ir_ids(original).isdisjoint(_mutable_ir_ids(replacement))
 
 
 def test_member_call_rewrite_is_detached_repeatable_and_replacement_owned() -> None:
     original = llir.MemberCall(
         base=llir.MemberAccess(
-            _var("tensor", llir.DataType.TORCH_TENSOR),
+            _var("tensor", llir.DataType.SCORCH_ARRAY),
             "storage",
         ),
         member="select",
@@ -3139,14 +3105,14 @@ def test_member_call_rewrite_is_detached_repeatable_and_replacement_owned() -> N
 def test_nested_member_assignment_target_walk_and_rewrite_are_structural() -> None:
     target = llir.MemberAccess(
         llir.MemberAccess(
-            _var("Result", llir.DataType.TACO_TENSOR),
+            _var("Result", llir.DataType.AUTO),
             "storage",
         ),
         "value",
     )
     assignment = llir.Assign(
         target,
-        _var("Result_values_torch", llir.DataType.TORCH_TENSOR),
+        _var("Result_values_array", llir.DataType.SCORCH_ARRAY),
     )
 
     expected_record = [
@@ -3154,7 +3120,7 @@ def test_nested_member_assignment_target_walk_and_rewrite_are_structural() -> No
         "MemberAccess",
         "MemberAccess",
         "Var:Result",
-        "Var:Result_values_torch",
+        "Var:Result_values_array",
     ]
     assert _record(assignment) == expected_record
     assert _record(assignment) == expected_record

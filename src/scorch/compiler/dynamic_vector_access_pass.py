@@ -173,6 +173,7 @@ class _DynamicVectorAccessRewriter(LLIRRewriter):
                     value,
                 ],
                 result_storage=node.result_storage,
+                local_callable=False,
             )
 
         rewritten = llir.Assign(

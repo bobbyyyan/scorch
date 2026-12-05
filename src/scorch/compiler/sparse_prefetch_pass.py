@@ -467,6 +467,7 @@ def _prefetch_statement(
                 llir.Literal(0, llir.DataType.INT),
                 llir.Literal(1, llir.DataType.INT),
             ),
+            local_callable=False,
         ),
     )
 

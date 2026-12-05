@@ -3,16 +3,34 @@
 usage: python time_cells.py <out_dir> <process index> <types tree> [<part> <parts>]
 
 Reads every capture.*.jsonl in <out_dir>.  For each cell (pair, size, fill) whose captures are
-correct it loads every kernel ``.so`` a variant's route called, and a second copy of each (the
-same file copied under ``<out_dir>/aa/<process>/``, which the loader maps as a separate image:
-the A/A control), and calls each module's ``evaluate`` with the arguments production passed
-it (``capture.py``).  A route that ran several kernels for the operation (a conversion of an
-operand or of the result beside the program's own kernel) is timed as all of them, called in
-order.  No Scorch tree is imported, so kernels built by different trees run in one process on
+correct it loads every kernel ``.so`` a variant's route called twice, from two copies of the
+captured file: ``<out_dir>/primary/<process>/<its SHA-256>/<its file name>`` and
+``<out_dir>/aa/<process>/<its SHA-256>/<its file name>``, which the loader maps as separate
+images (the second is the A/A control); and calls each module's ``evaluate`` with the
+arguments production passed it (``capture.py``).  Each copy must have the SHA-256 the capture
+recorded before it is loaded, and a copy is made only from a captured file that still has it.
+One directory per digest gives two libraries with one file name (built from one source with
+other flags, or by another compiler, or written to one path one after the other) a copy
+each, and a copy left by an earlier run is checked like a new one.  A loaded copy is kept
+for the process under its path, which names its digest, together with the kind and function
+it was loaded as; a capture that asks for that copy as another kind or function is refused.
+A route that ran several kernels for the operation (a conversion of an operand or of the
+result beside the program's own kernel) is timed as all of them, called in order.  No Scorch tree is imported, so kernels built by different trees run in one process on
 the same machine state.  The one exception is the ``scorch_ops`` extension of
 <types tree>, loaded by path before any kernel: a generated kernel returns the C++ ``Tensor``
 struct of ``csrc/header.h``, and ``scorch_ops`` registers its Python type, as it does in
 production.  ``run_host.sh`` requires the two trees to define those structs identically.
+
+Each kernel is loaded the way its tree loads it (``kind`` in the capture): a library with
+the C interface of ``csrc/kernel_abi.h`` through that same ``scorch_ops``'s
+``load_generated_kernel``, which converts and validates the arguments and builds the result
+as production does; a Torch extension module an older tree built through Python's extension
+import.  A capture without ``kind`` predates C-interface kernels and is an extension module.
+``load_generated_kernel`` takes the function names it accepts from the second version of its
+binding on; the first takes the path alone, and the function name the library
+exports is then checked here.
+``run_host.sh`` requires every tree that builds C-interface kernels to share <types tree>'s
+interface version, which ``load_generated_kernel`` also checks per library.
 
 Each round visits every arm once, in an order drawn afresh from a seeded generator, and times a
 batch of ``calls`` back-to-back calls with ``time.perf_counter_ns``.  ``calls`` is set once per
@@ -33,7 +51,9 @@ from __future__ import annotations
 
 import gc
 import glob
+import hashlib
 import importlib.util
+import inspect
 import json
 import os
 import shutil
@@ -43,46 +63,105 @@ from collections import defaultdict
 
 import torch
 
-OUT = sys.argv[1]
-PROCESS = int(sys.argv[2])
-TYPES_TREE = sys.argv[3]
-PART, PARTS = (int(sys.argv[4]), int(sys.argv[5])) if len(sys.argv) > 5 else (0, 1)
 ROUNDS = int(os.environ.get("GRID_ROUNDS", "21"))
 BATCH_NS = int(os.environ.get("GRID_BATCH_NS", "2000000"))
 MAX_CALLS = 2000
 
 LOADED: dict = {}
+SCORCH_OPS: dict = {"module": None}
+KINDS = ("scorch_kernel_abi", "python_extension")
 
 
-def load(path: str, copy_dir: str = ""):
-    """The extension module at ``path``, or at a copy of it under ``copy_dir``."""
+def sha256(path: str) -> str:
+    with open(path, "rb") as library:
+        return hashlib.sha256(library.read()).hexdigest()
 
-    key = (path, copy_dir)
-    if key in LOADED:
-        return LOADED[key]
-    target = path
-    if copy_dir:
-        os.makedirs(copy_dir, exist_ok=True)
-        target = os.path.join(copy_dir, os.path.basename(path))
-        if not os.path.exists(target):
-            shutil.copyfile(path, target)
-    name = os.path.basename(path).split(".")[0]
-    spec = importlib.util.spec_from_file_location(name, target)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    LOADED[key] = module
+
+def copy_of(kernel: dict, copy_dir: str) -> str:
+    """A copy of the captured library: ``<copy_dir>/<its SHA-256>/<its file name>``, made
+    from the captured file if absent or not the captured library, and checked against the
+    capture's digest. The file name stays the library's (a Python extension's module name
+    is its stem); the directory keeps libraries that share it apart."""
+
+    path, digest = kernel["kernel"], kernel["sha256"]
+    directory = os.path.join(copy_dir, digest)
+    os.makedirs(directory, exist_ok=True)
+    target = os.path.join(directory, os.path.basename(path))
+    if not os.path.isfile(target) or sha256(target) != digest:
+        if sha256(path) != digest:
+            raise RuntimeError(f"{path} is no longer the captured library {digest}")
+        # Written beside the target and renamed over it, so no reader sees part of it.
+        partial = f"{target}.{os.getpid()}.partial"
+        shutil.copyfile(path, partial)
+        os.replace(partial, target)
+    if sha256(target) != digest:
+        raise RuntimeError(f"the copy {target} is not the captured library {digest}")
+    return target
+
+
+def load_c_interface(target: str, function: str):
+    """``target`` through <types tree>'s ``load_generated_kernel``, accepting only
+    ``function``: the binding refuses another name itself from its second version on; the
+    first one takes the path alone, so the name is checked here."""
+
+    loader = SCORCH_OPS["module"].load_generated_kernel
+    try:
+        takes_functions = "functions" in inspect.signature(loader).parameters
+    except (TypeError, ValueError):  # a pybind11 function: its doc's first line
+        takes_functions = "functions" in (loader.__doc__ or "").split("\n", 1)[0]
+    if takes_functions:
+        module = loader(target, [function])
+    else:
+        module = loader(target)
+        if module.function_name != function:
+            raise RuntimeError(
+                f"{target} exports {module.function_name!r}, not the captured {function!r}"
+            )
+    assert module.path == target, (module.path, target)
     return module
 
 
-def register_result_types():
-    """Load <types tree>'s ``scorch_ops`` by path: it registers the kernels' ``Tensor`` type."""
+def load(kernel: dict, copy_dir: str):
+    """The captured ``kernel`` loaded as its tree loads it, from its copy under
+    ``copy_dir`` (``copy_of``): ``main`` loads one copy per arm, each a separate image.
 
-    paths = glob.glob(os.path.join(TYPES_TREE, "src", "scorch_ops*.so"))
+    A copy is loaded once per process and kept under its path, which names its digest. A
+    later capture that asks for it again gets the same module only as the same kind and
+    function; another is refused, since the loaded image cannot be either."""
+
+    kind = kernel.get("kind", "python_extension")
+    assert kind in KINDS, kernel
+    identity = (kind, kernel.get("function"))
+    target = copy_of(kernel, copy_dir)
+    if target in LOADED:
+        module, loaded_as = LOADED[target]
+        if loaded_as != identity:
+            raise RuntimeError(
+                f"{target} is loaded as {loaded_as}, not as the captured {identity}"
+            )
+        return module
+    if kind == "scorch_kernel_abi":
+        module = load_c_interface(target, kernel["function"])
+    else:
+        name = os.path.basename(target).split(".")[0]
+        spec = importlib.util.spec_from_file_location(name, target)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    LOADED[target] = (module, identity)
+    return module
+
+
+def register_result_types(types_tree: str):
+    """Load <types tree>'s ``scorch_ops`` by path: it registers the kernels' ``Tensor`` type
+    and loads the C-interface kernels."""
+
+    paths = glob.glob(os.path.join(types_tree, "src", "scorch_ops*.so"))
     assert len(paths) == 1, paths
     spec = importlib.util.spec_from_file_location("scorch_ops", paths[0])
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     assert hasattr(module, "Tensor") and "scorch" not in sys.modules
+    SCORCH_OPS["module"] = module
     return paths[0]
 
 
@@ -114,9 +193,11 @@ def route(steps):
 
 
 def main():
-    types_from = register_result_types()
+    out_dir, process, types_tree = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+    part, parts = (int(sys.argv[4]), int(sys.argv[5])) if len(sys.argv) > 5 else (0, 1)
+    types_from = register_result_types(types_tree)
     captures = defaultdict(dict)
-    for path in sorted(glob.glob(os.path.join(OUT, "capture.*.jsonl"))):
+    for path in sorted(glob.glob(os.path.join(out_dir, "capture.*.jsonl"))):
         for line in open(path):
             record = json.loads(line)
             if "key" not in record or record.get("outcome") != "correct":
@@ -126,13 +207,14 @@ def main():
             arm = f"{record['variant']}@{record['label']}"
             captures[record["key"]][arm] = record
     keys = sorted(k for k, arms in captures.items() if len(arms) >= 2)
-    out = open(os.path.join(OUT, f"times.{PROCESS}.{PART}.jsonl"), "a")
-    out.write(json.dumps(dict(result_types_from=types_from, process=PROCESS)) + "\n")
-    generator = torch.Generator().manual_seed(1000 * PROCESS + PART)
-    copy_dir = os.path.join(OUT, "aa", str(PROCESS))
+    out = open(os.path.join(out_dir, f"times.{process}.{part}.jsonl"), "a")
+    out.write(json.dumps(dict(result_types_from=types_from, process=process)) + "\n")
+    generator = torch.Generator().manual_seed(1000 * process + part)
+    primary_dir = os.path.join(out_dir, "primary", str(process))
+    copy_dir = os.path.join(out_dir, "aa", str(process))
     gc.disable()
     for index, key in enumerate(keys):
-        if index % PARTS != PART:
+        if index % parts != part:
             continue
         arms_records = captures[key]
         names = sorted(arms_records)
@@ -140,12 +222,14 @@ def main():
         for name in names:
             record = arms_records[name]
             loaded = [
-                (kernel["kernel"], torch.load(kernel["args"], weights_only=False))
+                (kernel, torch.load(kernel["args"], weights_only=False))
                 for kernel in record["kernels"]
             ]
-            primary = route([(load(path).evaluate, args) for path, args in loaded])
+            primary = route(
+                [(load(kernel, primary_dir).evaluate, args) for kernel, args in loaded]
+            )
             twin = route(
-                [(load(path, copy_dir).evaluate, args) for path, args in loaded]
+                [(load(kernel, copy_dir).evaluate, args) for kernel, args in loaded]
             )
             arms.append((name, primary, record))
             arms.append((name + "#aa", twin, record))
@@ -203,7 +287,7 @@ def main():
                             size=record["size"],
                             fill=record["fill"],
                             arm=name,
-                            process=PROCESS,
+                            process=process,
                             round=round_index,
                             position=position,
                             calls=calls,
@@ -217,7 +301,7 @@ def main():
         out.flush()
         gc.collect()
     out.write(
-        json.dumps({"part_done": PART, "parts": PARTS, "process": PROCESS}) + "\n"
+        json.dumps({"part_done": part, "parts": parts, "process": process}) + "\n"
     )
 
 

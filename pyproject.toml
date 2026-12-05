@@ -45,9 +45,13 @@ sources = [
     "src/scorch/csrc/spmm_panelled.cpp",
     "src/scorch/csrc/sealed_values.cpp",
     "src/scorch/csrc/schedule_key.cpp",
+    "src/scorch/csrc/generated_kernel.cpp",
 ]
 depends = [
     "src/scorch/csrc/header.h",
+    "src/scorch/csrc/kernel_abi.h",
+    "src/scorch/csrc/kernel_runtime.h",
+    "src/scorch/csrc/kernel_support.h",
     "src/scorch/csrc/kernels.h",
     "src/scorch/csrc/native_abi.h",
     "src/scorch/csrc/plan.h",
@@ -80,6 +84,9 @@ include = ["scorch", "scorch.*"]
 [tool.setuptools.package-data]
 scorch = [
     "csrc/header.h",
+    "csrc/kernel_abi.h",
+    "csrc/kernel_runtime.h",
+    "csrc/kernel_support.h",
     "csrc/kernels.h",
     "csrc/native_abi.h",
     "csrc/ops.cpp",

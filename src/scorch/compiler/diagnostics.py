@@ -12,16 +12,21 @@ from ..exceptions import (
     ScorchTypeError,
     ShapeCapacityError,
     UnsupportedScheduleError,
+    _PicklableError,
 )
 
 
-class CompilerError(Exception):
+class CompilerError(_PicklableError):
     """Base class for failures owned by the Scorch compiler pipeline.
 
     ``code`` names the defect, as on :class:`scorch.exceptions.ScorchError`: set on a
     class with one cause, passed by the raise (``code="..."``) of a class with several,
     and otherwise ``None``.  An error that carries ``diagnostics`` has their codes too;
     :func:`scorch.exceptions.defect_code` reads both.
+
+    Most subclasses take diagnostic objects, not the message they pass on: pickle,
+    ``copy`` and ``deepcopy`` rebuild one without its constructor, with its notes
+    (``exceptions._PicklableError``).
     """
 
     code: Optional[str] = None
@@ -102,10 +107,6 @@ class ScheduleNotThreadedThroughSpMVError(
                 ),
             ),
         )
-
-    def __reduce__(self):  # type: ignore[no-untyped-def]
-        # ``args`` holds the prefixed text, which the constructor would prefix again.
-        return (type(self), (self.reason,))
 
 
 class UnsupportedFeature(NotImplementedError, CompilerError):

@@ -168,11 +168,11 @@ class CompressedWhereOpenMPContext:
     result-write passes and the remaining output-assembly renderer; standalone
     pass callers may omit it.
 
-    ``result_assembler`` is the frozen Torch/C++ ABI snapshot for the same
+    ``result_assembler`` is the frozen kernel ABI snapshot for the same
     result.  This pass delegates typed compressed-coordinate and deeper-position
-    allocation, the result declaration, and the storage epilogue to that
-    snapshot. The remaining compressed allocation path already owns its Torch
-    buffers and must not run the ordinary dynamic-vector moves a second time.
+    allocation and the storage epilogue to that snapshot. The remaining
+    compressed allocation path already owns its result arrays and must not run
+    the ordinary dynamic-vector moves a second time.
     Its dtype must agree with every recognized production ``workspace_ctype``
     spelling. Free-form direct-pass compatibility spellings remain deliberately
     uninterpreted by the storage-only dtype boundary.
@@ -749,6 +749,7 @@ class _WorkspaceInsertRewriter(LLIRRewriter):
                     template_args=rewritten_call.template_args,
                     args=rewritten_call.args,
                     result_storage=rewritten_call.result_storage,
+                    local_callable=rewritten_call.local_callable,
                 )
             return rewritten_call
         if type(node) is llir.ForLoop:
@@ -975,7 +976,9 @@ def _workspace_view_statement(context: CompressedWhereOpenMPContext) -> llir.Var
                     type=_workspace_pool_type(context) or llir.DataType.NO_TYPE,
                 ),
                 index=llir.Cast(
-                    expr=llir.FunctionCall(name="omp_get_thread_num", args=()),
+                    expr=llir.FunctionCall(
+                        name="omp_get_thread_num", args=(), local_callable=False
+                    ),
                     data_type=llir.DataType.SIZE_T,
                 ),
             ),
@@ -1133,11 +1136,11 @@ def _stored_count_read(
     array's end when level ``L - 1`` stores fewer than ``X0_size`` positions
     (``ijkl,ijkl->il`` with ``A`` in ``dssd``, dennis, region scan 82815: ``A2_pos[4]``
     of a three-entry array).  So for ``L > 1`` the index is clamped to the array's last
-    entry, ``X{L}_pos[std::min<int64_t>(X0_size, X_mode_indices[L][0].numel() - 1)]``.
+    entry, ``X{L}_pos[std::min<int64_t>(X0_size, X{L}_pos_length - 1)]``.
     Wherever the unclamped read was inside the array it reads the same entry, so the
     team, the chunk and the workspace count do not change; where it was past the end
     it reads the stored count at level ``L``.  A deeper array the kernel does not bind
-    from a mode-index argument has no entry count to clamp by, and ``None`` sends the
+    from the call has no entry count to clamp by, and ``None`` sends the
     caller to the guarded estimate (``_sparse_pos_work_estimate``).
     """
 
@@ -1158,10 +1161,7 @@ def _stored_count_read(
         args=[outer, last_entry],
         template_args=(llir.DataType.INT64,),
     )
-    text = (
-        f"{name}[std::min<int64_t>({outer.name}, "
-        f"{prefix}_mode_indices[{deepest}][0].numel() - 1)]"
-    )
+    text = f"{name}[std::min<int64_t>({outer.name}, {prefix}{deepest}_pos_length - 1)]"
     return text, llir.ArrayAccess(array=array, index=index)
 
 
@@ -1282,7 +1282,7 @@ def _parallel_policy_decision(
         num_threads=f"scorch_nthreads({work.text}, {rows.text}{grain_suffix})",
         chunk_expr=f"scorch_chunk({rows.text}, {work.text}{grain_suffix})",
         num_threads_expr=(
-            llir.FunctionCall("scorch_nthreads", policy_args)
+            llir.FunctionCall("scorch_nthreads", policy_args, local_callable=False)
             if policy_is_typed
             else None
         ),
@@ -1645,10 +1645,10 @@ def _thread_count_value(
     count_threads = count_policy.num_threads or "omp_get_max_threads()"
     fill_threads = fill_policy.num_threads or "omp_get_max_threads()"
     count_value: llir.Expr = count_policy.num_threads_expr or llir.FunctionCall(
-        "omp_get_max_threads"
+        "omp_get_max_threads", local_callable=False
     )
     fill_value: llir.Expr = fill_policy.num_threads_expr or llir.FunctionCall(
-        "omp_get_max_threads"
+        "omp_get_max_threads", local_callable=False
     )
     chosen: llir.Expr = (
         count_value
@@ -1686,6 +1686,7 @@ def _legacy_workspace_pool_statement(
             "}"
         ),
         add_semicolon=False,
+        declares=(f"{workspace}_thread_count", f"{workspace}_pool"),
     )
 
 
@@ -1746,7 +1747,7 @@ def _workspace_pool_statements(
                         llir.ArrayAccess(
                             array=llir.Var(
                                 name="result_shape",
-                                type=llir.DataType.STD_VECTOR_INT,
+                                type=llir.DataType.INT64_SPAN,
                             ),
                             index=llir.Literal(first_level, llir.DataType.INT64),
                         ),
@@ -1923,7 +1924,7 @@ def _level_total_checks(context: CompressedWhereOpenMPContext) -> List[llir.Stmt
     Between the prefix sum and the first allocation: the fill pass stores each
     ``_offset{L}`` entry, and each position it fills, as ``int``, so a total past the
     bound is refused with ``index_position_exceeds_int32`` before anything is allocated
-    or written (csrc/header.h, ``scorch_check_level_total``).
+    or written (csrc/kernel_support.h, ``scorch_check_level_total``).
     """
 
     levels = context.compressed_levels
@@ -1960,33 +1961,27 @@ def _position_and_coordinate_allocations(
     return statements
 
 
-_CTYPE_TO_TORCH: Dict[str, str] = {
-    "float": "torch::kFloat32",
-    "double": "torch::kFloat64",
-    "int": "torch::kInt32",
-    "int32_t": "torch::kInt32",
-    "long long": "torch::kInt64",
-    "int64_t": "torch::kInt64",
-    "int8_t": "torch::kInt8",
-    "uint8_t": "torch::kUInt8",
-}
-
-
 def _legacy_value_allocation(context: CompressedWhereOpenMPContext) -> llir.RawStmt:
-    """Preserve free-form direct-pass scalar spellings without parsing them."""
+    """Preserve free-form direct-pass scalar spellings without parsing them.
+
+    The result array takes the spelled type itself; csrc/kernel_runtime.h numbers it by
+    kind and width (``scorch_dtype_code``), and a type it has no number for does not
+    compile.
+    """
 
     result_name = context.result_name
     leaf = context.compressed_levels[-1]
     ctype = context.workspace_ctype
-    torch_dtype = _CTYPE_TO_TORCH.get(ctype, "torch::kFloat32")
     return llir.RawStmt(
         code=(
-            f"torch::Tensor {result_name}_values_torch = "
-            f"torch::empty({{(long long)_total{leaf}}}, {torch_dtype});\n"
+            f"::scorch_array {result_name}_values_array = "
+            f"::scorch_array_empty<{ctype}>("
+            f"{llir.RAW_KERNEL_CALL}, (int64_t)_total{leaf});\n"
             f"  {ctype}* {result_name}_values_data = "
-            f"{result_name}_values_torch.data_ptr<{ctype}>();"
+            f"{result_name}_values_array.data<{ctype}>();"
         ),
         add_semicolon=False,
+        declares=(f"{result_name}_values_array", f"{result_name}_values_data"),
     )
 
 
@@ -2005,10 +2000,7 @@ def _value_allocation(context: CompressedWhereOpenMPContext) -> List[llir.Stmt]:
 
 
 def _final_assembly(context: CompressedWhereOpenMPContext) -> List[llir.Stmt]:
-    return [
-        context.result_assembler.emit_result_declaration(),
-        *context.result_assembler.emit_storage_epilogue(),
-    ]
+    return context.result_assembler.emit_storage_epilogue()
 
 
 def _build_transformed_statements(

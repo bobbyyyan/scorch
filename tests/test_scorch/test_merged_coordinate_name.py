@@ -18,7 +18,7 @@ Four things are held here.
 * The macros of a generated kernel's translation unit (the preprocessor's list for a
   kernel built here): none has the spelling of an identifier a kernel builds from a
   tensor name, for tensor names of every length.  The same list read by the old rule
-  finds ``M_E``, ``M_PI`` and ``F_OK``, which shows the list is one that can collide.
+  finds ``M_E`` and ``M_PI``, which shows the list is one that can collide.
   And for each of the 52 index letters as the merged index, no name the emitted kernel
   declares is in that list (nothing built), in both compilers; with the old spelling
   the same check finds ``M_E``.
@@ -31,7 +31,6 @@ Four things are held here.
 
 import itertools
 import re
-import shlex
 import string
 import subprocess
 from dataclasses import replace
@@ -41,7 +40,7 @@ import pytest
 import torch
 
 import scorch
-from scorch import ops
+from scorch import ops, utils
 from scorch.compiler import iterator
 from scorch.compiler.cin import (
     BinaryOp as CINBinaryOp,
@@ -450,7 +449,9 @@ def operands(expression, formats, extents, dtype=torch.float64):
 def kernel_macros():
     """The macros defined where a generated kernel is compiled: the preprocessor's list
     (``-dM -E``, which compiles nothing) for the source of a kernel built here, taken
-    with the compiler and the flags of that kernel's own build (its ``build.ninja``)."""
+    with the compiler and the flags of that kernel's own build: the command its build
+    ran (``utils._kernel_compile_command``), with ``-dM -E`` for ``-c ... -o main.o``.
+    """
 
     expression, formats = "im,im,im->im", ("ds", "ds", "ds")
     _, tensors = operands(expression, formats, SMALL)
@@ -467,11 +468,10 @@ def kernel_macros():
         scorch.einsum(expression, *tensors, format="ds")
     assert requests, "einsum prepared no kernel for " + expression
     directory = Path(requests[-1].build_directory)
-    ninja = (directory / "build.ninja").read_text()
-    compiler = re.search(r"^cxx = (.+)$", ninja, re.MULTILINE).group(1)
-    flags = re.search(r"^cflags = (.+)$", ninja, re.MULTILINE).group(1)
+    command = utils._kernel_compile_command(requests[-1])
+    assert command[-4:] == ["-c", "main.cpp", "-o", "main.o"]
     listed = subprocess.run(
-        [compiler, *shlex.split(flags), "-dM", "-E", str(directory / "main.cpp")],
+        [*command[:-4], "-dM", "-E", str(directory / "main.cpp")],
         capture_output=True,
         text=True,
         check=True,
@@ -496,9 +496,10 @@ def test_the_macro_list_is_one_the_old_spelling_collided_with(kernel_macros):
     read by the spelling a merged coordinate had it names the tensors that could not be
     merged on an upper-case index: einsum's fifth operand ``E`` among them.
 
-    Only three macros that POSIX puts in math.h and unistd.h are asked for by name, so
-    the control holds under any C library; what else a list holds differs by host (under
-    gcc and glibc it names more than 20 tensors)."""
+    Only two macros that POSIX puts in math.h are asked for by name, so the control holds
+    under any C library; what else a list holds differs by host (under gcc and glibc it
+    names more than 20 tensors).  A generated kernel includes no unistd.h, so its
+    ``F_OK`` is not asked for."""
 
     assert len(kernel_macros) > 1000, len(kernel_macros)
     spelled = {}
@@ -508,7 +509,6 @@ def test_the_macro_list_is_one_the_old_spelling_collided_with(kernel_macros):
             spelled.setdefault(name, []).append(macro)
     assert "M_E" in spelled.get("E", []), sorted(spelled)
     assert "M_PI" in spelled.get("PI", []), sorted(spelled)
-    assert "F_OK" in spelled.get("OK", []), sorted(spelled)
 
 
 DECLARED = re.compile(
@@ -537,10 +537,11 @@ def test_no_name_a_kernel_declares_is_a_macro(monkeypatch, kernel_macros, compil
     new one on two ``ds`` operands, the second named ``E`` (an index is never given a
     tensor's name there: the new compiler refuses that).
 
-    The control is the same check with the spelling the coordinate had: it finds
-    ``M_E`` under the letter ``M``, and whatever else it finds on this host is an
-    upper-case index letter's coordinate in the old spelling, the names the rule
-    replaced."""
+    The control is the same check with the spelling the coordinate had, which gave
+    ``M_E`` under the letter ``M``: codegen renames a declaration named like a macro
+    (``LLIRLowerer._with_unambiguous_names``), so the kernel declares ``M_E_1``, and
+    whatever else is renamed on this host is an upper-case index letter's coordinate in
+    the old spelling, the names the rule replaced."""
 
     def tensors(index):
         if compiler == "shipped":
@@ -577,11 +578,17 @@ def test_no_name_a_kernel_declares_is_a_macro(monkeypatch, kernel_macros, compil
 
     monkeypatch.setattr(iterator, "merged_coordinate_name", old_spelling)
     monkeypatch.setattr(lower_llir, "merged_coordinate_name", old_spelling)
-    collisions = {
-        index: sorted(declared_names(kernel(index)) & kernel_macros)
-        for index in string.ascii_letters
-    }
-    collisions = {index: names for index, names in collisions.items() if names}
+    collisions = {}
+    for index in string.ascii_letters:
+        declared = declared_names(kernel(index))
+        assert not declared & kernel_macros, (index, sorted(declared & kernel_macros))
+        renamed = sorted(
+            name[: -len("_1")]
+            for name in declared
+            if name.endswith("_1") and name[: -len("_1")] in kernel_macros
+        )
+        if renamed:
+            collisions[index] = renamed
     assert "M_E" in collisions.get("M", []), collisions
     for index, names in collisions.items():
         assert index.isupper(), collisions

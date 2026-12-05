@@ -747,7 +747,7 @@ def _cpp_through_the_target_entry(program, shapes, result_shape):
         compile_options=options,
         compilation_context=context,
     )
-    return _lower_generated_llir(function, options, context)
+    return _lower_generated_llir(function, options, context).text
 
 
 @pytest.mark.parametrize("rows", [PARALLEL_FROM_EXTENT - 1, PARALLEL_FROM_EXTENT])
@@ -955,7 +955,7 @@ def test_a_family_with_one_strategy_records_it_at_every_extent():
     )
     from scorch.ops import _lower_generated_llir
 
-    assert _lower_generated_llir(function, options, context) == kernel.cpp_source
+    assert _lower_generated_llir(function, options, context) == kernel.generated_source
 
 
 @pytest.mark.parametrize(
@@ -1197,8 +1197,8 @@ def test_a_stored_outer_loop_numbers_two_pass_cells_by_coordinate():
     assert "for (int _i = 0; _i < C0_size; _i++) {" in source
     assert "int64_t _total1 = _offset1[C0_size];" in source
     assert (
-        "torch::Tensor C1_pos_torch = torch::empty({(int64_t)(C0_size + 1)}, "
-        "torch::kInt);" in source
+        "::scorch_array C1_pos_array = "
+        "::scorch_array_empty<int>(scorch_call, (int64_t)(C0_size + 1));" in source
     )
     assert "int64_t _base1 = _offset1[A0_crd[pA0]];" in source
     # And never by the loop's own position bound, which is the defect's signature.

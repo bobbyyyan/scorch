@@ -14,7 +14,6 @@ import pathlib
 import pickle
 import re
 import sys
-import types
 
 import pytest
 import torch
@@ -159,7 +158,7 @@ def _plain_tensors(item, seen):
 @pytest.fixture(autouse=True)
 def native_boundary(monkeypatch):
     """Every test in this file runs with every public callable of the scorch_ops
-    extension and of every generated kernel module wrapped, and with STensor's
+    extension and every generated kernel's ``evaluate`` wrapped, and with STensor's
     ``values`` getter wrapped.  At the end of the test:
 
     * no native call was handed a tensor that requires grad while grad mode was on,
@@ -179,9 +178,7 @@ def native_boundary(monkeypatch):
 
     import scorch_ops
 
-    from scorch import utils
-
-    crossings, readers, wrapped = [], set(), set()
+    crossings, readers = [], set()
 
     def checked(where, fn):
         def call(*args, **kwargs):
@@ -206,25 +203,15 @@ def native_boundary(monkeypatch):
             if callable(fn) and not isinstance(fn, type) and not name.startswith("_"):
                 monkeypatch.setattr(module, name, checked(prefix + name, fn))
 
-    def wrap_kernel(module):
-        # Only a loaded module: a test elsewhere may leave a stand-in in utils._so_cache
-        # (test_compile_options' fake builds return object()), and this process may
-        # run that test before this file.
-        if isinstance(module, types.ModuleType) and id(module) not in wrapped:
-            wrapped.add(id(module))
-            wrap(module, module.__name__ + ".")
-        return module
-
     wrap(scorch_ops, "")
-    for module in list(utils._so_cache.values()):
-        wrap_kernel(module)
-    for loader in ("_load_extension_file", "_build_and_load_extension"):
-        original = getattr(utils, loader)
-        monkeypatch.setattr(
-            utils,
-            loader,
-            lambda *args, _load=original, **kwargs: wrap_kernel(_load(*args, **kwargs)),
-        )
+    # Every generated kernel is a scorch_ops.GeneratedKernel, loaded already or not:
+    # its evaluate is wrapped once, on the class.
+    kernel_class = scorch_ops.GeneratedKernel
+    monkeypatch.setattr(
+        kernel_class,
+        "evaluate",
+        checked("GeneratedKernel.evaluate", kernel_class.evaluate),
+    )
     # The caches that hold a native function itself, resolved before this test.
     empty_kernel_caches(monkeypatch)
 

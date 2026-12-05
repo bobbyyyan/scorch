@@ -28,15 +28,12 @@ block whose end would pass the bound is refused when it opens, with the same cod
 
 from __future__ import annotations
 
-import hashlib
 import itertools
 import os
 from functools import lru_cache
-from typing import List, Tuple
 
 import pytest
 import torch
-from torch.utils.cpp_extension import load_inline
 
 import scorch
 from scorch import ops
@@ -50,7 +47,6 @@ from scorch.compiler.cin import (
     TensorVar,
 )
 from scorch.compiler.codegen import LLIRLowerer
-from scorch.compiler.llir_traversal import LLIRPath, LLIRTraversalContext, LLIRWalker
 from scorch.compiler.loopir import lower_llir
 from scorch.compiler.loopir.pipeline import (
     compile_cin_via_loopir,
@@ -69,6 +65,7 @@ from scorch.exceptions import IndexCapacityError, raise_if_native_coded
 from scorch.format import LevelType
 from scorch.layout import TensorSpec
 from scorch.stensor import STensor
+from tests.test_scorch.native_test_extension import load_native_test_extension
 from tests.test_scorch.test_dense_below_compressed_result import CELLS, EXTENT, _cell_id
 from tests.test_scorch.test_index_position_bound import (
     M,
@@ -82,7 +79,6 @@ from tests.test_scorch.test_index_position_bound import (
 from tests.test_scorch.test_loopir_dense_below_compressed_target import _statement
 from tests.test_scorch.test_loopir_sparse_workspace_target import auto_options
 
-_CSRC = os.path.join(os.path.dirname(__file__), "..", "..", "src", "scorch", "csrc")
 _KIND = {
     "d": LevelType.DENSE,
     "D": LevelType.DENSE,
@@ -257,18 +253,8 @@ void dense_block(int64_t parent_position, int64_t block, bool compressed_below,
                            static_cast<int>(first_level), static_cast<int>(last_level));
 }
 """
-    digest = hashlib.sha256(
-        open(os.path.join(_CSRC, "header.h"), "rb").read()
-        + open(os.path.join(_CSRC, "native_abi.h"), "rb").read()
-        + source.encode()
-    ).hexdigest()[:12]
-    return load_inline(
-        name=f"scorch_dense_block_check_{digest}",
-        cpp_sources=source,
-        functions=["dense_block"],
-        extra_include_paths=[os.path.abspath(_CSRC)],
-        extra_cflags=["-O0"],
-        verbose=False,
+    return load_native_test_extension(
+        "scorch_dense_block_check", source, ["dense_block"]
     )
 
 
@@ -349,13 +335,14 @@ def test_the_dense_blocks_of_a_layout():
 def test_before_the_body_is_built_the_abi_refuses_only_what_no_body_could_address():
     pending = _abi("sd", (64000, 64000), None)
     with pytest.raises(ValueError, match="not known until the body is built"):
-        pending.emit_validation()
+        pending.interface()
     with pytest.raises(ValueError, match="not known until the body is built"):
         pending.require_bounded_levels_checked([])
     checked = pending.with_levels_bounded_in_kernel({1})
-    assert LLIRLowerer().lower_llir(checked.emit_validation()[:1]) == (
-        "scorch_native::validate_jit_result_shape(result_shape, {64000, 64000}, "
-        '{1, 3}, "evaluate");'
+    interface = checked.interface()
+    assert (interface.result_shape, interface.result_level_kinds) == (
+        (64000, 64000),
+        (1, 3),
     )
     with pytest.raises(IndexCapacityError):
         pending.with_levels_bounded_in_kernel(())
@@ -424,23 +411,6 @@ def test_the_finished_body_must_check_exactly_the_blocks_the_entry_check_declare
 # 4. Every program of the table, in both compilers, from the kernels' LLIR.
 # --------------------------------------------------------------------------------------
 
-_WALK = LLIRTraversalContext(stage="test", pass_name="result_check_kinds")
-
-
-class _ResultCheckKinds(LLIRWalker):
-    def __init__(self) -> None:
-        super().__init__(_WALK)
-        self.kinds: List[Tuple[int, ...]] = []
-
-    def enter_node(self, node: llir.Node, path: LLIRPath) -> None:
-        if (
-            type(node) is llir.FunctionCallStmt
-            and node.name == "scorch_native::validate_jit_result_shape"
-        ):
-            array = node.args[2]
-            assert type(array) is llir.Array
-            self.kinds.append(tuple(literal.value for literal in array.values))
-
 
 def _recorded_kernels(monkeypatch):
     """Every (ABI, finished function) pair either compiler checks, as it checks it."""
@@ -485,12 +455,14 @@ def _recorded_targets(monkeypatch):
 
 
 def _entry_check_and_body(function):
-    """The levels the kernel's entry check gives the new kind, and the levels whose
-    blocks its body checks."""
-    walker = _ResultCheckKinds()
-    walker.walk(function)
-    assert len(walker.kinds) == 1, walker.kinds
-    declared = {level for level, kind in enumerate(walker.kinds[0]) if kind == 3}
+    """The levels the kernel's interface table gives the new kind (scorch_ops' entry
+    check reads them there, csrc/generated_kernel.cpp), and the levels whose blocks its
+    body checks."""
+    interface = function.interface
+    assert type(interface) is llir.KernelInterface, interface
+    declared = {
+        level for level, kind in enumerate(interface.result_level_kinds) if kind == 3
+    }
     return declared, set(levels_bounded_by_checks(function))
 
 

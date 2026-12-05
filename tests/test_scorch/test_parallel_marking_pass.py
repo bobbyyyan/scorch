@@ -140,7 +140,7 @@ def test_pool_spec_and_cluster_validation_fail_closed() -> None:
         llir.DataType.NO_TYPE,
         llir.DataType.PTR_FLOAT32,
         llir.DataType.STD_VECTOR_INT,
-        llir.DataType.TORCH_FLOAT32,
+        llir.DataType.SCORCH_ARRAY,
     ):
         with pytest.raises(TypeError, match="supported scalar DataType"):
             ParallelWorkspacePoolSpec(
@@ -469,7 +469,7 @@ def test_atomic_prelude_validates_its_structural_name_pair() -> None:
         llir.DataType.NO_TYPE,
         llir.DataType.PTR_FLOAT32,
         llir.DataType.STD_VECTOR_INT,
-        llir.DataType.TORCH_TENSOR,
+        llir.DataType.SCORCH_ARRAY,
     ):
         invalid_bound = llir.Var(name="A0_size", type=invalid_type)
         with pytest.raises(TypeError, match="metadata-free scalar Var"):

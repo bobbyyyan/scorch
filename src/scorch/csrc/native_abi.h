@@ -2,6 +2,17 @@
 
 #include <torch/extension.h>
 
+#include "kernel_support.h"
+
+namespace scorch_native {
+// kernel_support.h's refusals end here in scorch_ops: a c10::Error, which Python sees as a
+// RuntimeError carrying `text`.
+[[noreturn]] inline void refuse(const std::string& text) {
+  TORCH_CHECK(false, text);
+  std::abort();  // not reached: TORCH_CHECK(false) throws
+}
+}  // namespace scorch_native
+
 #include <ATen/Parallel.h>
 
 #ifdef _OPENMP
@@ -533,24 +544,10 @@ inline uint32_t abi_version_of(const torch::Tensor& t) {
 // The memo's documented trade above covers the same ground.
 //
 // The table lives in ONE module, scorch_ops (SCORCH_ABI_WATCH_OWNER), because the
-// witnesses are registered there. A JIT-compiled kernel module, which compiles its own
-// copy of this header, reads epochs through a capsule scorch_ops exports (abi_epoch_of
-// below), so its lookups see the same writes. (Whether that module also has a memo of
-// its own depends on the platform: see the note on abi_memo_clear.)
-//
-// The two builds of this header must not define one external symbol two ways: macOS's
-// loader merges weak (inline) definitions across loaded images, and an owner's `static
-// const AbiWatchApi api` read as a kernel module's `static const AbiWatchApi* api`
-// crashed the first JIT-compiled kernel to run. So the owner's functions have names no
-// kernel module defines, and the kernel module's are static (internal linkage), so
-// nothing of theirs is merged with anything.
+// witnesses are registered there, and every validation runs there: a generated kernel
+// includes no torch header and is validated by scorch_ops before it is called
+// (generated_kernel.cpp), so it reads no epoch.
 // --------------------------------------------------------------------------- //
-
-struct AbiWatchApi {
-  // The epoch of the storage at `storage_impl` (a c10::StorageImpl*), after observing
-  // its witnesses; 0 when it has none.
-  uint64_t (*epoch_of)(const void* storage_impl);
-};
 
 #ifdef SCORCH_ABI_WATCH_OWNER
 
@@ -790,45 +787,13 @@ inline uint64_t abi_epoch_of_impl(const void* storage_impl) {
   return watch != nullptr ? watch->observe_locked(/*prune=*/false) : 0;
 }
 
-// What scorch_ops exports in its capsule.
-inline const AbiWatchApi* abi_watch_owner_api() {
-  static const AbiWatchApi api{&abi_epoch_of_impl};
-  return &api;
-}
-
 // The epoch of `t`'s storage (see Write witnesses above).
 inline uint64_t abi_epoch_of(const torch::Tensor& t) {
   return t.has_storage() ? abi_epoch_of_impl(t.storage().unsafeGetStorageImpl()) : 0;
 }
 
-#else  // not scorch_ops: the table is scorch_ops', reached through its capsule
-
-// Not a lazily initialized static: its initialization guard would be held while waiting
-// for the GIL, and a thread holding the GIL could be waiting on that guard. Two threads
-// importing the capsule at once is harmless; both find the same one.
-static inline const AbiWatchApi* abi_watch_imported_api() {
-  static std::atomic<const AbiWatchApi*> imported{nullptr};
-  static std::atomic<bool> looked{false};
-  if (looked.load(std::memory_order_acquire)) {
-    return imported.load(std::memory_order_acquire);
-  }
-  PyGILState_STATE gil = PyGILState_Ensure();
-  const AbiWatchApi* found = static_cast<const AbiWatchApi*>(
-      PyCapsule_Import("scorch_ops._abi_watch_api", 0));
-  if (found == nullptr) PyErr_Clear();  // no witnesses anywhere, so every epoch is 0
-  PyGILState_Release(gil);
-  imported.store(found, std::memory_order_release);
-  looked.store(true, std::memory_order_release);
-  return found;
-}
-
-// The epoch of `t`'s storage (see Write witnesses above).
-static inline uint64_t abi_epoch_of(const torch::Tensor& t) {
-  if (!t.has_storage()) return 0;
-  const AbiWatchApi* api = abi_watch_imported_api();
-  return api != nullptr ? api->epoch_of(t.storage().unsafeGetStorageImpl()) : 0;
-}
-
+#else
+#error "native_abi.h is built into scorch_ops only (SCORCH_ABI_WATCH_OWNER); a generated kernel holds kernel_support.h"
 #endif  // SCORCH_ABI_WATCH_OWNER
 
 // Identity of one index array, precise enough that a cached verdict about it can be
@@ -1124,17 +1089,11 @@ inline AbiMemoSweep& abi_panel_positions_sweep() {
 // Exposed so tests can force the cold path and so a caller under memory pressure can
 // reclaim the copies.
 //
-// How many memos a process has depends on the platform, and nothing may rely on either
-// answer. The maps are function-local statics of inline functions. Under gcc on Linux
-// such a static is a GNU unique symbol, which the dynamic linker binds to one object for
-// the whole process whatever the dlopen flags: there, ONE memo per process, shared by
-// the prebuilt extension and every JIT-compiled kernel module (nm -D shows `u` for these
-// maps in scorch_ops and in a kernel module; measured 2026-10-12). Where the loader
-// keeps the statics apart, each module has its own, and a tensor used on both paths is
-// narrowed once per module. macOS has not been measured.
-//
-// With one memo per process, a generated kernel never rescans an operand that STensor
-// construction already scanned through the extension: it finds that verdict. So the
+// One memo per process: the maps are function-local statics of inline functions in
+// scorch_ops, the one module that holds this file. Generated kernels hold no copy of it;
+// scorch_ops validates their operands before calling them (generated_kernel.cpp), so a
+// generated kernel never rescans an operand that STensor construction already scanned
+// through the extension: it finds that verdict. So the
 // trade documented under "Validation memo" reaches past a kernel's own calls: a write
 // through a raw buffer that does not move the version counter (numpy) is accepted by
 // every kernel, one never called on that operand included, until a torch write or a
@@ -1337,83 +1296,10 @@ enum class LevelKind : int {
   DenseBoundedInKernel = 3,
 };
 
-inline std::string argument_name(const char* op, const char* argument) {
-  return std::string(op) + ": " + argument;
-}
-
-// The 32-bit position bound.
-//
-// Every kernel declares a level's positions, its loop variables and its coordinates as `int`.
-// What a tensor may hold is therefore bounded per storage level, by the positions that level
-// stores, and not by the tensor's logical element count: a 64,000 x 64,000 CSR matrix stores
-// 64,001 row offsets and its nonzeros, and no kernel forms rows x columns for it. The bound
-// on a logical element count belongs to the kernels that address a dense array with `int`
-// offsets, and to no others.
-// A refusal under this bound ends with the first code below, and a kernel's refusal of operands
-// that give one index two extents (a prebuilt kernel's entry check, or a generated kernel's
-// validate_jit_index_extents) with the second. scorch.exceptions.raise_if_native_coded
-// turns each into its error at every Python call site of a kernel: change both or neither.
-#define SCORCH_INDEX_CAPACITY_CODE " [index_position_exceeds_int32]"
-#define SCORCH_EXTENT_MISMATCH_CODE " [einsum_index_extent_mismatch]"
+// argument_name, the position bound (kMaxIndexPosition and the two refusal codes), the
+// refusals a kernel's own growth raises and checked_product are in kernel_support.h, which
+// generated kernels hold too.
 [[noreturn]] inline void refuse_contraction_mismatch(const char*, int64_t, int64_t);
-constexpr int64_t kMaxIndexPosition = std::numeric_limits<int>::max();
-
-#if defined(__GNUC__) || defined(__clang__)
-#define SCORCH_COLD_NOINLINE __attribute__((noinline, cold))
-#define SCORCH_NOINLINE __attribute__((noinline))
-#else
-#define SCORCH_COLD_NOINLINE
-#define SCORCH_NOINLINE
-#endif
-
-// The refusal a kernel's own growth raises (header.h): kept out of line and cold so that the
-// append it guards carries one compare and no message.
-[[noreturn]] SCORCH_COLD_NOINLINE inline void refuse_index_capacity(const char* what,
-                                                                   int64_t count) {
-  TORCH_CHECK(false, what, " would hold ", count, " entries; a 32-bit position addresses ",
-              "at most ", kMaxIndexPosition, SCORCH_INDEX_CAPACITY_CODE);
-  std::abort();  // not reached: TORCH_CHECK(false) throws
-}
-
-// The refusal of a result's dense block that would pass the bound where it opens
-// (scorch_check_dense_block, header.h): out of line and cold, as above.
-[[noreturn]] SCORCH_COLD_NOINLINE inline void refuse_dense_block_positions(
-    int64_t parent_position, int64_t block, bool compressed_below, int first_level,
-    int last_level) {
-  TORCH_CHECK(false, "result dense levels ", first_level, " to ", last_level,
-              ": the block of ", block, " cells under position ", parent_position,
-              " of compressed level ", first_level - 1, " would end at position ",
-              (parent_position + 1) * block,
-              compressed_below ? ", and compressed level " : "",
-              compressed_below ? std::to_string(last_level + 1) : std::string(),
-              compressed_below ? " below it would have one position entry more" : "",
-              "; a 32-bit position addresses at most ", kMaxIndexPosition, " entries",
-              SCORCH_INDEX_CAPACITY_CODE);
-  std::abort();  // not reached: TORCH_CHECK(false) throws
-}
-
-// The refusal of a compressed level that the two-pass assembly counted past the bound
-// (scorch_check_level_total, header.h): out of line and cold, as above.
-[[noreturn]] SCORCH_COLD_NOINLINE inline void refuse_level_total(int64_t total,
-                                                                bool compressed_below,
-                                                                int level) {
-  TORCH_CHECK(false, "result compressed level ", level, " would hold ", total, " entries",
-              compressed_below ? ", and compressed level " : "",
-              compressed_below ? std::to_string(level + 1) : std::string(),
-              compressed_below ? " below it one position entry more" : "",
-              "; a 32-bit position addresses at most ", kMaxIndexPosition, " entries",
-              SCORCH_INDEX_CAPACITY_CODE);
-  std::abort();  // not reached: TORCH_CHECK(false) throws
-}
-
-// The refusal of a sparse workspace drained into more entries than the kernel can address
-// when it reads them back (scorch_check_drained_entries, header.h): out of line and cold.
-[[noreturn]] SCORCH_COLD_NOINLINE inline void refuse_drained_entries(int64_t entries) {
-  TORCH_CHECK(false, "a sparse workspace drained ", entries, " entries, which the kernel ",
-              "reads back with 32-bit positions; a 32-bit position addresses at most ",
-              kMaxIndexPosition, " entries", SCORCH_INDEX_CAPACITY_CODE);
-  std::abort();  // not reached: TORCH_CHECK(false) throws
-}
 
 inline std::string shape_string(const std::vector<int64_t>& shape) {
   std::string result = "[";
@@ -1463,27 +1349,6 @@ inline std::vector<int> narrow_legacy_shape(const std::vector<Dim>& shape,
     result.push_back(static_cast<int>(extent));
   }
   return result;
-}
-
-inline int64_t checked_product(const std::vector<int64_t>& shape,
-                               const char* op, const char* argument,
-                               bool require_legacy_int_capacity = false) {
-  int64_t product = 1;
-  for (size_t i = 0; i < shape.size(); ++i) {
-    const int64_t dim = shape[i];
-    TORCH_CHECK(dim == 0 ||
-                    product <= std::numeric_limits<int64_t>::max() / dim,
-                argument_name(op, argument), " element count overflows int64 at mode ",
-                i);
-    product *= dim;
-  }
-  if (require_legacy_int_capacity) {
-    TORCH_CHECK(product <= std::numeric_limits<int>::max(),
-                argument_name(op, argument), " element count ", product,
-                " exceeds the current native int32 allocation bound",
-                SCORCH_INDEX_CAPACITY_CODE);
-  }
-  return product;
 }
 
 // A shape a kernel was compiled for, or any shape of the kernel's rank when it was compiled
@@ -2671,8 +2536,7 @@ inline void validate_jit_tensor(
                 " compressed level ", level, " must start at position 0");
     // Same three checks the CSR view runs — spans partition [0, nnz], coordinates in
     // range, coordinates strictly increasing within a span — so the same screen and memo
-    // family serve both. (Which modules share a memo depends on the platform: see the
-    // note on abi_memo_clear.)
+    // family serve both.
     AbiStructEntry level_memo;
     level_memo.add(coordinates);
     level_memo.add(positions);
@@ -2799,9 +2663,10 @@ SCORCH_NOINLINE inline void validate_jit_extra_tensor(const torch::Tensor& tenso
               SCORCH_EXTENT_MISMATCH_CODE);
 }
 
-// That every argument dimension bound to one index variable carries the same extent, emitted
-// after the arguments' own checks in every generated evaluate() with an index whose extents
-// are not all compiled in (TorchCppKernelABI.emit_validation).  The checks above hold each
+// That every argument dimension bound to one index variable carries the same extent, checked
+// after the arguments' own checks for every generated kernel whose interface lists an index
+// whose extents are not all compiled in (its extent table, TorchCppKernelABI.interface();
+// GeneratedKernel::evaluate in generated_kernel.cpp makes the call).  The checks above hold each
 // argument to its own shape argument only, and a kernel bounds an index's loop by one
 // argument's extent and reads or writes the others by it: a vector one entry short was read
 // past its end, a result one row short written past its end.
@@ -2816,22 +2681,19 @@ SCORCH_NOINLINE inline void validate_jit_extra_tensor(const torch::Tensor& tenso
 // that emits it takes no address.
 SCORCH_NOINLINE inline void validate_jit_index_extent_table(
     const char* op, const std::vector<int64_t>* const* shape, size_t shape_count,
-    std::initializer_list<const char*> arguments,
-    std::initializer_list<const char*> indices, std::initializer_list<int> bindings) {
-  TORCH_CHECK(shape_count == arguments.size() && bindings.size() % 3 == 0, op,
+    const char* const* argument, size_t argument_count, const char* const* index_name,
+    size_t index_count, const int32_t* binding, size_t binding_count) {
+  TORCH_CHECK(shape_count == argument_count && binding_count % 3 == 0, op,
               ": malformed index-extent contract");
-  const char* const* argument = arguments.begin();
-  const char* const* index_name = indices.begin();
-  const int* binding = bindings.begin();
   int index = -1;
   int first_argument = 0;
   int first_level = 0;
   int64_t extent = 0;
-  for (size_t b = 0; b < bindings.size(); b += 3) {
+  for (size_t b = 0; b < binding_count; b += 3) {
     const int this_index = binding[b];
     const int this_argument = binding[b + 1];
     const int level = binding[b + 2];
-    TORCH_CHECK(this_index >= 0 && static_cast<size_t>(this_index) < indices.size() &&
+    TORCH_CHECK(this_index >= 0 && static_cast<size_t>(this_index) < index_count &&
                     this_argument >= 0 &&
                     static_cast<size_t>(this_argument) < shape_count && level >= 0 &&
                     static_cast<size_t>(level) < shape[this_argument]->size(),
@@ -2862,7 +2724,11 @@ SCORCH_NOINLINE void validate_jit_index_extents(const char* op,
                     (std::is_same<Shapes, std::vector<int64_t>>::value && ...),
                 "validate_jit_index_extents takes shape arguments, std::vector<int64_t>");
   const std::vector<int64_t>* const table[] = {&shapes...};
-  validate_jit_index_extent_table(op, table, sizeof...(Shapes), arguments, indices, bindings);
+  static_assert(sizeof(int) == sizeof(int32_t), "bindings are int32 triples");
+  validate_jit_index_extent_table(op, table, sizeof...(Shapes), arguments.begin(),
+                                  arguments.size(), indices.begin(), indices.size(),
+                                  reinterpret_cast<const int32_t*>(bindings.begin()),
+                                  bindings.size());
 }
 
 }  // namespace scorch_native

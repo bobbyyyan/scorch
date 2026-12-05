@@ -8,10 +8,11 @@ process could import a ``.so`` that another process was still linking and fail w
 The build now runs in a private directory and the finished ``.so`` is moved onto its
 final path with ``os.replace``.
 
-Every test here runs its builders and readers as separate Python processes.  A stub
-stands in for the build child: it writes a real kernel's bytes in two halves to the
-directory the parent gave it, and waits between them, so the window in which the file
-is half written is as long as the test needs.
+Every test here runs its builders and readers as separate Python processes.  The
+compiler runs; a stub stands in for the link step (``subprocess.run`` of the linker
+driver in ``_compile_generated_kernel``): it writes a real kernel's bytes in two halves
+to the path the linker was given, and waits between them, so the window in which the
+file is half written is as long as the test needs.
 """
 
 import json
@@ -28,9 +29,30 @@ from pathlib import Path
 import pytest
 
 import scorch  # type: ignore[import-untyped]
+from scorch.compiler import compile_options  # type: ignore[import-untyped]
 
 NAME = "kernel_atomic_publish_test"
-SOURCE = "int evaluate() { return 7; }"
+# A kernel library whose rank-1 dense result holds result_shape[0] sevens.
+SOURCE = r"""
+SCORCH_KERNEL_BODY void evaluate(const ScorchKernelCall* scorch_call) {
+  const int64_t count = scorch_result_shape(scorch_call, 1)[0];
+  scorch_array values = scorch_array_empty<float>(scorch_call, count);
+  for (int64_t i = 0; i < count; ++i) values.data<float>()[i] = 7.0f;
+  scorch_result_assign(scorch_call, {{}}, values);
+}
+namespace {
+const int32_t publish_level_types[] = {SCORCH_KERNEL_DENSE};
+const int32_t publish_level_kinds[] = {0};
+}  // namespace
+// abi_version, function_name, result_rank, result_level_types, result_level_kinds; the
+// other members are zero. Positional: designated initializers are C++20.
+SCORCH_KERNEL_EXPORT const ScorchKernelInterface scorch_kernel_interface = {
+    SCORCH_KERNEL_ABI_VERSION, "evaluate", 1, publish_level_types, publish_level_kinds,
+};
+SCORCH_KERNEL_EXPORT int32_t scorch_kernel_run(const ScorchKernelCall* call) noexcept {
+  return scorch_kernel::run<&evaluate>(call);
+}
+"""
 # The hang guard. A child's builds run one after another, and one build can take a
 # minute on a loaded host: the child that builds 10 kernels took 105 s on the M5 and
 # more than 600 s on a sapling node shared with four other jobs. So the guard limits
@@ -49,30 +71,36 @@ def _prelude(name: str, source: str) -> str:
     directory, so all of a test's processes run in the same one."""
 
     return textwrap.dedent(f"""
-        import json, os, pickle, subprocess, sys, time
+        import json, os, subprocess, sys, time
         import scorch.utils as utils
 
         options = utils._resolve_compile_options(None)
         prepared = utils._prepare_jit_build(
-            {name!r}, ({source!r},), ("evaluate",),
+            {name!r}, (utils.jit_preamble_text(), {source!r}), ("evaluate",),
             options.build.extra_cflags, options.build.extra_ldflags,
         )
+
+        def seven(module):
+            return int(module.evaluate([1]).storage.value.item())
         """)
 
 
 PRELUDE = _prelude(NAME, SOURCE)
 
-# Replaces the build child in this process: writes the payload's first half to
-# <the directory the parent named>/<name>.so, creates the marker "half", waits for the
-# marker "go" (forever when there is none), then writes the rest.
+# Replaces the link step in this process (every other program, the toolchain probe's
+# dry runs included, runs): writes the payload's first half to the linker's output path,
+# creates the marker "half", waits for the marker "go" (forever when there is none),
+# then writes the rest.
 STUB = textwrap.dedent("""
     completed_process = subprocess.CompletedProcess
     payload = open(os.environ["PUBLISH_PAYLOAD"], "rb").read()
     markers = os.environ["PUBLISH_MARKERS"]
+    real_run = subprocess.run
 
-    def stub_run(command, *, input, env, stderr, check):
-        request = pickle.loads(input)
-        target = os.path.join(request.build_directory, request.name + ".so")
+    def stub_run(command, **keywords):
+        if "-shared" not in command or "-###" in command:
+            return real_run(command, **keywords)
+        target = os.path.join(keywords["cwd"], command[command.index("-o") + 1])
         with open(target, "wb") as out:
             out.write(payload[: len(payload) // 2])
             out.flush()
@@ -81,7 +109,7 @@ STUB = textwrap.dedent("""
             while not os.path.exists(os.path.join(markers, "go")):
                 time.sleep(0.01)
             out.write(payload[len(payload) // 2 :])
-        return completed_process(command, 0, None, b"")
+        return completed_process(command, 0, b"", None)
 
     subprocess.run = stub_run
     """)
@@ -89,7 +117,7 @@ STUB = textwrap.dedent("""
 LOAD = textwrap.dedent("""
     try:
         module = utils._load_validated_prepared_kernel(prepared)
-        result = {"value": module.evaluate()}
+        result = {"value": seven(module)}
     except Exception as error:
         result = {"error": type(error).__name__ + ": " + str(error)[:300]}
     print(json.dumps(result))
@@ -109,7 +137,7 @@ READER = textwrap.dedent("""
         open(os.path.join(markers, "go"), "w").close()
     try:
         module = utils._load_validated_prepared_kernel(prepared)
-        result["value"] = module.evaluate()
+        result["value"] = seven(module)
     except Exception as error:
         result["error"] = type(error).__name__ + ": " + str(error)[:300]
     open(os.path.join(markers, "go"), "w").close()
@@ -271,8 +299,9 @@ def test_leftover_build_directories_and_a_stale_torch_lock_do_not_stop_a_build(
     assert _result(_start(LOAD, tmp_path, environment)) == {"value": 7}
     assert final.is_file()
     assert SOURCE in (final.parent / "main.cpp").read_text()
-    # The build moved its sources beside the .so, as an in-place build left them.
-    assert (final.parent / "build.ninja").is_file()
+    # The build moved its source and object file beside the .so, as an in-place build
+    # left them.
+    assert (final.parent / "main.o").is_file()
 
 
 # ------------------------------------------------------------------------------------
@@ -296,25 +325,36 @@ FAIL_LOAD = textwrap.dedent("""
     print(json.dumps(result))
     """)
 
-# Replaces the build child in this process with one that reports an error, as a compiler
-# error would, and exits with CHILD_STATUS (1 when unset). With CHILD_WRITES set it first
-# writes a whole kernel (the payload) where the parent would publish from.
-FAILING_CHILD = textwrap.dedent("""
+# Replaces the link step in this process with one that fails, printing "stub link
+# failed" and exiting 1, as a linker error would. With LINK_WRITES set it first writes a
+# whole kernel (the payload) to the linker's output path, as a linker that fails after
+# writing its output does.
+FAILING_LINK = textwrap.dedent("""
     completed_process = subprocess.CompletedProcess
+    real_run = subprocess.run
 
-    def failing_run(command, *, input, env, stderr, check):
-        request = pickle.loads(input)
-        if os.environ.get("CHILD_WRITES"):
-            target = os.path.join(request.build_directory, request.name + ".so")
+    def failing_run(command, **keywords):
+        if "-shared" not in command or "-###" in command:
+            return real_run(command, **keywords)
+        if os.environ.get("LINK_WRITES"):
+            target = os.path.join(keywords["cwd"], command[command.index("-o") + 1])
             with open(target, "wb") as out:
                 out.write(open(os.environ["PUBLISH_PAYLOAD"], "rb").read())
-        report = json.dumps({"type": "RuntimeError", "message": "stub build failed"})
-        status = int(os.environ.get("CHILD_STATUS", "1"))
-        return completed_process(
-            command, status, None, (utils._JIT_BUILD_ERROR_MARKER + report).encode()
-        )
+        return completed_process(command, 1, b"stub link failed\\n", None)
 
     subprocess.run = failing_run
+    """)
+
+# Makes main.cpp unwritable in this process: the build fails before it runs a program.
+UNWRITABLE_SOURCE = textwrap.dedent("""
+    import builtins
+
+    def no_source(path, *arguments, **keywords):
+        if str(path).endswith("main.cpp"):
+            raise PermissionError(13, "Permission denied", str(path))
+        return builtins.open(path, *arguments, **keywords)
+
+    utils.open = no_source
     """)
 
 
@@ -327,7 +367,8 @@ def _kept_directory(message: str) -> Path:
 
 
 def _logging_compiler(tmp_path: Path) -> tuple[Path, Path]:
-    """A C++ compiler that logs each call and runs the one this environment uses.
+    """A C++ compiler that logs each call, as ``<working directory>: <arguments>``, and
+    runs the one this environment uses.
 
     The scorch environment sets ``CXX`` to an absolute path, which the build snapshot
     takes over ``PATH``, so the wrapper is passed as ``CXX`` to every process.
@@ -338,13 +379,45 @@ def _logging_compiler(tmp_path: Path) -> tuple[Path, Path]:
     log = tmp_path / "compiler_calls.log"
     log.write_text("")
     wrapper = tmp_path / "logging-cxx"
-    wrapper.write_text(f'#!/bin/sh\necho "$@" >> {log}\nexec {real} "$@"\n')
+    wrapper.write_text(f'#!/bin/sh\necho "$(pwd -P): $@" >> {log}\nexec {real} "$@"\n')
     wrapper.chmod(0o755)
     return wrapper, log
 
 
+# The directories the build snapshot's probes run in, each made for the probe: the
+# toolchain probe (toolchain_identity) and, on Linux, the static C++ runtime trial
+# (compile_options._static_cxx_runtime_links).  Both are kept on disk under the
+# extensions root, so a later process runs neither.
+_PROBE_DIRECTORY_PREFIXES = (
+    "scorch-toolchain-probe-",
+    compile_options._STATIC_CXX_RUNTIME_TRIAL_PREFIX,
+)
+
+
+def _ran(log: Path) -> list[str]:
+    """The logged calls that run a program: the toolchain probe's dry runs (-###) run
+    none."""
+
+    return [line for line in log.read_text().splitlines() if not line.endswith(" -###")]
+
+
+def _builds(log: Path) -> list[str]:
+    """The logged calls that compile or link the kernel: those ``_ran`` lists, less the
+    snapshot's probes, which run in a directory of their own (on Linux, gcc's toolchain
+    probe also asks ``-print-prog-name=ld`` and ``-print-search-dirs``, and the trial
+    compiles and links a library)."""
+
+    return [
+        line
+        for line in _ran(log)
+        if not os.path.basename(line.split(": ", 1)[0]).startswith(
+            _PROBE_DIRECTORY_PREFIXES
+        )
+    ]
+
+
 def _calls(log: Path) -> int:
-    return len(log.read_text().splitlines())
+    return len(_ran(log))
 
 
 def _identity(path: Path) -> tuple[int, int]:
@@ -372,26 +445,35 @@ def test_a_published_kernel_is_imported_by_later_processes_without_compiling(tmp
     for leftover in build.glob(".scorch-staging*"):
         shutil.rmtree(leftover)
     again("after the staging directories were removed")
-    (build / "build.ninja").rename(build / "build.ninja.moved")
-    again("without build.ninja")
-    (build / "build.ninja").write_text("rule cxx\n  command = /bin/false\n")
-    again("with a build.ninja that cannot build")
+    (build / "main.o").unlink()
+    (build / "main.cpp").rename(build / "main.cpp.moved")
+    again("without main.cpp and main.o")
+    (build / "main.cpp").write_text("this does not compile\n")
+    again("with a main.cpp that does not compile")
     # Positive control: without the .so, the next process builds the kernel again.
     final.unlink()
     assert _result(_start(LOAD, tmp_path, environment)) == {"value": 7}
     assert _calls(log) > built, log.read_text()
 
 
-def test_every_build_of_a_kernel_writes_the_same_build_ninja(tmp_path):
-    environment = _environment(tmp_path / "extensions")
-    texts = []
+def test_every_build_of_a_kernel_runs_the_same_commands_in_the_same_directory(
+    tmp_path,
+):
+    # So the paths in the compiler's messages, and any it writes into the kernel, are
+    # the same on every build.
+    wrapper, log = _logging_compiler(tmp_path)
+    environment = _environment(tmp_path / "extensions", CXX=str(wrapper))
+    runs = []
     for _ in range(2):
+        log.write_text("")
         assert _result(_start(LOAD, tmp_path, environment)) == {"value": 7}
         build = _final_path(tmp_path, environment).parent
-        texts.append((build / "build.ninja").read_bytes())
+        runs.append(_builds(log))
         shutil.rmtree(build)
-    assert texts[0] == texts[1]
-    assert f"/{STAGING}/".encode() in texts[0]
+    assert runs[0] == runs[1]
+    assert len(runs[0]) == 2, runs[0]  # the compile and the link
+    staging = os.path.realpath(build / STAGING)
+    assert all(line.startswith(f"{staging}: ") for line in runs[0]), runs[0]
 
 
 def test_a_failed_build_keeps_its_files_and_its_error_names_them(tmp_path):
@@ -400,16 +482,18 @@ def test_a_failed_build_keeps_its_files_and_its_error_names_them(tmp_path):
     final = _final_path(tmp_path, environment, broken)
     for attempt in range(2):  # a second failure replaces the first one's files
         failed = _result(_start(FAIL_LOAD, tmp_path, environment, broken))
-        assert failed["type"] == "ScorchRuntimeError", failed
+        assert failed["type"] == "KernelBuildError", failed
         assert failed["code"] == "jit_build_failed", failed
         kept = final.parent / STAGING
         assert _kept_directory(failed["message"]) == kept
         assert f"(main.cpp also in {final.parent});" in failed["message"]
         assert BROKEN_SOURCE in (kept / "main.cpp").read_text(), attempt
         assert BROKEN_SOURCE in (final.parent / "main.cpp").read_text(), attempt
-        # Every main.cpp the compiler's messages name still exists.
-        named = set(re.findall(r"(/[^\s'\":]*main\.cpp)", failed["message"]))
-        assert named and all(Path(path).is_file() for path in named), named
+        # The compiler's messages name main.cpp in the directory the failed step ran
+        # in, which the error names and which is kept.
+        assert f"\ncd {kept} && " in failed["message"]
+        assert re.search(r"^main\.cpp:\d+:", failed["message"], re.M), failed
+        assert (kept / "main.cpp").is_file()
         assert not final.exists()
         assert not (final.parent / f"{BROKEN_NAME}.so").exists()
 
@@ -431,44 +515,51 @@ def test_a_stale_staging_directory_is_never_published(tmp_path, payload):
     stale.mkdir(parents=True)
     (stale / final.name).write_bytes(payload.read_bytes())  # a whole, working kernel
     (stale / "main.cpp").write_text("not this build")
-    failed = _result(_start(FAILING_CHILD + FAIL_LOAD, tmp_path, environment))
+    failed = _result(_start(FAILING_LINK + FAIL_LOAD, tmp_path, environment))
     assert failed.get("code") == "jit_build_failed", failed
+    assert "stub link failed" in failed["message"], failed
     assert not final.exists()
-    assert not (final.parent / "main.cpp").exists()
-    assert not (stale / final.name).exists() and not (stale / "main.cpp").exists()
+    # The stale files were removed before the build; the failed build kept its own.
+    assert not (stale / final.name).exists()
+    assert SOURCE in (stale / "main.cpp").read_text()
+    assert SOURCE in (final.parent / "main.cpp").read_text()
     assert _result(_start(LOAD, tmp_path, environment)) == {"value": 7}
     assert SOURCE in (final.parent / "main.cpp").read_text()
     assert [p.name for p in final.parent.glob(".scorch-staging*")] == []
 
 
-def test_a_build_whose_child_reported_an_error_is_never_published(tmp_path, payload):
-    # The build child exits 1 after reporting an error; a child that reported one and
-    # exited 0 anyway is still a failed build, so its kernel is never published.
+def test_a_link_that_failed_after_writing_its_output_is_never_published(
+    tmp_path, payload
+):
+    # The linker wrote a whole kernel and then exited 1: a failed build, so the kernel
+    # is never published.
     environment = _environment(
-        tmp_path / "extensions",
-        CHILD_STATUS="0",
-        CHILD_WRITES="1",
-        PUBLISH_PAYLOAD=str(payload),
+        tmp_path / "extensions", LINK_WRITES="1", PUBLISH_PAYLOAD=str(payload)
     )
     final = _final_path(tmp_path, environment)
-    failed = _result(_start(FAILING_CHILD + FAIL_LOAD, tmp_path, environment))
+    failed = _result(_start(FAILING_LINK + FAIL_LOAD, tmp_path, environment))
     assert failed.get("code") == "jit_build_failed", failed
+    assert "exited with status 1:\nstub link failed" in failed["message"], failed
     assert _kept_directory(failed["message"]) == final.parent / STAGING
-    assert "main.cpp also in" not in failed["message"]  # it left only the .so
     assert not final.exists()
     assert (final.parent / STAGING / final.name).is_file()  # kept, never published
+    assert not (final.parent / final.name).exists()  # and never copied
 
 
 def test_a_failed_build_that_left_no_file_keeps_no_directory(tmp_path):
-    # A child that stops before writing anything (as on a runtime-snapshot mismatch):
-    # nothing to keep, so the error is the child's own and no directory stays.
+    # A build that stops before writing anything (main.cpp cannot be written): nothing
+    # to keep, so the error says only what failed and no directory stays.
     environment = _environment(tmp_path / "extensions")
     final = _final_path(tmp_path, environment)
-    failed = _result(_start(FAILING_CHILD + FAIL_LOAD, tmp_path, environment))
+    failed = _result(_start(UNWRITABLE_SOURCE + FAIL_LOAD, tmp_path, environment))
+    source = final.parent / STAGING / "main.cpp"
     assert failed == {
-        "type": "ScorchRuntimeError",
+        "type": "KernelBuildError",
         "code": "jit_build_failed",
-        "message": "stub build failed",
+        "message": (
+            f"Error building kernel {NAME!r}:\nwriting {source}\n"
+            f"[Errno 13] Permission denied: '{source}'"
+        ),
     }
     assert [p.name for p in final.parent.glob(".scorch-staging*")] == []
 
@@ -521,7 +612,7 @@ PUBLIC_ENTRIES = textwrap.dedent("""
         raise AssertionError("a call that hit a built kernel tried to build one")
 
     first = entries() if os.environ.get("ENTRIES_BUILD") == "1" else None
-    utils._run_jit_build_child_privately = build_refused
+    utils._build_kernel_privately = build_refused
     cold = entries()  # in a new process: every kernel imported from disk
     warm = entries()  # every kernel from this process's caches
     for key in cold:

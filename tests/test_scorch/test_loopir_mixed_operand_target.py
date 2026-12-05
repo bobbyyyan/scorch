@@ -638,7 +638,7 @@ def test_hand_built_program_lowers_and_matches_pipeline_source():
         (((4, 5), torch.float32),),
         compile_options=auto_options(False),
     )
-    assert cpp_source == kernel.cpp_source
+    assert cpp_source == kernel.generated_source
 
 
 def test_forged_spine_coordinate_fails_closed_at_the_verifier():
@@ -894,7 +894,7 @@ def test_hierarchical_descent_lowers_at_the_target():
         compile_options=options,
         compilation_context=context,
     )
-    source = _lower_generated_llir(function, options, context)
+    source = _lower_generated_llir(function, options, context).text
     assert "int pA1_end = A1_pos[pA0 + 1];" in source
     assert "for (int pA1 = A1_pos[pA0]; pA1 < pA1_end; pA1++)" in source
     assert "&A_val[pA1 * A2_size]" in source

@@ -539,7 +539,7 @@ def test_hand_built_program_lowers_and_matches_pipeline_source():
     )
     from scorch.ops import _lower_generated_llir
 
-    cpp_source = _lower_generated_llir(function, options, context)
+    cpp_source = _lower_generated_llir(function, options, context).text
     kernel = compile_cin_via_loopir(
         build_intersection_cin("ss"),
         (4, 5),

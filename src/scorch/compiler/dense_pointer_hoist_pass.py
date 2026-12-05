@@ -643,6 +643,7 @@ def _rewrite_statement_references(
                     statement_path + ("args",),
                 ),
                 result_storage=call.result_storage,
+                local_callable=call.local_callable,
             )
         elif type(statement) is llir.GuardedCallStmt:
             guarded_call = cast(llir.GuardedCallStmt, statement)
@@ -671,6 +672,7 @@ def _rewrite_statement_references(
                         statement_path + ("call", "args"),
                     ),
                     result_storage=guarded_callee.result_storage,
+                    local_callable=guarded_callee.local_callable,
                 ),
             )
         elif type(statement) is llir.MemberCallStmt:
@@ -779,7 +781,8 @@ def _hoisted_pointer_declaration(
             code=(
                 f"const {scalar_type}* __restrict__ {pointer_name} = "
                 f"&{value_array}[{candidate.base} * {candidate.stride}]"
-            )
+            ),
+            declares=(pointer_name,),
         )
 
     try:

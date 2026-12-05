@@ -22,7 +22,14 @@ EXPECTED_NATIVE_RESOURCES = {
 }
 
 # The names scorch's own code reads today; the scan below must find each of them.
-LIVE_RESOURCE_LITERALS = {"scorch_policy.h", "header.h", "native_abi.h"}
+# The headers utils.jit_preamble_text expands into each kernel's source (header.h and
+# native_abi.h are scorch_ops' own, compiled into the extension, and read by no Python).
+LIVE_RESOURCE_LITERALS = {
+    "scorch_policy.h",
+    "kernel_support.h",
+    "kernel_runtime.h",
+    "kernel_abi.h",
+}
 
 
 def test_native_sources_are_packaged() -> None:
@@ -40,11 +47,15 @@ def test_native_sources_are_packaged() -> None:
 def test_jit_preamble_embeds_packaged_policy_header() -> None:
     preamble = jit_preamble_text()
 
-    assert '#include "scorch_policy.h"' not in preamble
+    assert '#include "' not in preamble
     assert "inline int scorch_nthreads(" in preamble
-    assert "typedef struct" in preamble
-    assert "scorch_tensor_from_vector" in preamble
+    assert "typedef struct ScorchKernelCall {" in preamble
+    assert "inline scorch_array scorch_array_from_vector(" in preamble
     assert "class cvector" not in preamble
+    # No torch header reaches a kernel: the one ATen include is scorch_ops' own.
+    assert "#include <torch" not in preamble
+    assert preamble.count("#include <ATen") == 1
+    assert "#if defined(SCORCH_ABI_WATCH_OWNER)\n#include <ATen/Parallel.h>" in preamble
 
 
 def test_workspace_pool_header_is_packaged_and_kept_out_of_the_preamble() -> None:
@@ -71,11 +82,11 @@ def _inline_macro_block(text: str) -> str:
     return block
 
 
-def test_workspace_pool_defines_the_inline_macros_as_header_h_does() -> None:
-    # header.h undefines both macros at its end, so the pool header, which follows the
-    # preamble in a kernel's source, defines them itself: with header.h's exact block,
-    # undefined again at its own end.
-    header = native_resource_text("header.h")
+def test_workspace_pool_defines_the_inline_macros_as_kernel_support_h_does() -> None:
+    # kernel_support.h undefines both macros at its end, so the pool header, which
+    # follows the preamble in a kernel's source, defines them itself: with
+    # kernel_support.h's exact block, undefined again at its own end.
+    header = native_resource_text("kernel_support.h")
     pool_text = native_resource_text("workspace_pool.h")
 
     assert _inline_macro_block(pool_text) == _inline_macro_block(header)

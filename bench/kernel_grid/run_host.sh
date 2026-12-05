@@ -25,6 +25,11 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 types() { sed -n '/^typedef struct {/,/^} Tensor;/p' "$1/src/scorch/csrc/header.h"; }
 [ -n "$(types "$NEW")" ] && [ "$(types "$OLD")" = "$(types "$NEW")" ] || {
   echo "the trees define the kernels' result structs differently (csrc/header.h)" >&2; exit 1; }
+# A tree whose kernels have the C interface (csrc/kernel_abi.h) has them loaded by <new tree>'s
+# scorch_ops too, which loads only its own interface version.
+abi() { sed -n 's/^#define SCORCH_KERNEL_ABI_VERSION //p' "$1/src/scorch/csrc/kernel_abi.h" 2>/dev/null; }
+[ -z "$(abi "$OLD")" ] || [ "$(abi "$OLD")" = "$(abi "$NEW")" ] || {
+  echo "the old tree's kernel interface version is not the new tree's (csrc/kernel_abi.h)" >&2; exit 1; }
 
 bash "$HERE/run_step.sh" capture "$OLD" shipped "$PAIRS" "$OUT" "$PARTS" || exit $?
 bash "$HERE/run_step.sh" capture "$NEW" shipped,new "$PAIRS" "$OUT" "$PARTS" || exit $?

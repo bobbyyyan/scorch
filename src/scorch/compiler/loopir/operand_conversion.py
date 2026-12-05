@@ -20,7 +20,7 @@ inserts every stored entry at its coordinates in the new order, and whose
 consumer drains the sorted workspace into the converted tensor.  It costs a
 hash insertion per entry and a comparison sort, and covers every layout; a
 conversion takes it when the target refuses the relabelled copy with
-``unsupported_relabelled_assembly`` (:func:`conversion_source`).
+``unsupported_relabelled_assembly`` (:func:`conversion_generated_source`).
 
 The copy is structural.  It moves every entry the operand stores, whatever its
 value, so a stored zero stays stored (a dense level below a compressed one
@@ -45,6 +45,7 @@ from ...format import LevelType, stores_only_its_entries
 from ...format import conversion_format  # noqa: F401  (re-exported)
 from ..cin import ForAll, IndexStmt, IndexVar, TensorAssign, TensorVar
 from ..cin_analysis import normalize_cin
+from ..codegen import GeneratedSource
 from ..compilation_context import CompilationContext
 from ..compile_options import CompileOptions
 from ..identity import SymbolId
@@ -290,7 +291,34 @@ def conversion_source(
     compile_options: CompileOptions,
     forms: Sequence[str] = ("relabelled", "region"),
 ) -> str:
-    """The C++ of the kernel that converts an operand of storage-order ``shape``.
+    """The C++ of the kernel that converts an operand of storage-order ``shape``: the
+    text of :func:`conversion_generated_source`, which takes the same arguments."""
+
+    return conversion_generated_source(
+        operand_format,
+        conversion,
+        dtype,
+        shape,
+        source_mode_order=source_mode_order,
+        compile_options=compile_options,
+        forms=forms,
+    ).text
+
+
+def conversion_generated_source(
+    operand_format: str,
+    conversion: OperandConversion,
+    dtype: torch.dtype,
+    shape: Sequence[int],
+    *,
+    source_mode_order: Optional[Sequence[int]] = None,
+    compile_options: CompileOptions,
+    forms: Sequence[str] = ("relabelled", "region"),
+) -> GeneratedSource:
+    """The C++ of the kernel that converts an operand of storage-order ``shape``, as
+    code generation gives it for the kernel's build (``codegen.GeneratedSource``: the
+    text and the lines of the packaged headers placed in it, which the build reads to
+    name the header a compiler message is about).
 
     The conversion is a prerequisite of the scheduled operation, not the
     operation: it is lowered without the request's schedule, under its own

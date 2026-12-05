@@ -99,9 +99,18 @@ def test_dynamic_sparse_output_uses_checked_raii_vector_transfer():
     assert "Result_values.emplace_back" in cpp_code
     assert "Result0_crd.emplace_back" in cpp_code
     assert "scorch_vector_set(Result0_pos" in cpp_code
-    assert "scorch_tensor_from_vector(std::move(Result_values)" in cpp_code
-    assert "Result.storage.index.mode_indices" in cpp_code
-    assert "Result.storage.value" in cpp_code
+    # Each vector's buffer is moved into a result array (csrc/kernel_runtime.h), not
+    # copied; the copying overload is deleted.  The result then takes the arrays.
+    assert (
+        "::scorch_array Result_values_array = "
+        "::scorch_array_from_vector(scorch_call, std::move(Result_values));"
+    ) in cpp_code
+    assert "::scorch_array_from_vector(scorch_call, std::move(Result0_pos));" in cpp_code
+    assert "::scorch_array_from_vector(scorch_call, std::move(Result0_crd));" in cpp_code
+    assert (
+        "::scorch_result_assign(scorch_call, {{Result0_pos_array, Result0_crd_array}}, "
+        "Result_values_array);"
+    ) in cpp_code
     assert "cvector" not in cpp_code
     assert "from_blob" not in cpp_code
     assert "malloc" not in cpp_code
@@ -116,11 +125,13 @@ def test_dense_output_is_torch_owned_from_allocation():
 
     cpp_code = _lower_to_cpp(ForAll(i, result._assignment))
 
+    # Allocated as a result array from the start, by torch's CPU allocator in scorch_ops
+    # (scorch_array_empty, csrc/kernel_runtime.h), and written in place.
     assert (
-        "torch::Tensor Result_values_torch = "
-        "torch::empty({Result_capacity}, torch::kFloat32);"
+        "::scorch_array Result_values_array = "
+        "::scorch_array_empty<float>(scorch_call, Result_capacity);"
     ) in cpp_code
-    assert "Result_values_torch.data_ptr<float>()" in cpp_code
+    assert "Result_values_array.data<float>()" in cpp_code
     assert "scorch_zero_dense(Result_values" in cpp_code
     assert "from_blob" not in cpp_code
     assert "malloc" not in cpp_code
@@ -136,7 +147,9 @@ def test_dynamic_float64_sparse_output_uses_standard_vector():
     cpp_code = _lower_to_cpp(ForAll(i, result._assignment))
 
     assert "std::vector<double> Result_values" in cpp_code
-    assert "scorch_tensor_from_vector(std::move(Result_values)" in cpp_code
+    assert (
+        "::scorch_array_from_vector(scorch_call, std::move(Result_values));" in cpp_code
+    )
 
 
 def test_dense_parent_positions_use_exact_size_raii_vector():
@@ -150,7 +163,8 @@ def test_dense_parent_positions_use_exact_size_raii_vector():
 
     assert "std::vector<int> Result1_pos((size_t)Result0_size + 1, 0)" in cpp_code
     assert "torch::zeros({Result0_size + 1}" not in cpp_code
-    assert "scorch_tensor_from_vector(std::move(Result1_pos)" in cpp_code
+    assert "::scorch_array_empty<int>(scorch_call, Result0_size + 1)" not in cpp_code
+    assert "::scorch_array_from_vector(scorch_call, std::move(Result1_pos));" in cpp_code
 
     dense_result = TensorVar("DenseResult", shape=(1024, 1024), fmt="ds")
     dense_source = TensorVar("DenseSource", shape=(1024, 1024), fmt="dd")

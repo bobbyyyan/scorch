@@ -360,7 +360,13 @@ def test_a_changed_header_parses_again(
     packaged = resources.files("scorch").joinpath("csrc")
     directory = tmp_path / "csrc"
     directory.mkdir()
-    for name in ("header.h", "native_abi.h", "scorch_policy.h"):
+    # The files the kernel preamble is joined from (utils._PREAMBLE_RESOURCE_NAMES).
+    for name in (
+        "kernel_runtime.h",
+        "kernel_abi.h",
+        "kernel_support.h",
+        "scorch_policy.h",
+    ):
         (directory / name).write_text(
             packaged.joinpath(name).read_text(encoding="utf-8"), encoding="utf-8"
         )
@@ -369,7 +375,7 @@ def test_a_changed_header_parses_again(
     monkeypatch.setattr(utils, "_preamble_paths_memo", None)
 
     before = CompileOptions.from_environment()
-    with (directory / "native_abi.h").open("a", encoding="utf-8") as stream:
+    with (directory / "kernel_abi.h").open("a", encoding="utf-8") as stream:
         stream.write("// changed by test_environment_options_cache\n")
     after = CompileOptions.from_environment()
 

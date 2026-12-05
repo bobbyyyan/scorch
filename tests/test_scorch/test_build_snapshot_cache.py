@@ -43,7 +43,9 @@ from scorch.compiler.diagnostics import (  # type: ignore[import-untyped]
     CompileOptionsError,
 )
 
-_HEADERS = ("header.h", "native_abi.h", "scorch_policy.h")
+# The files the kernel preamble is joined from (utils._PREAMBLE_RESOURCE_NAMES, less the
+# optional tuning header).
+_HEADERS = ("kernel_runtime.h", "kernel_abi.h", "kernel_support.h", "scorch_policy.h")
 _MARKER = "// changed by test_build_snapshot_cache\n"
 
 
@@ -505,7 +507,7 @@ def test_without_file_paths_every_call_reads_and_resolves(
     first_text = utils.jit_preamble_text()
     second_text = utils.jit_preamble_text()
     first = _snapshot()
-    _append(headers / "native_abi.h")
+    _append(headers / "kernel_abi.h")
     second = _snapshot()
 
     assert utils.jit_preamble_file_identity() is None

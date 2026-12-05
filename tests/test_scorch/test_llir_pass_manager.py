@@ -72,7 +72,11 @@ from scorch.compiler.identity import (  # type: ignore[import-untyped]
     IndexId,
     SymbolId,
 )
-from scorch.compiler.torch_cpp_abi import ResultTensorAssembler  # type: ignore[import-untyped]
+from scorch.compiler.torch_cpp_abi import (  # type: ignore[import-untyped]
+    ResultTensorAssembler,
+    kernel_call,
+    result_array_from_vector,
+)
 from scorch.format import LevelType
 from scorch.compiler.loop_invariant_factor_pass import (  # type: ignore[import-untyped]
     LOOP_INVARIANT_FACTOR_HOIST_CONTEXT,
@@ -1121,9 +1125,9 @@ def test_malformed_member_call_after_assembly_preserves_exact_pass_prefix() -> N
     object.__setattr__(
         malformed,
         "base",
-        _var("values_torch", llir.DataType.TORCH_TENSOR),
+        _var("values_array", llir.DataType.SCORCH_ARRAY),
     )
-    object.__setattr__(malformed, "member", "data_ptr")
+    object.__setattr__(malformed, "member", "data")
     object.__setattr__(malformed, "template_args", (llir.DataType.FLOAT32,))
     object.__setattr__(malformed, "args", [])
 
@@ -1855,78 +1859,74 @@ def test_dynamic_runner_preserves_exact_root_and_detached_idempotence() -> None:
 
 
 def test_dynamic_runner_detaches_structured_initializer_list_arguments() -> None:
+    # The result hand-over (ResultTensorAssembler.emit_storage_epilogue): a nested
+    # initializer list of each level's result arrays, then the values array.
+    def level(*names: str) -> llir.Array:
+        return llir.Array(
+            tuple(_var(name, llir.DataType.SCORCH_ARRAY) for name in names),
+            llir.DataType.SCORCH_ARRAY,
+        )
+
     source: List[llir.Stmt] = [
-        llir.VarInit(
-            _var("Result_values_torch", llir.DataType.TORCH_TENSOR),
-            llir.FunctionCall(
-                "torch::empty",
-                (
-                    llir.Array(
-                        (_var("Result_capacity", llir.DataType.INT64),),
-                        llir.DataType.INT64,
-                    ),
-                    llir.QualifiedName(
-                        "torch",
-                        "kFloat32",
-                        llir.DataType.TORCH_SCALAR_TYPE,
-                    ),
+        llir.FunctionCallStmt(
+            name="::scorch_result_assign",
+            args=[
+                kernel_call(),
+                llir.Array(
+                    (level(), level("Result1_pos_array", "Result1_crd_array")),
+                    llir.DataType.SCORCH_RESULT_LEVEL,
                 ),
-            ),
+                _var("Result_values_array", llir.DataType.SCORCH_ARRAY),
+            ],
         )
     ]
     manager = LLIRPassManager()
 
     once = manager.run_dynamic_vector_access(LLIRRewriteArtifact(source))
     twice = manager.run_dynamic_vector_access(once.artifact)
-    once_initializer = cast(llir.VarInit, cast(List[llir.Stmt], once.artifact.value)[0])
-    twice_initializer = cast(
-        llir.VarInit,
-        cast(List[llir.Stmt], twice.artifact.value)[0],
+
+    def levels(value: object) -> llir.Array:
+        call = cast(llir.FunctionCallStmt, cast(List[llir.Stmt], value)[0])
+        return cast(llir.Array, call.args[1])
+
+    def coordinates(value: object) -> llir.Var:
+        return cast(llir.Var, cast(llir.Array, levels(value).values[1]).values[1])
+
+    original_levels = levels(source)
+    once_levels = levels(once.artifact.value)
+    twice_levels = levels(twice.artifact.value)
+    assert original_levels == once_levels == twice_levels
+    assert original_levels is not once_levels
+    assert once_levels is not twice_levels
+    for index in (0, 1):
+        assert original_levels.values[index] is not once_levels.values[index]
+        assert once_levels.values[index] is not twice_levels.values[index]
+    assert coordinates(source) is not coordinates(once.artifact.value)
+    assert coordinates(once.artifact.value) is not coordinates(twice.artifact.value)
+    assert once_levels.data_type is llir.DataType.SCORCH_RESULT_LEVEL
+    assert LLIRLowerer().lower_llir(cast(List[llir.Stmt], once.artifact.value)) == (
+        "::scorch_result_assign(scorch_call, "
+        "{{}, {Result1_pos_array, Result1_crd_array}}, Result_values_array);"
     )
-    original_call = cast(llir.FunctionCall, cast(llir.VarInit, source[0]).value)
-    once_call = cast(llir.FunctionCall, once_initializer.value)
-    twice_call = cast(llir.FunctionCall, twice_initializer.value)
-    original_array = cast(llir.Array, original_call.args[0])
-    once_array = cast(llir.Array, once_call.args[0])
-    twice_array = cast(llir.Array, twice_call.args[0])
-    original_dtype = cast(llir.QualifiedName, original_call.args[1])
-    once_dtype = cast(llir.QualifiedName, once_call.args[1])
-    twice_dtype = cast(llir.QualifiedName, twice_call.args[1])
-
-    assert original_array == once_array == twice_array
-    assert original_array is not once_array
-    assert once_array is not twice_array
-    assert original_array.values[0] is not once_array.values[0]
-    assert once_array.values[0] is not twice_array.values[0]
-    assert original_dtype == once_dtype == twice_dtype
-    assert original_dtype is not once_dtype
-    assert once_dtype is not twice_dtype
-    assert once_dtype.namespace == "torch"
-    assert once_dtype.name == "kFloat32"
-    assert once_dtype.data_type is llir.DataType.TORCH_SCALAR_TYPE
-    cast(llir.Var, once_array.values[0]).name = "owned"
-    assert cast(llir.Var, original_array.values[0]).name == "Result_capacity"
-    assert cast(llir.Var, twice_array.values[0]).name == "Result_capacity"
+    coordinates(once.artifact.value).name = "owned"
+    assert coordinates(source).name == "Result1_crd_array"
+    assert coordinates(twice.artifact.value).name == "Result1_crd_array"
 
 
-def test_qualified_dtype_survives_repeated_production_pipeline_detached() -> None:
+def test_vector_move_and_qualified_name_survive_repeated_production_pipeline() -> None:
+    # A vector moved into a result array (scorch.compiler.torch_cpp_abi) and a
+    # namespace-qualified constant leave every production pass equal and detached.
     compile_options = _compile_options()
     manager = LLIRPassManager.from_compile_options(compile_options)
     source: List[llir.Stmt] = [
         llir.VarInit(
-            _var("tensor", llir.DataType.TORCH_TENSOR),
-            llir.FunctionCall(
-                "scorch_tensor_from_vector",
-                (
-                    llir.FunctionCall("std::move", (_var("values"),)),
-                    llir.QualifiedName(
-                        "torch",
-                        "kFloat32",
-                        llir.DataType.TORCH_SCALAR_TYPE,
-                    ),
-                ),
-            ),
-        )
+            _var("values_array", llir.DataType.SCORCH_ARRAY),
+            result_array_from_vector(_var("values", llir.DataType.STD_VECTOR_FLOAT32)),
+        ),
+        llir.VarInit(
+            _var("extent", llir.DataType.SIZE_T),
+            llir.QualifiedName("std", "dynamic_extent", llir.DataType.SIZE_T),
+        ),
     ]
 
     def assemble_body(
@@ -1949,17 +1949,22 @@ def test_qualified_dtype_survives_repeated_production_pipeline_detached() -> Non
         body_assembler=assemble_body,
     )
 
-    def dtype_leaf(value: object) -> llir.QualifiedName:
+    def moved_vector(value: object) -> llir.Var:
         initializer = cast(llir.VarInit, cast(List[llir.Stmt], value)[0])
         call = cast(llir.FunctionCall, initializer.value)
-        return cast(llir.QualifiedName, call.args[1])
+        return cast(llir.Var, cast(llir.FunctionCall, call.args[1]).args[0])
 
-    original_dtype = dtype_leaf(source)
-    once_dtype = dtype_leaf(once.artifact.value)
-    twice_dtype = dtype_leaf(twice.artifact.value)
-    assert original_dtype == once_dtype == twice_dtype
-    assert original_dtype is not once_dtype
-    assert once_dtype is not twice_dtype
+    def qualified_leaf(value: object) -> llir.QualifiedName:
+        initializer = cast(llir.VarInit, cast(List[llir.Stmt], value)[1])
+        return cast(llir.QualifiedName, initializer.value)
+
+    for leaf in (moved_vector, qualified_leaf):
+        original = leaf(source)
+        first = leaf(once.artifact.value)
+        second = leaf(twice.artifact.value)
+        assert original == first == second
+        assert original is not first
+        assert first is not second
     assert [record.pass_name for record in once.run_records] == [
         "insert_sparse_prefetch",
         "hoist_dense_pointers",

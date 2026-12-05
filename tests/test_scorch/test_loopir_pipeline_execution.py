@@ -843,12 +843,15 @@ def test_a_rank_six_dense_reduce_out_matches_pytorch_on_both_compilers(
         STensor.from_torch(right, "B"),
         compile_options=run_options,
     )
+    # The shipped compiler's entry takes no requested schedule: the same arm, without it.
     shipped = lower_and_exec_cin(
         build(),
         (2, 3, 4, 7),
         STensor.from_torch(left, "A"),
         STensor.from_torch(right, "B"),
-        compile_options=run_options,
+        _compile_options=CompileOptions.from_environment().with_regblock_enabled(
+            regblock_enabled
+        ),
     )
     for result in (new, shipped):
         assert torch.allclose(

@@ -290,7 +290,7 @@ def run_emitted(kernel, shape, tensors, arm):
     compile_options = options(arm)
     prepared = _prepare_generated_kernel_build(
         compile_options.build.preamble_source,
-        kernel.cpp_source,
+        kernel.generated_source,
         compile_options,
         CompilationContext(compile_options),
     )

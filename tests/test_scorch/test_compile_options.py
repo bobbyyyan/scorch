@@ -53,6 +53,9 @@ from scorch.compiler.compile_options import (  # type: ignore[import-untyped]
     TargetOS,
     VerificationPolicy,
 )
+from scorch.compiler.toolchain_identity import (  # type: ignore[import-untyped]
+    PROBED,
+)
 from scorch.compiler.diagnostics import (  # type: ignore[import-untyped]
     CompileOptionsDiagnostic,
     CompileOptionsError,
@@ -85,6 +88,7 @@ from scorch.utils import (  # type: ignore[import-untyped]
     get_extra_cflags,
     get_extra_ldflags,
 )
+from scorch.exceptions import ScorchRuntimeError  # type: ignore[import-untyped]
 from tests.test_scorch.kernel_cache_support import empty_kernel_caches
 
 _ENVIRONMENT_KEYS = (
@@ -769,11 +773,35 @@ def test_default_explicit_options_preserve_csr_dense_generated_cpp_anchor() -> N
     options = _default_options()
     _, _, _, cpp = _compile_spmm(_build_spmm_source(), options)
 
-    # The result check names the level kinds, {0, 0}, where it named the rank (0038).
-    # 2694 with the entry's index-extent check (validate_jit_index_extents), one line.
-    assert len(cpp) == 2694
+    # The kernel library's text (csrc/kernel_abi.h): the body reads its operands through
+    # the ScorchKernelCall and assigns its result through the runtime; the checks the
+    # torch extension's body made (result shape, each operand, index extents) are the
+    # interface table's, which scorch_ops checks before the call. The loops are as before.
+    # 4009 with the kernel-runtime helpers and the result array type named from the
+    # global namespace (::scorch_result_shape, ::scorch_array) and scorch_native::span
+    # for std::span (C++17); with those spellings reverted the text is the 3955 one.
+    # Each name the function declares, each identifier codegen writes and each name
+    # of its interface is undefined as a macro around it (push_macro, #undef and
+    # pop_macro lines, codegen._macro_guarded), which change no machine code: without
+    # those lines, and with the declarator's brace back on its line, the text is the
+    # 4009 one.
+    _check_the_csr_dense_anchor(cpp)
+
+
+def _check_the_csr_dense_anchor(cpp: str) -> None:
+    import re
+
+    guard = re.compile(
+        r'^(?:#pragma (?:push|pop)_macro\("[^"]*"\)|#undef \S+)\n', re.MULTILINE
+    )
+    kernel = guard.sub("", cpp).replace(")\n{\n", ") {\n", 1)
+    assert len(kernel) == 4009
+    assert hashlib.sha256(kernel.encode()).hexdigest() == (
+        "bfa55ef20a6169ab1fe590ff156dd67291ba5db568d4ea0f40bf6f9acee8b784"
+    )
+    assert len(cpp) == 8759
     assert hashlib.sha256(cpp.encode()).hexdigest() == (
-        "2fe1cd7d2f4207dda09e42a0af100ed3cb57b06a0d485db59366ac4da9574f40"
+        "179e53842e63b02687f7bd3ac6ee393ea0f7052cfac15042f4086c602a370c42"
     )
 
 
@@ -962,11 +990,9 @@ def test_production_lowering_delegates_once_to_each_snapshotted_manager_pipeline
     assert first_result.artifact is not second_result.artifact
     assert first_result.artifact.value is not second_result.artifact.value
     assert production_cpp == debug_cpp
-    # The result check names the level kinds, {0, 0}, where it named the rank (0038).
-    assert len(production_cpp) == 2694
-    assert hashlib.sha256(production_cpp.encode()).hexdigest() == (
-        "2fe1cd7d2f4207dda09e42a0af100ed3cb57b06a0d485db59366ac4da9574f40"
-    )
+    # The kernel library's text (test_default_explicit_options_preserve_csr_dense_
+    # generated_cpp_anchor).
+    _check_the_csr_dense_anchor(production_cpp)
 
 
 def test_compressed_output_discovers_positions_without_private_renderers(
@@ -1162,16 +1188,24 @@ def test_build_boundary_uses_snapshotted_compiler_without_parent_environment_mut
     def fake_run(
         command: list[str],
         *,
-        input: bytes,
+        cwd: str,
         env: dict[str, str],
+        stdout: int,
         stderr: int,
         check: bool,
     ) -> subprocess.CompletedProcess[bytes]:
-        request = pickle.loads(input)
-        assert type(request) is utils._JITBuildRequest
-        assert command[0] == request.build_options.python_executable
-        assert command[1] == "-P"
-        assert stderr == subprocess.PIPE
+        # A kernel library is built by two programs run directly, the compiler and then
+        # the linker driver (utils._compile_generated_kernel), each in the build's
+        # staging directory inside its build directory.
+        (request,) = (
+            candidate
+            for candidate in requests
+            if Path(cwd).parent == Path(candidate.build_directory)
+        )
+        toolchain = utils._toolchain_command(request.build_options)
+        assert command[: len(toolchain)] == toolchain
+        assert stdout == subprocess.PIPE
+        assert stderr == subprocess.STDOUT
         assert not check
         assert env["PYTHONPATH"] == request.build_options.scorch_python_path
         if (
@@ -1190,17 +1224,16 @@ def test_build_boundary_uses_snapshotted_compiler_without_parent_environment_mut
             assert env["DEVELOPER_DIR"] == darwin_toolchain.developer_dir
             assert env["SDKROOT"] == darwin_toolchain.sdk_root
             assert "MACOSX_DEPLOYMENT_TARGET" not in env
-        with observed_lock:
-            observed_compilers.append(env.get("CXX"))
-            observed_paths.append(env["PATH"])
-        barrier.wait(timeout=5)
-        output = Path(request.build_directory) / f"{request.name}.so"
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.touch()
-        return subprocess.CompletedProcess(command, 0, None, b"")
+        if "-c" in command:  # the compile step: both builds are in flight at once
+            with observed_lock:
+                observed_compilers.append(env.get("CXX"))
+                observed_paths.append(env["PATH"])
+            barrier.wait(timeout=5)
+        (Path(cwd) / command[command.index("-o") + 1]).touch()
+        return subprocess.CompletedProcess(command, 0, b"", None)
 
     monkeypatch.setattr(utils.subprocess, "run", fake_run)
-    monkeypatch.setattr(utils, "_load_extension_file", lambda name, path: path)
+    monkeypatch.setattr(utils, "_load_kernel_library", lambda request, path: path)
     monkeypatch.setenv("CXX", "ambient-after-snapshot")
     monkeypatch.setenv("DEVELOPER_DIR", "ambient-after-snapshot")
     monkeypatch.setenv("SDKROOT", "ambient-after-snapshot")
@@ -1208,7 +1241,7 @@ def test_build_boundary_uses_snapshotted_compiler_without_parent_environment_mut
     monkeypatch.setenv("TORCH_NO_COMPILER_WRAPPER", "ambient-after-snapshot")
 
     with ThreadPoolExecutor(max_workers=2) as executor:
-        results = tuple(executor.map(utils._build_and_load_extension, requests))
+        results = tuple(executor.map(utils._build_and_load_kernel, requests))
 
     assert results == tuple(
         str(Path(request.build_directory) / f"{request.name}.so")
@@ -1250,16 +1283,29 @@ def test_compiler_wrapper_discovery_is_snapshotted_and_fail_closed(
     wrapper = tmp_path / "ccache"
     compiler.symlink_to(base.build.cxx_compiler_path)
     wrapper.symlink_to(base.build.cxx_compiler_path)
+    # The fake programs first; after them the directories of the assembler and linker a
+    # driver finds through PATH (gcc names them bare, "as" and "-print-prog-name=ld"), so
+    # the toolchain can be probed.  clang names them by absolute path.
+    search_path = os.pathsep.join(
+        [str(tmp_path)]
+        + sorted(
+            {
+                os.path.dirname(found)
+                for found in (shutil.which("as"), shutil.which("ld"))
+                if found is not None
+            }
+        )
+    )
 
     automatic = CompileOptions.from_environment(
-        environ={"PATH": str(tmp_path)},
+        environ={"PATH": search_path},
         forced_schedule=None,
         regblock_override=None,
         verify_cin_override=False,
     )
     disabled = CompileOptions.from_environment(
         environ={
-            "PATH": str(tmp_path),
+            "PATH": search_path,
             "TORCH_NO_COMPILER_WRAPPER": "0",
         },
         forced_schedule=None,
@@ -1274,6 +1320,9 @@ def test_compiler_wrapper_discovery_is_snapshotted_and_fail_closed(
     assert disabled.build.compiler_wrapper_name is None
     assert disabled.build.compiler_wrapper_path is None
     assert automatic.build_cache_key != disabled.build_cache_key
+    # The refusal below is the check of a probed identity; an unprobed one is keyed on
+    # the PATH string and the paths alone and is not asked again.
+    assert automatic.build.toolchain_probe == PROBED, automatic.build.toolchain_probe
 
     request = utils._JITBuildRequest(
         name="compile_options_wrapper_test",
@@ -1284,13 +1333,15 @@ def test_compiler_wrapper_discovery_is_snapshotted_and_fail_closed(
         build_directory=str(tmp_path / "build"),
         build_options=automatic.build,
     )
-    monkeypatch.setenv("PATH", str(tmp_path))
-    monkeypatch.delenv("TORCH_NO_COMPILER_WRAPPER", raising=False)
-    utils._verify_snapshotted_build_runtime(request)
+    # The programs a build runs are checked against the snapshot's toolchain identity,
+    # which names the wrapper, before every build: one removed since the snapshot fails
+    # closed instead of building under the old identity's key.
+    utils._refuse_changed_toolchain(request)
 
     wrapper.unlink()
-    with pytest.raises(RuntimeError, match="compiler_wrapper"):
-        utils._verify_snapshotted_build_runtime(request)
+    with pytest.raises(ScorchRuntimeError, match="toolchain_identity") as refused:
+        utils._refuse_changed_toolchain(request)
+    assert refused.value.code == "jit_build_runtime_mismatch"
 
 
 def test_build_boundary_snapshots_caller_owned_sequences_once(
@@ -1319,7 +1370,7 @@ def test_build_boundary_snapshots_caller_owned_sequences_once(
         "_get_build_directory",
         lambda name, verbose: str(tmp_path),
     )
-    monkeypatch.setattr(utils, "_build_and_load_extension", fake_build)
+    monkeypatch.setattr(utils, "_build_and_load_kernel", fake_build)
     # An empty cache of this test's own, so _load_kernel builds, and the stand-in it
     # caches leaves with the test: the process's cache holds loaded modules only.
     monkeypatch.setattr(utils, "_so_cache", {})
@@ -1405,9 +1456,8 @@ def test_darwin_direct_extension_flags_compile_without_ambient_target_state(
         build_options=options.build,
     )
     toolchain_directory = utils._prepare_compiler_toolchain(request)
-    child_environment = utils._jit_build_environment_from_request(
-        request,
-        toolchain_directory=toolchain_directory,
+    child_environment = request.build_options.build_child_environment(
+        toolchain_directory
     )
     child_environment.pop("DEVELOPER_DIR")
     child_environment.pop("SDKROOT")
@@ -1546,3 +1596,83 @@ def test_plain_cin_lowering_cannot_ignore_snapshotted_schedule() -> None:
     )
     lowered = CINLowerer(compile_options=options).lower_IndexStmt(scheduled)
     assert lowered
+
+
+def _fake_driver(tmp_path: Path, archive_directory: Path | None) -> tuple[Path, Path]:
+    """A compiler driver that logs each call's arguments, prints an archive's path under
+    ``archive_directory`` for ``-print-file-name`` (the bare name when it is None, as a
+    driver that finds none does), and otherwise writes its last argument, the output."""
+
+    log = tmp_path / "driver.log"
+    log.write_text("")
+    driver = tmp_path / "driver"
+    found = (
+        'echo "${1#-print-file-name=}"'
+        if archive_directory is None
+        else f'echo "{archive_directory}/${{1#-print-file-name=}}"'
+    )
+    driver.write_text(
+        "#!/bin/sh\n"
+        f'echo "$@" >> "{log}"\n'
+        'case "$1" in -print-file-name=*) ' + found + "; exit 0;; esac\n"
+        'for argument in "$@"; do last=$argument; done\n'
+        ': > "$last"\n'
+    )
+    driver.chmod(0o755)
+    return driver, log
+
+
+def test_a_kept_static_runtime_trial_is_read_without_running_a_program(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """compile_options._static_cxx_runtime_trial keeps its verdict beside the toolchain
+    probes with the archives the driver found: a later call reads it and runs nothing
+    while every archive keeps its inode, size and modification time, and asks the
+    driver and links again once one changes. A verdict made because the driver found no
+    archive is not kept."""
+
+    from scorch.compiler import compile_options as module
+
+    monkeypatch.setenv("TORCH_EXTENSIONS_DIR", str(tmp_path / "extensions"))
+    # A new process's state: no verdict in memory and no explicit refresh
+    # (clear_build_snapshot_cache) yet, which would make it ask the driver for its
+    # archives before reusing a kept verdict.
+    monkeypatch.setattr(
+        module, "_static_cxx_runtime_state", module._StaticCxxRuntimeState()
+    )
+    archives = tmp_path / "lib"
+    archives.mkdir()
+    for name in module._STATIC_CXX_RUNTIME_ARCHIVES:
+        (archives / name).write_bytes(b"!<arch>\n")
+    driver, log = _fake_driver(tmp_path, archives)
+    arguments = (str(driver), {"PATH": os.defpath}, ("toolchain",))
+    asked = len(module._STATIC_CXX_RUNTIME_ARCHIVES)
+
+    def calls() -> list[str]:
+        made = log.read_text().splitlines()
+        log.write_text("")
+        return made
+
+    assert module._static_cxx_runtime_trial(*arguments) is True
+    first = calls()
+    assert len(first) == asked + 2, first  # the queries, the compile and the link
+    assert all(call.startswith("-print-file-name=") for call in first[:asked]), first
+    assert module._static_cxx_runtime_trial(*arguments) is True
+    assert calls() == []
+    changed = archives / module._STATIC_CXX_RUNTIME_ARCHIVES[-1]
+    status = changed.stat()
+    os.utime(changed, ns=(status.st_atime_ns, status.st_mtime_ns + 1_000_000_000))
+    assert module._static_cxx_runtime_trial(*arguments) is True
+    assert calls() == first
+    assert module._static_cxx_runtime_trial(*arguments) is True
+    assert calls() == []
+
+    (tmp_path / "missing").mkdir()
+    missing, missing_log = _fake_driver(tmp_path / "missing", None)
+    unfound = (str(missing), {"PATH": os.defpath}, ("toolchain",))
+    for _ in range(2):
+        assert module._static_cxx_runtime_trial(*unfound) is False
+        assert missing_log.read_text().splitlines() == [
+            f"-print-file-name={module._STATIC_CXX_RUNTIME_ARCHIVES[0]}"
+        ]
+        missing_log.write_text("")

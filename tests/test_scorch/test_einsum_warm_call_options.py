@@ -297,17 +297,19 @@ def test_a_snapshot_made_after_a_header_change_reads_the_changed_header(
     packaged = resources.files("scorch").joinpath("csrc")
     directory = tmp_path / "csrc"
     directory.mkdir()
-    for name in ("header.h", "native_abi.h", "scorch_policy.h"):
-        (directory / name).write_text(
-            packaged.joinpath(name).read_text(encoding="utf-8"), encoding="utf-8"
-        )
+    # The headers the kernel preamble is made of; the tuned policy is optional.
+    for name in utils._PREAMBLE_RESOURCE_NAMES:
+        if packaged.joinpath(name).is_file():
+            (directory / name).write_text(
+                packaged.joinpath(name).read_text(encoding="utf-8"), encoding="utf-8"
+            )
     monkeypatch.setattr(utils, "_NATIVE_RESOURCES", directory)
     monkeypatch.setattr(utils, "_preamble_text_memo", None)
     monkeypatch.setattr(utils, "_preamble_paths_memo", None)
 
     first = ops._DeferredOptions({})
     before = first.options()
-    with (directory / "native_abi.h").open("a", encoding="utf-8") as stream:
+    with (directory / "kernel_support.h").open("a", encoding="utf-8") as stream:
         stream.write("// changed by test_einsum_warm_call_options\n")
     second = ops._DeferredOptions({})
     assert second._options is None

@@ -41,6 +41,7 @@ from scorch.compiler.compilation_context import (
     CompilationContext,
     CompilerStageId,
 )
+from scorch.compiler.codegen import KERNEL_INTERFACE_HEADING
 from scorch.compiler.compile_options import CompileOptions
 from scorch.compiler.loopir.build import LoopIRBuilder
 from scorch.compiler.loopir.levels import LevelTensorStorage
@@ -100,17 +101,147 @@ _SEALED_TEAM = (
     "B1_pos[B0_size] / B0_size + 1 : 1), A0_size, SCORCH_GRAIN_CODEGEN_SPGEMM))"
 )
 _CURRENT_TEAM = "num_threads(wksp_thread_count)"
+# And the torch-free kernel library's boundary (csrc/kernel_abi.h): the function takes
+# the call, and scorch_ops checks the arguments against the table the library exports
+# before it calls it; the inputs are read through the call; the result arrays come from
+# scorch_ops and are assigned to the call's result; the table and the entry point follow
+# the function. Each sealed run of lines occurs exactly once and becomes the one beside
+# it; the run that ends the capture ends it.
+_SEALED_ENTRY = (
+    "Tensor evaluate(std::vector<int64_t> result_shape, std::vector<int64_t> A_shape, "
+    "std::vector<std::vector<torch::Tensor>> A_mode_indices, torch::Tensor A_values, "
+    "std::vector<int64_t> B_shape, std::vector<std::vector<torch::Tensor>> "
+    "B_mode_indices, torch::Tensor B_values) {\n"
+    f"  {_CURRENT_RESULT_CHECK}\n"
+    '  scorch_native::validate_jit_tensor("evaluate", "A", A_shape, A_mode_indices, '
+    "A_values, torch::kFloat32, {0, 1}, {0, 1}, {4, 6});\n"
+    '  scorch_native::validate_jit_tensor("evaluate", "B", B_shape, B_mode_indices, '
+    "B_values, torch::kFloat32, {0, 1}, {0, 1}, {6, 5});\n"
+)
+_CURRENT_ENTRY = (
+    "SCORCH_KERNEL_BODY void evaluate(const ScorchKernelCall* scorch_call) {\n"
+    "  scorch_native::span<const int64_t> result_shape = ::scorch_result_shape(scorch_call, 2);\n"
+    "  scorch_native::span<const int64_t> A_shape = ::scorch_input_shape(scorch_call, 0, 2);\n"
+    "  scorch_native::span<const int64_t> B_shape = ::scorch_input_shape(scorch_call, 1, 2);\n"
+)
+
+
+def _sealed_input(name: str) -> str:
+    return (
+        f"  int* __restrict__ {name}1_pos = {name}_mode_indices[1][0].data_ptr<int>();\n"
+        f"  int* __restrict__ {name}1_crd = {name}_mode_indices[1][1].data_ptr<int>();\n"
+        f"  float* __restrict__ {name}_val = {name}_values.data_ptr<float>();\n"
+    )
+
+
+def _current_input(name: str, position: int) -> str:
+    return (
+        f"  int* __restrict__ {name}1_pos = "
+        f"::scorch_input_level<int>(scorch_call, {position}, 2);\n"
+        f"  int64_t {name}1_pos_length = "
+        f"::scorch_input_level_length(scorch_call, {position}, 2);\n"
+        f"  int* __restrict__ {name}1_crd = "
+        f"::scorch_input_level<int>(scorch_call, {position}, 3);\n"
+        f"  int64_t {name}1_crd_length = "
+        f"::scorch_input_level_length(scorch_call, {position}, 3);\n"
+        f"  float* __restrict__ {name}_val = "
+        f"::scorch_input_values<float>(scorch_call, {position});\n"
+    )
+
+
+_SEALED_POSITIONS = (
+    "  torch::Tensor C1_pos_torch = torch::empty({(int64_t)(A0_size + 1)}, torch::kInt);\n"
+    "  int* C1_pos_data = C1_pos_torch.data_ptr<int>();\n"
+)
+_CURRENT_POSITIONS = (
+    "  ::scorch_array C1_pos_array = "
+    "::scorch_array_empty<int>(scorch_call, (int64_t)(A0_size + 1));\n"
+    "  int* C1_pos_data = C1_pos_array.data<int>();\n"
+)
+_SEALED_ENTRIES = (
+    "  torch::Tensor C1_crd_torch = torch::empty({_total1}, torch::kInt);\n"
+    "  int* C1_crd_data = C1_crd_torch.data_ptr<int>();\n"
+    "  torch::Tensor C_values_torch = torch::empty({_total1}, torch::kFloat32);\n"
+    "  float* C_values_data = C_values_torch.data_ptr<float>();\n"
+)
+_CURRENT_ENTRIES = (
+    "  ::scorch_array C1_crd_array = ::scorch_array_empty<int>(scorch_call, _total1);\n"
+    "  int* C1_crd_data = C1_crd_array.data<int>();\n"
+    "  ::scorch_array C_values_array = ::scorch_array_empty<float>(scorch_call, _total1);\n"
+    "  float* C_values_data = C_values_array.data<float>();\n"
+)
+_SEALED_RESULT = (
+    "  Tensor C;\n"
+    "  C.storage.index.mode_indices = {{}, {C1_pos_torch, C1_crd_torch}};\n"
+    "  C.storage.value = C_values_torch;\n"
+    "  return C;\n"
+    "}"
+)
+_CURRENT_RESULT = (
+    "  ::scorch_result_assign(scorch_call, {{}, {C1_pos_array, C1_crd_array}}, "
+    "C_values_array);\n"
+    "  return;\n"
+    "}\n"
+) + (
+    f"{KERNEL_INTERFACE_HEADING}\n"
+    "namespace {\n"
+    "const int32_t scorch_interface_input0_level_kinds[] = {0, 1};\n"
+    "const int32_t scorch_interface_input0_mode_order[] = {0, 1};\n"
+    "const int64_t scorch_interface_input0_shape[] = {4, 6};\n"
+    "const int32_t scorch_interface_input1_level_kinds[] = {0, 1};\n"
+    "const int32_t scorch_interface_input1_mode_order[] = {0, 1};\n"
+    "const int64_t scorch_interface_input1_shape[] = {6, 5};\n"
+    "const int32_t scorch_interface_result_level_types[] = {0, 1};\n"
+    "const int32_t scorch_interface_result_level_kinds[] = {0, 1};\n"
+    "const int64_t scorch_interface_result_shape[] = {4, 5};\n"
+    'const ScorchKernelTensorInterface scorch_interface_inputs[] = {{"A", SCORCH_KERNEL_FLOAT32, 2, scorch_interface_input0_level_kinds, scorch_interface_input0_mode_order, 2, scorch_interface_input0_shape}, {"B", SCORCH_KERNEL_FLOAT32, 2, scorch_interface_input1_level_kinds, scorch_interface_input1_mode_order, 2, scorch_interface_input1_shape}};\n'
+    "}  // namespace\n"
+    "SCORCH_KERNEL_EXPORT const ScorchKernelInterface scorch_kernel_interface = {\n"
+    "    SCORCH_KERNEL_ABI_VERSION,\n"
+    '    "evaluate",\n'
+    "    2,\n"
+    "    scorch_interface_result_level_types,\n"
+    "    scorch_interface_result_level_kinds,\n"
+    "    2,\n"
+    "    scorch_interface_result_shape,\n"
+    "    2,\n"
+    "    scorch_interface_inputs,\n"
+    "    0,\n"
+    "    nullptr,\n"
+    "    0,\n"
+    "    0,\n"
+    "    nullptr,\n"
+    "    0,\n"
+    "    nullptr,\n"
+    "    0,\n"
+    "    nullptr,\n"
+    "};\n"
+    "SCORCH_KERNEL_EXPORT int32_t scorch_kernel_run(const ScorchKernelCall* call) noexcept {\n"
+    "  return scorch_kernel::run<&evaluate>(call);\n"
+    "}\n"
+)
+_ABI_REWRITES = (
+    (_SEALED_ENTRY, _CURRENT_ENTRY),
+    (_sealed_input("A"), _current_input("A", 0)),
+    (_sealed_input("B"), _current_input("B", 1)),
+    (_SEALED_POSITIONS, _CURRENT_POSITIONS),
+    (_SEALED_ENTRIES, _CURRENT_ENTRIES),
+    (_SEALED_RESULT, _CURRENT_RESULT),
+)
 # f718fa51... with 0038's result check alone; 5302541f... with 0038c's check as well;
-# this one with row 15b's team too.
+# 1b6800d8... with row 15b's team too; 96ff9de2... with the kernel library's boundary;
+# this one with the kernel-runtime helpers and result array type named from the global
+# namespace and scorch_native::span for std::span (C++17).
 _CURRENT_SPGEMM_SHA256 = (
-    "1b6800d89f846b6de5041ca7ee009b99283cdfa8baa3eb36400279a46b200f59"
+    "7f7fd5cf3af3b4ef0438e75e7170410f0d959661c6d380803374d865be0fc327"
 )
 
 
 def _with_current_result_check(sealed: str) -> str:
     """The sealed spgemm capture (sha256 ``_SEALED_SPGEMM_SHA256``, fa1026be...) with
-    0038's entry-check form of its result check and 0038c's check of the level total,
-    and every other byte as sealed.
+    0038's entry-check form of its result check, 0038c's check of the level total, row
+    15b's team and the kernel library's boundary (``_ABI_REWRITES``), and every other
+    byte, the whole loop body, as sealed.
 
     The capture's first statement passes the result's rank (``2``) to
     ``validate_jit_result_shape``.  Since 0038 the check takes the result's level kinds,
@@ -118,8 +249,11 @@ def _with_current_result_check(sealed: str) -> str:
     the sealed text no longer builds against the current preamble.  Since 0038c the
     two-pass assembly holds ``_total1`` to the 32-bit position bound right after reading
     it (``scorch_check_level_total``, csrc/header.h).  Since row 15b both phase regions
-    take the pool's worker count as their team.  Those are the only permitted changes:
-    the two statements occur exactly once, the team exactly twice.
+    take the pool's worker count as their team.  Since the kernel became a library
+    without torch, its entry, input reads, result arrays and result are those of
+    csrc/kernel_runtime.h, and the interface table follows it.  Those are the only
+    permitted changes: the two statements occur exactly once, the team exactly twice,
+    and each boundary run exactly once, the last at the capture's end.
     """
 
     assert sealed.count(_SEALED_RESULT_CHECK) == 1
@@ -128,11 +262,17 @@ def _with_current_result_check(sealed: str) -> str:
     assert _TOTAL_CHECK not in sealed
     assert sealed.count(_SEALED_TEAM) == 2
     assert _CURRENT_TEAM not in sealed
-    return (
+    text = (
         sealed.replace(_SEALED_RESULT_CHECK, _CURRENT_RESULT_CHECK)
         .replace(_TOTAL_LOAD, _TOTAL_LOAD + _TOTAL_CHECK)
         .replace(_SEALED_TEAM, _CURRENT_TEAM)
     )
+    assert text.endswith(_SEALED_RESULT)
+    for old, new in _ABI_REWRITES:
+        assert text.count(old) == 1, old
+        assert new not in text, new
+        text = text.replace(old, new)
+    return text
 
 
 def build_spgemm_cin(
@@ -267,8 +407,9 @@ def test_source_parity_matches_legacy_in_both_arms(dtype):
     # carry the SpGEMM work grain.
     assert cpp.count("SCORCH_GRAIN_CODEGEN_SPGEMM") == 3
     assert "std::vector<int> _count1((size_t)A0_size, 0);" in cpp
-    assert "C1_pos_torch = torch::empty({(int64_t)(A0_size + 1)}, torch::kInt);" in (
-        cpp
+    assert (
+        "::scorch_array C1_pos_array = "
+        "::scorch_array_empty<int>(scorch_call, (int64_t)(A0_size + 1));" in cpp
     )
     assert "wksp.sort();" in cpp
     assert "wksp.clear();" in cpp
@@ -668,6 +809,7 @@ import torch
 from dataclasses import replace
 from scorch.compiler.cin import BinaryOp, ForAll, IndexVar, Operation, \
     TensorAssign, TensorVar
+from scorch.compiler.codegen import KERNEL_INTERFACE_HEADING
 from scorch.compiler.compile_options import CompileOptions
 from scorch.compiler.scheduler import Schedule
 from scorch.compiler.loopir.pipeline import execute_cin_via_loopir
@@ -872,7 +1014,7 @@ def test_hand_built_program_lowers_and_matches_pipeline_source():
         (((4, 6), torch.float32), ((6, 5), torch.float32)),
         compile_options=auto_options(False),
     )
-    assert cpp == kernel.cpp_source
+    assert cpp == kernel.generated_source
 
 
 def test_forged_insert_value_fails_closed():
@@ -978,7 +1120,7 @@ def _is_phase_loop(statement):
         "swap_fill_drain_writes",
         "drop_phase_clear",
         "wrap_pool_init",
-        "drop_validation",
+        "drop_result_shape_binding",
         "forged_thread_policy",
         "hoisted_second_region",
     ],
@@ -1053,10 +1195,10 @@ def test_two_phase_completion_attacks_fail_closed(monkeypatch, tamper):
                 cond=llir.Literal(True),
                 then_body=[rewritten[pool_position]],
             )
-        elif tamper == "drop_validation":
+        elif tamper == "drop_result_shape_binding":
             removed = rewritten.pop(0)
-            assert type(removed) is llir.FunctionCallStmt
-            assert removed.name == "scorch_native::validate_jit_result_shape"
+            assert type(removed) is llir.VarInit
+            assert removed.var.name == "result_shape"
         elif tamper == "forged_thread_policy":
             rewritten[count_position].omp_num_threads = "scorch_nthreads(-1, A0_size)"
         else:
@@ -1076,6 +1218,65 @@ def test_two_phase_completion_attacks_fail_closed(monkeypatch, tamper):
             (((4, 6), torch.float32), ((6, 5), torch.float32)),
             compile_options=auto_options(False),
         )
+    assert state["done"]
+    assert error.value.defect.code == "sparse_workspace_completion_lost"
+
+
+@pytest.mark.parametrize(
+    "field, forged",
+    [
+        (None, None),  # the control: an equal table, a fresh object
+        ("result_level_kinds", (0, 0)),
+        ("result_shape", (4, 6)),
+        ("function_name", "forged"),
+        ("inputs", "reversed"),
+    ],
+    ids=["equal", "result_level_kinds", "result_shape", "function_name", "inputs"],
+)
+def test_a_forged_interface_table_fails_closed(monkeypatch, field, forged):
+    """The assembled function's interface table, which scorch_ops checks every call
+    against (csrc/generated_kernel.cpp), must be the one the completion reference
+    captured: a table that differs in a field fails closed, and an equal one passes."""
+
+    import dataclasses
+
+    from scorch.compiler.torch_cpp_abi import TorchCppKernelABI
+
+    original = TorchCppKernelABI.assemble_function
+    state = {"done": False}
+
+    # Only the first assembly, the kernel's own (lower_llir's last step); completion
+    # then assembles the function it expects with the same method, which stays honest.
+    def forging(self, body):
+        function = original(self, body)
+        if state["done"]:
+            return function
+        interface = function.interface
+        if field is None:
+            function.interface = dataclasses.replace(interface)
+        elif forged == "reversed":
+            function.interface = dataclasses.replace(
+                interface, inputs=tuple(reversed(interface.inputs))
+            )
+        else:
+            function.interface = dataclasses.replace(interface, **{field: forged})
+        assert function.interface is not interface
+        state["done"] = True
+        return function
+
+    monkeypatch.setattr(TorchCppKernelABI, "assemble_function", forging)
+    compile_spgemm = lambda: compile_cin_via_loopir(  # noqa: E731
+        build_spgemm_cin(),
+        (4, 5),
+        (((4, 6), torch.float32), ((6, 5), torch.float32)),
+        compile_options=auto_options(False),
+    )
+    if field is None:
+        assert compile_spgemm().cpp_source
+        assert state["done"]
+        return
+    with pytest.raises(LoopIRTargetError) as error:
+        compile_spgemm()
     assert state["done"]
     assert error.value.defect.code == "sparse_workspace_completion_lost"
 

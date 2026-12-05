@@ -244,7 +244,8 @@ def test_the_kernel_writes_position_zero_once_per_stored_entry(monkeypatch):
 
     assert "int64_t B_capacity = 1;" in source
     assert "B_values[0] += A_val[pA1];" in source
-    assert "B.storage.index.mode_indices = {};" in source
+    # A rank-0 result: no level, so no index array, and its values.
+    assert "::scorch_result_assign(scorch_call, {}, B_values_array);" in source
 
 
 # -- the new compiler, on the program einsum lowers ---------------------------------
@@ -625,5 +626,8 @@ def test_programs_with_accumulators_still_lower(
         monkeypatch, expr, formats, extents, format=result_format
     )
 
-    assert "Tensor evaluate(" in source
+    assert (
+        "SCORCH_KERNEL_BODY void evaluate(const ScorchKernelCall* scorch_call) {"
+        in (source)
+    )
     assert marker in source

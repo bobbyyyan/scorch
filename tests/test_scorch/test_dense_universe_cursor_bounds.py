@@ -247,7 +247,12 @@ def test_all_coordinate_input_retains_finite_segment_bounds():
         (((4, 5), torch.float32), ((4, 5), torch.float32)),
         compile_options=CompileOptions.from_environment(environ={}),
     )
-    assert "int pA0_end = A0_crd_tensor.size(0);" in source
+    # The first level's segment ends at its coordinate array's entry count.
+    assert (
+        "int64_t A0_crd_length = ::scorch_input_level_length(scorch_call, 0, 0);"
+        in source
+    )
+    assert "int pA0_end = A0_crd_length;" in source
     assert "int pA1_end = 0;" in source
     assert "pA1 < pA1_end && j_A == j" in source
 

@@ -2884,7 +2884,9 @@ def _tamper_return_type(function):
 def _tamper_drop_one_argument(function):
     state = object.__getattribute__(function, "__dict__")
     args = state["args"]
-    assert type(args) is list and len(args) > 1
+    # The entry function's one parameter is the call (csrc/kernel_abi.h); dropping it
+    # leaves a signature one argument short of the body's own references.
+    assert type(args) is list and args
     del args[-1]
     return 1
 

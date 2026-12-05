@@ -49,6 +49,7 @@ from dataclasses import dataclass
 from enum import Enum, unique
 from typing import List, NoReturn, Optional, Tuple
 
+from ...exceptions import _PicklableError
 from ...format import LevelType
 from ..cin import (
     BinaryOp as CINBinaryOp,
@@ -73,7 +74,7 @@ class IterationDomainDefect:
     message: str
 
 
-class IterationDomainError(Exception):
+class IterationDomainError(_PicklableError):
     """The CIN program is outside the analyzable iteration-domain families."""
 
     def __init__(self, defect: IterationDomainDefect) -> None:

@@ -363,6 +363,17 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         "dropped; it rebuilds no statement.",
     ),
     Mechanism(
+        "compiler/codegen.py::_NameAnalysis._record_types",
+        KIND_READER,
+        BLIND_BY_DESIGN,
+        "reads every stored field of every node through __dict__ for the "
+        "DataType values it holds, so it DOES visit result_storage and reads "
+        "nothing from it: ResultStorageMetadata is not a DataType and not a "
+        "tuple.  It answers one question, which packaged headers the types a "
+        "function names come from (their macros are part of the kernel's "
+        "translation unit), and rebuilds no statement.",
+    ),
+    Mechanism(
         "compiler/codegen.py::LLIRLowerer._validate_exact_codegen_tree",
         KIND_READER,
         BLIND_BY_DESIGN,
@@ -421,6 +432,15 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         HANDLES,
         "overrides _rewrite_stmt only to carry one legacy dynamic attribute, and "
         "delegates the statement itself to the base class",
+    ),
+    Mechanism(
+        "compiler/codegen.py::_RenamedVariables",
+        KIND_REWRITER,
+        HANDLES,
+        "overrides rewrite_var, an expression, and "
+        "rewrite_fixed_stack_array_decl, which renames through "
+        "dataclasses.replace and so keeps every field; every other statement "
+        "goes through the base class",
     ),
     Mechanism(
         "compiler/schedule_lowerer.py::_TensorAccessRewriter",
@@ -594,13 +614,6 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         "not a rebuild: 'spec.name' is the pool spec's workspace name, spelled "
         "into the owner vector's name, an llir.Var argument of the new check call "
         "after the region, which collides with FunctionCallStmt.name",
-        unthreaded_constructions=1,
-    ),
-    Mechanism(
-        "compiler/torch_cpp_abi.py::TorchCppKernelABI.emit_validation",
-        KIND_REBUILD,
-        INERT,
-        "not a rebuild: 'tensor.name' is the ABI's own tensor name",
         unthreaded_constructions=1,
     ),
     Mechanism(

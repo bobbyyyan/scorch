@@ -34,6 +34,10 @@ from scorch.compiler.scheduler import Scheduler
 from scorch.compiler.torch_cpp_abi import (  # type: ignore[import-untyped]
     ResultTensorAssembler,
 )
+from tests.test_scorch.result_array_support import (
+    assert_result_array_owner,
+    assert_result_array_pointer,
+)
 
 
 def _result_marker(name: str) -> llir.ResultStorageMetadata:
@@ -342,7 +346,7 @@ def _compressed_coordinate_initializations(value: object) -> List[llir.VarInit]:
     initializations: List[llir.VarInit] = []
     if type(value) is llir.VarInit:
         initialization = cast(llir.VarInit, value)
-        if re.fullmatch(r"Result\d+_crd_(?:torch|data)", initialization.var.name):
+        if re.fullmatch(r"Result\d+_crd_(?:array|data)", initialization.var.name):
             initializations.append(initialization)
     if isinstance(value, llir.Node):
         for child in vars(value).values():
@@ -357,7 +361,7 @@ def _value_initializations(value: object) -> List[llir.VarInit]:
     initializations: List[llir.VarInit] = []
     if type(value) is llir.VarInit:
         initialization = cast(llir.VarInit, value)
-        if re.fullmatch(r"[A-Za-z_]\w*_values_(?:torch|data)", initialization.var.name):
+        if re.fullmatch(r"[A-Za-z_]\w*_values_(?:array|data)", initialization.var.name):
             initializations.append(initialization)
     if isinstance(value, llir.Node):
         for child in vars(value).values():
@@ -373,7 +377,7 @@ def _first_position_initializations(value: object) -> List[llir.VarInit]:
     if type(value) is llir.VarInit:
         initialization = cast(llir.VarInit, value)
         if initialization.var.name in {
-            "Result1_pos_torch",
+            "Result1_pos_array",
             "Result1_pos_data",
         }:
             initializations.append(initialization)
@@ -418,7 +422,7 @@ def _deeper_position_owner_initializations(value: object) -> List[llir.VarInit]:
     initializations: List[llir.VarInit] = []
     if type(value) is llir.VarInit:
         initialization = cast(llir.VarInit, value)
-        match = re.fullmatch(r"Result(\d+)_pos_torch", initialization.var.name)
+        match = re.fullmatch(r"Result(\d+)_pos_array", initialization.var.name)
         if match is not None and int(match.group(1)) > 1:
             initializations.append(initialization)
     if isinstance(value, llir.Node):
@@ -625,21 +629,15 @@ def _pool_thread_count_text(result: CompressedWhereOpenMPResult) -> str:
 
 def _result_assembly_tail(
     statements: List[llir.Stmt],
-) -> Tuple[llir.VarDecl, llir.Assign, llir.Assign, llir.Return]:
-    tail = statements[-4:]
+) -> Tuple[llir.FunctionCallStmt, llir.Return]:
+    """The result's hand-over to scorch_ops and the return that ends the kernel."""
+    tail = statements[-2:]
     assert [type(statement) for statement in tail] == [
-        llir.VarDecl,
-        llir.Assign,
-        llir.Assign,
+        llir.FunctionCallStmt,
         llir.Return,
     ]
-    declaration, mode_indices, values, return_statement = tail
-    return (
-        cast(llir.VarDecl, declaration),
-        cast(llir.Assign, mode_indices),
-        cast(llir.Assign, values),
-        cast(llir.Return, return_statement),
-    )
+    assignment, return_statement = tail
+    return cast(llir.FunctionCallStmt, assignment), cast(llir.Return, return_statement)
 
 
 def test_policy_context_and_result_are_frozen() -> None:
@@ -743,7 +741,7 @@ def test_ds_transform_builds_exact_count_fill_allocation_and_policy() -> None:
         for code in top_level_codes
     )
     assert not any(
-        "Result1_pos_torch" in code
+        "Result1_pos_array" in code
         or "Result1_pos_data" in code
         or "_offset1[_i]" in code
         for code in top_level_codes
@@ -754,50 +752,41 @@ def test_ds_transform_builds_exact_count_fill_allocation_and_policy() -> None:
             *_first_position_copy_loops(result.statements),
         ]
     ) == (
-        "torch::Tensor Result1_pos_torch = "
-        "torch::empty({(int64_t)(A0_size + 1)}, torch::kInt);\n"
-        "int* Result1_pos_data = Result1_pos_torch.data_ptr<int>();\n"
+        "::scorch_array Result1_pos_array = "
+        "::scorch_array_empty<int>(scorch_call, (int64_t)(A0_size + 1));\n"
+        "int* Result1_pos_data = Result1_pos_array.data<int>();\n"
         "for (int _i = 0; _i <= A0_size; _i++) {\n"
         "  Result1_pos_data[_i] = (int)_offset1[_i];\n"
         "}"
     )
-    assert not any("Result1_crd_torch" in code for code in top_level_codes)
+    assert not any("Result1_crd_array" in code for code in top_level_codes)
     assert [
         LLIRLowerer().lower_llir(initialization)
         for initialization in _compressed_coordinate_initializations(result.statements)
     ] == [
-        "torch::Tensor Result1_crd_torch = " "torch::empty({_total1}, torch::kInt);",
-        "int* Result1_crd_data = Result1_crd_torch.data_ptr<int>();",
+        "::scorch_array Result1_crd_array = ::scorch_array_empty<int>(scorch_call, _total1);",
+        "int* Result1_crd_data = Result1_crd_array.data<int>();",
     ]
     assert [
         LLIRLowerer().lower_llir(initialization)
         for initialization in _value_initializations(result.statements)
     ] == [
-        "torch::Tensor Result_values_torch = "
-        "torch::empty({_total1}, torch::kFloat32);",
-        "float* Result_values_data = Result_values_torch.data_ptr<float>();",
+        "::scorch_array Result_values_array = "
+        "::scorch_array_empty<float>(scorch_call, _total1);",
+        "float* Result_values_data = Result_values_array.data<float>();",
     ]
     assert not any(
-        "Result_values_torch" in code or "Result_values_data" in code
+        "Result_values_array" in code or "Result_values_data" in code
         for code in top_level_codes
     )
-    declaration, mode_indices, values, return_statement = _result_assembly_tail(
-        result.statements
+    assignment, return_statement = _result_assembly_tail(result.statements)
+    assert LLIRLowerer().lower_llir(assignment) == (
+        "::scorch_result_assign(scorch_call, "
+        "{{}, {Result1_pos_array, Result1_crd_array}}, Result_values_array);"
     )
-    assert LLIRLowerer().lower_llir(declaration) == "Tensor Result;"
-    assert LLIRLowerer().lower_llir(mode_indices) == (
-        "Result.storage.index.mode_indices = "
-        "{{}, {Result1_pos_torch, Result1_crd_torch}};"
-    )
-    assert LLIRLowerer().lower_llir(values) == (
-        "Result.storage.value = Result_values_torch;"
-    )
-    assert LLIRLowerer().lower_llir(return_statement) == "return Result;"
+    assert LLIRLowerer().lower_llir(return_statement) == "return;"
     assert not any(
-        "Tensor Result;" in code
-        or "storage.index.mode_indices" in code
-        or "storage.value" in code
-        or "return Result" in code
+        "::scorch_result_assign" in code or code.strip() == "return;"
         for code in top_level_codes
     )
 
@@ -921,11 +910,11 @@ def test_dss_transform_builds_each_compressed_boundary_once() -> None:
     assert "Result2_pos_data[0] = 0" in _assignment_codes(result.statements)
     assert "Result2_pos_data[0] = 0" not in all_codes
     assert _assignment_codes(result.statements).count("Result2_pos_data[0] = 0") == 1
-    _, mode_indices, _, _ = _result_assembly_tail(result.statements)
-    assert LLIRLowerer().lower_llir(mode_indices) == (
-        "Result.storage.index.mode_indices = "
-        "{{}, {Result1_pos_torch, Result1_crd_torch}, "
-        "{Result2_pos_torch, Result2_crd_torch}};"
+    assignment, _ = _result_assembly_tail(result.statements)
+    assert LLIRLowerer().lower_llir(assignment) == (
+        "::scorch_result_assign(scorch_call, "
+        "{{}, {Result1_pos_array, Result1_crd_array}, "
+        "{Result2_pos_array, Result2_crd_array}}, Result_values_array);"
     )
 
 
@@ -964,7 +953,7 @@ def test_first_compressed_position_allocation_is_typed_ordered_and_detached(
         llir.ForLoop,
     ]
     assert [initialization.var.name for initialization in first_initializations] == [
-        "Result1_pos_torch",
+        "Result1_pos_array",
         "Result1_pos_data",
     ]
     assert len(first_copy_loops) == len(second_copy_loops) == 1
@@ -975,15 +964,11 @@ def test_first_compressed_position_allocation_is_typed_ordered_and_detached(
 
     owner, pointer = first_initializations
     copy_loop = first_copy_loops[0]
-    assert owner.var.type is llir.DataType.TORCH_TENSOR
-    assert type(owner.value) is llir.FunctionCall
-    empty = cast(llir.FunctionCall, owner.value)
-    assert empty.name == "torch::empty"
-    extent = cast(llir.Array, empty.args[0])
-    assert type(extent) is llir.Array
-    assert extent.data_type is llir.DataType.INT64
-    assert type(extent.values[0]) is llir.Cast
-    extent_cast = cast(llir.Cast, extent.values[0])
+    _, _, count = assert_result_array_owner(
+        owner, "Result1_pos_array", llir.DataType.INT
+    )
+    assert type(count) is llir.Cast
+    extent_cast = cast(llir.Cast, count)
     assert extent_cast.data_type is llir.DataType.INT64
     assert type(extent_cast.expr) is llir.Add
     extent_add = cast(llir.Add, extent_cast.expr)
@@ -993,19 +978,14 @@ def test_first_compressed_position_allocation_is_typed_ordered_and_detached(
     assert type(extent_add.right) is llir.Literal
     assert extent_add.right.value == 1
     assert extent_add.right.data_type is llir.DataType.INT
-    assert type(empty.args[1]) is llir.QualifiedName
-    assert cast(llir.QualifiedName, empty.args[1]).namespace == "torch"
-    assert cast(llir.QualifiedName, empty.args[1]).name == "kInt"
 
-    assert pointer.var.type is llir.DataType.PTR_INT
-    assert type(pointer.value) is llir.MemberCall
-    data_ptr = cast(llir.MemberCall, pointer.value)
-    assert data_ptr.member == "data_ptr"
-    assert data_ptr.template_args == (llir.DataType.INT,)
-    assert data_ptr.args == ()
-    assert type(data_ptr.base) is llir.Var
-    assert data_ptr.base.name == "Result1_pos_torch"
-    assert data_ptr.base.type is llir.DataType.TORCH_TENSOR
+    assert_result_array_pointer(
+        pointer,
+        "Result1_pos_data",
+        llir.DataType.PTR_INT,
+        "Result1_pos_array",
+        llir.DataType.INT,
+    )
 
     assert type(copy_loop.init) is llir.VarInit
     assert copy_loop.init.var.name == "_i"
@@ -1043,15 +1023,15 @@ def test_first_compressed_position_allocation_is_typed_ordered_and_detached(
     assert offset_access.index.name == "_i"
 
     assert LLIRLowerer().lower_llir(first_family) == (
-        "torch::Tensor Result1_pos_torch = "
-        "torch::empty({(int64_t)(extent + 1)}, torch::kInt);\n"
-        "int* Result1_pos_data = Result1_pos_torch.data_ptr<int>();\n"
+        "::scorch_array Result1_pos_array = "
+        "::scorch_array_empty<int>(scorch_call, (int64_t)(extent + 1));\n"
+        "int* Result1_pos_data = Result1_pos_array.data<int>();\n"
         "for (int _i = 0; _i <= extent; _i++) {\n"
         "  Result1_pos_data[_i] = (int)_offset1[_i];\n"
         "}"
     )
     assert not any(
-        "Result1_pos_torch" in code
+        "Result1_pos_array" in code
         or "Result1_pos_data" in code
         or "_offset1[_i]" in code
         for code in _raw_codes(first.statements)
@@ -1066,7 +1046,7 @@ def test_first_compressed_position_allocation_is_typed_ordered_and_detached(
     cast(llir.Var, copy_loop.cond.right).name = "owned_bound"
     second_owner = second_initializations[0]
     second_loop = second_copy_loops[0]
-    assert second_owner.var.name == "Result1_pos_torch"
+    assert second_owner.var.name == "Result1_pos_array"
     assert cast(llir.Var, second_loop.cond.right).name == "extent"
     assert source_bound.name == "extent"
 
@@ -1076,14 +1056,14 @@ def test_first_compressed_position_allocation_is_typed_ordered_and_detached(
     (
         (
             (1,),
-            ("Result1_crd_torch", "Result1_crd_data"),
+            ("Result1_crd_array", "Result1_crd_data"),
         ),
         (
             (1, 2),
             (
-                "Result1_crd_torch",
+                "Result1_crd_array",
                 "Result1_crd_data",
-                "Result2_crd_torch",
+                "Result2_crd_array",
                 "Result2_crd_data",
             ),
         ),
@@ -1121,11 +1101,11 @@ def test_compressed_coordinate_allocations_are_typed_ordered_and_detached(
     raw_codes = _raw_codes(first.statements)
     assert not any(
         re.search(
-            r"torch::Tensor Result\d+_crd_torch|Result\d+_crd_data\s*=",
+            r"::scorch_array Result\d+_crd_array|Result\d+_crd_data\s*=",
             code,
         )
         or re.search(
-            r"torch::Tensor Result\d+_pos_torch|Result\d+_pos_data\s*=",
+            r"::scorch_array Result\d+_pos_array|Result\d+_pos_data\s*=",
             code,
         )
         or "Result1_pos_data[_i]" in code
@@ -1170,7 +1150,7 @@ def test_compressed_coordinate_allocations_are_typed_ordered_and_detached(
     assert [
         initialization.var.name for initialization in first_position_initializations
     ] == [
-        "Result1_pos_torch",
+        "Result1_pos_array",
         "Result1_pos_data",
     ]
     assert len(first_position_copy_loops) == 1
@@ -1180,7 +1160,7 @@ def test_compressed_coordinate_allocations_are_typed_ordered_and_detached(
     assert first_position_indices[-1] < coordinate_indices[0]
     if compressed_levels == (1, 2):
         assert [owner.var.name for owner in first_deeper_owners] == [
-            "Result2_pos_torch"
+            "Result2_pos_array"
         ]
         assert [pointer.var.name for pointer in first_deeper_pointers] == [
             "Result2_pos_data"
@@ -1208,9 +1188,9 @@ def test_compressed_coordinate_allocations_are_typed_ordered_and_detached(
         assert first_deeper_owners == []
         assert first_deeper_pointers == []
         assert first_deeper_sentinels == []
-        assert not any("Result2_pos_torch" in code for code in raw_codes)
+        assert not any("Result2_pos_array" in code for code in raw_codes)
     assert [value.var.name for value in value_initializations] == [
-        "Result_values_torch",
+        "Result_values_array",
         "Result_values_data",
     ]
     assert value_indices == list(range(value_indices[0], value_indices[0] + 2))
@@ -1246,24 +1226,10 @@ def test_dss_deeper_position_allocation_is_typed_ordered_and_detached() -> None:
     assert _mutable_ir_ids(source).isdisjoint(_mutable_ir_ids(first.statements))
     assert _mutable_ir_ids(first_family).isdisjoint(_mutable_ir_ids(second_family))
 
-    assert type(owner.var) is llir.Var
-    assert owner.var.name == "Result2_pos_torch"
-    assert owner.var.type is llir.DataType.TORCH_TENSOR
-    assert owner.var.is_ptr is False
-    assert owner.var.is_restrict is False
-    assert owner.var.tensor_access is None
-    assert type(owner.value) is llir.FunctionCall
-    empty = cast(llir.FunctionCall, owner.value)
-    assert empty.name == "torch::empty"
-    assert type(empty.args) is tuple
-    assert len(empty.args) == 2
-    extent = cast(llir.Array, empty.args[0])
-    dtype = cast(llir.QualifiedName, empty.args[1])
-    assert type(extent) is llir.Array
-    assert type(extent.values) is tuple
-    assert extent.data_type is llir.DataType.INT64
-    assert len(extent.values) == 1
-    cardinality = cast(llir.Add, extent.values[0])
+    _, _, count = assert_result_array_owner(
+        owner, "Result2_pos_array", llir.DataType.INT
+    )
+    cardinality = cast(llir.Add, count)
     assert type(cardinality) is llir.Add
     assert cardinality.op == "+"
     total = cast(llir.Var, cardinality.left)
@@ -1277,28 +1243,17 @@ def test_dss_deeper_position_allocation_is_typed_ordered_and_detached() -> None:
     assert type(one) is llir.Literal
     assert one.value == 1
     assert one.data_type is llir.DataType.INT
-    assert type(dtype) is llir.QualifiedName
-    assert dtype.namespace == "torch"
-    assert dtype.name == "kInt"
-    assert dtype.data_type is llir.DataType.TORCH_SCALAR_TYPE
 
-    assert type(pointer.var) is llir.Var
-    assert pointer.var.name == "Result2_pos_data"
-    assert pointer.var.type is llir.DataType.PTR_INT
     assert pointer.var.is_ptr is False
     assert pointer.var.is_restrict is False
     assert pointer.var.tensor_access is None
-    assert type(pointer.value) is llir.MemberCall
-    data_ptr = cast(llir.MemberCall, pointer.value)
-    assert data_ptr.member == "data_ptr"
-    assert data_ptr.template_args == (llir.DataType.INT,)
-    assert data_ptr.args == ()
-    assert type(data_ptr.base) is llir.Var
-    assert data_ptr.base.name == "Result2_pos_torch"
-    assert data_ptr.base.type is llir.DataType.TORCH_TENSOR
-    assert data_ptr.base.is_ptr is False
-    assert data_ptr.base.is_restrict is False
-    assert data_ptr.base.tensor_access is None
+    assert_result_array_pointer(
+        pointer,
+        "Result2_pos_data",
+        llir.DataType.PTR_INT,
+        "Result2_pos_array",
+        llir.DataType.INT,
+    )
 
     assert type(sentinel.var) is llir.ArrayAccess
     target = cast(llir.ArrayAccess, sentinel.var)
@@ -1319,9 +1274,9 @@ def test_dss_deeper_position_allocation_is_typed_ordered_and_detached() -> None:
     assert sentinel.cast is False
 
     assert [LLIRLowerer().lower_llir(statement) for statement in first_family] == [
-        "torch::Tensor Result2_pos_torch = "
-        "torch::empty({_total1 + 1}, torch::kInt);",
-        "int* Result2_pos_data = Result2_pos_torch.data_ptr<int>();",
+        "::scorch_array Result2_pos_array = "
+        "::scorch_array_empty<int>(scorch_call, _total1 + 1);",
+        "int* Result2_pos_data = Result2_pos_array.data<int>();",
         "Result2_pos_data[0] = 0;",
     ]
     family_ids = {id(statement) for statement in first_family}
@@ -1336,9 +1291,9 @@ def test_dss_deeper_position_allocation_is_typed_ordered_and_detached() -> None:
         if type(statement) is llir.VarInit
         and cast(llir.VarInit, statement).var.name
         in {
-            "Result1_crd_torch",
+            "Result1_crd_array",
             "Result1_crd_data",
-            "Result2_crd_torch",
+            "Result2_crd_array",
             "Result2_crd_data",
         }
     ]
@@ -1359,14 +1314,14 @@ def test_dss_deeper_position_allocation_is_typed_ordered_and_detached() -> None:
     )
     assert coordinate_indices[-1] < family_indices[0]
     assert [value.var.name for value in value_initializations] == [
-        "Result_values_torch",
+        "Result_values_array",
         "Result_values_data",
     ]
     assert value_indices == list(range(value_indices[0], value_indices[0] + 2))
     assert family_indices[-1] < value_indices[0]
     assert value_indices[-1] < fill_loop
     assert not any(
-        "Result2_pos_torch" in code or "Result2_pos_data" in code
+        "Result2_pos_array" in code or "Result2_pos_data" in code
         for code in _raw_codes(first.statements)
     )
 
@@ -1391,7 +1346,7 @@ def test_compressed_value_allocation_is_typed_ordered_and_detached(
     second_values = _value_initializations(second.statements)
 
     assert [initialization.var.name for initialization in first_values] == [
-        "Result_values_torch",
+        "Result_values_array",
         "Result_values_data",
     ]
     assert first_values == second_values
@@ -1403,85 +1358,60 @@ def test_compressed_value_allocation_is_typed_ordered_and_detached(
     assert _mutable_ir_ids(first_values).isdisjoint(_mutable_ir_ids(second_values))
 
     owner, pointer = first_values
-    assert owner.var.type is llir.DataType.TORCH_TENSOR
-    assert owner.var.is_ptr is False
-    assert owner.var.is_restrict is False
-    assert owner.var.tensor_access is None
-    assert type(owner.value) is llir.FunctionCall
-    empty = cast(llir.FunctionCall, owner.value)
-    assert empty.name == "torch::empty"
-    assert type(empty.args) is tuple
-    assert len(empty.args) == 2
-    assert type(empty.args[0]) is llir.Array
-    extent = cast(llir.Array, empty.args[0])
-    assert type(extent.values) is tuple
-    assert extent.data_type is llir.DataType.INT64
-    assert len(extent.values) == 1
-    assert type(extent.values[0]) is llir.Var
-    total = cast(llir.Var, extent.values[0])
+    _, _, count = assert_result_array_owner(
+        owner, "Result_values_array", llir.DataType.FLOAT32
+    )
+    assert type(count) is llir.Var
+    total = cast(llir.Var, count)
     assert total.name == f"_total{leaf_level}"
     assert total.type is llir.DataType.INT64
     assert total.is_ptr is False
     assert total.is_restrict is False
     assert total.tensor_access is None
-    assert type(empty.args[1]) is llir.QualifiedName
-    dtype = cast(llir.QualifiedName, empty.args[1])
-    assert dtype.namespace == "torch"
-    assert dtype.name == "kFloat32"
-    assert dtype.data_type is llir.DataType.TORCH_SCALAR_TYPE
 
-    assert pointer.var.type is llir.DataType.PTR_FLOAT32
     assert pointer.var.is_ptr is False
     assert pointer.var.is_restrict is False
     assert pointer.var.tensor_access is None
-    assert type(pointer.value) is llir.MemberCall
-    data_ptr = cast(llir.MemberCall, pointer.value)
-    assert data_ptr.member == "data_ptr"
-    assert data_ptr.template_args == (llir.DataType.FLOAT32,)
-    assert data_ptr.args == ()
-    assert type(data_ptr.base) is llir.Var
-    assert data_ptr.base.name == "Result_values_torch"
-    assert data_ptr.base.type is llir.DataType.TORCH_TENSOR
-    assert data_ptr.base.is_ptr is False
-    assert data_ptr.base.is_restrict is False
-    assert data_ptr.base.tensor_access is None
-    assert owner.var is not data_ptr.base
+    _, data = assert_result_array_pointer(
+        pointer,
+        "Result_values_data",
+        llir.DataType.PTR_FLOAT32,
+        "Result_values_array",
+        llir.DataType.FLOAT32,
+    )
+    assert owner.var is not data.base
 
     expected = [
         llir.VarInit(
-            llir.Var("Result_values_torch", llir.DataType.TORCH_TENSOR),
+            llir.Var("Result_values_array", llir.DataType.SCORCH_ARRAY),
             llir.FunctionCall(
-                "torch::empty",
+                "::scorch_array_empty",
                 (
-                    llir.Array(
-                        (llir.Var(f"_total{leaf_level}", llir.DataType.INT64),),
-                        llir.DataType.INT64,
+                    llir.Var(
+                        llir.KERNEL_CALL, llir.DataType.CONST_PTR_SCORCH_KERNEL_CALL
                     ),
-                    llir.QualifiedName(
-                        "torch",
-                        "kFloat32",
-                        llir.DataType.TORCH_SCALAR_TYPE,
-                    ),
+                    llir.Var(f"_total{leaf_level}", llir.DataType.INT64),
                 ),
+                (llir.DataType.FLOAT32,),
             ),
         ),
         llir.VarInit(
             llir.Var("Result_values_data", llir.DataType.PTR_FLOAT32),
             llir.MemberCall(
-                llir.Var("Result_values_torch", llir.DataType.TORCH_TENSOR),
-                "data_ptr",
+                llir.Var("Result_values_array", llir.DataType.SCORCH_ARRAY),
+                "data",
                 (llir.DataType.FLOAT32,),
             ),
         ),
     ]
     assert first_values == expected
     assert [LLIRLowerer().lower_llir(value) for value in first_values] == [
-        "torch::Tensor Result_values_torch = "
-        f"torch::empty({{_total{leaf_level}}}, torch::kFloat32);",
-        "float* Result_values_data = Result_values_torch.data_ptr<float>();",
+        "::scorch_array Result_values_array = "
+        f"::scorch_array_empty<float>(scorch_call, _total{leaf_level});",
+        "float* Result_values_data = Result_values_array.data<float>();",
     ]
     assert not any(
-        "Result_values_torch" in code or "Result_values_data" in code
+        "Result_values_array" in code or "Result_values_data" in code
         for code in _raw_codes(first.statements)
     )
 
@@ -1511,18 +1441,17 @@ def test_compressed_value_allocation_is_typed_ordered_and_detached(
         )
     assert value_indices[-1] < fill_index
 
-    owner.var.name = "owned_values_torch"
+    owner.var.name = "owned_values_array"
     total.name = "owned_total"
-    cast(llir.Var, data_ptr.base).name = "owned_receiver"
+    cast(llir.Var, data.base).name = "owned_receiver"
     assert [value.var.name for value in second_values] == [
-        "Result_values_torch",
+        "Result_values_array",
         "Result_values_data",
     ]
     second_empty = cast(llir.FunctionCall, second_values[0].value)
-    second_extent = cast(llir.Array, second_empty.args[0])
-    assert cast(llir.Var, second_extent.values[0]).name == f"_total{leaf_level}"
+    assert cast(llir.Var, second_empty.args[1]).name == f"_total{leaf_level}"
     second_call = cast(llir.MemberCall, second_values[1].value)
-    assert cast(llir.Var, second_call.base).name == "Result_values_torch"
+    assert cast(llir.Var, second_call.base).name == "Result_values_array"
     assert totals[-1].var.name == f"_total{leaf_level}"
 
 
@@ -1531,12 +1460,12 @@ def test_compressed_value_allocation_is_typed_ordered_and_detached(
     [
         (
             (1,),
-            "{{}, {Result1_pos_torch, Result1_crd_torch}}",
+            "{{}, {Result1_pos_array, Result1_crd_array}}",
         ),
         (
             (1, 2),
-            "{{}, {Result1_pos_torch, Result1_crd_torch}, "
-            "{Result2_pos_torch, Result2_crd_torch}}",
+            "{{}, {Result1_pos_array, Result1_crd_array}, "
+            "{Result2_pos_array, Result2_crd_array}}",
         ),
     ],
 )
@@ -1552,15 +1481,11 @@ def test_compressed_result_assembly_reuses_frozen_abi_epilogue(
 
     first_tail = list(_result_assembly_tail(first.statements))
     second_tail = list(_result_assembly_tail(second.statements))
-    expected_tail = [
-        context.result_assembler.emit_result_declaration(),
-        *context.result_assembler.emit_storage_epilogue(),
-    ]
+    expected_tail = context.result_assembler.emit_storage_epilogue()
     expected_cpp = (
-        "Tensor Result;\n"
-        f"Result.storage.index.mode_indices = {expected_mode_indices};\n"
-        "Result.storage.value = Result_values_torch;\n"
-        "return Result;"
+        f"::scorch_result_assign(scorch_call, {expected_mode_indices}, "
+        "Result_values_array);\n"
+        "return;"
     )
 
     assert _structural_snapshot(first_tail) == _structural_snapshot(expected_tail)
@@ -1570,18 +1495,13 @@ def test_compressed_result_assembly_reuses_frozen_abi_epilogue(
     assert LLIRLowerer().lower_llir(first_tail) == expected_cpp
     assert LLIRLowerer().lower_llir(second_tail) == expected_cpp
     assert not any(
-        marker in code
+        "::scorch_result_assign" in code or code.strip().startswith("return")
         for code in _raw_codes(first.statements)
-        for marker in (
-            "Tensor Result;",
-            "storage.index.mode_indices",
-            "storage.value",
-            "return Result",
-        )
     )
 
-    first_modes = cast(llir.Assign, first_tail[1]).value
-    second_modes = cast(llir.Assign, second_tail[1]).value
+    # The level arrays, the hand-over's second argument after scorch_call.
+    first_modes = cast(llir.FunctionCallStmt, first_tail[0]).args[1]
+    second_modes = cast(llir.FunctionCallStmt, second_tail[0]).args[1]
     assert first_modes == second_modes
     assert hash(first_modes) == hash(second_modes)
     assert first_modes is not second_modes
@@ -2992,7 +2912,6 @@ def test_custom_parallel_policy_is_an_explicit_context_input() -> None:
         "result_dtype",
         "scalar_type",
         "pointer_type",
-        "torch_dtype_name",
     ),
     [
         (
@@ -3000,42 +2919,36 @@ def test_custom_parallel_policy_is_an_explicit_context_input() -> None:
             torch.float32,
             llir.DataType.FLOAT32,
             llir.DataType.PTR_FLOAT32,
-            "kFloat32",
         ),
         (
             "double",
             torch.float64,
             llir.DataType.FLOAT64,
             llir.DataType.PTR_FLOAT64,
-            "kFloat64",
         ),
         (
             "int32_t",
             torch.int32,
             llir.DataType.INT32,
             llir.DataType.PTR_INT_32,
-            "kInt32",
         ),
         (
             "int64_t",
             torch.int64,
             llir.DataType.INT64,
             llir.DataType.PTR_INT_64,
-            "kInt64",
         ),
         (
             "int8_t",
             torch.int8,
             llir.DataType.INT8,
             llir.DataType.PTR_INT8,
-            "kInt8",
         ),
         (
             "uint8_t",
             torch.uint8,
             llir.DataType.UINT8,
             llir.DataType.PTR_UINT8,
-            "kUInt8",
         ),
     ],
 )
@@ -3044,7 +2957,6 @@ def test_canonical_workspace_ctype_builds_typed_value_owner_and_borrow(
     result_dtype: torch.dtype,
     scalar_type: llir.DataType,
     pointer_type: llir.DataType,
-    torch_dtype_name: str,
 ) -> None:
     context = CompressedWhereOpenMPContext(
         result_name="Result",
@@ -3060,43 +2972,21 @@ def test_canonical_workspace_ctype_builds_typed_value_owner_and_borrow(
     )
 
     owner, pointer = _value_initializations(result.statements)
-    assert owner.var.type is llir.DataType.TORCH_TENSOR
-    assert type(owner.value) is llir.FunctionCall
-    empty = cast(llir.FunctionCall, owner.value)
-    assert empty.name == "torch::empty"
-    assert type(empty.args[0]) is llir.Array
-    extent = cast(llir.Array, empty.args[0])
-    assert extent.data_type is llir.DataType.INT64
-    assert type(extent.values) is tuple
-    assert len(extent.values) == 1
-    assert type(extent.values[0]) is llir.Var
-    total = cast(llir.Var, extent.values[0])
+    _, _, count = assert_result_array_owner(owner, "Result_values_array", scalar_type)
+    assert type(count) is llir.Var
+    total = cast(llir.Var, count)
     assert (total.name, total.type) == ("_total1", llir.DataType.INT64)
-    assert type(empty.args[1]) is llir.QualifiedName
-    dtype = cast(llir.QualifiedName, empty.args[1])
-    assert (dtype.namespace, dtype.name, dtype.data_type) == (
-        "torch",
-        torch_dtype_name,
-        llir.DataType.TORCH_SCALAR_TYPE,
-    )
-    assert pointer.var.type is pointer_type
-    assert type(pointer.value) is llir.MemberCall
-    data_ptr = cast(llir.MemberCall, pointer.value)
-    assert data_ptr.template_args == (scalar_type,)
-    assert data_ptr.args == ()
-    assert type(data_ptr.base) is llir.Var
-    assert (data_ptr.base.name, data_ptr.base.type) == (
-        "Result_values_torch",
-        llir.DataType.TORCH_TENSOR,
+    assert_result_array_pointer(
+        pointer, "Result_values_data", pointer_type, "Result_values_array", scalar_type
     )
     assert [LLIRLowerer().lower_llir(value) for value in (owner, pointer)] == [
-        "torch::Tensor Result_values_torch = "
-        f"torch::empty({{_total1}}, torch::{torch_dtype_name});",
+        "::scorch_array Result_values_array = "
+        f"::scorch_array_empty<{scalar_type.value}>(scorch_call, _total1);",
         f"{workspace_ctype}* Result_values_data = "
-        f"Result_values_torch.data_ptr<{workspace_ctype}>();",
+        f"Result_values_array.data<{workspace_ctype}>();",
     ]
     assert not any(
-        "Result_values_torch" in code or "Result_values_data" in code
+        "Result_values_array" in code or "Result_values_data" in code
         for code in _raw_codes(result.statements)
     )
     value_targets = [
@@ -3114,22 +3004,16 @@ def test_canonical_workspace_ctype_builds_typed_value_owner_and_borrow(
 
 
 @pytest.mark.parametrize(
-    ("workspace_ctype", "result_dtype", "torch_dtype", "pointer_type"),
+    ("workspace_ctype", "result_dtype", "pointer_type"),
     [
-        ("int", torch.int32, "torch::kInt32", llir.DataType.PTR_INT),
-        ("long long", torch.int64, "torch::kInt64", llir.DataType.NO_TYPE),
-        (
-            "custom_scalar",
-            torch.float32,
-            "torch::kFloat32",
-            llir.DataType.NO_TYPE,
-        ),
+        ("int", torch.int32, llir.DataType.PTR_INT),
+        ("long long", torch.int64, llir.DataType.NO_TYPE),
+        ("custom_scalar", torch.float32, llir.DataType.NO_TYPE),
     ],
 )
 def test_noncanonical_workspace_ctype_preserves_exact_raw_value_allocation(
     workspace_ctype: str,
     result_dtype: torch.dtype,
-    torch_dtype: str,
     pointer_type: llir.DataType,
 ) -> None:
     context = CompressedWhereOpenMPContext(
@@ -3149,13 +3033,16 @@ def test_noncanonical_workspace_ctype_preserves_exact_raw_value_allocation(
     allocations = [
         code
         for code in _raw_codes(result.statements)
-        if "torch::Tensor Result_values_torch" in code
+        if "::scorch_array Result_values_array" in code
     ]
+    # The spelled type itself: csrc/kernel_runtime.h numbers it by kind and width, and
+    # one it has no number for (custom_scalar) does not compile.
     assert allocations == [
-        "torch::Tensor Result_values_torch = "
-        f"torch::empty({{(long long)_total1}}, {torch_dtype});\n"
+        "::scorch_array Result_values_array = "
+        f"::scorch_array_empty<{workspace_ctype}>({llir.RAW_KERNEL_CALL}, "
+        "(int64_t)_total1);\n"
         f"  {workspace_ctype}* Result_values_data = "
-        f"Result_values_torch.data_ptr<{workspace_ctype}>();"
+        f"Result_values_array.data<{workspace_ctype}>();"
     ]
     value_targets = [
         cast(llir.ArrayAccess, assignment.var)
@@ -3611,7 +3498,7 @@ def test_generated_first_position_allocation_fails_closed_at_owner(
         (
             "extent_metadata",
             "invalid_tensor_access_metadata",
-            ("value", "args", "[0]", "values", "[0]", "tensor_access"),
+            ("value", "args", "[1]", "tensor_access"),
         ),
     ),
 )
@@ -3651,8 +3538,7 @@ def test_generated_compressed_coordinate_allocations_fail_closed_at_owner(
                     owner.value = unknown
                 else:
                     empty = cast(llir.FunctionCall, owner.value)
-                    extent = cast(llir.Array, empty.args[0])
-                    total = cast(llir.Var, extent.values[0])
+                    total = cast(llir.Var, empty.args[1])
                     total.tensor_access = object()  # type: ignore[assignment]
                 injected.append(malformation)
             super().walk(value)
@@ -3685,7 +3571,7 @@ def test_generated_compressed_coordinate_allocations_fail_closed_at_owner(
         (
             "extent_add_operator",
             "invalid_add_operator",
-            ("value", "args", "[0]", "values", "[0]", "op"),
+            ("value", "args", "[1]", "op"),
         ),
         (
             "sentinel_metadata",
@@ -3734,8 +3620,7 @@ def test_generated_deeper_position_allocations_fail_closed_at_owner(
                     owner.value = unknown
                 elif malformation == "extent_add_operator":
                     empty = cast(llir.FunctionCall, owner.value)
-                    extent = cast(llir.Array, empty.args[0])
-                    cardinality = cast(llir.Add, extent.values[0])
+                    cardinality = cast(llir.Add, empty.args[1])
                     object.__setattr__(cardinality, "op", "-")
                 else:
                     target = cast(llir.ArrayAccess, sentinel.var)
@@ -3771,12 +3656,12 @@ def test_generated_deeper_position_allocations_fail_closed_at_owner(
         (
             "extent_metadata",
             "invalid_tensor_access_metadata",
-            ("value", "args", "[0]", "values", "[0]", "tensor_access"),
+            ("value", "args", "[1]", "tensor_access"),
         ),
         (
-            "dtype_data_type",
-            "invalid_qualified_name_data_type",
-            ("value", "args", "[1]", "data_type"),
+            "element_template_arg",
+            "invalid_function_call_template_arg",
+            ("value", "template_args", "[0]"),
         ),
     ),
 )
@@ -3814,12 +3699,10 @@ def test_generated_value_allocation_fails_closed_at_compressed_owner(
                     object.__setattr__(unknown, "args", empty.args)
                     owner.value = unknown
                 elif malformation == "extent_metadata":
-                    extent = cast(llir.Array, empty.args[0])
-                    total = cast(llir.Var, extent.values[0])
+                    total = cast(llir.Var, empty.args[1])
                     total.tensor_access = object()  # type: ignore[assignment]
                 else:
-                    dtype = cast(llir.QualifiedName, empty.args[1])
-                    object.__setattr__(dtype, "data_type", object())
+                    object.__setattr__(empty, "template_args", (object(),))
                 injected.append(malformation)
             super().walk(value)
 
@@ -4142,44 +4025,30 @@ def test_production_ds_generated_cpp_locks_typed_offset_family(
     lowered = lowerer.lower_IndexStmt(cin)
     assert type(lowered) is llir.Function
     function = cast(llir.Function, lowered)
-    declaration, mode_indices, values, return_statement = _result_assembly_tail(
-        function.body
-    )
-    assert type(declaration) is llir.VarDecl
-    assert type(mode_indices) is llir.Assign
-    assert type(values) is llir.Assign
+    hand_over, return_statement = _result_assembly_tail(function.body)
+    assert hand_over.name == "::scorch_result_assign"
     assert type(return_statement) is llir.Return
     assert not any(
-        marker in code
+        "::scorch_result_assign" in code or code.strip().startswith("return")
         for code in _raw_codes(function.body)
-        for marker in (
-            "Tensor SparseProduct;",
-            "storage.index.mode_indices",
-            "storage.value",
-            "return SparseProduct",
-        )
     )
     assert [cast(llir.Var, argument).name for argument in function.args] == [
-        "result_shape",
-        "SparseLeft_shape",
-        "SparseLeft_mode_indices",
-        "SparseLeft_values",
-        "SparseRight_shape",
-        "SparseRight_mode_indices",
-        "SparseRight_values",
+        llir.KERNEL_CALL
     ]
-    assert all(
-        type(statement) is llir.FunctionCallStmt for statement in function.body[:3]
-    )
-    validation = [
-        LLIRLowerer().lower_llir(statement) for statement in function.body[:3]
+    # The function opens with its shapes, read through the call; the checks its entry
+    # made before are scorch_ops', against the interface table.
+    head = [LLIRLowerer().lower_llir(statement) for statement in function.body[:3]]
+    assert head == [
+        "scorch_native::span<const int64_t> result_shape = ::scorch_result_shape(scorch_call, 2);",
+        "scorch_native::span<const int64_t> SparseLeft_shape = "
+        "::scorch_input_shape(scorch_call, 0, 2);",
+        "scorch_native::span<const int64_t> SparseRight_shape = "
+        "::scorch_input_shape(scorch_call, 1, 2);",
     ]
-    assert validation[0] == (
-        'scorch_native::validate_jit_result_shape(result_shape, {}, {0, 1}, "evaluate");'
-    )
-    assert '"SparseLeft"' in validation[1]
-    assert '"SparseRight"' in validation[2]
-    assert all("wksp" not in statement for statement in validation)
+    interface = function.interface
+    assert type(interface) is llir.KernelInterface
+    assert (interface.result_shape, interface.result_level_kinds) == ((), (0, 1))
+    assert [tensor.name for tensor in interface.inputs] == ["SparseLeft", "SparseRight"]
     production_base_loads = _base_offset_loads(function)
     assert [load.var.name for load in production_base_loads] == ["_base1"]
     production_access = cast(llir.ArrayAccess, production_base_loads[0].value)
@@ -4204,17 +4073,17 @@ def test_production_ds_generated_cpp_locks_typed_offset_family(
     assert [total.var.name for total in production_totals] == ["_total1"]
     production_values = _value_initializations(function)
     assert [value.var.name for value in production_values] == [
-        "SparseProduct_values_torch",
+        "SparseProduct_values_array",
         "SparseProduct_values_data",
     ]
     assert [LLIRLowerer().lower_llir(value) for value in production_values] == [
-        "torch::Tensor SparseProduct_values_torch = "
-        "torch::empty({_total1}, torch::kFloat32);",
+        "::scorch_array SparseProduct_values_array = "
+        "::scorch_array_empty<float>(scorch_call, _total1);",
         "float* SparseProduct_values_data = "
-        "SparseProduct_values_torch.data_ptr<float>();",
+        "SparseProduct_values_array.data<float>();",
     ]
     assert not any(
-        "SparseProduct_values_torch" in code or "SparseProduct_values_data" in code
+        "SparseProduct_values_array" in code or "SparseProduct_values_data" in code
         for code in _raw_codes(function)
     )
     production_bounds = _named_vars(production_family, "SparseLeft0_size")
@@ -4224,10 +4093,15 @@ def test_production_ds_generated_cpp_locks_typed_offset_family(
     cpp = LLIRLowerer().lower_llir(function)
 
     # 7387 with the entry's index-extent check (validate_jit_index_extents), one line;
-    # 7031 with row 15b's team, the pool's worker count, in both phase regions.
-    assert len(cpp) == 7031
+    # 7031 with row 15b's team, the pool's worker count, in both phase regions;
+    # 8275 as a kernel library (csrc/kernel_abi.h): its entry, input reads, result
+    # arrays and result, and the interface table after it, every other line as before.
+    # 8345 with the kernel-runtime helpers and the result array type named from the
+    # global namespace (::scorch_result_shape, ::scorch_array) and scorch_native::span
+    # for std::span (C++17); with those spellings reverted the text is the 8275 above.
+    assert len(cpp) == 8345
     assert hashlib.sha256(cpp.encode()).hexdigest() == (
-        "5359f5cf4465866516119130bddc6d784a37940f4a5218e859d6bf6b3975b553"
+        "b138c75325c38c2b084ca56c112572ea821aadad17795717b31b69d216b0ac04"
     )
     assert cpp.count("wksp.insert_unchecked(") == 2
     assert "wksp.insert(" not in cpp
@@ -4347,16 +4221,16 @@ def test_production_dss_generated_cpp_locks_typed_offset_family() -> None:
     ]
     production_values = _value_initializations(lowered)
     assert [value.var.name for value in production_values] == [
-        "Result_values_torch",
+        "Result_values_array",
         "Result_values_data",
     ]
     assert [LLIRLowerer().lower_llir(value) for value in production_values] == [
-        "torch::Tensor Result_values_torch = "
-        "torch::empty({_total2}, torch::kFloat32);",
-        "float* Result_values_data = Result_values_torch.data_ptr<float>();",
+        "::scorch_array Result_values_array = "
+        "::scorch_array_empty<float>(scorch_call, _total2);",
+        "float* Result_values_data = Result_values_array.data<float>();",
     ]
     assert not any(
-        "Result_values_torch" in code or "Result_values_data" in code
+        "Result_values_array" in code or "Result_values_data" in code
         for code in _raw_codes(lowered)
     )
     production_bounds = _named_vars(production_family, "Left0_size")
@@ -4368,10 +4242,16 @@ def test_production_dss_generated_cpp_locks_typed_offset_family() -> None:
     # 9092 with the entry's index-extent check (validate_jit_index_extents), one line;
     # 9452 with row 15b: the work estimate's eight stored-count reads,
     # X2_pos[X1_pos[X0_size]], become the clamped read of X2_pos (this kernel holds no
-    # workspace pool, so its teams are unchanged).
-    assert len(cpp) == 9452
+    # workspace pool, so its teams are unchanged); 11011 as a kernel library
+    # (csrc/kernel_abi.h): its entry, input reads, result arrays and result, the
+    # interface table after it, and the clamp's entry count read as X2_pos_length (the
+    # same array's length), every other line as before.
+    # 11105 with the kernel-runtime helpers and the result array type named from the
+    # global namespace (::scorch_result_shape, ::scorch_array) and scorch_native::span
+    # for std::span (C++17); with those spellings reverted the text is the 11011 above.
+    assert len(cpp) == 11105
     assert hashlib.sha256(cpp.encode()).hexdigest() == (
-        "9b515d2c3d7cdd445a42471ccd1032df7241070a8849b44d90ab13c6b224477e"
+        "1af9ea3dc203875f35791b2e8369cb74af4178437c3b1c03f88edaf6280883bc"
     )
     assert cpp.count("wksp.insert(") == 2
     assert "wksp.insert_unchecked(" not in cpp
@@ -4422,20 +4302,25 @@ def test_production_ds_float64_locks_typed_value_source() -> None:
     values = _value_initializations(lowered)
 
     assert [LLIRLowerer().lower_llir(value) for value in values] == [
-        "torch::Tensor Result_values_torch = "
-        "torch::empty({_total1}, torch::kFloat64);",
-        "double* Result_values_data = Result_values_torch.data_ptr<double>();",
+        "::scorch_array Result_values_array = "
+        "::scorch_array_empty<double>(scorch_call, _total1);",
+        "double* Result_values_data = Result_values_array.data<double>();",
     ]
     assert not any(
-        "Result_values_torch" in code or "Result_values_data" in code
+        "Result_values_array" in code or "Result_values_data" in code
         for code in _raw_codes(lowered)
     )
     cpp = LLIRLowerer().lower_llir(lowered)
     # 6538 with the entry's index-extent check (validate_jit_index_extents), one line;
-    # 6266 with row 15b's team, the pool's worker count, in both phase regions.
-    assert len(cpp) == 6266
+    # 6266 with row 15b's team, the pool's worker count, in both phase regions;
+    # 7623 as a kernel library (csrc/kernel_abi.h): its entry, input reads, result
+    # arrays and result, and the interface table after it, every other line as before.
+    # 7693 with the kernel-runtime helpers and the result array type named from the
+    # global namespace (::scorch_result_shape, ::scorch_array) and scorch_native::span
+    # for std::span (C++17); with those spellings reverted the text is the 7623 above.
+    assert len(cpp) == 7693
     assert hashlib.sha256(cpp.encode()).hexdigest() == (
-        "547e530fc761e78c051f2f27bc07d8526c736596941563f4a58b1247c96c7ed2"
+        "67b3df448c829dc9bbdbb2844627dc1d62dd1ed282339074b6ea775644cc6f8f"
     )
 
 
@@ -4529,46 +4414,29 @@ def test_production_workspace_view_borrow_is_structured_typed_and_byte_exact() -
 
 
 @pytest.mark.parametrize(
-    ("dtype", "scalar_type", "pointer_type", "torch_dtype_name", "ctype"),
+    ("dtype", "scalar_type", "pointer_type", "ctype"),
     [
-        (
-            torch.int8,
-            llir.DataType.INT8,
-            llir.DataType.PTR_INT8,
-            "kInt8",
-            "int8_t",
-        ),
-        (
-            torch.uint8,
-            llir.DataType.UINT8,
-            llir.DataType.PTR_UINT8,
-            "kUInt8",
-            "uint8_t",
-        ),
+        (torch.int8, llir.DataType.INT8, llir.DataType.PTR_INT8, "int8_t"),
+        (torch.uint8, llir.DataType.UINT8, llir.DataType.PTR_UINT8, "uint8_t"),
     ],
 )
 def test_production_ds_narrow_integer_values_are_structured(
     dtype: torch.dtype,
     scalar_type: llir.DataType,
     pointer_type: llir.DataType,
-    torch_dtype_name: str,
     ctype: str,
 ) -> None:
     lowered = _lower_production_ds(dtype)
     owner, pointer = _value_initializations(lowered)
 
-    assert owner.var.type is llir.DataType.TORCH_TENSOR
-    empty = cast(llir.FunctionCall, owner.value)
-    qualified = cast(llir.QualifiedName, empty.args[1])
-    assert qualified.name == torch_dtype_name
-    assert qualified.data_type is llir.DataType.TORCH_SCALAR_TYPE
-    assert pointer.var.type is pointer_type
-    data_ptr = cast(llir.MemberCall, pointer.value)
-    assert data_ptr.template_args == (scalar_type,)
+    assert_result_array_owner(owner, "Result_values_array", scalar_type)
+    assert_result_array_pointer(
+        pointer, "Result_values_data", pointer_type, "Result_values_array", scalar_type
+    )
     assert [LLIRLowerer().lower_llir(value) for value in (owner, pointer)] == [
-        "torch::Tensor Result_values_torch = "
-        f"torch::empty({{_total1}}, torch::{torch_dtype_name});",
-        f"{ctype}* Result_values_data = " f"Result_values_torch.data_ptr<{ctype}>();",
+        "::scorch_array Result_values_array = "
+        f"::scorch_array_empty<{ctype}>(scorch_call, _total1);",
+        f"{ctype}* Result_values_data = Result_values_array.data<{ctype}>();",
     ]
     value_targets = [
         cast(llir.ArrayAccess, assignment.var)
@@ -4583,7 +4451,7 @@ def test_production_ds_narrow_integer_values_are_structured(
         cast(llir.Var, target.array).type is pointer_type for target in value_targets
     )
     assert not any(
-        "Result_values_torch" in code or "Result_values_data" in code
+        "Result_values_array" in code or "Result_values_data" in code
         for code in _raw_codes(lowered)
     )
 
@@ -4632,6 +4500,7 @@ def _expected_pool_thread_count_value() -> llir.FunctionCall:
                 type=llir.DataType.NO_TYPE,
             ),
         ],
+        local_callable=False,
     )
 
 
@@ -4717,7 +4586,7 @@ def test_ds_transform_builds_the_typed_workspace_pool_construction() -> None:
     assert type(emplace.args) is tuple
     assert emplace.args == (
         llir.ArrayAccess(
-            array=llir.Var(name="result_shape", type=llir.DataType.STD_VECTOR_INT),
+            array=llir.Var(name="result_shape", type=llir.DataType.INT64_SPAN),
             index=llir.Literal(1, llir.DataType.INT64),
         ),
         llir.Literal(True, llir.DataType.BOOL),

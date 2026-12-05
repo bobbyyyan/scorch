@@ -746,7 +746,7 @@ def test_hand_built_program_lowers_and_matches_pipeline_source():
         (((4, 5), torch.float32),),
         compile_options=auto_options(False),
     )
-    assert cpp_source == kernel.cpp_source
+    assert cpp_source == kernel.generated_source
 
 
 def test_hand_built_program_executes_on_the_oracle():

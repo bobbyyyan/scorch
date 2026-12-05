@@ -116,7 +116,9 @@ def test_float64_kernel_is_the_float32_kernel_with_the_scalar_respelled(
 
     assert "double" not in float32_cpp
     assert float64_cpp == (
-        float32_cpp.replace("float", "double").replace("kFloat32", "kFloat64")
+        float32_cpp.replace("float", "double").replace(
+            "SCORCH_KERNEL_FLOAT32", "SCORCH_KERNEL_FLOAT64"
+        )
     )
 
 

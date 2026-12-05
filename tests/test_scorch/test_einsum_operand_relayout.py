@@ -543,8 +543,8 @@ class Blocked(Exception):
 
 captured = {}
 
-def capture(header, cpp, *args, **kwargs):
-    captured["main"] = cpp
+def capture(header, generated, *args, **kwargs):
+    captured["main"] = generated.text
     raise Blocked()
 
 ops._prepare_generated_kernel_build = capture

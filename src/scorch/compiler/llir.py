@@ -2,7 +2,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import List, Optional, Any, Union, TypeVar, Sequence, Tuple, cast
+from typing import Any, FrozenSet, List, Optional, Sequence, Tuple, TypeVar, Union, cast
 
 import torch
 
@@ -103,19 +103,19 @@ class DataType(Enum):
     FLOAT64 = "double"
     VOID = "void"
     STRING = "std::string"
-    TORCH_TENSOR = "torch::Tensor"
-    TORCH_SCALAR_TYPE = "torch::ScalarType"
-    TORCH_FLOAT32 = "torch::kFloat32"
-    TORCH_FLOAT64 = "torch::kFloat64"
-    TORCH_INT32 = "torch::kInt32"
-    TORCH_INT64 = "torch::kInt64"
-    TORCH_INT8 = "torch::kInt8"
-    TORCH_UINT8 = "torch::kUInt8"
-    TACO_TENSOR = "Tensor"
+    # csrc/kernel_runtime.h and kernel_abi.h: the call a generated kernel receives, one
+    # shape there, and one result array.
+    CONST_PTR_SCORCH_KERNEL_CALL = "const ScorchKernelCall*"
+    # csrc/kernel_support.h: C++17 has no std::span.
+    INT64_SPAN = "scorch_native::span<const int64_t>"
+    # Qualified, as the helpers' calls are (torch_cpp_abi.RESULT_SHAPE_HELPER), so that no
+    # variable of a kernel hides the type.
+    SCORCH_ARRAY = "::scorch_array"
+    # One result level's arrays, as scorch_result_assign takes them.
+    SCORCH_RESULT_LEVEL = "std::initializer_list<::scorch_array>"
     NO_TYPE = "NO_TYPE"
     COO_WORKSPACE_INT = "coo_workspace<int>"
     COO_WORKSPACE_FLOAT32 = "coo_workspace<float>"
-    COO_WORKSPACE_TORCH_FLOAT32 = "coo_workspace<torch::kFloat32>"
     # "coo_workspace<type, dim_size>"
     COO_WORKSPACE_INT_1 = "coo_workspace<int, 1>"
     COO_WORKSPACE_INT_2 = "coo_workspace<int, 2>"
@@ -160,8 +160,6 @@ class DataType(Enum):
     STD_VECTOR_FLOAT64 = "std::vector<double>"
     STD_VECTOR_INT8 = "std::vector<int8_t>"
     STD_VECTOR_UINT8 = "std::vector<uint8_t>"
-    STD_VECTOR_TORCH_TENSOR = "std::vector<torch::Tensor>"
-    STD_VECTOR_2D_TORCH_TENSOR = "std::vector<std::vector<torch::Tensor>>"
     ARRAY_INT = "int[]"
 
     # Owned per-worker sparse workspace pools, one member per recognized
@@ -231,14 +229,6 @@ class DataType(Enum):
     CONST_PTR_UINT8 = "const uint8_t*"
     CONST_PTR_FLOAT32 = "const float*"
     CONST_PTR_FLOAT64 = "const double*"
-    PTR_TORCH_FLOAT32 = "torch::kFloat32*"
-    PTR_TORCH_FLOAT64 = "torch::kFloat64*"
-    PTR_TORCH_INT32 = "torch::kInt32*"
-    PTR_TORCH_INT64 = "torch::kInt64*"
-    PTR_TORCH_INT8 = "torch::kInt8*"
-    PTR_TORCH_UINT8 = "torch::kUInt8*"
-    PTR_TORCH_TENSOR = "torch::Tensor*"
-    PTR_TENSOR = "Tensor*"
     PTR_VOID = "void*"
 
     # CONSTEXPR types
@@ -423,8 +413,6 @@ _DIRECT_INIT_DATA_TYPES = frozenset(
         DataType.STD_VECTOR_FLOAT64,
         DataType.STD_VECTOR_INT8,
         DataType.STD_VECTOR_UINT8,
-        DataType.STD_VECTOR_TORCH_TENSOR,
-        DataType.STD_VECTOR_2D_TORCH_TENSOR,
     }
 )
 
@@ -440,6 +428,114 @@ _PACKAGED_HEADER_OF_TYPE = {
     DataType.STD_VECTOR_COO_WORKSPACE_OWNER_1D_INT8: "workspace_pool.h",
     DataType.STD_VECTOR_COO_WORKSPACE_OWNER_1D_UINT8: "workspace_pool.h",
 }
+
+#: Every packaged header a kernel's source can hold (``DataType.packaged_header``).
+PACKAGED_HEADERS: FrozenSet[str] = frozenset(_PACKAGED_HEADER_OF_TYPE.values())
+
+# The C++ keywords and alternative tokens, with those of the language's technical
+# specifications (transactional memory, reflection), which a compiler may enable: an
+# identifier is never one of them.
+CPP_KEYWORDS: FrozenSet[str] = frozenset(
+    {
+        "alignas",
+        "alignof",
+        "and",
+        "and_eq",
+        "asm",
+        "atomic_cancel",
+        "atomic_commit",
+        "atomic_noexcept",
+        "auto",
+        "bitand",
+        "bitor",
+        "bool",
+        "break",
+        "case",
+        "catch",
+        "char",
+        "char16_t",
+        "char32_t",
+        "char8_t",
+        "class",
+        "co_await",
+        "co_return",
+        "co_yield",
+        "compl",
+        "concept",
+        "const",
+        "const_cast",
+        "consteval",
+        "constexpr",
+        "constinit",
+        "continue",
+        "decltype",
+        "default",
+        "delete",
+        "do",
+        "double",
+        "dynamic_cast",
+        "else",
+        "enum",
+        "explicit",
+        "export",
+        "extern",
+        "false",
+        "float",
+        "for",
+        "friend",
+        "goto",
+        "if",
+        "inline",
+        "int",
+        "long",
+        "mutable",
+        "namespace",
+        "new",
+        "noexcept",
+        "not",
+        "not_eq",
+        "nullptr",
+        "operator",
+        "or",
+        "or_eq",
+        "private",
+        "protected",
+        "public",
+        "reflexpr",
+        "register",
+        "reinterpret_cast",
+        "requires",
+        "return",
+        "short",
+        "signed",
+        "sizeof",
+        "static",
+        "static_assert",
+        "static_cast",
+        "struct",
+        "switch",
+        "synchronized",
+        "template",
+        "this",
+        "thread_local",
+        "throw",
+        "true",
+        "try",
+        "typedef",
+        "typeid",
+        "typename",
+        "union",
+        "unsigned",
+        "using",
+        "virtual",
+        "void",
+        "volatile",
+        "wchar_t",
+        "while",
+        "xor",
+        "xor_eq",
+    }
+)
 
 
 class TensorAccessRole(Enum):
@@ -809,9 +905,9 @@ class Increment(Stmt):
 
 
 class Return(Stmt):
-    """A return statement."""
+    """A return statement; ``value`` is None in a function that returns nothing."""
 
-    def __init__(self, value: Expr):
+    def __init__(self, value: Optional[Expr] = None):
         self.value = value
 
 
@@ -958,10 +1054,19 @@ class BlankLine(Stmt):
 
 @dataclass(frozen=False)
 class RawStmt(Stmt):
-    """A raw statement emitted verbatim."""
+    """A raw statement emitted verbatim, except that each ``RAW_KERNEL_CALL`` character in
+    ``code`` is the kernel's parameter, written as codegen spells it in the function the
+    statement is rendered in (``KERNEL_CALL``).
+
+    ``declares`` names every variable ``code`` declares in the block the statement is
+    rendered in (not those of blocks inside ``code``). Codegen cannot read declarations
+    out of C++ text, and checks these names as it checks the declarations of other
+    statements: a variable that hides another of the same name is refused.
+    """
 
     code: str
     add_semicolon: bool = True
+    declares: Tuple[str, ...] = ()
 
 
 class Continue(Stmt):
@@ -978,10 +1083,74 @@ class Break(Stmt):
         pass
 
 
+@dataclass(frozen=True)
+class KernelTensorInterface:
+    """One input of a generated kernel, as csrc/kernel_abi.h's
+    ``ScorchKernelTensorInterface`` states it: the constants scorch_ops validates the
+    input with (``scorch_native::validate_jit_tensor``).
+
+    ``dtype`` is a ``ScorchKernelDtype`` enumerator name; ``level_kinds`` are
+    ``scorch_native::LevelKind`` codes; ``shape`` is empty when the extents are not
+    compiled in.
+    """
+
+    name: str
+    dtype: str
+    level_kinds: Tuple[int, ...]
+    mode_order: Tuple[int, ...]
+    shape: Tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class KernelInterface:
+    """What a generated kernel library exports beside its function: the table
+    scorch_ops reads to validate and call it (csrc/kernel_abi.h,
+    ``ScorchKernelInterface``).
+
+    ``result_level_types`` are ``ScorchKernelLevelType`` codes, which fix the result's
+    array slots; ``result_level_kinds`` are the validator's codes for the result
+    (``DenseBoundedInKernel`` included).  ``extra_dtype`` is a ``ScorchKernelDtype``
+    enumerator name, or None without post-op tensors.  ``extent_bindings`` holds the
+    index-extent check's ``(index, argument, level)`` triples, flattened; the check is
+    absent when it is empty.
+    """
+
+    function_name: str
+    result_level_types: Tuple[int, ...]
+    result_level_kinds: Tuple[int, ...]
+    result_shape: Tuple[int, ...]
+    inputs: Tuple[KernelTensorInterface, ...]
+    extra_names: Tuple[str, ...] = ()
+    extra_dtype: Optional[str] = None
+    extent_argument_names: Tuple[str, ...] = ()
+    extent_index_names: Tuple[str, ...] = ()
+    extent_bindings: Tuple[int, ...] = ()
+
+
+#: The LLIR name of a generated kernel's parameter, the call scorch_ops passes
+#: (csrc/kernel_abi.h, ``ScorchKernelCall``), whose type
+#: ``DataType.CONST_PTR_SCORCH_KERNEL_CALL`` no other variable has. The name is not a C++
+#: identifier, so no tensor, index or workspace name, nor any name lowering derives from
+#: one, equals it, and a pass that finds variables by name cannot take the parameter for a
+#: program variable. Codegen spells it with an identifier that nothing else in the kernel's
+#: function uses (``codegen.LLIRLowerer.lower_function_definition``).
+KERNEL_CALL = "@scorch_call"
+
+#: Where a ``RawStmt``'s text uses the kernel's parameter: the NUL character, which no C++
+#: source text holds (a string literal spells one as an escape, and codegen refuses it in
+#: a literal's value), so no other text of a statement, a quoted string's included, is
+#: read as the parameter. A raw statement's text is otherwise emitted as it is.
+RAW_KERNEL_CALL = "\x00"
+
+
 class Function(Stmt):
     """
     A function definition.
     return_type, function name, argument variables
+
+    ``interface`` is set on a generated kernel's function: codegen then emits it as the
+    kernel library's body function and exports the interface table and the entry point
+    after it (csrc/kernel_abi.h).
     """
 
     def __init__(
@@ -990,11 +1159,13 @@ class Function(Stmt):
         name: str,
         args: Sequence[Expr],
         body: List[Stmt],
+        interface: Optional[KernelInterface] = None,
     ):
         self.return_type: DataType = return_type
         self.name = name
         self.args = args
         self.body = body
+        self.interface = interface
 
 
 def _normalized_call_template_args(
@@ -1018,6 +1189,22 @@ def _normalized_call_template_args(
     return tuple(template_args)
 
 
+def _validated_local_callable(
+    name: str, local_callable: object, owner: str
+) -> Optional[bool]:
+    if local_callable is not None and type(local_callable) is not bool:
+        raise ScorchTypeError(
+            f"{owner}.local_callable must be None, True or False",
+            code="invalid_function_call_local_callable",
+        )
+    if local_callable and not name.isidentifier():
+        raise ScorchTypeError(
+            f"{owner} of a local callable names it by one identifier; got {name!r}",
+            code="invalid_function_call_local_callable",
+        )
+    return local_callable
+
+
 @dataclass(frozen=True, init=False, repr=False)
 class FunctionCall(Expr):
     """An immutable function call with tuple-owned expression arguments.
@@ -1025,17 +1212,41 @@ class FunctionCall(Expr):
     ``template_args`` mirrors :class:`MemberCall` exactly: explicit template
     arguments are typed ``DataType`` values, never spellings embedded in the
     call name.
+
+    ``local_callable`` says what a call by one identifier calls.
+
+    - None, the default: what C++'s lookup gives the call where it is written. Where
+      the innermost variable of that name in scope can hold a callable object (its
+      type is ``auto`` or unknown: a lambda, an object a factory returned, a raw
+      statement's declaration), the call calls that variable and is renamed with it.
+      Where no variable of that name is in scope, or the innermost one has a type no
+      call can apply to (an arithmetic type, a pointer to data, an array, a workspace),
+      it calls the function of that name declared outside the generated function, and
+      every variable of that name in scope there is given another name. Codegen
+      refuses the call (``ambiguous_function_call``) when the innermost variable cannot
+      be called and one further out can: the call means neither in C++.
+    - False: the function of that name declared outside the generated function (the C
+      library's ``memcpy``, OpenMP's ``omp_get_thread_num``, a helper of the kernel
+      runtime, a compiler builtin). Every variable of that name in scope at the call,
+      in the call's block or any enclosing one, a lambda's captures included, would
+      hide the function from the call in C++, so codegen gives each another name.
+    - True: a callable object the generated function declares and that is in scope at
+      the call. The call is a use of the innermost variable of that name and is renamed
+      with it; codegen refuses the call (``local_callable_not_in_scope``) when no such
+      variable is in scope.
     """
 
     name: str
     template_args: Tuple[DataType, ...]
     args: Tuple[Expr, ...]
+    local_callable: Optional[bool] = None
 
     def __init__(
         self,
         name: str,
         args: Optional[Sequence[Expr]] = None,
         template_args: Optional[Sequence[DataType]] = None,
+        local_callable: Optional[bool] = None,
     ) -> None:
         if type(name) is not str or not name.strip():
             raise ScorchTypeError(
@@ -1062,15 +1273,25 @@ class FunctionCall(Expr):
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "template_args", normalized_template_args)
         object.__setattr__(self, "args", normalized_args)
+        object.__setattr__(
+            self,
+            "local_callable",
+            _validated_local_callable(name, local_callable, "FunctionCall"),
+        )
 
 
 @dataclass(frozen=True, init=False, repr=False)
 class FunctionCallStmt(Stmt):
-    """An immutable call statement with tuple-owned expression arguments."""
+    """An immutable call statement with tuple-owned expression arguments.
+
+    ``local_callable`` says what a call by one identifier calls, as for
+    :class:`FunctionCall`.
+    """
 
     name: str
     template_args: Tuple[DataType, ...]
     args: Tuple[Expr, ...]
+    local_callable: Optional[bool] = None
     result_storage: Optional[ResultStorageMetadata] = field(
         default=None,
         compare=False,
@@ -1083,6 +1304,7 @@ class FunctionCallStmt(Stmt):
         args: Optional[Sequence[Expr]] = None,
         template_args: Optional[Sequence[DataType]] = None,
         result_storage: Optional[ResultStorageMetadata] = None,
+        local_callable: Optional[bool] = None,
     ) -> None:
         if type(name) is not str or not name.strip():
             raise ScorchTypeError(
@@ -1109,6 +1331,11 @@ class FunctionCallStmt(Stmt):
         object.__setattr__(self, "name", name)
         object.__setattr__(self, "template_args", normalized_template_args)
         object.__setattr__(self, "args", normalized_args)
+        object.__setattr__(
+            self,
+            "local_callable",
+            _validated_local_callable(name, local_callable, "FunctionCallStmt"),
+        )
         object.__setattr__(
             self,
             "result_storage",

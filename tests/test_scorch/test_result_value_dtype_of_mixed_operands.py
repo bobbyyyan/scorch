@@ -101,7 +101,7 @@ def stored_value_type(source, result):
 
     matched = re.search(
         rf"std::vector<(\w+)> {result}_values;|"
-        rf"{result}_values_torch\.data_ptr<(\w+)>\(\)",
+        rf"::scorch_array {result}_values_array = ::scorch_array_empty<(\w+)>\(",
         source,
     )
     assert matched, f"no value storage for {result}"
@@ -156,8 +156,9 @@ def test_addition_stores_the_common_type(
 
     common = torch.promote_types(left_dtype, right_dtype)
     assert stored_value_type(source, "A") == C_TYPE[common]
-    assert f"B_val = B_values.data_ptr<{C_TYPE[left_dtype]}>();" in source
-    assert f"C_val = C_values.data_ptr<{C_TYPE[right_dtype]}>();" in source
+    left_type, right_type = C_TYPE[left_dtype], C_TYPE[right_dtype]
+    assert f"B_val = ::scorch_input_values<{left_type}>(scorch_call, 0);" in source
+    assert f"C_val = ::scorch_input_values<{right_type}>(scorch_call, 1);" in source
 
 
 @pytest.mark.parametrize(("left_dtype", "right_dtype"), MIXED)

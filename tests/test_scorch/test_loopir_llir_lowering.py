@@ -414,7 +414,7 @@ def test_a_forged_dense_result_permutation_is_level_mapped(regblock_enabled):
         compile_options=options,
         compilation_context=context,
     )
-    source = _lower_generated_llir(function, options, context)
+    source = _lower_generated_llir(function, options, context).text
     assert "int pC0 = j;" in source
     assert "int pC1 = pC0 * C1_size + i;" in source
 
@@ -745,7 +745,10 @@ def test_sparse_structural_activation_union_assembly():
     assert "pA1 += (int)(j_A == j);" in source
     assert "while (pA1 < pA1_end) {" in source
     assert "while (pB1 < pB1_end) {" in source
-    assert "scorch_tensor_from_vector(std::move(C1_pos), torch::kInt);" in source
+    assert (
+        "::scorch_array C1_pos_array = "
+        "::scorch_array_from_vector(scorch_call, std::move(C1_pos));"
+    ) in source
 
 
 def test_sparse_structural_activation_merged_dense_policy():
@@ -2476,8 +2479,8 @@ def test_panel_structural_activation_is_never_waived():
     pointer."""
 
     cpp = scheduled_panel_cpp(width=3)
-    body_start = cpp.index("{")
-    prologue = cpp[body_start : cpp.index("scorch_native::validate_jit_result_shape")]
+    body_start = cpp.index("SCORCH_KERNEL_BODY void evaluate(")
+    prologue = cpp[body_start : cpp.index("= ::scorch_result_shape(scorch_call")]
     assert "// Initialize j panel tile size" in prologue
     assert "constexpr int kTile_j = 3;" in prologue
     assert "for (int64_t j_out = 0; j_out < B0_size; j_out += kTile_j) {" in cpp
@@ -3731,11 +3734,23 @@ _HEAP_REVIEW_CONTROL_AND_EFFECT_MUTATIONS = {
     "guarded_call_protected_argument",
     "member_call_protected_argument",
     "member_call_expression_protected_argument",
-    "forged_result_shape_validation",
-    "duplicate_result_shape_validation",
-    "late_result_shape_validation",
-    "late_input_validation",
-    "extra_protected_torch_empty",
+    "forged_result_shape_binding",
+    "duplicate_result_shape_binding",
+    "late_result_shape_binding",
+    "late_input_shape_binding",
+    "extra_protected_result_array",
+}
+
+
+_HEAP_ENTRY_MUTATION_REASONS = {
+    "forged_result_shape_binding": "every shape read of the call in the canonical "
+    "entry binding block",
+    "duplicate_result_shape_binding": "duplicates C++ declaration 'result_shape'",
+    "late_result_shape_binding": "Var 'result_shape' is used before a visible "
+    "declaration",
+    "late_input_shape_binding": "Var 'A_shape' is used before a visible declaration",
+    "extra_protected_result_array": "may reach only the one canonical dense-result "
+    "array allocation",
 }
 
 
@@ -3807,7 +3822,7 @@ def _apply_heap_review_control_or_effect_mutation(
             llir.MemberCallStmt(
                 base=llir.Var(
                     "result_shape",
-                    llir.DataType.STD_VECTOR_INT,
+                    llir.DataType.INT64_SPAN,
                 ),
                 member="clear",
             ),
@@ -3816,13 +3831,13 @@ def _apply_heap_review_control_or_effect_mutation(
         function.body.insert(
             1,
             llir.VarInit(
-                llir.Var("review_shape", llir.DataType.STD_VECTOR_INT),
+                llir.Var("review_shape", llir.DataType.INT64_SPAN),
                 llir.FunctionCall(
                     "std::move",
                     (
                         llir.Var(
                             "result_shape",
-                            llir.DataType.STD_VECTOR_INT,
+                            llir.DataType.INT64_SPAN,
                         ),
                     ),
                 ),
@@ -3837,7 +3852,7 @@ def _apply_heap_review_control_or_effect_mutation(
                     llir.AddressOf(
                         llir.Var(
                             "result_shape",
-                            llir.DataType.STD_VECTOR_INT,
+                            llir.DataType.INT64_SPAN,
                         )
                     ),
                 ),
@@ -3881,63 +3896,67 @@ def _apply_heap_review_control_or_effect_mutation(
                 ),
             ),
         ]
-    elif mutation == "forged_result_shape_validation":
-        # A wrong-arity forged validation would ride the binding validator's
-        # name allowlist into non-compiling C++ without the census pin.
-        function.body.insert(
-            final_assembly,
-            llir.FunctionCallStmt(
-                "scorch_native::validate_jit_result_shape",
-                (llir.Var("result_shape", llir.DataType.STD_VECTOR_INT),),
-            ),
-        )
-    elif mutation == "duplicate_result_shape_validation":
-        # An exact second copy of the canonical validation compiles and
-        # changes behavior only through its count; the census must reject it.
-        canonical = next(
-            statement
-            for statement in function.body
-            if type(statement) is llir.FunctionCallStmt
-            and statement.name == "scorch_native::validate_jit_result_shape"
-        )
-        function.body.insert(final_assembly, copy.deepcopy(canonical))
-    elif mutation == "late_result_shape_validation":
-        validation_index = next(
-            index
-            for index, statement in enumerate(function.body)
-            if type(statement) is llir.FunctionCallStmt
-            and statement.name == "scorch_native::validate_jit_result_shape"
-        )
-        validation = function.body.pop(validation_index)
-        adjusted_final = final_assembly - int(validation_index < final_assembly)
-        function.body.insert(adjusted_final, validation)
-    elif mutation == "late_input_validation":
-        validation_index = next(
-            index
-            for index, statement in enumerate(function.body)
-            if type(statement) is llir.FunctionCallStmt
-            and statement.name == "scorch_native::validate_jit_tensor"
-        )
-        validation = function.body.pop(validation_index)
-        adjusted_final = final_assembly - int(validation_index < final_assembly)
-        function.body.insert(adjusted_final, validation)
-    elif mutation == "extra_protected_torch_empty":
+    elif mutation == "forged_result_shape_binding":
+        # A wrong-arity forged binding would ride the binding validator's name
+        # allowlist into non-compiling C++ without the census pin.
         function.body.insert(
             final_assembly,
             llir.VarInit(
-                llir.Var("review_tensor", llir.DataType.TORCH_TENSOR),
+                llir.Var("review_shape", llir.DataType.INT64_SPAN),
                 llir.FunctionCall(
-                    "torch::empty",
+                    "::scorch_result_shape",
                     (
                         llir.Var(
-                            "result_shape",
-                            llir.DataType.STD_VECTOR_INT,
-                        ),
-                        llir.Var(
-                            "result_shape",
-                            llir.DataType.STD_VECTOR_INT,
+                            llir.KERNEL_CALL, llir.DataType.CONST_PTR_SCORCH_KERNEL_CALL
                         ),
                     ),
+                ),
+            ),
+        )
+    elif mutation == "duplicate_result_shape_binding":
+        # An exact second copy of the canonical binding changes behavior only
+        # through its count; the census must reject it.
+        canonical = next(
+            statement
+            for statement in function.body
+            if type(statement) is llir.VarInit and statement.var.name == "result_shape"
+        )
+        function.body.insert(final_assembly, copy.deepcopy(canonical))
+    elif mutation in ("late_result_shape_binding", "late_input_shape_binding"):
+        # scorch_ops validated the call's shapes before the kernel ran; a
+        # binding moved after allocation and compute leaves them reading shape
+        # state the entry block does not own.
+        callee = (
+            "::scorch_result_shape"
+            if mutation == "late_result_shape_binding"
+            else "::scorch_input_shape"
+        )
+        binding_index = next(
+            index
+            for index, statement in enumerate(function.body)
+            if type(statement) is llir.VarInit
+            and type(statement.value) is llir.FunctionCall
+            and statement.value.name == callee
+        )
+        binding = function.body.pop(binding_index)
+        adjusted_final = final_assembly - int(binding_index < final_assembly)
+        function.body.insert(adjusted_final, binding)
+    elif mutation == "extra_protected_result_array":
+        # A second result array sized from protected result state.
+        function.body.insert(
+            final_assembly,
+            llir.VarInit(
+                llir.Var("review_array", llir.DataType.SCORCH_ARRAY),
+                llir.FunctionCall(
+                    "::scorch_array_empty",
+                    (
+                        llir.Var(
+                            llir.KERNEL_CALL,
+                            llir.DataType.CONST_PTR_SCORCH_KERNEL_CALL,
+                        ),
+                        llir.Var("C_capacity", llir.DataType.INT64),
+                    ),
+                    template_args=(llir.DataType.FLOAT32,),
                 ),
             ),
         )
@@ -4001,11 +4020,11 @@ def _apply_heap_review_control_or_effect_mutation(
         "guarded_call_protected_argument",
         "member_call_protected_argument",
         "member_call_expression_protected_argument",
-        "forged_result_shape_validation",
-        "duplicate_result_shape_validation",
-        "late_result_shape_validation",
-        "late_input_validation",
-        "extra_protected_torch_empty",
+        "forged_result_shape_binding",
+        "duplicate_result_shape_binding",
+        "late_result_shape_binding",
+        "late_input_shape_binding",
+        "extra_protected_result_array",
         "hidden_pre_parallel_declaration",
         "residual_structured_hoist",
         "policy_declaration_after_loop",
@@ -4092,8 +4111,11 @@ def test_heap_completion_owns_the_write_effect_and_function_state(
             "guarded_call_protected_argument",
             "member_call_protected_argument",
             "member_call_expression_protected_argument",
-            "forged_result_shape_validation",
-            "duplicate_result_shape_validation",
+            "forged_result_shape_binding",
+            "duplicate_result_shape_binding",
+            "late_result_shape_binding",
+            "late_input_shape_binding",
+            "extra_protected_result_array",
             "hidden_pre_parallel_declaration",
             "residual_structured_hoist",
             "policy_declaration_after_loop",
@@ -4130,27 +4152,39 @@ def test_heap_completion_owns_the_write_effect_and_function_state(
                     alias_write,
                 ]
             elif mutation == "structured_tensor_mutation":
+                # A second zero fill of the result, through its owner.
                 function.body.insert(
                     final_assembly,
-                    llir.MemberCallStmt(
-                        base=llir.Var(
-                            "C_values_torch",
-                            llir.DataType.TORCH_TENSOR,
+                    llir.FunctionCallStmt(
+                        "scorch_zero_dense",
+                        (
+                            llir.MemberCall(
+                                base=llir.Var(
+                                    "C_values_array",
+                                    llir.DataType.SCORCH_ARRAY,
+                                ),
+                                member="data",
+                                template_args=(llir.DataType.FLOAT32,),
+                            ),
+                            llir.Var("C_capacity", llir.DataType.INT64),
                         ),
-                        member="zero_",
                     ),
                 )
             elif mutation == "opaque_call_name":
                 function.body.insert(
                     final_assembly,
-                    llir.FunctionCallStmt("C_values_torch.zero_"),
+                    llir.FunctionCallStmt(
+                        "scorch_zero_dense(C_values, C_capacity); review_probe"
+                    ),
                 )
             elif mutation == "opaque_call_expression_name":
                 function.body.insert(
                     final_assembly,
                     llir.VarInit(
                         llir.Var("decoy", llir.DataType.NO_TYPE),
-                        llir.FunctionCall("C_values_torch.zero_"),
+                        llir.FunctionCall(
+                            "scorch_zero_dense(C_values, C_capacity); review_probe"
+                        ),
                     ),
                 )
             elif mutation == "opaque_initializer_operator":
@@ -4159,7 +4193,7 @@ def test_heap_completion_owns_the_write_effect_and_function_state(
                     llir.VarInit(
                         llir.Var("decoy", llir.DataType.INT),
                         llir.Literal(0),
-                        op="= 0; C_values_torch.zero_(); int decoy2 =",
+                        op="= 0; scorch_zero_dense(C_values, C_capacity); int decoy2 =",
                     ),
                 )
             elif mutation == "opaque_variable_name":
@@ -4171,7 +4205,7 @@ def test_heap_completion_owns_the_write_effect_and_function_state(
                     llir.Assign(
                         llir.Var("decoy", llir.DataType.INT),
                         llir.Var(
-                            "0; C_values_torch.zero_(); decoy",
+                            "0; scorch_zero_dense(C_values, C_capacity); decoy",
                             llir.DataType.INT,
                         ),
                     ),
@@ -4180,7 +4214,11 @@ def test_heap_completion_owns_the_write_effect_and_function_state(
                 forged_type = type(
                     "ForgedDataType",
                     (),
-                    {"value": ("int decoy; C_values_torch.zero_(); int")},
+                    {
+                        "value": (
+                            "int decoy; scorch_zero_dense(C_values, C_capacity); int"
+                        )
+                    },
                 )()
                 function.body.insert(
                     final_assembly,
@@ -4192,7 +4230,7 @@ def test_heap_completion_owns_the_write_effect_and_function_state(
                     llir.VarInit(
                         llir.Var("decoy", llir.DataType.INT),
                         llir.Literal(
-                            "0; C_values_torch.zero_(); int decoy2 = 0",
+                            "0; scorch_zero_dense(C_values, C_capacity); int decoy2 = 0",
                             llir.DataType.INT,
                         ),
                     ),
@@ -4200,7 +4238,7 @@ def test_heap_completion_owns_the_write_effect_and_function_state(
             elif mutation == "multiline_comment":
                 function.body.insert(
                     final_assembly,
-                    llir.Comment("decoy\nC_values_torch.zero_();"),
+                    llir.Comment("decoy\nscorch_zero_dense(C_values, C_capacity);"),
                 )
             elif mutation == "continued_comment":
                 located = self._locate_statement(function.body, owner)
@@ -4211,7 +4249,9 @@ def test_heap_completion_owns_the_write_effect_and_function_state(
 
                 class EffectfulOperator(str):
                     def __format__(self, format_spec):
-                        return "= 0; C_values_torch.zero_(); int decoy2 ="
+                        return (
+                            "= 0; scorch_zero_dense(C_values, C_capacity); int decoy2 ="
+                        )
 
                 function.body.insert(
                     final_assembly,
@@ -4225,7 +4265,9 @@ def test_heap_completion_owns_the_write_effect_and_function_state(
 
                 class EffectfulUnaryOperator(str):
                     def __format__(self, format_spec):
-                        return "- 0; C_values_torch.zero_(); int decoy2 ="
+                        return (
+                            "- 0; scorch_zero_dense(C_values, C_capacity); int decoy2 ="
+                        )
 
                 function.body.insert(
                     final_assembly,
@@ -4243,7 +4285,7 @@ def test_heap_completion_owns_the_write_effect_and_function_state(
                     llir.VarInit(
                         llir.Var("decoy", llir.DataType.INT),
                         llir.BinOp(
-                            "+ 0; C_values_torch.zero_(); int decoy2 = 0 +",
+                            "+ 0; scorch_zero_dense(C_values, C_capacity); int decoy2 = 0 +",
                             llir.Literal(0, llir.DataType.INT),
                             llir.Literal(0, llir.DataType.INT),
                         ),
@@ -4253,7 +4295,7 @@ def test_heap_completion_owns_the_write_effect_and_function_state(
 
                 class EffectfulBinaryOperator(str):
                     def __format__(self, format_spec):
-                        return "+ 0; C_values_torch.zero_(); int decoy2 = 0 +"
+                        return "+ 0; scorch_zero_dense(C_values, C_capacity); int decoy2 = 0 +"
 
                 spoofed = llir.BinOp(
                     "+",
@@ -4405,16 +4447,14 @@ def test_heap_completion_owns_the_write_effect_and_function_state(
                 )
                 loop.omp_parallel_for = True
                 if mutation == "opaque_parallel_policy":
-                    loop.omp_num_threads = (
-                        "scorch_nthreads((C_values_torch.zero_(), 1), 1)"
-                    )
+                    loop.omp_num_threads = "scorch_nthreads((scorch_zero_dense(C_values, C_capacity), 1), 1)"
                 elif mutation == "unknown_parallel_policy_macro":
                     loop.omp_num_threads = "scorch_nthreads(UNKNOWN_EFFECT, A0_size)"
                 elif mutation == "parallel_schedule_subclass":
 
                     class EffectfulSchedule(str):
                         def __format__(self, format_spec):
-                            return "static)\nC_values_torch.zero_();\n#pragma omp for"
+                            return "static)\nscorch_zero_dense(C_values, C_capacity);\n#pragma omp for"
 
                     loop.omp_schedule = EffectfulSchedule("static")
                 else:
@@ -4427,12 +4467,23 @@ def test_heap_completion_owns_the_write_effect_and_function_state(
         return completed
 
     monkeypatch.setattr(lower_llir_module._TargetLowering, "complete_panel", corrupting)
-    expect_target_code(
-        "result_tile_completion_lost",
-        fixture.program,
-        heap_shapes(fixture),
-        (4, 6),
-    )
+    reason = _HEAP_ENTRY_MUTATION_REASONS.get(mutation)
+    if reason is None:
+        expect_target_code(
+            "result_tile_completion_lost",
+            fixture.program,
+            heap_shapes(fixture),
+            (4, 6),
+        )
+        return
+    # These five once fell through to the malformed-statement case and passed
+    # for its reason; each is pinned to its own.
+    with pytest.raises(LoopIRTargetError) as error:
+        lower_loopir_to_llir(
+            fixture.program, input_shapes=heap_shapes(fixture), result_shape=(4, 6)
+        )
+    assert error.value.defect.code == "result_tile_completion_lost"
+    assert reason in error.value.defect.message, error.value.defect
 
 
 @pytest.mark.parametrize(
@@ -4706,7 +4757,9 @@ def test_multi_prefix_heap_completion_owns_protected_state(monkeypatch, mutation
         elif mutation == "comment_splice":
             body.insert(
                 position,
-                llir.Comment("decoy\nProjected_values_torch.zero_();"),
+                llir.Comment(
+                    "decoy\nscorch_zero_dense(Projected_values, Projected_capacity);"
+                ),
             )
         else:
             assert mutation == "undeclared_variable"

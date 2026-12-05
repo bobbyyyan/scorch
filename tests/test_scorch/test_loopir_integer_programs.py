@@ -266,7 +266,7 @@ def test_integer_program_matches_int64_einsum(cell, result_fmt, dtype, arm, comp
                     _statement(expr, combine, fmts, result_fmt, dtype),
                     tuple(extents[c] for c in output),
                     *operands,
-                    compile_options=CompileOptions.from_environment().with_regblock_enabled(
+                    _compile_options=CompileOptions.from_environment().with_regblock_enabled(
                         arm
                     ),
                 )

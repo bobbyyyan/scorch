@@ -677,7 +677,7 @@ def _sparse_outcome(cell, arm: bool, compiler: str):
                         statement,
                         shape,
                         *operands,
-                        compile_options=shipped_options,
+                        _compile_options=shipped_options,
                     )
             except refusals as error:
                 return _refusal_code(error)
