@@ -13,18 +13,16 @@ compiler that took C++20 in C++17 mode would fail the control rather than pass t
 
 from __future__ import annotations
 
-import importlib
 import subprocess
 import sysconfig
 from pathlib import Path
-from types import ModuleType
-from typing import List, Optional
+from typing import List
 
 import pytest
 import torch
 from torch.utils.cpp_extension import include_paths
 
-from scorch import utils
+from scorch import _native, utils
 from scorch.compiler import llir
 from scorch.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
 from scorch.compiler.cin_lowerer import CINLowerer
@@ -126,50 +124,18 @@ def test_a_generated_kernel_is_standard_cxx17(tmp_path: Path) -> None:
     assert "span" in control.stderr
 
 
-def _toml_reader() -> Optional[ModuleType]:
-    """The standard library's TOML reader (Python 3.11 on), else tomli, the package it
-    was taken from (PEP 680), for Python 3.9 and 3.10; None when neither is installed.
-    """
+def _scorch_ops_sources() -> List[str]:
+    """The sources scorch_ops is compiled from (``scorch._native.SOURCES``), as test
+    parameters: paths relative to the repository."""
 
-    for name in ("tomllib", "tomli"):
-        try:
-            return importlib.import_module(name)
-        except ModuleNotFoundError:
-            continue
-    return None
-
-
-def _scorch_ops_sources() -> List[object]:
-    """The sources pyproject.toml builds into scorch_ops, as test parameters.
-
-    Without a TOML reader the one parameter is skipped, and only it: the module's other
-    tests read no TOML and stay collected."""
-
-    reader = _toml_reader()
-    if reader is None:
-        return [
-            pytest.param(
-                None,
-                marks=pytest.mark.skip(
-                    reason="reading pyproject.toml needs tomllib (Python 3.11 on) or "
-                    "tomli"
-                ),
-                id="no_toml_reader",
-            )
-        ]
-    project = reader.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
-    (extension,) = [
-        module
-        for module in project["tool"]["setuptools"]["ext-modules"]
-        if module["name"] == "scorch_ops"
-    ]
-    return list(extension["sources"])
+    return [f"src/scorch/csrc/{name}" for name in _native.SOURCES]
 
 
 def _scorch_ops_syntax_command(options: CompileOptions, source: Path) -> List[str]:
     """scorch_ops' compile of ``source`` as torch 2.6 to 2.11 run it (``-std=c++17``),
     checking syntax only: the torch and Python include paths, the defines torch's builder
-    and pyproject.toml add, and the OpenMP flag scorch_build.py adds."""
+    and ``scorch._native.EXTRA_COMPILE_ARGS`` add, and the OpenMP flag
+    ``ScorchBuildExtension`` (``scorch/_native_build.py``) adds."""
 
     command = [options.build.cxx_compiler, "-std=c++17"]
     command += list(options.build.direct_extension_cflags)

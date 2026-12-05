@@ -4,7 +4,7 @@
 Measures THIS build machine across a threads x chunk grid and REPORTS the policy
 constants that best fit its cores. It is **advisory-first**: by default it writes
 nothing and changes no build — you read the report and decide. Pass ``--adopt`` to
-opt in to writing ``src/scorch/csrc/scorch_policy_tuned.h`` (gitignored) and a clean rebuild.
+opt in to writing ``src/scorch/csrc/scorch_policy_tuned.h`` (gitignored) and a clean build.
 When no tuned header is present (CI, cross-compile, plain ``pip install``, or you
 never ran ``--adopt``), the redwood-tuned defaults baked into
 ``src/scorch/csrc/scorch_policy.h`` apply and everything still compiles — the tuned header is
@@ -48,7 +48,11 @@ Flow
 1. Build an INSTRUMENTED ``scorch_ops`` (``-DSCORCH_TUNE_HOOKS``) so the prebuilt
    kernels' thread count and schedule chunk can be forced per-run via the
    ``SCORCH_TUNE_THREADS`` / ``SCORCH_TUNE_CHUNK`` env vars — no rebuild per cell.
-   The shipped library never sets that define, so the hooks compile out.
+   The shipped library never sets that define, so the hooks compile out. Scorch
+   compiles scorch_ops on first import and keys each build on the environment
+   variables that change it (``scorch._native.BUILD_ENVIRONMENT``), so the
+   instrumented build (``SCORCH_BUILD_TUNE_HOOKS=1``) sits beside the clean one in
+   its cache, and only a process with that variable set loads it.
 2. Sweep a panel across a threads x chunk grid, BACK-TO-BACK in one process
    (never cross-time; median of repeats), recording runtime per cell. This is the
    methodology validated on redwood — cross-time comparisons on a shared box are
@@ -62,7 +66,8 @@ Flow
 4. REPORT the fit vs the defaults and STOP, writing nothing — UNLESS ``--adopt`` is
    given AND the fit beats the defaults by ``--margin``, in which case write the
    tuned header (only the knobs that DIFFER from the defaults) and continue.
-5. Rebuild a CLEAN ``scorch_ops`` (no hooks). JIT kernels re-tune for free —
+5. Build a CLEAN ``scorch_ops`` (no hooks) with the tuned header, so the next
+   import does not pay for the compile. JIT kernels re-tune for free —
    ``utils._kernel_name`` folds the policy-header text into its cache hash, so
    rewriting the constants invalidates stale ``.so`` files automatically.
 
@@ -974,7 +979,7 @@ def write_tuned_header(tuned, meta):
         f"// host: {meta['host']}  logical_cores: {meta['hw']}",
         f"// tuned_geomean_speedup: {meta['tuned_score']:.3f}  "
         f"vs default: {meta['default_score']:.3f}  (+{meta['gain_pct']:.1f}%)",
-        "// Delete this file (or run pip install without the autotune) to revert",
+        "// Delete this file to revert",
         "// to the shipped redwood defaults in scorch_policy.h.",
         "#pragma once",
     ]
@@ -984,21 +989,32 @@ def write_tuned_header(tuned, meta):
 
 
 # ----------------------------------------------------------------------- builds
-def build_scorch_ops(tune_hooks):
+def scorch_ops_environment(tune_hooks):
+    """This process's environment, with this tree's src first on PYTHONPATH and
+    SCORCH_BUILD_TUNE_HOOKS set or removed: a process started with it imports this
+    tree's Scorch, whatever tree the environment's install points at, and loads the
+    instrumented scorch_ops or the clean one."""
     env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(REPO / "src")] + [p for p in [os.environ.get("PYTHONPATH")] if p])
     if tune_hooks:
         env["SCORCH_BUILD_TUNE_HOOKS"] = "1"
     else:
         env.pop("SCORCH_BUILD_TUNE_HOOKS", None)
-    # The generated host-local header is intentionally excluded from distributed
-    # package data and the extension's declared dependency list, so force this
-    # opt-in autotune rebuild to notice it.
-    (NATIVE_DIR / "ops.cpp").touch()
+    return env
+
+
+def build_scorch_ops(tune_hooks):
+    """Compile scorch_ops, or find it compiled, in a child process, so that the
+    compile is paid here rather than inside the timed sweep. The build covers every
+    file in csrc, the tuned header included, so a newly written header gets a build
+    of its own."""
     label = "instrumented (-DSCORCH_TUNE_HOOKS)" if tune_hooks else "clean"
     print(f"[build] scorch_ops {label} ...", flush=True)
     r = subprocess.run(
-        [sys.executable, "-m", "pip", "install", "-e", ".", "--no-build-isolation"],
-        cwd=REPO, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        [sys.executable, "-c", "import scorch_ops"],
+        cwd=REPO, env=scorch_ops_environment(tune_hooks), stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True)
     if r.returncode != 0:
         sys.stderr.write(r.stdout[-4000:])
         raise SystemExit(f"build failed (rc={r.returncode})")
@@ -1142,135 +1158,126 @@ def main():
     # 1. instrumented build so the sweep can force any (nt, chunk) in-process
     build_scorch_ops(tune_hooks=True)
 
-    # Everything after the instrumented build MUST end on a clean build — even on
-    # failure — so a crashed autotune never leaves the machine instrumented.
-    clean_restored = False
-    try:
-        # 2. measure this host (subprocess = fresh import of the instrumented build)
-        print("[sweep] measuring this host (back-to-back, never cross-time) ...",
-              flush=True)
-        worker_argv = [
-            sys.executable, __file__, "--sweep-worker", json_path,
-            "--kernels", ",".join(kernels), "--reps", str(args.reps),
-            "--rounds", str(args.rounds), "--k-spmm", str(args.k_spmm),
-            "--panel-size", str(args.panel_size)]
-        if matrices_dir:
-            worker_argv += ["--matrices", matrices_dir]
-        worker = subprocess.run(worker_argv, cwd=REPO, env=os.environ)
-        if worker.returncode != 0:
-            raise SystemExit("sweep worker failed")
-        measurements = json.loads(Path(json_path).read_text())
-        panel_desc = measurements.get("panel", "synthetic")
-        real_panel = panel_desc.startswith("real")
-        n_matrices = measurements.get("n_matrices", 0)
+    # The instrumented build is loaded only by processes started with
+    # SCORCH_BUILD_TUNE_HOOKS=1 (the sweep worker below), so a crashed autotune
+    # leaves nothing instrumented behind.
+    # 2. measure this host (subprocess = fresh import of the instrumented build)
+    print("[sweep] measuring this host (back-to-back, never cross-time) ...",
+          flush=True)
+    worker_argv = [
+        sys.executable, __file__, "--sweep-worker", json_path,
+        "--kernels", ",".join(kernels), "--reps", str(args.reps),
+        "--rounds", str(args.rounds), "--k-spmm", str(args.k_spmm),
+        "--panel-size", str(args.panel_size)]
+    if matrices_dir:
+        worker_argv += ["--matrices", matrices_dir]
+    worker = subprocess.run(
+        worker_argv, cwd=REPO, env=scorch_ops_environment(tune_hooks=True))
+    if worker.returncode != 0:
+        raise SystemExit("sweep worker failed")
+    measurements = json.loads(Path(json_path).read_text())
+    panel_desc = measurements.get("panel", "synthetic")
+    real_panel = panel_desc.startswith("real")
+    n_matrices = measurements.get("n_matrices", 0)
 
-        # 3. offline fit against the measured grid. By default only the machine-
-        #    intrinsic chunk-shape knobs vary; --tune-grains also searches the
-        #    thread-count knobs (grains + rows/thread).
-        res = fit(measurements, kernels, tune_grains=args.tune_grains,
-                  objective=args.objective, reg_tol=args.reg_tol)
-        gain = res["tuned_score"] / res["default_score"] - 1.0
-        # Advisory-first: writing the tuned header is a deliberate opt-in (--adopt);
-        # --dry-run forces no-adopt so old invocations keep writing nothing.
-        adopt = args.adopt and not args.dry_run
+    # 3. offline fit against the measured grid. By default only the machine-
+    #    intrinsic chunk-shape knobs vary; --tune-grains also searches the
+    #    thread-count knobs (grains + rows/thread).
+    res = fit(measurements, kernels, tune_grains=args.tune_grains,
+              objective=args.objective, reg_tol=args.reg_tol)
+    gain = res["tuned_score"] / res["default_score"] - 1.0
+    # Advisory-first: writing the tuned header is a deliberate opt-in (--adopt);
+    # --dry-run forces no-adopt so old invocations keep writing nothing.
+    adopt = args.adopt and not args.dry_run
 
-        print("\n==== autotune result "
-              f"({host}, {measurements['hw']} logical cores) ====")
-        print(f"  panel: {'REAL SuiteSparse' if real_panel else 'SYNTHETIC uniform-random'}"
-              f" ({n_matrices} matrices)"
-              + ("" if real_panel else "  — grains NOT faithfully tunable"))
-        print("  scope: " + ("grains + rows/thr + chunk knobs (--tune-grains)"
-              if args.tune_grains else
-              "CHUNK knobs only (grains + rows/thr frozen at 1714-validated defaults)"))
-        print(f"  objective: {res['objective']}"
-              + (f" (regression-averse, reg_tol={res['reg_tol']*100:.0f}%; "
-                 f"{res['tuned_regress_total']} panel matrix(es) regressed by the tune)"
-                 if res['objective'] == "minregret"
-                 else " (max geomean-vs-torch — panel-mirage-prone; prefer minregret)"))
-        for k in kernels:
-            tg, ts = res["tuned_per_kernel"][k]
-            dg, ds = res["default_per_kernel"][k]
-            moved = "  (unchanged)" if tg == dg else f"  ({res['tuned_regress'][k]} regressed)"
-            print(f"  {k:7s}  default grain={dg:<7d} geomean={ds:.3f}   ->   "
-                  f"tuned grain={tg:<7d} geomean={ts:.3f}{moved}")
-        print(f"  shared: rows/thr={res['tuned']['SCORCH_ROWS_PER_THREAD']} "
-              f"chunks/thr={res['tuned']['SCORCH_CHUNKS_PER_THREAD']} "
-              f"chunk=[{res['tuned']['SCORCH_CHUNK_MIN']},{res['tuned']['SCORCH_CHUNK_MAX']}]  "
-              f"(defaults 16/7/[4,64])")
-        print(f"  combined geomean speedup  default={res['default_score']:.3f}  "
-              f"tuned={res['tuned_score']:.3f}  gain={gain*100:+.1f}%")
+    print("\n==== autotune result "
+          f"({host}, {measurements['hw']} logical cores) ====")
+    print(f"  panel: {'REAL SuiteSparse' if real_panel else 'SYNTHETIC uniform-random'}"
+          f" ({n_matrices} matrices)"
+          + ("" if real_panel else "  — grains NOT faithfully tunable"))
+    print("  scope: " + ("grains + rows/thr + chunk knobs (--tune-grains)"
+          if args.tune_grains else
+          "CHUNK knobs only (grains + rows/thr frozen at 1714-validated defaults)"))
+    print(f"  objective: {res['objective']}"
+          + (f" (regression-averse, reg_tol={res['reg_tol']*100:.0f}%; "
+             f"{res['tuned_regress_total']} panel matrix(es) regressed by the tune)"
+             if res['objective'] == "minregret"
+             else " (max geomean-vs-torch — panel-mirage-prone; prefer minregret)"))
+    for k in kernels:
+        tg, ts = res["tuned_per_kernel"][k]
+        dg, ds = res["default_per_kernel"][k]
+        moved = "  (unchanged)" if tg == dg else f"  ({res['tuned_regress'][k]} regressed)"
+        print(f"  {k:7s}  default grain={dg:<7d} geomean={ds:.3f}   ->   "
+              f"tuned grain={tg:<7d} geomean={ts:.3f}{moved}")
+    print(f"  shared: rows/thr={res['tuned']['SCORCH_ROWS_PER_THREAD']} "
+          f"chunks/thr={res['tuned']['SCORCH_CHUNKS_PER_THREAD']} "
+          f"chunk=[{res['tuned']['SCORCH_CHUNK_MIN']},{res['tuned']['SCORCH_CHUNK_MAX']}]  "
+          f"(defaults 16/7/[4,64])")
+    print(f"  combined geomean speedup  default={res['default_score']:.3f}  "
+          f"tuned={res['tuned_score']:.3f}  gain={gain*100:+.1f}%")
 
-        # Thread-count changes are only reachable under --tune-grains (the default
-        # safe scope pins grains + rows/thread), but detect them unconditionally so
-        # the adopt path always names what it is about to write.
-        threadcount_changes = [
-            (k, DEFAULTS[f"SCORCH_GRAIN_{k.upper()}"],
-             res["tuned"][f"SCORCH_GRAIN_{k.upper()}"])
-            for k in kernels
-            if res["tuned"][f"SCORCH_GRAIN_{k.upper()}"]
-            != DEFAULTS[f"SCORCH_GRAIN_{k.upper()}"]
-        ]
-        if res["tuned"]["SCORCH_ROWS_PER_THREAD"] != DEFAULTS["SCORCH_ROWS_PER_THREAD"]:
-            threadcount_changes.append(
-                ("rows/thr", DEFAULTS["SCORCH_ROWS_PER_THREAD"],
-                 res["tuned"]["SCORCH_ROWS_PER_THREAD"]))
+    # Thread-count changes are only reachable under --tune-grains (the default
+    # safe scope pins grains + rows/thread), but detect them unconditionally so
+    # the adopt path always names what it is about to write.
+    threadcount_changes = [
+        (k, DEFAULTS[f"SCORCH_GRAIN_{k.upper()}"],
+         res["tuned"][f"SCORCH_GRAIN_{k.upper()}"])
+        for k in kernels
+        if res["tuned"][f"SCORCH_GRAIN_{k.upper()}"]
+        != DEFAULTS[f"SCORCH_GRAIN_{k.upper()}"]
+    ]
+    if res["tuned"]["SCORCH_ROWS_PER_THREAD"] != DEFAULTS["SCORCH_ROWS_PER_THREAD"]:
+        threadcount_changes.append(
+            ("rows/thr", DEFAULTS["SCORCH_ROWS_PER_THREAD"],
+             res["tuned"]["SCORCH_ROWS_PER_THREAD"]))
 
-        if not adopt:
-            # 4a. ADVISORY (default): report only, write nothing, leave the build's
-            #     adoption state untouched. --adopt is the deliberate human opt-in.
-            print("\n[advisory] report only — no header written, build unchanged"
-                  + (" (--dry-run)" if args.dry_run else "") + ".")
-            if args.tune_grains:
-                print("  Re-run with --adopt --tune-grains to write the tune "
-                      "(grains + rows/thr included).")
-            else:
-                print(f"  Re-run with --adopt to write {TUNED_H.relative_to(REPO)} "
-                      "(CHUNK knobs only) and rebuild.")
-        elif gain < args.margin:
-            # 4b. keep the shipped defaults — the tune didn't clear the margin
-            print(f"\n[keep-defaults] gain {gain*100:+.1f}% < margin "
-                  f"{args.margin*100:.1f}% — the defaults already fit this host; "
-                  "not writing a tuned header.")
-            if TUNED_H.exists():
-                TUNED_H.unlink()
-                print("  removed a stale scorch_policy_tuned.h")
+    if not adopt:
+        # 4a. ADVISORY (default): report only, write nothing, leave the build's
+        #     adoption state untouched. --adopt is the deliberate human opt-in.
+        print("\n[advisory] report only — no header written, build unchanged"
+              + (" (--dry-run)" if args.dry_run else "") + ".")
+        if args.tune_grains:
+            print("  Re-run with --adopt --tune-grains to write the tune "
+                  "(grains + rows/thr included).")
         else:
-            # 4c. adopt — the tune wins by the margin
-            if threadcount_changes:
-                # Only reachable with --tune-grains (the safe scope can't move a
-                # thread-count knob). The upfront [tune-grains] banner already warned;
-                # name the specific change being written and repeat the 1714 rule.
-                print("\n[note] the tune changes a THREAD-COUNT knob (--tune-grains): "
-                      + ", ".join(f"{k} {d}->{t}" for k, d, t in threadcount_changes)
-                      + ".")
-                print("  A panel does NOT predict the full 1714 for a thread-count "
-                      "change (Phase 4c/B: a")
-                print("  47-matrix panel win LOST the full 1714, 139 non-tiny "
-                      "catastrophic losses). VALIDATE")
-                print("  this with a FULL-collection back-to-back A/B before shipping "
-                      "the change.")
-            meta = {"host": host, "hw": measurements["hw"],
-                    "tuned_score": res["tuned_score"],
-                    "default_score": res["default_score"], "gain_pct": gain * 100}
-            write_tuned_header(res["tuned"], meta)
-            print(f"\n[write] {TUNED_H.relative_to(REPO)} "
-                  "(only the knobs that differ from the shipped defaults)")
+            print(f"  Re-run with --adopt to write {TUNED_H.relative_to(REPO)} "
+                  "(CHUNK knobs only) and rebuild.")
+    elif gain < args.margin:
+        # 4b. keep the shipped defaults — the tune didn't clear the margin
+        print(f"\n[keep-defaults] gain {gain*100:+.1f}% < margin "
+              f"{args.margin*100:.1f}% — the defaults already fit this host; "
+              "not writing a tuned header.")
+        if TUNED_H.exists():
+            TUNED_H.unlink()
+            print("  removed a stale scorch_policy_tuned.h")
+    else:
+        # 4c. adopt — the tune wins by the margin
+        if threadcount_changes:
+            # Only reachable with --tune-grains (the safe scope can't move a
+            # thread-count knob). The upfront [tune-grains] banner already warned;
+            # name the specific change being written and repeat the 1714 rule.
+            print("\n[note] the tune changes a THREAD-COUNT knob (--tune-grains): "
+                  + ", ".join(f"{k} {d}->{t}" for k, d, t in threadcount_changes)
+                  + ".")
+            print("  A panel does NOT predict the full 1714 for a thread-count "
+                  "change (Phase 4c/B: a")
+            print("  47-matrix panel win LOST the full 1714, 139 non-tiny "
+                  "catastrophic losses). VALIDATE")
+            print("  this with a FULL-collection back-to-back A/B before shipping "
+                  "the change.")
+        meta = {"host": host, "hw": measurements["hw"],
+                "tuned_score": res["tuned_score"],
+                "default_score": res["default_score"], "gain_pct": gain * 100}
+        write_tuned_header(res["tuned"], meta)
+        print(f"\n[write] {TUNED_H.relative_to(REPO)} "
+              "(only the knobs that differ from the shipped defaults)")
 
-        # 5. clean rebuild: picks up the tuned constants (if written); JIT cache
-        #    busts automatically (policy-header text is in the kernel-name hash).
-        build_scorch_ops(tune_hooks=False)
-        clean_restored = True
-        if adopt and TUNED_H.exists():
-            print("[done] tuned + clean-built. Prebuilt kernels use the new "
-                  "constants; JIT kernels re-tune on next compile.")
-    finally:
-        if not clean_restored:
-            print("[cleanup] restoring a clean (un-instrumented) build after failure ...")
-            try:
-                build_scorch_ops(tune_hooks=False)
-            except Exception as exc:  # noqa: BLE001
-                print(f"[cleanup] clean rebuild FAILED ({exc}); run "
-                      "`pip install -e . --no-build-isolation` to restore.")
+    # 5. clean build: picks up the tuned constants (if written); JIT cache
+    #    busts automatically (policy-header text is in the kernel-name hash).
+    build_scorch_ops(tune_hooks=False)
+    if adopt and TUNED_H.exists():
+        print("[done] tuned + clean-built. Prebuilt kernels use the new "
+              "constants; JIT kernels re-tune on next compile.")
 
 
 if __name__ == "__main__":

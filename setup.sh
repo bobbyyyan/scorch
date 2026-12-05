@@ -12,13 +12,8 @@ cd "$SCRIPT_DIR"
 if [[ "$(uname)" == "Darwin" ]]; then
     echo "Detected macOS"
 
-    # Check for libomp (required for OpenMP support)
-    if [ ! -d "/opt/homebrew/opt/libomp" ] && [ ! -d "/usr/local/opt/libomp" ]; then
-        echo
-        echo "Warning: libomp not found. OpenMP support requires libomp."
-        echo "Install it with: brew install libomp"
-        echo
-    fi
+    # OpenMP needs nothing from Homebrew: PyTorch's macOS wheels ship omp.h and
+    # libomp.dylib, and Scorch compiles and links against those.
 
     # On macOS, we MUST use system clang (not Homebrew's LLVM) for torch compatibility
     export CC=/usr/bin/clang
@@ -101,10 +96,10 @@ else
 
     # Check Python version
     PYTHON_VERSION=$(python3 -c 'import sys; print(".".join(map(str, sys.version_info[:2])))')
-    PYTHON_VERSION_OK=$(python3 -c 'import sys; print(sys.version_info[:2] >= (3, 9))')
+    PYTHON_VERSION_OK=$(python3 -c 'import sys; print(sys.version_info[:2] >= (3, 10))')
 
     if [ "$PYTHON_VERSION_OK" == "False" ]; then
-        echo "Error: Python >= 3.9 required, but found Python $PYTHON_VERSION"
+        echo "Error: Python >= 3.10 required, but found Python $PYTHON_VERSION"
         exit 1
     fi
     echo "Python version: $PYTHON_VERSION"
@@ -138,14 +133,25 @@ echo
 echo "Upgrading pip and setuptools..."
 pip install --upgrade pip setuptools
 
-# Install scorch in editable/develop mode
-# Reuse the torch already installed above instead of provisioning it again in an
-# isolated PEP 517 build environment.
+# Install scorch in editable/develop mode. This installs Python code only: the
+# native extension, scorch_ops, is compiled by the first `import scorch` below and
+# kept in ~/.cache/scorch (or $SCORCH_CACHE_DIR). Editing src/scorch/csrc/ needs no
+# reinstall; the next import compiles the extension again.
+# A clone built before Scorch compiled scorch_ops on first import holds a compiled
+# src/scorch_ops*.so, ahead of the build the import makes on the import path; Scorch
+# refuses to run beside it.
+for stale in src/scorch_ops*.so; do
+    if [ -e "$stale" ]; then
+        echo "Removing $stale, left by an ahead-of-time build of scorch_ops..."
+        rm -f "$stale"
+    fi
+done
+
 echo
 echo "Installing scorch in develop mode..."
 pip install -e . --no-build-isolation
 
-# Verify installation
+# Verify installation (compiles scorch_ops the first time)
 echo
 echo "Verifying installation..."
 python3 -c "import scorch; print('scorch imported successfully')"

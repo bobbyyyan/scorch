@@ -3,13 +3,12 @@
 Thanks for helping improve Scorch. This page covers the conventions that keep the
 codebase consistent: coding style, the pre-commit checks, how to test a change
 against a PyTorch reference, and how to shape commits and pull requests. For
-environment setup and rebuilding the native extension see
+environment setup and how the native extension is compiled see
 {doc}`Building </development/building>`; for the test suite in depth see
 {doc}`Testing </development/testing>`.
 
 Before you start, activate the project's conda environment — every `python`,
-`pip`, and `pytest` invocation depends on the `scorch_ops` C++ extension built
-into it:
+`pip`, and `pytest` invocation in this repo assumes it:
 
 ```bash
 conda activate scorch
@@ -79,16 +78,9 @@ CI runs the test suite and clean wheel/source-distribution packaging smoke tests
 be caught for you on the pull request.
 :::
 
-If you edited anything under `src/scorch/csrc/`, rebuild the extension before
-testing so the checks and tests exercise your change:
-
-```bash
-pip install -e . --no-build-isolation
-```
-
-Header-only edits (`spmm.h`, `kernels.h`, `scorch_policy.h`, …) are covered by the
-extension dependencies declared in `pyproject.toml`; rerunning the install is
-enough to recompile the native module.
+If you edited anything under `src/scorch/csrc/`, there is nothing to rebuild:
+the next `import scorch` (the first test the suite collects, for one) compiles
+`scorch_ops` from the edited sources, headers included.
 
 ## Testing your change
 
@@ -192,8 +184,8 @@ otherwise a small table in the PR body is clearer.
 
 ## Next steps
 
-- {doc}`Building </development/building>` — environment setup, the native
-  extension, and the rebuild loop.
+- {doc}`Building </development/building>` — environment setup and how the
+  native extension is compiled and cached.
 - {doc}`Testing </development/testing>` — the suite, markers, CI, and kernel-cache
   isolation.
 - {doc}`Architecture </development/architecture>` — where each compiler stage

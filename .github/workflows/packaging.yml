@@ -1,22 +1,33 @@
 name: packaging
 
+# Builds the sdist and the wheel, then installs each in a clean environment, the way a
+# user would, and runs tests/packaging/smoke_install.py from outside the checkout. The
+# wheel is pure Python: its first import compiles scorch_ops from the installed C++
+# sources, so every install job also proves that the distribution holds everything
+# that compile needs. release.yml calls this workflow before it publishes.
+
 on:
   pull_request:
     branches: [main]
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      readme-ref:
+        description: >-
+          A git ref the README's relative links and images are pointed at before the
+          build (scripts/pypi_readme.py), for the description PyPI shows.
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
-env:
-  MAX_JOBS: "2"
-
 jobs:
   build-distributions:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
 
     steps:
       - name: Check out code
@@ -26,20 +37,26 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: pip
 
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y ninja-build
-          python -m pip install --upgrade pip setuptools wheel build twine
-          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - name: Point the README's links at the released revision
+        if: inputs.readme-ref
+        env:
+          README_REF: ${{ inputs.readme-ref }}
+        run: python scripts/pypi_readme.py "$README_REF"
 
       - name: Build wheel and source distribution
-        run: python -m build --no-isolation
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
 
-      - name: Check distribution metadata
-        run: python -m twine check dist/*
+      - name: Check the distributions
+        run: |
+          set -euo pipefail
+          ls -l dist
+          # One pure-Python wheel: no compiled code, no PyTorch version in its tag.
+          wheels=(dist/*.whl)
+          [[ ${#wheels[@]} -eq 1 && "${wheels[0]}" == *-py3-none-any.whl ]]
+          python -m twine check --strict dist/*
 
       - name: Upload distributions
         uses: actions/upload-artifact@v4
@@ -47,32 +64,35 @@ jobs:
           name: scorch-distributions
           path: dist/
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 7
 
   smoke-install:
-    name: smoke install (${{ matrix.distribution }})
+    name: smoke install (${{ matrix.os }}, ${{ matrix.installer }}, ${{ matrix.distribution }})
     needs: build-distributions
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        distribution: [wheel, sdist]
+        include:
+          - { os: ubuntu-latest, installer: pip, distribution: wheel }
+          - { os: ubuntu-latest, installer: pip, distribution: sdist }
+          - { os: ubuntu-latest, installer: uv, distribution: wheel }
+          - { os: macos-latest, installer: pip, distribution: wheel }
+          - { os: macos-latest, installer: uv, distribution: wheel }
 
     steps:
-      - name: Check out smoke test
+      - name: Check out the smoke test
         uses: actions/checkout@v4
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: pip
 
-      - name: Install compiler dependency
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y ninja-build
+      - name: Set up uv
+        if: matrix.installer == 'uv'
+        uses: astral-sh/setup-uv@v6
 
       - name: Download distributions
         uses: actions/download-artifact@v4
@@ -80,34 +100,53 @@ jobs:
           name: scorch-distributions
           path: dist
 
-      - name: Install ${{ matrix.distribution }} in a clean environment
+      - name: Install the ${{ matrix.distribution }} with ${{ matrix.installer }} in a clean environment
         env:
           DISTRIBUTION: ${{ matrix.distribution }}
+          INSTALLER: ${{ matrix.installer }}
         run: |
           set -euo pipefail
-
-          venv="$RUNNER_TEMP/scorch-$DISTRIBUTION-venv"
-          python -m venv "$venv"
-          "$venv/bin/python" -m pip install --upgrade pip setuptools wheel
-          "$venv/bin/python" -m pip install torch \
-            --index-url https://download.pytorch.org/whl/cpu
-
           if [[ "$DISTRIBUTION" == "wheel" ]]; then
             artifact=("$GITHUB_WORKSPACE"/dist/*.whl)
-            "$venv/bin/python" -m pip install --no-index --no-deps "${artifact[@]}"
           else
             artifact=("$GITHUB_WORKSPACE"/dist/*.tar.gz)
-            "$venv/bin/python" -m pip install \
-              --no-index --no-deps --no-build-isolation "${artifact[@]}"
           fi
+          venv="$RUNNER_TEMP/scorch-venv"
+          # PyTorch's CPU-only build: PyPI's Linux wheels pull in CUDA libraries the
+          # runner has no use for. macOS has only the one build.
+          if [[ "$INSTALLER" == "uv" ]]; then
+            uv venv --python 3.11 "$venv"
+            uv pip install --python "$venv/bin/python" --torch-backend cpu "${artifact[@]}"
+          else
+            python -m venv "$venv"
+            "$venv/bin/python" -m pip install --upgrade pip
+            "$venv/bin/python" -m pip install torch \
+              --index-url https://download.pytorch.org/whl/cpu
+            "$venv/bin/python" -m pip install "${artifact[@]}"
+          fi
+          echo "VENV=$venv" >>"$GITHUB_ENV"
 
-          smoke_dir="$RUNNER_TEMP/scorch-$DISTRIBUTION-smoke"
-          jit_dir="$RUNNER_TEMP/scorch-$DISTRIBUTION-jit"
-          mkdir -p "$smoke_dir" "$jit_dir"
+      - name: Compile scorch_ops on first import and run the smoke test
+        timeout-minutes: 30
+        run: |
+          set -euo pipefail
+          smoke_dir="$RUNNER_TEMP/scorch-smoke"
+          mkdir -p "$smoke_dir"
           cd "$smoke_dir"
-
+          # The environment is not activated, as in a script that runs
+          # .venv/bin/python directly: the venv's ninja is not on PATH.
           SCORCH_CHECKOUT="$GITHUB_WORKSPACE" \
-          TORCH_EXTENSIONS_DIR="$jit_dir" \
+          SCORCH_CACHE_DIR="$RUNNER_TEMP/scorch-cache" \
+          TORCH_EXTENSIONS_DIR="$RUNNER_TEMP/scorch-jit" \
           PYTHONPATH= \
-            timeout 10m "$venv/bin/python" -P \
-              "$GITHUB_WORKSPACE/tests/packaging/smoke_install.py"
+            "$VENV/bin/python" -P "$GITHUB_WORKSPACE/tests/packaging/smoke_install.py"
+
+      - name: Upload the scorch_ops build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scorch-ops-build-${{ matrix.os }}-${{ matrix.installer }}-${{ matrix.distribution }}
+          # A failed build's log stays in its staging directory.
+          path: ${{ runner.temp }}/scorch-cache/native/**/build.log
+          if-no-files-found: ignore
+          retention-days: 7

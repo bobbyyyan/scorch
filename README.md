@@ -8,7 +8,7 @@
 <h3>A sparse tensor compiler for PyTorch</h3>
 
 [![CGO 2026 paper](https://img.shields.io/badge/CGO%202026-paper-E8431F?style=flat)](https://doi.org/10.1109/CGO68049.2026.11394842)
-[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-3776AB?style=flat&logo=python&logoColor=white)](https://www.python.org/)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?style=flat&logo=python&logoColor=white)](https://www.python.org/)
 [![PyTorch 2.6+](https://img.shields.io/badge/pytorch-2.6%2B-EE4C2C?style=flat&logo=pytorch&logoColor=white)](https://pytorch.org/)
 [![Linux | macOS](https://img.shields.io/badge/platform-linux%20%7C%20macOS-555?style=flat)](#installation)
 [![License: MIT](https://img.shields.io/badge/license-MIT-007EC6?style=flat)](LICENSE)
@@ -62,34 +62,47 @@ Y = scorch.einsum("ij,jk->ik", A, X, format="dd")    # first call compiles a DCS
 
 ## Installation
 
-Scorch builds from source. It needs Python 3.9 or newer (3.11 recommended), a C++
-compiler with C++17 support, OpenMP and Ninja; `setup.sh` installs PyTorch and the
-other Python dependencies.
+```bash
+pip install scorch-sparse          # in a uv project: uv add scorch-sparse
+```
+
+The distribution is named `scorch-sparse`, because `scorch` on PyPI is another
+project; the package it installs is imported as `scorch`. To install the latest
+commit instead, run `pip install git+https://github.com/bobbyyyan/scorch`.
+
+Scorch needs Python 3.10 or newer, PyTorch 2.6 or newer, and a C++17 compiler,
+because it compiles C++ while it runs: on Linux, GCC and Python's headers (for
+example `sudo apt install g++ python3-dev`); on macOS, the Xcode Command Line
+Tools (`xcode-select --install`). With Xcode 26 or newer, use PyTorch 2.8 or
+newer: the headers of PyTorch 2.6 and 2.7 do not compile with Xcode 26's C++
+library.
+
+The first `import scorch` compiles Scorch's native extension, `scorch_ops`, for the
+installed PyTorch and this machine's CPU. It takes about 25 seconds on an Apple M5
+and happens once: the result is kept in `~/.cache/scorch` (set `SCORCH_CACHE_DIR` to
+keep it elsewhere) and loaded by every later import. Another PyTorch, another CPU or
+other compiler settings (`CC`, `CXX`, `CFLAGS` and the like) get a build of their
+own. To compile ahead of time, run `python -c "import scorch"` on the machine that
+will use it: the build is specific to its CPU, so a container image built on one
+machine compiles again on a machine with a different CPU.
+
+<details>
+<summary>Install from a clone, for development</summary>
 
 ```bash
 git clone https://github.com/bobbyyyan/scorch.git
 cd scorch
-./setup.sh                    # macOS: run `brew install libomp` first
+./setup.sh
 conda activate scorch         # or `source venv/bin/activate` when Conda is not installed
 python scripts/verify_quickstart.py
 ```
 
 `setup.sh` creates a Python 3.11 Conda environment named `scorch` (it first backs up
-an existing environment of that name) or, without Conda, a `venv/` directory. It
-then builds the native `scorch_ops` extension with an editable install.
-
-<details>
-<summary>Rebuild in an existing environment</summary>
-
-```bash
-python -m pip install -r requirements.txt
-python -m pip install -e . --no-build-isolation
-```
-
-`--no-build-isolation` is required because the build imports `torch`. Rerun the
-second command after editing anything under `src/scorch/csrc/`. The
-[installation guide](docs/source/getting_started/installation.md) covers platform
-details and troubleshooting.
+an existing environment of that name) or, without Conda, a `venv/` directory, and
+installs Scorch into it in editable mode. After editing anything under
+`src/scorch/csrc/`, import Scorch again: the import compiles `scorch_ops` from the
+edited sources. The [installation guide](docs/source/getting_started/installation.md)
+covers platform details and troubleshooting.
 
 </details>
 

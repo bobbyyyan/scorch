@@ -1,4 +1,8 @@
 import torch
+
+# Compiles scorch_ops, Scorch's native extension, on the first import (later imports
+# load the compiled copy); every module imported below uses it.
+from . import _native  # noqa: F401
 from .ops import (
     einsum,
     fast_transpose,

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Push the local candidate worktree to redwood and build it in place.
+# Push the local candidate worktree to redwood and compile its scorch_ops.
 #
-# In-place build + PYTHONPATH, never `pip install`: the shared conda env must keep
-# pointing at its own tree so a concurrent session is unaffected.
+# PYTHONPATH, never `pip install`: the shared conda env must keep pointing at its own
+# tree so a concurrent session is unaffected. Scorch compiles scorch_ops on first
+# import into its cache, keyed on the tree's native sources, so the candidate's build
+# never replaces another tree's.
 #
 # Exclude-based rather than include-based: an include list silently omitted tools/,
 # which one test imports, and the whole suite then failed at COLLECTION on the
@@ -21,5 +23,4 @@ rsync -az --delete --copy-unsafe-links \
 
 ssh redwood "export PATH=/scratch/bobbyy/miniconda3/envs/scorch/bin:\$PATH
 cd $REMOTE
-python -c 'import setuptools; setuptools.setup()' build_ext --inplace 2>&1 | tail -3
-ls -la src/scorch_ops*.so"
+PYTHONPATH=src python -c 'import scorch_ops; print(scorch_ops.__file__)' 2>&1 | tail -3"

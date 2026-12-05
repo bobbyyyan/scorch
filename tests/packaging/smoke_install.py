@@ -2,13 +2,16 @@
 
 This script intentionally is not a pytest test.  Packaging CI invokes it with
 the Python interpreter from a clean artifact-only environment and with a fresh
-``TORCH_EXTENSIONS_DIR`` so repository files and prior JIT builds cannot mask
-missing package data.
+``TORCH_EXTENSIONS_DIR`` and ``SCORCH_CACHE_DIR`` so repository files and prior
+builds cannot mask missing package data: the ``import scorch`` below compiles
+``scorch_ops`` from the installed package's C++ sources.
 """
 
 from __future__ import annotations
 
+import json
 import os
+import sys
 from importlib import resources
 from pathlib import Path
 
@@ -51,6 +54,30 @@ def _assert_clean_install() -> None:
     _assert_outside_checkout(
         Path(scorch_ops.__file__), checkout, "scorch_ops extension"
     )
+
+
+def _assert_compiled_here() -> None:
+    """scorch_ops was compiled into the fresh cache from the installed sources."""
+
+    cache_value = os.environ.get("SCORCH_CACHE_DIR")
+    if not cache_value:
+        raise AssertionError("SCORCH_CACHE_DIR must point to a fresh CI directory")
+    if sys.modules["scorch_ops"] is not scorch_ops or scorch_ops is not (
+        scorch._native.load()
+    ):
+        raise AssertionError("import scorch_ops does not bind the compiled module")
+    library = Path(scorch_ops.__file__).resolve()
+    build = library.parent
+    try:
+        build.relative_to((Path(cache_value) / "native").resolve())
+    except ValueError:
+        raise AssertionError(f"scorch_ops was not compiled into the cache: {library}")
+    identity = json.loads((build / "build.json").read_text(encoding="utf-8"))
+    if identity["torch"][0] != str(torch.__version__):
+        raise AssertionError(f"scorch_ops was compiled for torch {identity['torch']}")
+    for name, contents in scorch._native.native_files():
+        if (build / "src" / name).read_bytes() != contents:
+            raise AssertionError(f"the build compiled a csrc/{name} not installed")
 
 
 def _assert_packaged_native_resources() -> None:
@@ -165,12 +192,14 @@ def _assert_workspace_pool_kernel() -> None:
 
 def main() -> None:
     _assert_clean_install()
+    _assert_compiled_here()
     _assert_packaged_native_resources()
     _assert_native_kernel()
     _assert_jit_kernel()
     _assert_workspace_pool_kernel()
     print(
-        "installed Scorch distribution passed native, JIT and workspace pool smoke tests"
+        "installed Scorch distribution passed native build, native, JIT and workspace "
+        "pool smoke tests"
     )
 
 

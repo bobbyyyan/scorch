@@ -1,11 +1,30 @@
-"""Setuptools command for building Scorch's PyTorch C++ extension."""
+"""Build scorch_ops, Scorch's native extension, with setuptools.
+
+``scorch._native`` runs this file as a script in a child process, the first time Scorch
+is imported with a given PyTorch, compiler and set of native sources. It is not imported
+as part of the ``scorch`` package: importing ``scorch`` needs the extension this file
+builds. So it imports nothing but the standard library, setuptools and torch.
+
+The child reads one JSON object from standard input::
+
+    {"name": "scorch_ops", "sources": [...], "extra_compile_args": [...],
+     "build_temp": "...", "build_lib": "..."}
+
+and runs setuptools' ``build_ext`` command on that one extension with
+``ScorchBuildExtension`` below, which is PyTorch's ``BuildExtension`` plus the include
+paths, libraries and OpenMP settings a ``CppExtension`` would add. That is the command
+``pip install`` ran when the extension was built at install time, so the compiler sees
+the same flags. The finished module is ``<build_lib>/<name><EXT_SUFFIX>``.
+"""
 
 from __future__ import annotations
 
 import glob
+import json
 import os
 import platform
 import subprocess
+import sys
 from typing import Any, Iterable, Optional
 
 import torch
@@ -154,3 +173,57 @@ class ScorchBuildExtension(BuildExtension):
             _extend_unique(extension, "extra_link_args", link_args)
 
         super().build_extensions()
+
+
+def main() -> None:
+    """Build the extension the JSON object on standard input describes."""
+
+    import logging
+
+    from setuptools import Distribution, Extension
+
+    # setup() would make setuptools report every command it runs; so the build log
+    # shows the compile and link commands, as `pip install -v` showed them.
+    logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
+    from distutils import log as distutils_log
+
+    distutils_log.set_verbosity(1)
+
+    spec = json.load(sys.stdin)
+    # The parent keys the build on the PyTorch it imported, and loads the result into
+    # itself: compiling against any other would publish a module it cannot load.
+    import torch
+
+    expected_version, expected_root = spec["torch"]
+    root = os.path.dirname(os.path.abspath(torch.__file__))
+    if (str(torch.__version__), root) != (expected_version, expected_root):
+        sys.exit(
+            f"The build process imported PyTorch {torch.__version__} from {root}, but "
+            f"Scorch is being imported with PyTorch {expected_version} from "
+            f"{expected_root}. Scorch starts the build with the same interpreter and "
+            "sys.path; something on the path differs between the two processes."
+        )
+    extension = Extension(
+        name=spec["name"],
+        sources=list(spec["sources"]),
+        extra_compile_args=list(spec["extra_compile_args"]),
+        language="c++",
+    )
+    distribution = Distribution(
+        {
+            "name": "scorch-native",
+            "ext_modules": [extension],
+            "cmdclass": {"build_ext": ScorchBuildExtension},
+            "script_name": os.path.basename(__file__),
+            "script_args": [],
+        }
+    )
+    command = distribution.get_command_obj("build_ext")
+    command.build_temp = spec["build_temp"]
+    command.build_lib = spec["build_lib"]
+    command.inplace = False
+    distribution.run_command("build_ext")
+
+
+if __name__ == "__main__":
+    main()

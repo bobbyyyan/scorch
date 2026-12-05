@@ -57,6 +57,7 @@ import inspect
 import json
 import os
 import shutil
+import subprocess
 import sys
 import time
 from collections import defaultdict
@@ -151,12 +152,31 @@ def load(kernel: dict, copy_dir: str):
     return module
 
 
+def scorch_ops_path(tree: str) -> str:
+    """The compiled ``scorch_ops`` of ``tree``.
+
+    A tree that compiles it on first import (``src/scorch/_native.py``) keeps it in
+    Scorch's cache, under a name only its loader computes, so a child process with the
+    tree on its path imports it (compiling it if the capture step did not) and prints
+    where it is; this process stays without ``scorch``. An older tree has it built in
+    place, in ``src``."""
+
+    if os.path.isfile(os.path.join(tree, "src", "scorch", "_native.py")):
+        environment = dict(os.environ, PYTHONPATH=os.path.join(tree, "src"))
+        completed = subprocess.run(
+            [sys.executable, "-c", "import scorch_ops; print(scorch_ops.__file__)"],
+            env=environment, cwd=tree, capture_output=True, text=True, check=True)
+        return completed.stdout.strip().splitlines()[-1]
+    paths = glob.glob(os.path.join(tree, "src", "scorch_ops*.so"))
+    assert len(paths) == 1, paths
+    return paths[0]
+
+
 def register_result_types(types_tree: str):
     """Load <types tree>'s ``scorch_ops`` by path: it registers the kernels' ``Tensor`` type
     and loads the C-interface kernels."""
 
-    paths = glob.glob(os.path.join(types_tree, "src", "scorch_ops*.so"))
-    assert len(paths) == 1, paths
+    paths = [scorch_ops_path(types_tree)]
     spec = importlib.util.spec_from_file_location("scorch_ops", paths[0])
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

@@ -54,7 +54,7 @@
 #include <omp.h>
 
 // Install-time autotune sweep hooks. Compiled ONLY when tools/autotune_policy.py
-// builds an instrumented scorch_ops with -DSCORCH_TUNE_HOOKS (see scorch_build.py
+// builds an instrumented scorch_ops with -DSCORCH_TUNE_HOOKS (see _native_build.py
 // SCORCH_BUILD_TUNE_HOOKS / utils.get_extra_cflags SCORCH_JIT_TUNE_HOOKS). Then a
 // back-to-back threads x chunk sweep can force any cell in-process via env, with
 // NO rebuild per cell. The shipped library defines nothing -> these evaporate and

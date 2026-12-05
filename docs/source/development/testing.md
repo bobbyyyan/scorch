@@ -9,8 +9,8 @@ compiler's more fragile corners with regression tests.
 
 ## Running the suite
 
-Activate the `scorch` conda environment first — `pytest`, `python`, and the
-compiled `scorch_ops` extension all live in that env:
+Activate the `scorch` conda environment first — `pytest` and `python` live in
+that env, and `scorch_ops` is compiled for its PyTorch:
 
 ```bash
 conda activate scorch
@@ -162,6 +162,13 @@ def _set_torch_extensions_dir(tmp_path_factory):
 Because it's `autouse=True`, no test opts in — every run compiles kernels from
 scratch into a throwaway directory. That guarantees the tests exercise the code
 you just changed, at the cost of paying JIT compilation once per session.
+
+A second session fixture sets `SCORCH_OPS_LIBRARY` to the `scorch_ops` the session
+loaded, so the processes tests start load that build too. Without it, a test that
+gives its child process a compiler wrapper or flags of its own (for the kernels it
+generates) would also change the child's `scorch_ops` build key, and the child
+would compile a whole `scorch_ops` first. `tests/test_scorch/test_native_build.py`,
+which tests that compile, removes the variable from the processes it starts.
 
 :::{warning}
 Outside the test suite, Scorch's JIT cache defaults to

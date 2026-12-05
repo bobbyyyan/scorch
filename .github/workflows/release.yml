@@ -1,0 +1,64 @@
+name: release
+
+# Publishes Scorch to PyPI, as the scorch-sparse distribution, when a tag v<version> is
+# pushed. The tag must match scorch.__version__ (src/scorch/__init__.py). The packaging
+# workflow builds the distributions, with the README's links pointed at the tag, and
+# installs each one cleanly before anything is uploaded.
+#
+# Publishing uses PyPI's trusted publishing (OpenID Connect): no API token is stored.
+# PyPI must list this repository, this workflow file and the environment "pypi" as a
+# trusted publisher of scorch-sparse.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  check-version:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: The tag names the package's version
+        run: |
+          set -euo pipefail
+          version="$(python3 - <<'EOF'
+          import ast
+          tree = ast.parse(open("src/scorch/__init__.py", encoding="utf-8").read())
+          for node in tree.body:
+              if isinstance(node, ast.Assign) and any(
+                  getattr(target, "id", None) == "__version__" for target in node.targets
+              ):
+                  print(ast.literal_eval(node.value))
+          EOF
+          )"
+          echo "tag $GITHUB_REF_NAME, scorch.__version__ $version"
+          [[ "$GITHUB_REF_NAME" == "v$version" ]]
+
+  packaging:
+    needs: check-version
+    uses: ./.github/workflows/packaging.yml
+    with:
+      readme-ref: ${{ github.ref_name }}
+
+  publish:
+    needs: packaging
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/scorch-sparse/
+    permissions:
+      id-token: write
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: scorch-distributions
+          path: dist
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1

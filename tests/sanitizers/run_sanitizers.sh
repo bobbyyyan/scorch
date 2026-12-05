@@ -44,18 +44,19 @@ export CXX="$work_dir/sanitizer_cxx.sh"
 } >"$CXX"
 chmod +x "$CXX"
 export TORCH_EXTENSIONS_DIR="$work_dir/torch_extensions"
+# Scorch compiles scorch_ops the first time it is imported (the first python below
+# that imports it), with CXX, into this cache. A cache in this run's work_dir means
+# every run compiles a sanitized scorch_ops afresh and leaves nothing behind.
+export SCORCH_CACHE_DIR="$work_dir/scorch_cache"
 export MAX_JOBS="${MAX_JOBS:-2}"
 mkdir -p "$TORCH_EXTENSIONS_DIR"
 : >"$SCORCH_SANITIZER_LOG"
 
-# A clean CI checkout always rebuilds the extension here. Locally, the symbol
-# checks below intentionally reject a stale, unsanitized extension instead of
-# reporting a false-green run.
+# Installs the Python package only: nothing is compiled here.
 "$python_bin" -m pip install \
   --editable "$repo_root" \
   --no-build-isolation \
-  --no-deps \
-  --force-reinstall
+  --no-deps
 
 case "$(uname -s)" in
   Linux)
@@ -94,6 +95,9 @@ export SCORCH_SANITIZER_RUN=1
 # Import Torch first so its bundled OpenMP runtime is resident before the
 # extension is loaded. This is required by macOS wheels whose libomp install
 # name points at PyTorch's build-time path rather than its packaged location.
+# This import compiles scorch_ops: the build runs in a child Scorch starts without
+# the sanitizer runtime's variables, and this process, which has the runtime, loads
+# the result.
 extension_path="$($python_bin -c 'import torch, scorch_ops; print(scorch_ops.__file__)')"
 undefined_symbols="$(nm -u "$extension_path")"
 if ! grep -q "asan_" <<<"$undefined_symbols"; then

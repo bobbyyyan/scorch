@@ -23,7 +23,7 @@ from torch.utils.cpp_extension import load_inline
 
 CSRC = Path(__file__).resolve().parents[2] / "src" / "scorch" / "csrc"
 
-# As pyproject.toml builds scorch_ops (its extra-compile-args).
+# As scorch_ops is compiled (the first of scorch._native.EXTRA_COMPILE_ARGS).
 _OWNER_FLAGS = ("-DSCORCH_ABI_WATCH_OWNER=1",)
 
 

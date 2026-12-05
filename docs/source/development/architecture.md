@@ -40,8 +40,7 @@ scorch/
 ├── bench/                 # reproducible benchmarks
 ├── tools/                 # tuning / benchmark utilities
 ├── docs/                  # this documentation site
-├── pyproject.toml         # package metadata + native extension declaration
-├── scorch_build.py        # PyTorch/OpenMP build_ext customization
+├── pyproject.toml         # package metadata (a pure-Python distribution)
 ├── setup.sh               # development-environment bootstrap
 └── CLAUDE.md / AGENTS.md   # contributor conventions
 ```
@@ -204,15 +203,16 @@ SpMM kernels during dispatch — it never touches the compiler IRs.
 
 ## The native layer (`src/scorch/csrc`)
 
-The `src/scorch/csrc/` directory holds the hand-written C++ declared in
-`pyproject.toml` and compiled into the `scorch_ops` pybind extension — the fast
-prebuilt kernels — plus the packaged runtime support that JIT-generated kernels
-are compiled against. Keeping these files inside `scorch` makes both wheels and
-source distributions self-contained.
+The `src/scorch/csrc/` directory holds the hand-written C++ compiled into the
+`scorch_ops` pybind extension — the fast prebuilt kernels — plus the packaged
+runtime support that JIT-generated kernels are compiled against. The wheel ships
+these files, and the first `import scorch` compiles `scorch_ops` from them on the
+user's machine (`src/scorch/_native.py`, `src/scorch/_native_build.py`), so the
+distribution is self-contained and works with any PyTorch from 2.6 on.
 
 | File | Role |
 |------|------|
-| `ops.cpp` | The single compilation unit for `scorch_ops`; hosts the prebuilt kernel entry points. |
+| `ops.cpp` | The main compilation unit of `scorch_ops` (`scorch._native.SOURCES` lists them all); hosts the prebuilt kernel entry points. |
 | `spmm.h` | Hand-optimized SpMM kernels (the tiling variants, thread policy). |
 | `kernels.h` | Other prebuilt kernels (SpMV, SDDMM, fused neural ops). |
 | `header.h` | Canonical runtime prepended to every JIT kernel: tensor result types, checked `std::vector` assembly, and move-only workspaces. |
@@ -221,10 +221,10 @@ source distributions self-contained.
 
 :::{warning}
 `src/scorch/csrc/pybind.cpp` and the top-level `CMakeLists.txt` are **legacy /
-IDE-indexing only**. The supported build path is the extension declaration in
-`pyproject.toml` plus the PyTorch `BuildExtension` subclass in `scorch_build.py`
-(`pip install -e . --no-build-isolation` for a fast developer rebuild), not CMake.
-Do not add production build logic to either legacy file.
+IDE-indexing only**. The supported build path is the compile on first import
+(`src/scorch/_native.py`, with the PyTorch `BuildExtension` subclass in
+`src/scorch/_native_build.py`), not CMake. Do not add production build logic to
+either legacy file.
 :::
 
 Generated kernels (from `codegen.py`) are compiled *separately at runtime* by
@@ -234,10 +234,9 @@ source string to PyTorch's JIT compiler. No repository-relative include path is
 required.
 
 :::{tip}
-After editing anything under `src/scorch/csrc/`, rebuild the extension with
-`pip install -e . --no-build-isolation`. Native headers are listed as extension
-dependencies in `pyproject.toml`, so header-only changes trigger recompilation
-without touching `ops.cpp`. Because
+After editing anything under `src/scorch/csrc/`, import Scorch again: the build
+is keyed on every source and header there, so the import compiles `scorch_ops`
+anew. Because
 compiled JIT kernels are memoized aggressively — in-process operation and
 generated-kernel caches keyed by canonical identity *plus* a persistent `.so`
 cache — clear the torch extensions build dir when a codegen or template change
@@ -289,7 +288,7 @@ patterns and add a regression test near the affected subsystem.
 **A new prebuilt C++ kernel**
 : Implement it in `src/scorch/csrc/kernels.h` (or `src/scorch/csrc/spmm.h` for
   SpMM variants), register
-  it in `prebuilt_kernels.py`, and rebuild the extension. Test in
+  it in `prebuilt_kernels.py`; the next import compiles it into the extension. Test in
   `test_prebuilt_kernel_registry.py`.
 
 :::{admonition} Performance changes must generalize

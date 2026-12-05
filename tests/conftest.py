@@ -5,6 +5,30 @@ import pytest
 
 
 @pytest.fixture(scope="session", autouse=True)
+def _children_load_this_scorch_ops():
+    """Make the processes a test starts load the scorch_ops this session loaded.
+
+    Scorch compiles scorch_ops the first time it is imported, keyed on the compiler
+    settings among other things (CC, CXX, CFLAGS and the like). Many tests start a
+    process with a compiler wrapper or flags of their own, for the kernels it
+    generates; each would otherwise compile a whole scorch_ops for its settings, about
+    half a minute, and leave the build in the cache. tests/test_scorch/
+    test_native_build.py removes the variable from the processes it starts, which test
+    the first-import build itself.
+    """
+    if os.environ.get("SCORCH_OPS_LIBRARY"):
+        yield
+        return
+    import scorch_ops
+
+    os.environ["SCORCH_OPS_LIBRARY"] = scorch_ops.__file__
+    try:
+        yield
+    finally:
+        os.environ.pop("SCORCH_OPS_LIBRARY", None)
+
+
+@pytest.fixture(scope="session", autouse=True)
 def _set_torch_extensions_dir(tmp_path_factory):
     old_value = os.environ.get("TORCH_EXTENSIONS_DIR")
     ext_dir = tmp_path_factory.mktemp("torch_extensions")
@@ -142,8 +166,12 @@ def torch_threads():
         # processors() does, which would make the test's premise false. Say so here, not in the
         # test's own assertion.
         ceiling = scorch_ops.thread_ceiling()
-        assert ceiling >= count, (
-            "asked for %d threads (processors %d) but scorch's ceiling is %d" % (count, procs, ceiling)
+        assert (
+            ceiling >= count
+        ), "asked for %d threads (processors %d) but scorch's ceiling is %d" % (
+            count,
+            procs,
+            ceiling,
         )
         return count
 

@@ -1,101 +1,71 @@
 [build-system]
-requires = [
-    "ninja",
-    "setuptools>=77",
-    "torch",
-    "wheel",
-]
-# scorch_build_backend.py is setuptools.build_meta, imported from the root, which also
-# lets the backend import the build_ext cmdclass below (scorch_build.py, at the root).
-build-backend = "scorch_build_backend"
-backend-path = ["."]
+# Pure Python at build time: scorch_ops, the C++ extension, is compiled on the machine
+# that imports Scorch (src/scorch/_native.py), so building a wheel needs neither torch
+# nor a compiler, and the wheel works with any PyTorch from 2.6 on.
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
 
 [project]
-name = "scorch"
-version = "0.0.1"
-description = "Scorch: A library for sparse machine learning"
+# "scorch" on PyPI is an unrelated project, so the distribution has its own name; the
+# package it installs is still imported as `scorch`.
+name = "scorch-sparse"
+dynamic = ["version"]
+description = "A sparse tensor compiler for PyTorch"
 readme = "README.md"
-requires-python = ">=3.9"
+# Py_TPFLAGS_IMMUTABLETYPE (csrc/sealed_values.cpp) is new in Python 3.10.
+requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [
     { name = "Bobby Yan", email = "bobbyy@cs.stanford.edu" },
 ]
+keywords = ["sparse", "tensor", "compiler", "pytorch", "spmm", "einsum"]
 classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: C++",
     "Programming Language :: Python :: 3",
-    "Operating System :: Unix",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Software Development :: Compilers",
 ]
 dependencies = [
+    # Compiles scorch_ops' translation units in parallel (src/scorch/_native.py).
     "ninja",
-    "torch",
+    "numpy",
+    # torch.utils.cpp_extension, which builds scorch_ops, imports setuptools, and a
+    # virtual environment made by uv or by Python 3.12 on has none.
+    "setuptools>=64",
+    "torch>=2.6",
 ]
 
 [project.urls]
 Homepage = "https://github.com/bobbyyyan/scorch"
+Source = "https://github.com/bobbyyyan/scorch"
+Issues = "https://github.com/bobbyyyan/scorch/issues"
+Documentation = "https://github.com/bobbyyyan/scorch/tree/main/docs/source"
 
 [tool.setuptools]
 package-dir = { "" = "src" }
+# scorch_ops.py stands in for the compiled extension until its first import.
+py-modules = ["scorch_ops"]
 include-package-data = false
 
-[[tool.setuptools.ext-modules]]
-name = "scorch_ops"
-sources = [
-    "src/scorch/csrc/ops.cpp",
-    "src/scorch/csrc/spmm_gathered.cpp",
-    "src/scorch/csrc/spmm_panelled.cpp",
-    "src/scorch/csrc/sealed_values.cpp",
-    "src/scorch/csrc/schedule_key.cpp",
-    "src/scorch/csrc/generated_kernel.cpp",
-]
-depends = [
-    "src/scorch/csrc/header.h",
-    "src/scorch/csrc/kernel_abi.h",
-    "src/scorch/csrc/kernel_runtime.h",
-    "src/scorch/csrc/kernel_support.h",
-    "src/scorch/csrc/kernels.h",
-    "src/scorch/csrc/native_abi.h",
-    "src/scorch/csrc/plan.h",
-    "src/scorch/csrc/planned_matmul.h",
-    "src/scorch/csrc/torch_structures.h",
-    "src/scorch/csrc/prebuilt_types.h",
-    "src/scorch/csrc/result_builders.h",
-    "src/scorch/csrc/scorch_policy.h",
-    "src/scorch/csrc/sparse_grad.h",
-    "src/scorch/csrc/spmm.h",
-]
-extra-compile-args = [
-    # scorch_ops owns the write-witness table every module's validation memo reads
-    # (native_abi.h, "Write witnesses"). Defined for every source of this module, so no two of
-    # its translation units see different definitions; a JIT-compiled kernel module never
-    # defines it. A flag rather than define-macros: older setuptools rejects TOML's list form
-    # of a macro ("each element of 'macros' list must be a 1- or 2-tuple").
-    "-DSCORCH_ABI_WATCH_OWNER=1",
-    "-O3",
-    "-march=native",
-    "-ffast-math",
-    "-funroll-loops",
-]
-language = "c++"
+[tool.setuptools.dynamic]
+version = { attr = "scorch.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
 include = ["scorch", "scorch.*"]
 
 [tool.setuptools.package-data]
-scorch = [
-    "csrc/header.h",
-    "csrc/kernel_abi.h",
-    "csrc/kernel_runtime.h",
-    "csrc/kernel_support.h",
-    "csrc/kernels.h",
-    "csrc/native_abi.h",
-    "csrc/ops.cpp",
-    "csrc/prebuilt_types.h",
-    "csrc/pybind.cpp",
-    "csrc/scorch_policy.h",
-    "csrc/spmm.h",
-    "csrc/workspace_pool.h",
-]
+# Every C++ source and header: scorch_ops is compiled from them on the user's machine,
+# and generated kernels include the headers.
+scorch = ["csrc/*.h", "csrc/*.cpp"]
 
-[tool.setuptools.cmdclass]
-build_ext = "scorch_build.ScorchBuildExtension"
+[tool.setuptools.exclude-package-data]
+# A per-host tuning header written by tools/autotune_policy.py; never distributed.
+scorch = ["csrc/scorch_policy_tuned.h"]
