@@ -295,7 +295,7 @@ def test_the_parallel_merge_is_torchs(case, dtype):
     else:
         a = coo(shape, 0.4, dtype, seed=13)
         b = coo(shape, 0.4, dtype, seed=14, rows=(200, 210))
-    assert a._nnz() + b._nnz() >= scorch_torch_sparse_parallel_entries()
+    assert a._nnz() + b._nnz() >= 2 * parallel_minimum("MERGE_MIN_PART")
     theirs = torch_answer(lambda: a + b)
     assert_torchs(a + b, theirs)
     threads = torch.get_num_threads()
@@ -306,8 +306,135 @@ def test_the_parallel_merge_is_torchs(case, dtype):
         torch.set_num_threads(threads)
 
 
-def scorch_torch_sparse_parallel_entries():
-    return load_torch_sparse().PARALLEL_ENTRIES
+def parallel_minimum(name):
+    """The work a part of a parallel loop gets at least (scorch_torch_sparse's loop_parts):
+    a loop runs in parallel from twice this much."""
+    return getattr(load_torch_sparse(), name)
+
+
+def _random_values(t, seed):
+    """t with values that are not integers (each product rounded), both signs."""
+    g = torch.Generator().manual_seed(seed)
+    v = (torch.rand(t._values().shape, generator=g, dtype=torch.float64) * 4 - 2).to(t.dtype)
+    return torch.sparse_coo_tensor(t._indices(), v, t.shape).coalesce()
+
+
+def _with_index_layout(t, layout):
+    """t (coalesced) with its indices narrowed from a larger array, as torch's coalesce leaves
+    them, or transposed (an entry's coordinates not adjacent)."""
+    indices = t._indices()
+    if layout == "narrowed":
+        wide = torch.zeros(indices.shape[0], indices.shape[1] + 7, dtype=torch.int64)
+        wide[:, : indices.shape[1]] = indices
+        indices = wide[:, : indices.shape[1]]
+        assert not indices.is_contiguous() and indices.stride(1) == 1
+    else:
+        indices = indices.t().contiguous().t()
+        assert indices.stride(1) != 1
+    u = torch.sparse_coo_tensor(indices, t._values(), t.shape, is_coalesced=True)
+    assert u._indices().stride() == indices.stride()
+    return u
+
+
+@pytest.mark.parametrize("op", ["coo + coo", "strided + coo", "strided += coo", "to_dense"])
+@pytest.mark.parametrize("index_layout", ["narrowed", "transposed"])
+@pytest.mark.parametrize("shape", [(300, 400), (20, 30, 40)], ids=str)
+def test_indices_are_read_in_place(op, index_layout, shape):
+    # Scorch reads a COO tensor's indices where they are (copied only when an entry's
+    # coordinates are not adjacent); the result is torch's bit for bit either way.
+    a = _with_index_layout(_random_values(coo(shape, 0.2, torch.float64, 71), 72), index_layout)
+    b = _with_index_layout(_random_values(coo(shape, 0.2, torch.float64, 73), 74), index_layout)
+    strided = torch.rand(shape, dtype=torch.float64, generator=torch.Generator().manual_seed(75))
+    call = {
+        "coo + coo": lambda: a + b,
+        "strided + coo": lambda: strided + b,
+        "strided += coo": lambda: strided.clone().add_(b),
+        "to_dense": lambda: a.to_dense(),
+    }[op]
+    theirs = torch_answer(call)
+    T.reset_counts()
+    ours = call()
+    assert T.counts()["native"] == 1
+    assert_torchs(ours, theirs)
+
+
+# The pieces of the parallel loops (scorch_torch_sparse's parallel_loop): a strided result cut
+# into ranges of elements that cross rows (few rows), of value blocks (dense modes), or of rows
+# (a fill that converts the strided operand, or reads one that is not contiguous); stored
+# entries cut at row boundaries (in place into a strided tensor, CSR + CSR); the COO merge's
+# chunks. Each is compared with torch's kernel bit for bit at several thread counts, so with
+# the work cut into different parts and pieces.
+PARALLEL_CASES = {
+    "strided + coo, few rows": ("+", (3, 50_000), "coo", 0.05, ()),
+    "strided + coo with dense modes, few rows": ("+", (3, 20_000), "coo", 0.05, (4,)),
+    "strided + csr, few rows": ("+", (3, 50_000), "csr", 0.05, ()),
+    "strided + csr": ("+", (600, 600), "csr", 0.05, ()),
+    "float32 strided + float64 coo": ("+ converted", (300, 400), "coo", 0.05, ()),
+    "strided not contiguous + csr": ("+ transposed", (400, 300), "csr", 0.05, ()),
+    "to_dense, few rows": ("to_dense", (3, 50_000), "coo", 0.05, ()),
+    "to_dense with dense modes, few rows": ("to_dense", (2, 30_000), "coo", 0.05, (3,)),
+    "strided += coo": ("+=", (600, 600), "coo", 0.05, ()),
+    "strided += csr": ("+=", (600, 600), "csr", 0.05, ()),
+    "strided += csc": ("+=", (600, 600), "csc", 0.05, ()),
+    "coo + coo": ("sparse +", (600, 600), "coo", 0.02, ()),
+    "csr + csr": ("sparse +", (600, 600), "csr", 0.02, ()),
+}
+
+
+@pytest.mark.parametrize("case", PARALLEL_CASES)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=str)
+@pytest.mark.parametrize("threads", [1, 2, 3, None], ids=str)
+def test_parallel_pieces_are_torchs(case, dtype, threads):
+    op, shape, layout, density, dense_modes = PARALLEL_CASES[case]
+    a = _random_values(coo(shape, density, dtype, 61, dense=dense_modes), 62)
+    b = _random_values(coo(shape, density, dtype, 63, dense=dense_modes), 64)
+    if layout == "csr":
+        a, b = a.to_sparse_csr(), b.to_sparse_csr()
+    elif layout == "csc":
+        a, b = a.to_sparse_csc(), b.to_sparse_csc()
+    g = torch.Generator().manual_seed(65)
+    full = tuple(shape) + dense_modes
+    strided = (torch.rand(full, generator=g, dtype=torch.float64) * 4 - 2).to(dtype)
+    if op == "+ converted":
+        strided = strided.float()
+        a = a.double()
+    elif op == "+ transposed":
+        strided = strided.reshape(shape[1], shape[0]).t()
+        assert not strided.is_contiguous()
+    if op == "to_dense":
+        work, minimum = strided.numel(), "FILL_MIN_PART"
+        call = lambda: a.to_dense()  # noqa: E731
+    elif op == "+=":
+        work, minimum = b._nnz(), "SCATTER_MIN_PART"
+        call = lambda: strided.clone().add_(b)  # noqa: E731
+    elif op == "sparse +":
+        work, minimum = a._nnz() + b._nnz(), "MERGE_MIN_PART"
+        call = lambda: a + b  # noqa: E731
+    else:
+        work, minimum = strided.numel(), "FILL_MIN_PART"
+        call = lambda: strided + a  # noqa: E731
+    assert work >= 2 * parallel_minimum(minimum)  # parallel at two threads or more
+    if op == "sparse +" and layout == "csr" and not torch.backends.mkl.is_available():
+        theirs = (a.to_dense() + b.to_dense()).to_sparse_csr()  # torch refuses without MKL
+    else:
+        theirs = torch_answer(call)
+    saved = torch.get_num_threads()
+    torch.set_num_threads(threads or saved)
+    try:
+        T.reset_counts()
+        ours = call()
+        assert T.counts()["native"] == 1
+    finally:
+        torch.set_num_threads(saved)
+    if ours.layout is torch.sparse_csr:
+        assert theirs.layout is torch.sparse_csr
+        assert torch.equal(ours.crow_indices(), theirs.crow_indices())
+        assert torch.equal(ours.col_indices(), theirs.col_indices())
+        ours, theirs = ours.values(), theirs.values()
+        if not torch.backends.mkl.is_available():  # compared with a dense sum, not MKL's
+            assert torch.allclose(ours, theirs)
+            return
+    assert_torchs(ours, theirs)
 
 
 @pytest.mark.parametrize("op", ["+=", "-=", "add_", "sub_"])

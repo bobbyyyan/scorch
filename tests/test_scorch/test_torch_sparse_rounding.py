@@ -106,10 +106,9 @@ def _strided(shape, dtype, seed):
     return _values(tuple(shape), dtype, torch.Generator().manual_seed(seed))
 
 
-SMALL, LARGE = (30, 40), (
-    600,
-    600,
-)  # LARGE: past kParallelEntries, the parallel kernels
+# LARGE: past every minimum of scorch_torch_sparse's parallel loops (MERGE_MIN_PART and the
+# rest), so the parallel kernels.
+SMALL, LARGE = (30, 40), (600, 600)
 
 # case -> (make(dtype) -> (first, second), operations). "add_"/"sub_" write into first.
 CASES = {

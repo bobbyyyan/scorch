@@ -19,7 +19,7 @@
 //     computes those with the same arithmetic. torch's kernel calls a BLAS axpy once per
 //     stored value and compares coordinates through
 //     tensor accessors; the merge compares coordinates in registers (specialized for one and
-//     two sparse modes) and merges coalesced operands in parallel above kParallelEntries. For
+//     two sparse modes) and merges coalesced operands in parallel (parallel_loop). For
 //     two CSR (CSC) matrices the result is MKL's sparse add as torch calls it where torch has
 //     MKL (elsewhere torch refuses the sum). A strided tensor and a sparse one, in either
 //     order, and in place into a strided tensor: the sparse operand's values added into a copy
@@ -104,14 +104,91 @@ PyObject* route_function = nullptr;
 // again, so the route cannot recurse.
 thread_local bool in_route = false;
 
-// Coalesced COO operands with at least this many stored entries between them are merged in
-// parallel, in chunks of about kChunkEntries.
-constexpr int64_t kParallelEntries = int64_t{1} << 15;
-constexpr int64_t kChunkEntries = int64_t{1} << 13;
-// Entries per chunk of a parallel scatter into a strided result (parallel_chunks): at the
-// parallel threshold 8 chunks, so every thread of a pool of up to 8 gets one; about 250 chunks
-// at 10^6 entries, so a slow thread costs one chunk's time, not a sixth of the call.
-constexpr int64_t kScatterChunk = int64_t{1} << 12;
+// --------------------------------------------------------------------------------------------
+// Parallel loops
+// --------------------------------------------------------------------------------------------
+//
+// Every parallel loop here runs in torch's intra-op pool (at::parallel_for: the caller's
+// thread count, as torch's own kernels use it) through parallel_loop. The loop's range is cut
+// into equal contiguous parts, one per thread, as at::parallel_for cuts a range, so on
+// repeated calls each thread runs the same part and finds that part's data still in its own
+// core's cache. A part runs in pieces, front to back; a thread that has finished its part runs
+// the pieces the other parts have not started (work stealing), so a slower core (an
+// efficiency core of a hybrid processor, or a busy one) gives up pieces instead of holding up
+// the call.
+//
+// A loop runs in parallel only when every part gets at least a minimum of work, so that
+// starting the parallel region costs little beside it: kMergeMinPart stored entries of the two
+// operands of a merge (COO + COO, CSR + CSR), kScatterMinPart values added into a strided
+// result, kFillMinPart elements of a strided result filled (copied or zeroed) and added into.
+// kFillPiece: the most elements of a piece of a filled result, so that the piece is still in
+// the core's cache when its entries are added into it.
+// The values were chosen by measurement on an x86-64 processor with 8 performance and 16
+// efficiency cores, for results of 10^4 to 10^7 elements and 500 to 10^6 stored entries.
+// The work is split among the whole team torch's at::parallel_for starts (the caller's thread
+// count): a smaller team (an OpenMP num_threads clause) is faster alone, but GNU OpenMP then
+// starts threads anew each time a program alternates it with torch's own full-team loops,
+// about 0.3 ms each time on the x86-64 host.
+constexpr int64_t kPiecesPerPart = 2;
+constexpr int64_t kMergeMinPart = 1024;
+constexpr int64_t kScatterMinPart = 1024;
+constexpr int64_t kFillMinPart = int64_t{1} << 14;
+constexpr int64_t kFillPiece = int64_t{1} << 15;
+
+// The number of parts of a loop with `work` units of work, each part at least min_part units:
+// 1 runs it serially (as does a call inside another parallel region).
+int64_t loop_parts(int64_t work, int64_t min_part) {
+  if (work < 2 * min_part || at::in_parallel_region()) return 1;
+  return std::max<int64_t>(1, std::min<int64_t>(at::get_num_threads(), work / min_part));
+}
+
+struct alignas(64) LoopPart {
+  std::atomic<int64_t> next{0};  // the next piece to run
+  int64_t begin = 0;
+  int64_t end = 0;
+  int64_t piece = 1;
+  int64_t pieces = 0;
+};
+
+// Runs body(begin, end) once on each piece of [0, n): `parts` equal contiguous parts, each cut
+// into pieces of at most max_piece and about a kPiecesPerPart-th of the part; serially, piece
+// by piece, when parts is 1. For bodies whose pieces write disjoint elements, so the order the
+// pieces run in cannot change a value.
+template <typename F>
+void parallel_loop(int64_t n, int64_t parts, int64_t max_piece, const F& body) {
+  max_piece = std::max<int64_t>(1, max_piece);
+  parts = std::min(parts, n);
+  if (parts <= 1) {
+    for (int64_t b = 0; b < n; b += max_piece) body(b, std::min(n, b + max_piece));
+    return;
+  }
+  std::vector<LoopPart> part(static_cast<size_t>(parts));
+  for (int64_t t = 0; t < parts; ++t) {
+    LoopPart& p = part[t];
+    p.begin = n * t / parts;
+    p.end = n * (t + 1) / parts;
+    const int64_t size = p.end - p.begin;
+    p.piece = std::min(max_piece,
+                       std::max<int64_t>(1, (size + kPiecesPerPart - 1) / kPiecesPerPart));
+    p.pieces = (size + p.piece - 1) / p.piece;
+  }
+  auto run = [&](int64_t t) {
+    for (int64_t v = 0; v < parts; ++v) {
+      LoopPart& p = part[(t + v) % parts];
+      // A plain read first: a part with no piece left is passed over without writing to its
+      // counter, so the threads that finish together do not pass its cache line around.
+      while (p.next.load(std::memory_order_relaxed) < p.pieces) {
+        const int64_t i = p.next.fetch_add(1, std::memory_order_relaxed);
+        if (i >= p.pieces) break;
+        body(p.begin + i * p.piece, std::min(p.end, p.begin + (i + 1) * p.piece));
+      }
+    }
+  };
+  // Grain 1 over `parts` ranges, at most the thread count: thread t runs range t.
+  at::parallel_for(0, parts, 1, [&](int64_t t0, int64_t t1) {
+    for (int64_t t = t0; t < t1; ++t) run(t);
+  });
+}
 
 // --------------------------------------------------------------------------------------------
 // Values: torch's arithmetic
@@ -306,12 +383,30 @@ bool is_one(const c10::Scalar& alpha) {
 // COO: the merge
 // --------------------------------------------------------------------------------------------
 
-// A COO operand's index array, (sparse_dim, nnz) and contiguous: mode d of entry i is at
-// d * nnz + i.
+// A COO operand's index array, (sparse_dim, nnz) with adjacent entries: mode d of entry i is
+// at d * row + i.
 struct CooIndex {
   const int64_t* data;
   int64_t nnz;
+  int64_t row;
 };
+
+// A COO tensor's indices read where they are, the stride between its modes kept: torch narrows
+// a coalesced tensor's indices (and a sum's) from a larger array, so they are seldom
+// contiguous, and copying them costs as much as the sum. Copied only when an entry's modes are
+// not adjacent.
+struct CooIndices {
+  at::Tensor tensor;  // keeps the array alive
+  CooIndex index;
+};
+
+CooIndices coo_indices(const at::Tensor& sparse) {
+  at::Tensor indices = sparse._indices();
+  const int64_t nnz = indices.size(1);
+  if (nnz > 1 && indices.stride(1) != 1) indices = indices.contiguous();
+  const int64_t row = indices.size(0) > 1 ? indices.stride(0) : nnz;
+  return {indices, CooIndex{indices.data_ptr<int64_t>(), nnz, row}};
+}
 
 // Entry i of a against entry j of b in torch's order (lexicographic over the sparse modes, the
 // coalesced order): negative when a's comes first, zero when they are one coordinate.
@@ -324,11 +419,11 @@ SCORCH_TS_INLINE int coo_compare(const CooIndex& a, int64_t i, const CooIndex& b
   } else if constexpr (D == 2) {
     const int64_t x = a.data[i], y = b.data[j];
     if (x != y) return x < y ? -1 : 1;
-    const int64_t u = a.data[a.nnz + i], v = b.data[b.nnz + j];
+    const int64_t u = a.data[a.row + i], v = b.data[b.row + j];
     return (u > v) - (u < v);
   } else {
     for (int64_t d = 0; d < sparse_dim; ++d) {
-      const int64_t x = a.data[d * a.nnz + i], y = b.data[d * b.nnz + j];
+      const int64_t x = a.data[d * a.row + i], y = b.data[d * b.row + j];
       if (x != y) return x < y ? -1 : 1;
     }
     return 0;
@@ -342,9 +437,9 @@ SCORCH_TS_INLINE void coo_copy_index(int64_t* out, int64_t out_stride, int64_t r
     out[r] = a.data[i];
   } else if constexpr (D == 2) {
     out[r] = a.data[i];
-    out[out_stride + r] = a.data[a.nnz + i];
+    out[out_stride + r] = a.data[a.row + i];
   } else {
-    for (int64_t d = 0; d < sparse_dim; ++d) out[d * out_stride + r] = a.data[d * a.nnz + i];
+    for (int64_t d = 0; d < sparse_dim; ++d) out[d * out_stride + r] = a.data[d * a.row + i];
   }
 }
 
@@ -476,12 +571,12 @@ at::Tensor coo_sum(const at::Tensor& self, const at::Tensor& other, const c10::S
   if (self._nnz() == 0 || other._nnz() == 0) return coo_sum_with_empty(self, other, alpha, dtype);
   const int64_t sparse_dim = self.sparse_dim();
   const int64_t dense_dim = self.dense_dim();
-  const at::Tensor t_indices = self._indices().contiguous();
-  const at::Tensor s_indices = other._indices().contiguous();
+  const CooIndices t_indices = coo_indices(self);
+  const CooIndices s_indices = coo_indices(other);
   const at::Tensor t_values = plain_values(self._values(), dtype);
   const at::Tensor s_values = plain_values(other._values(), dtype);
-  const CooIndex t{t_indices.data_ptr<int64_t>(), self._nnz()};
-  const CooIndex s{s_indices.data_ptr<int64_t>(), other._nnz()};
+  const CooIndex& t = t_indices.index;
+  const CooIndex& s = s_indices.index;
   const int64_t block = t.nnz == 0 ? 1 : t_values.numel() / t.nnz;
   const bool coalesced = self.is_coalesced() && other.is_coalesced();
   const int64_t total = t.nnz + s.nnz;
@@ -491,27 +586,32 @@ at::Tensor coo_sum(const at::Tensor& self, const at::Tensor& other, const c10::S
   at::Tensor r_indices;
   at::Tensor r_values;
 
-  // The chunks of a parallel merge: split points (i_k, j_k), k = 0..chunks.
-  const int threads = at::get_num_threads();
-  const bool parallel = coalesced && total >= kParallelEntries && threads > 1 &&
-                        !at::in_parallel_region();
-  int64_t chunks = 1;
+  // A parallel merge (parallel_loop): `parts` parts of kPiecesPerPart chunks each, chunk k
+  // from split point (i_k, j_k) to (i_k+1, j_k+1); its entries counted, then merged.
+  const int64_t parts = coalesced ? loop_parts(total * block, kMergeMinPart) : 1;
+  const bool parallel = parts > 1;
+  const int64_t chunks = parts * kPiecesPerPart;
   std::vector<std::pair<int64_t, int64_t>> splits;
   std::vector<int64_t> offsets;
   auto plan = [&](auto d_tag) {
     constexpr int D = decltype(d_tag)::value;
-    chunks = std::min<int64_t>(int64_t{4} * threads, std::max<int64_t>(1, total / kChunkEntries));
     splits.assign(chunks + 1, {0, 0});
     splits[chunks] = {t.nnz, s.nnz};
-    at::parallel_for(1, chunks, 1, [&](int64_t begin, int64_t end) {
-      for (int64_t k = begin; k < end; ++k)
-        splits[k] = coo_split<D>(t, s, total * k / chunks, sparse_dim);
-    });
     offsets.assign(chunks + 1, 0);
-    at::parallel_for(0, chunks, 1, [&](int64_t begin, int64_t end) {
-      for (int64_t k = begin; k < end; ++k)
-        offsets[k + 1] = coo_merge_count<D>(t, splits[k].first, splits[k + 1].first, s,
-                                            splits[k].second, splits[k + 1].second, sparse_dim);
+    // Chunk k finds its own first split point and the next chunk's (one function of the merge
+    // position, so the next chunk finds the same point) and counts its entries.
+    parallel_loop(chunks, parts, 1, [&](int64_t begin, int64_t end) {
+      for (int64_t k = begin; k < end; ++k) {
+        const std::pair<int64_t, int64_t> first =
+            k == 0 ? std::pair<int64_t, int64_t>{0, 0}
+                   : coo_split<D>(t, s, total * k / chunks, sparse_dim);
+        const std::pair<int64_t, int64_t> next =
+            k + 1 == chunks ? std::pair<int64_t, int64_t>{t.nnz, s.nnz}
+                            : coo_split<D>(t, s, total * (k + 1) / chunks, sparse_dim);
+        splits[k] = first;
+        offsets[k + 1] =
+            coo_merge_count<D>(t, first.first, next.first, s, first.second, next.second, sparse_dim);
+      }
     });
     for (int64_t k = 0; k < chunks; ++k) offsets[k + 1] += offsets[k];
   };
@@ -526,7 +626,7 @@ at::Tensor coo_sum(const at::Tensor& self, const at::Tensor& other, const c10::S
           const scalar_t* tv = t_values.data_ptr<scalar_t>();
           const scalar_t* sv = s_values.data_ptr<scalar_t>();
           if (!parallel) {
-            r_indices = at::empty({sparse_dim, total}, t_indices.options());
+            r_indices = at::empty({sparse_dim, total}, t_indices.tensor.options());
             value_sizes[0] = total;
             r_values = at::empty(value_sizes, t_values.options());
             const int64_t written = coo_merge<scalar_t, D, Unit, Hybrid>(
@@ -539,12 +639,12 @@ at::Tensor coo_sum(const at::Tensor& self, const at::Tensor& other, const c10::S
             return;
           }
           const int64_t written = offsets[chunks];
-          r_indices = at::empty({sparse_dim, written}, t_indices.options());
+          r_indices = at::empty({sparse_dim, written}, t_indices.tensor.options());
           value_sizes[0] = written;
           r_values = at::empty(value_sizes, t_values.options());
           int64_t* ri = r_indices.data_ptr<int64_t>();
           scalar_t* rv = r_values.data_ptr<scalar_t>();
-          at::parallel_for(0, chunks, 1, [&](int64_t begin, int64_t end) {
+          parallel_loop(chunks, parts, 1, [&](int64_t begin, int64_t end) {
             for (int64_t k = begin; k < end; ++k)
               coo_merge<scalar_t, D, Unit, Hybrid>(
                   t, tv, splits[k].first, splits[k + 1].first, s, sv, splits[k].second,
@@ -678,8 +778,7 @@ at::Tensor compressed_sum(const at::Tensor& self, const at::Tensor& other,
   const at::Tensor s_values = plain_values(other.values(), dtype);
   const int64_t outer = tp.numel() - 1;
   const int64_t total = t_values.numel() + s_values.numel();
-  const int64_t grain = std::max<int64_t>(
-      1, outer * kChunkEntries / std::max<int64_t>(total, 1));
+  const int64_t parts = loop_parts(total, kMergeMinPart);
   const bool unit = is_one(alpha);
   at::Tensor rp = at::empty({outer + 1}, tp.options());
   at::Tensor rc;
@@ -691,14 +790,30 @@ at::Tensor compressed_sum(const at::Tensor& self, const at::Tensor& other,
     const index_t* scp = sc.data_ptr<index_t>();
     index_t* rpp = rp.data_ptr<index_t>();
     rpp[0] = 0;
+    // body(r0, r1) over every row, in parallel pieces of about equal numbers of stored entries
+    // of the two operands, each piece the rows that start in its range of entries.
+    auto over_rows = [&](auto&& body) {
+      if (parts <= 1) return body(int64_t{0}, outer);
+      auto first_row = [&](int64_t e) {  // the first row with at least e entries before it
+        int64_t lo = 0, hi = outer;
+        while (lo < hi) {
+          const int64_t mid = lo + (hi - lo) / 2;
+          if (int64_t{tpp[mid]} + int64_t{spp[mid]} < e)
+            lo = mid + 1;
+          else
+            hi = mid;
+        }
+        return lo;
+      };
+      parallel_loop(total, parts, total, [&](int64_t e0, int64_t e1) {
+        body(first_row(e0), e1 == total ? outer : first_row(e1));
+      });
+    };
     auto count_rows = [&](int64_t begin, int64_t end) {
       for (int64_t r = begin; r < end; ++r)
         rpp[r + 1] = static_cast<index_t>(row_count(tcp, tpp[r], tpp[r + 1], scp, spp[r], spp[r + 1]));
     };
-    if (total >= kParallelEntries)
-      at::parallel_for(0, outer, grain, count_rows);
-    else
-      count_rows(0, outer);
+    over_rows(count_rows);
     // The prefix sum in int64, so a result past the range of its index dtype (self's) is
     // refused, not wrapped.
     const int64_t index_max = self_index_dtype == at::kInt
@@ -727,10 +842,7 @@ at::Tensor compressed_sum(const at::Tensor& self, const at::Tensor& other,
                 row_merge(tcp, tv, tpp[r], tpp[r + 1], scp, sv, spp[r], spp[r + 1], op, rcp, rvp,
                           rpp[r]);
             };
-            if (total >= kParallelEntries)
-              at::parallel_for(0, outer, grain, merge_rows);
-            else
-              merge_rows(0, outer);
+            over_rows(merge_rows);
           });
     };
     unit ? merge(std::true_type{}) : merge(std::false_type{});
@@ -768,9 +880,11 @@ bool dense_sparse_applies(const at::Tensor& dense, const at::Tensor& sparse) {
 // scatters_by_axpy). D: the number of sparse modes when 1 or 2 (0: any). Hybrid: each entry
 // holds a block of values (dense modes), contiguous in the result.
 template <typename scalar_t, int D, bool Hybrid, bool Axpy>
-void coo_scatter(scalar_t* rp, const int64_t* ip, int64_t nnz, const int64_t* strides,
+void coo_scatter(scalar_t* rp, const CooIndex& coords, const int64_t* strides,
                  int64_t sparse_dim, int64_t block, const scalar_t* vp, scalar_t cast_value,
                  int64_t begin, int64_t end) {
+  const int64_t* ip = coords.data;
+  const int64_t row = coords.row;
   const int64_t s0 = sparse_dim > 0 ? strides[0] : 0;
   const int64_t s1 = sparse_dim > 1 ? strides[1] : 0;
   const at::opmath_type<scalar_t> a = static_cast<at::opmath_type<scalar_t>>(cast_value);
@@ -785,10 +899,10 @@ void coo_scatter(scalar_t* rp, const int64_t* ip, int64_t nnz, const int64_t* st
     if constexpr (D == 1) {
       index = ip[k] * s0;
     } else if constexpr (D == 2) {
-      index = ip[k] * s0 + ip[nnz + k] * s1;
+      index = ip[k] * s0 + ip[row + k] * s1;
     } else {
       index = 0;
-      for (int64_t d = 0; d < sparse_dim; ++d) index += strides[d] * ip[d * nnz + k];
+      for (int64_t d = 0; d < sparse_dim; ++d) index += strides[d] * ip[d * row + k];
     }
     if constexpr (Hybrid) {
       for (int64_t e = 0; e < block; ++e) add(rp[index + e], vp[k * block + e]);
@@ -803,26 +917,6 @@ void coo_scatter(scalar_t* rp, const int64_t* ip, int64_t nnz, const int64_t* st
 // one entry (add_out_dense_sparse_cpu, torch 2.13).
 bool scatters_by_axpy(const at::Tensor& sparse) {
   return sparse.dense_dim() > 0 || (!sparse.is_coalesced() && sparse._nnz() > 1);
-}
-
-// Runs body(begin, end) over [0, n) in chunks of `chunk`, the chunks handed out to the threads
-// of one parallel region from a shared counter, so a thread that runs slower (a busier core, a
-// slower core) takes fewer of them instead of holding up the call. For bodies whose chunks write
-// disjoint elements, so the order chunks run in cannot change a value.
-template <typename F>
-void parallel_chunks(int64_t n, int64_t chunk, const F& body) {
-  const int64_t chunks = (n + chunk - 1) / chunk;
-  const int64_t threads = std::min<int64_t>(at::get_num_threads(), chunks);
-  if (threads <= 1 || at::in_parallel_region()) {
-    body(0, n);
-    return;
-  }
-  std::atomic<int64_t> next{0};
-  at::parallel_for(0, threads, 1, [&](int64_t, int64_t) {
-    for (int64_t c = next.fetch_add(1, std::memory_order_relaxed); c < chunks;
-         c = next.fetch_add(1, std::memory_order_relaxed))
-      body(c * chunk, std::min(n, (c + 1) * chunk));
-  });
 }
 
 // Calls f(D, Hybrid) as integral constants for a COO operand's sparse modes and dense modes.
@@ -853,24 +947,38 @@ void compressed_scatter(scalar_t* rp, const index_t* pp, const index_t* cp, int6
   }
 }
 
+// The rows (or columns) of a compressed matrix that a piece [e0, e1) of a loop over its nnz
+// stored entries runs: those whose first entry is in the piece (pp: its compressed indices,
+// `outer` rows), and the piece that ends the loop also every row after its last entry. So each
+// row is run by one piece, and a piece takes only whole rows.
+template <typename index_t>
+std::pair<int64_t, int64_t> rows_of_entries(const index_t* pp, int64_t outer, int64_t nnz,
+                                            int64_t e0, int64_t e1) {
+  auto first_row = [&](int64_t e) {
+    return std::lower_bound(pp, pp + outer, e,
+                            [](index_t a, int64_t b) { return int64_t{a} < b; }) -
+           pp;
+  };
+  return {first_row(e0), e1 == nnz ? outer : first_row(e1)};
+}
+
 // result += scale * sparse, result contiguous, of sparse's shape and of the dtype the values are
 // added in. Entries are added in stored order when a COO operand is not coalesced, so repeated
-// coordinates accumulate in that order; above kParallelEntries otherwise in parallel, each
-// coordinate then written by one thread (a CSR matrix's rows are disjoint rows of the result,
-// a CSC matrix's columns disjoint columns).
+// coordinates accumulate in that order; otherwise in parallel (parallel_loop), each coordinate
+// then written by one thread (a CSR matrix's rows are disjoint rows of the result, a CSC
+// matrix's columns disjoint columns, and a piece takes whole rows or columns).
 void accumulate(at::Tensor& result, const at::Tensor& sparse, const c10::Scalar& scale) {
   const at::ScalarType dtype = result.scalar_type();
   if (sparse.layout() == c10::kSparse) {
     const int64_t nnz = sparse._nnz();
     if (nnz == 0) return;
     const int64_t sparse_dim = sparse.sparse_dim();
-    const at::Tensor indices = sparse._indices().contiguous();
+    const CooIndices indices = coo_indices(sparse);
     const at::Tensor values = plain_values(sparse._values(), dtype);
     const int64_t block = values.numel() / nnz;
     std::vector<int64_t> strides(sparse_dim);
     for (int64_t d = 0; d < sparse_dim; ++d) strides[d] = result.stride(d);
-    const int64_t* ip = indices.data_ptr<int64_t>();
-    const bool parallel = sparse.is_coalesced() && nnz * block >= kParallelEntries;
+    const int64_t parts = sparse.is_coalesced() ? loop_parts(nnz * block, kScatterMinPart) : 1;
     const bool by_axpy = scatters_by_axpy(sparse);
     AT_DISPATCH_ALL_TYPES_AND_COMPLEX_AND3(
         at::kHalf, at::kBFloat16, at::kBool, dtype, "scorch_dense_coo_sum", [&] {
@@ -882,14 +990,11 @@ void accumulate(at::Tensor& result, const at::Tensor& sparse, const c10::Scalar&
             constexpr bool Hybrid = decltype(hybrid_tag)::value;
             auto scatter = [&](auto axpy_tag) {
               constexpr bool Axpy = decltype(axpy_tag)::value;
-              auto add = [&](int64_t begin, int64_t end) {
-                coo_scatter<scalar_t, D, Hybrid, Axpy>(rp, ip, nnz, strides.data(), sparse_dim,
-                                                       block, vp, cast_value, begin, end);
-              };
-              if (parallel)
-                parallel_chunks(nnz, std::max<int64_t>(1, kScatterChunk / block), add);
-              else
-                add(0, nnz);
+              parallel_loop(nnz, parts, nnz, [&](int64_t begin, int64_t end) {
+                coo_scatter<scalar_t, D, Hybrid, Axpy>(rp, indices.index, strides.data(),
+                                                       sparse_dim, block, vp, cast_value, begin,
+                                                       end);
+              });
             };
             if (by_axpy)
               scatter(std::true_type{});
@@ -904,7 +1009,9 @@ void accumulate(at::Tensor& result, const at::Tensor& sparse, const c10::Scalar&
   const at::Tensor values = plain_values(sparse.values(), dtype);
   const bool by_row = sparse.layout() == c10::kSparseCsr;
   const int64_t outer = p.numel() - 1;
+  const int64_t nnz = c.numel();
   const int64_t columns = result.size(1);
+  const int64_t parts = loop_parts(nnz, kScatterMinPart);
   AT_DISPATCH_INDEX_TYPES(p.scalar_type(), "scorch_dense_compressed_sum", [&] {
     const index_t* pp = p.data_ptr<index_t>();
     const index_t* cp = c.data_ptr<index_t>();
@@ -913,33 +1020,31 @@ void accumulate(at::Tensor& result, const at::Tensor& sparse, const c10::Scalar&
           const scalar_t cast_value = scale.to<scalar_t>();
           const scalar_t* vp = values.data_ptr<scalar_t>();
           scalar_t* rp = result.data_ptr<scalar_t>();
-          auto add = [&](int64_t begin, int64_t end) {
+          parallel_loop(nnz, parts, nnz, [&](int64_t e0, int64_t e1) {
+            const auto [begin, end] = rows_of_entries(pp, outer, nnz, e0, e1);
             if (by_row)
               compressed_scatter<scalar_t, index_t, true>(rp, pp, cp, columns, vp, cast_value,
                                                           begin, end);
             else
               compressed_scatter<scalar_t, index_t, false>(rp, pp, cp, columns, vp, cast_value,
                                                            begin, end);
-          };
-          if (values.numel() >= kParallelEntries)
-            at::parallel_for(0, outer,
-                             std::max<int64_t>(1, outer * kChunkEntries / values.numel()), add);
-          else
-            add(0, outer);
+          });
         });
   });
 }
 
-// The out-of-place sum in one pass over the result, for a sparse operand whose entries are
-// ordered by their first coordinate: a coalesced COO tensor with a sparse mode, or a CSR
-// matrix. The result's first-mode indices are cut into blocks of about kFillElements elements;
-// each block is filled from the strided operand (copied, converted, and scaled when
-// dense_scale is set), or with zeros when there is none (dense null), and then the block's
-// sparse entries are added into it while it is still in cache, blocks in parallel. The same
-// additions in the same order as filling the whole result first and then calling accumulate,
-// so the same values.
-constexpr int64_t kFillElements = int64_t{1} << 15;
-
+// The out-of-place sum in one pass over the result, for a sparse operand whose entries are in
+// the result's element order: a coalesced COO tensor with a sparse mode, or a CSR matrix. The
+// result is cut into the parts and pieces of parallel_loop, a piece at most kFillPiece
+// elements. Each piece is filled from the strided operand (copied, converted, and scaled when
+// dense_scale is set), or with zeros when there is none (dense null), and then the piece's
+// sparse entries are added into it while it is still in cache. A piece is a range of elements
+// when the fill is a plain copy or a zero fill (of whole value blocks for a COO operand with
+// dense modes), else a range of first-mode indices (the fill then copies through torch). The
+// same additions in the same order as filling the whole result first and then calling
+// accumulate, so the same values. A CSR piece that starts or ends inside a row finds its first
+// or last entry there by binary search on the row's column indices, which torch requires to be
+// sorted (and distinct) within each row.
 bool fills_by_blocks(const at::Tensor& sparse, const at::Tensor& result) {
   if (result.dim() == 0 || result.size(0) == 0) return false;
   if (sparse.layout() == c10::kSparseCsr) return true;
@@ -950,46 +1055,76 @@ void fill_and_accumulate(at::Tensor& result, const at::Tensor* dense, const at::
                          const std::optional<c10::Scalar>& dense_scale,
                          const c10::Scalar& sparse_scale) {
   const at::ScalarType dtype = result.scalar_type();
-  const int64_t rows = result.size(0);
-  const int64_t row_elements = result.numel() / rows;
-  const int64_t rows_per_block = std::max<int64_t>(1, kFillElements / std::max<int64_t>(row_elements, 1));
-  const int64_t blocks = (rows + rows_per_block - 1) / rows_per_block;
+  const int64_t numel = result.numel();
+  if (numel == 0) return;
   // A plain copy when nothing converts: the same dtype, contiguous, no conjugate or negative bit.
   const bool raw_copy = dense != nullptr && dense->is_contiguous() &&
                         dense->scalar_type() == dtype && !dense->is_conj() && !dense->is_neg();
-  const int64_t row_bytes = row_elements * static_cast<int64_t>(result.element_size());
+  const bool coo = sparse.layout() == c10::kSparse;
+  // The loop's unit: `unit` elements, a row of the result, or one element (a COO operand's
+  // value block when it has dense modes) when pieces are ranges of elements.
+  const bool by_elements = dense == nullptr || raw_copy;
+  int64_t unit = numel / result.size(0);
+  if (by_elements) {
+    unit = 1;
+    if (coo)
+      for (int64_t d = sparse.sparse_dim(); d < result.dim(); ++d) unit *= result.size(d);
+  }
+  const int64_t units = numel / unit;
+  const int64_t parts = loop_parts(numel, kFillMinPart);
+  const int64_t max_piece = std::max<int64_t>(1, kFillPiece / unit);
+  const int64_t element_bytes = static_cast<int64_t>(result.element_size());
   char* const result_bytes = static_cast<char*>(result.data_ptr());
   const char* const dense_bytes = raw_copy ? static_cast<const char*>(dense->data_ptr()) : nullptr;
-  auto fill = [&](int64_t r0, int64_t r1) {
+  const at::Tensor flat = by_elements ? result.view({-1}) : at::Tensor();
+  auto fill = [&](int64_t u0, int64_t u1) {
+    const int64_t e0 = u0 * unit, e1 = u1 * unit;
     // All bits zero is the value 0 of every dtype served here (+0.0, false, 0 + 0i).
     if (dense == nullptr) {
-      std::memset(result_bytes + r0 * row_bytes, 0, static_cast<size_t>((r1 - r0) * row_bytes));
+      std::memset(result_bytes + e0 * element_bytes, 0,
+                  static_cast<size_t>((e1 - e0) * element_bytes));
     } else if (raw_copy) {
-      std::memcpy(result_bytes + r0 * row_bytes, dense_bytes + r0 * row_bytes,
-                  static_cast<size_t>((r1 - r0) * row_bytes));
+      std::memcpy(result_bytes + e0 * element_bytes, dense_bytes + e0 * element_bytes,
+                  static_cast<size_t>((e1 - e0) * element_bytes));
     } else {
-      result.narrow(0, r0, r1 - r0).copy_(dense->narrow(0, r0, r1 - r0));
+      result.narrow(0, u0, u1 - u0).copy_(dense->narrow(0, u0, u1 - u0));
     }
-    if (dense_scale.has_value()) result.narrow(0, r0, r1 - r0).mul_(*dense_scale);
+    if (dense_scale.has_value()) {
+      if (by_elements)
+        flat.narrow(0, e0, e1 - e0).mul_(*dense_scale);
+      else
+        result.narrow(0, u0, u1 - u0).mul_(*dense_scale);
+    }
   };
-  // Runs body(b0, b1) over blocks [0, blocks): in parallel when the result is large enough,
-  // one block at a time from a shared counter (parallel_chunks), so a thread on a slower or
-  // busier core takes fewer blocks.
-  auto over_blocks = [&](auto&& body) {
-    if (blocks > 1 && result.numel() >= kParallelEntries)
-      parallel_chunks(blocks, 1, body);
-    else
-      body(0, blocks);
-  };
-  if (sparse.layout() == c10::kSparse) {
+  if (coo) {
     const int64_t nnz = sparse._nnz();
     const int64_t sparse_dim = sparse.sparse_dim();
-    const at::Tensor indices = sparse._indices().contiguous();
+    const CooIndices indices = coo_indices(sparse);
     const at::Tensor values = plain_values(sparse._values(), dtype);
     const int64_t block = nnz == 0 ? 1 : values.numel() / nnz;
     std::vector<int64_t> strides(sparse_dim);
     for (int64_t d = 0; d < sparse_dim; ++d) strides[d] = result.stride(d);
-    const int64_t* ip = indices.data_ptr<int64_t>();
+    const int64_t* ip = indices.index.data;
+    const int64_t row = indices.index.row;
+    // An entry's place in the loop's units: its offset in the result over `unit`, or its first
+    // coordinate when the units are rows. Increasing from entry to entry: a coalesced tensor's
+    // entries are sorted by their coordinates, which is the result's element order.
+    std::vector<int64_t> unit_strides(sparse_dim, 0);
+    for (int64_t d = 0; d < sparse_dim; ++d)
+      unit_strides[d] = by_elements ? strides[d] / unit : (d == 0 ? 1 : 0);
+    auto first_entry = [&](int64_t lo, int64_t u) {  // the first entry at or after unit u
+      int64_t hi = nnz;
+      while (lo < hi) {
+        const int64_t mid = lo + (hi - lo) / 2;
+        int64_t place = 0;
+        for (int64_t d = 0; d < sparse_dim; ++d) place += ip[d * row + mid] * unit_strides[d];
+        if (place < u)
+          lo = mid + 1;
+        else
+          hi = mid;
+      }
+      return lo;
+    };
     AT_DISPATCH_ALL_TYPES_AND_COMPLEX_AND3(
         at::kHalf, at::kBFloat16, at::kBool, dtype, "scorch_dense_coo_fill", [&] {
           const scalar_t cast_value = sparse_scale.to<scalar_t>();
@@ -998,17 +1133,13 @@ void fill_and_accumulate(at::Tensor& result, const at::Tensor* dense, const at::
           with_coo_kind(sparse_dim, sparse.dense_dim(), [&](auto d_tag, auto hybrid_tag) {
             constexpr int D = decltype(d_tag)::value;
             constexpr bool Hybrid = decltype(hybrid_tag)::value;
-            over_blocks([&](int64_t b0, int64_t b1) {
-              for (int64_t b = b0; b < b1; ++b) {
-                const int64_t r0 = b * rows_per_block, r1 = std::min(rows, r0 + rows_per_block);
-                fill(r0, r1);
-                // The entries whose first coordinate is in [r0, r1): ip[0, nnz) is sorted.
-                const int64_t k0 = std::lower_bound(ip, ip + nnz, r0) - ip;
-                const int64_t k1 = std::lower_bound(ip + k0, ip + nnz, r1) - ip;
-                // Coalesced: torch's loop, or axpy for an operand with dense modes.
-                coo_scatter<scalar_t, D, Hybrid, Hybrid>(rp, ip, nnz, strides.data(), sparse_dim,
-                                                         block, vp, cast_value, k0, k1);
-              }
+            parallel_loop(units, parts, max_piece, [&](int64_t u0, int64_t u1) {
+              fill(u0, u1);
+              const int64_t k0 = first_entry(0, u0);
+              const int64_t k1 = first_entry(k0, u1);
+              // Coalesced: torch's loop, or axpy for an operand with dense modes.
+              coo_scatter<scalar_t, D, Hybrid, Hybrid>(rp, indices.index, strides.data(),
+                                                       sparse_dim, block, vp, cast_value, k0, k1);
             });
           });
         });
@@ -1026,12 +1157,27 @@ void fill_and_accumulate(at::Tensor& result, const at::Tensor* dense, const at::
           const scalar_t cast_value = sparse_scale.to<scalar_t>();
           const scalar_t* vp = values.data_ptr<scalar_t>();
           scalar_t* rp = result.data_ptr<scalar_t>();
-          over_blocks([&](int64_t b0, int64_t b1) {
-            for (int64_t b = b0; b < b1; ++b) {
-              const int64_t r0 = b * rows_per_block, r1 = std::min(rows, r0 + rows_per_block);
-              fill(r0, r1);
+          auto column_at_least = [](const index_t* first, const index_t* last, int64_t column) {
+            return std::lower_bound(first, last, column,
+                                    [](index_t a, int64_t b) { return int64_t{a} < b; });
+          };
+          parallel_loop(units, parts, max_piece, [&](int64_t u0, int64_t u1) {
+            fill(u0, u1);
+            if (!by_elements) {
               compressed_scatter<scalar_t, index_t, true>(rp, pp, cp, columns, vp, cast_value,
-                                                          r0, r1);
+                                                          u0, u1);
+              return;
+            }
+            // Elements [u0, u1): rows u0 / columns to (u1 - 1) / columns, the first and the
+            // last perhaps in part.
+            const int64_t first = u0 / columns, last = (u1 - 1) / columns;
+            for (int64_t r = first; r <= last; ++r) {
+              const index_t* begin = cp + pp[r];
+              const index_t* end = cp + pp[r + 1];
+              if (r == first) begin = column_at_least(begin, end, u0 - r * columns);
+              if (r == last) end = column_at_least(begin, end, u1 - r * columns);
+              scalar_t* row = rp + r * columns;
+              for (int64_t k = begin - cp; k < end - cp; ++k) loop_add(row[cp[k]], cast_value, vp[k]);
             }
           });
         });
@@ -1409,5 +1555,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     counts.routed.store(0);
     counts.torch_kernel.store(0);
   });
-  m.attr("PARALLEL_ENTRIES") = kParallelEntries;
+  m.attr("MERGE_MIN_PART") = kMergeMinPart;
+  m.attr("SCATTER_MIN_PART") = kScatterMinPart;
+  m.attr("FILL_MIN_PART") = kFillMinPart;
+  m.attr("FILL_PIECE") = kFillPiece;
 }

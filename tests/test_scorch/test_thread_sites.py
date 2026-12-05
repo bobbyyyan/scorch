@@ -53,12 +53,7 @@ SITES = {
     ("spmm.h", "at::parallel_for(0, ncblk * nbands, 1, [&](int64_t t0, int64_t t1) {"): (1, POOL),
     ("spmm.h", "at::parallel_for(0, ncblk, grain_blocks,"): (1, POOL),
     ("spmm.h", "at::parallel_for(0, nrows, 128,"): (1, POOL),
-    ("torch_sparse_operators.cpp", "at::parallel_for(0, chunks, 1, [&](int64_t begin, int64_t end) {"): (2, POOL),
-    ("torch_sparse_operators.cpp", "at::parallel_for(0, outer,"): (1, POOL),
-    ("torch_sparse_operators.cpp", "at::parallel_for(0, outer, grain, count_rows);"): (1, POOL),
-    ("torch_sparse_operators.cpp", "at::parallel_for(0, outer, grain, merge_rows);"): (1, POOL),
-    ("torch_sparse_operators.cpp", "at::parallel_for(0, threads, 1, [&](int64_t, int64_t) {"): (1, POOL),
-    ("torch_sparse_operators.cpp", "at::parallel_for(1, chunks, 1, [&](int64_t begin, int64_t end) {"): (1, POOL),
+    ("torch_sparse_operators.cpp", "at::parallel_for(0, parts, 1, [&](int64_t t0, int64_t t1) {"): (1, POOL),
 }
 
 _PATTERN = re.compile(r"pragma omp parallel|at::parallel_for|at::parallel_reduce|omp_set_num_threads")
