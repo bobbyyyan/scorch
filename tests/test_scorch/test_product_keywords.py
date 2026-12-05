@@ -887,7 +887,7 @@ def test_a_route_keyword_keeps_the_plain_result_type_on_every_route(route, call)
     )
 
 
-# scorch.compile's fused path forwards matmul's keywords as the traced call made them.
+# scorch.fuse's fused path forwards matmul's keywords as the traced call made them.
 
 COMPILE_SPELLINGS = [
     {},
@@ -910,7 +910,7 @@ def test_compile_fused_path_with_every_keyword_it_forwards(kwargs):
     def layer(a, x, bias):
         return torch.relu(scorch.matmul(a, x, **kwargs) + bias)
 
-    compiled = scorch.compile(layer)
+    compiled = scorch.fuse(layer)
     for _ in range(2):
         got = compiled(a, X, bias)
     want = torch.relu(_as_tensor(scorch.matmul(a, X)) + bias)
@@ -926,5 +926,5 @@ def test_compile_refuses_two_different_formats():
         return torch.relu(scorch.matmul(a, x, format="dd", output_format="ds") + bias)
 
     with pytest.raises(KeywordArgumentError) as caught:
-        scorch.compile(layer)(a, X, bias)
+        scorch.fuse(layer)(a, X, bias)
     assert defect_code(caught.value) == CONFLICT

@@ -128,4 +128,4 @@ dense form.
 - {doc}`Tutorials </tutorials/index>` — worked SpMV, SpMM, SDDMM, and SpGEMM
   kernels, plus end-to-end GCN, autoencoder, and transformer models.
 - {doc}`User guide </user_guide/index>` — the format system, neural-network
-  ops, `scorch.compile`, and autotuning in depth.
+  ops, `scorch.fuse`, and autotuning in depth.

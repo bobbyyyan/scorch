@@ -1,4 +1,4 @@
-"""Does composing `scorch.compile`'s fused SpMM+bias+act with the tiling selector pay?
+"""Does composing `scorch.fuse`'s fused SpMM+bias+act with the tiling selector pay?
 
 Four questions, one harness:
 
@@ -85,7 +85,7 @@ def load_csr(path, keep_every=1):
     return STensor.from_torch(csr), rows, cols, int(indices.size)
 
 
-@scorch.compile
+@scorch.fuse
 def fused_graph(a, b, bias):
     return torch.relu(scorch.matmul(a, b) + bias)
 

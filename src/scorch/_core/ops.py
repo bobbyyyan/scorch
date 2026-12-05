@@ -1662,7 +1662,7 @@ def _composition_hints(resolved):
     the thread-count match is worth the same thing to both.
 
     Derived here and nowhere else because two callers dispatch this kernel family --
-    ``matmul`` and ``scorch.compile``'s fused SpMM+bias+act path -- and the tiling
+    ``matmul`` and ``scorch.fuse``'s fused SpMM+bias+act path -- and the tiling
     selector memoizes a verdict measured against the baseline these hints configure,
     then applies the same ``nthreads`` to the tiled kernels it picks. A second caller
     deriving them differently would write verdicts the first cannot reproduce, and
@@ -1682,7 +1682,7 @@ def tiling_gate(a, b, resolved):
     Split out of ``_dispatch_tiled`` so a caller that has to build closures in order
     to consult the selector can ask first and skip building them on the shapes the
     gate declines — which is every GCN-small layer, every autoencoder layer, and
-    anything whose dense operand fits in cache. ``scorch.compile``'s fused path needs
+    anything whose dense operand fits in cache. ``scorch.fuse``'s fused path needs
     that; ``matmul`` does not, and lets ``_dispatch_tiled`` call this itself.
 
     The level is resolved exactly once, here, and handed back, so the gate and the
@@ -1728,7 +1728,7 @@ def _dispatch_tiled(
     ``baseline_fn`` / ``baseline_tag`` / ``epilogue`` default to the drop-in SpMM
     comparison this function was written for. A caller with a different alternative
     passes its own — see ``dispatch_tiled_fused``, which is how
-    ``scorch.compile``'s fused path enters. ``resolved`` always names the *untiled
+    ``scorch.fuse``'s fused path enters. ``resolved`` always names the *untiled
     SpMM* kernel either way, so the symbol gate and the composition hints are the
     same question for both callers.
     """
@@ -1782,7 +1782,7 @@ def dispatch_tiled_fused(
 ):
     """Consult the adaptive tiling selector on behalf of a fused SpMM + tail.
 
-    ``scorch.compile``'s only entry into the selector, and the reason
+    ``scorch.fuse``'s only entry into the selector, and the reason
     ``_dispatch_tiled`` takes a baseline at all. Sharing that function rather than
     mirroring it is deliberate: the symbol gate, the autotune level resolved once,
     the O(1) candidate pre-filter and — critically — the composition hints that
@@ -3253,7 +3253,7 @@ def matmul(
         if get_forced_schedule() is not None:
             raise ScheduleWithoutSparseOperandError()
         return torch.matmul(a, b)
-    # ``scorch.compile`` traces user functions with torch.fx.  Keep the leaf
+    # ``scorch.fuse`` traces user functions with torch.fx.  Keep the leaf
     # behavior on the function itself so tracing never has to replace the
     # public ``scorch.matmul`` binding (or aliases in user globals).  A Proxy
     # carries its tracer, which can record this exact call without descending
@@ -4860,7 +4860,7 @@ def _einsum_owned(
             after another can be told apart by the kernel each one ran.
         _post_ops, _post_ops_tensors : advanced/internal
             Fused post-op chain (bias/scale/activation) and its extra operand
-            tensors, used by ``scorch.compile``. When ``_post_ops`` is set the fast
+            tensors, used by ``scorch.fuse``. When ``_post_ops`` is set the fast
             dispatch cache and the register-block dual-path are bypassed.
 
     Returns

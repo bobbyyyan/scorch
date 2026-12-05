@@ -1,10 +1,10 @@
-"""Tests for @scorch.compile kernel fusion decorator."""
+"""Tests for @scorch.fuse kernel fusion decorator."""
 import pytest
 import torch
 
 import scorch
 from scorch import STensor
-from scorch._core.trace import analyze_fx_graph, FusionSpec, compile as scorch_compile, _symbolic_trace
+from scorch._core.trace import analyze_fx_graph, FusionSpec, fuse as scorch_fuse, _symbolic_trace
 
 
 def _make_csr_and_dense(n=64, k=16, density=0.1, seed=42):
@@ -67,12 +67,12 @@ def test_fusion_analysis():
 # ---- Prebuilt path tests ----
 
 
-def test_compile_spmm_bias_relu_csr():
+def test_fuse_spmm_bias_relu_csr():
     """CSR x dense + bias + relu matches eager computation."""
     adj, x = _make_csr_and_dense()
     bias = torch.rand(x.size(1))
 
-    @scorch.compile
+    @scorch.fuse
     def fused(adj, x, bias):
         h = scorch.matmul(adj, x, format="dd")
         h = h + bias
@@ -88,12 +88,12 @@ def test_compile_spmm_bias_relu_csr():
     assert torch.allclose(result, expected, atol=1e-4)
 
 
-def test_compile_spmm_bias_csr():
+def test_fuse_spmm_bias_csr():
     """CSR x dense + bias only (no activation)."""
     adj, x = _make_csr_and_dense()
     bias = torch.rand(x.size(1))
 
-    @scorch.compile
+    @scorch.fuse
     def fused(adj, x, bias):
         h = scorch.matmul(adj, x, format="dd")
         return h + bias
@@ -107,12 +107,12 @@ def test_compile_spmm_bias_csr():
     assert torch.allclose(result, expected, atol=1e-4)
 
 
-def test_compile_matches_unfused():
+def test_fuse_matches_unfused():
     """Compiled fused == manual unfused (scorch.matmul + torch ops)."""
     adj, x = _make_csr_and_dense()
     bias = torch.rand(x.size(1))
 
-    @scorch.compile
+    @scorch.fuse
     def fused(adj, x, bias):
         h = scorch.matmul(adj, x, format="dd")
         h = h + bias
@@ -135,7 +135,7 @@ def test_cache_hit():
     adj, x = _make_csr_and_dense()
     bias = torch.rand(x.size(1))
 
-    @scorch.compile
+    @scorch.fuse
     def fused(adj, x, bias):
         h = scorch.matmul(adj, x, format="dd")
         h = h + bias
@@ -153,13 +153,13 @@ def test_cache_isolation():
     adj, x = _make_csr_and_dense()
     bias = torch.rand(x.size(1))
 
-    @scorch.compile
+    @scorch.fuse
     def fused_relu(adj, x, bias):
         h = scorch.matmul(adj, x, format="dd")
         h = h + bias
         return torch.relu(h)
 
-    @scorch.compile
+    @scorch.fuse
     def fused_no_relu(adj, x, bias):
         h = scorch.matmul(adj, x, format="dd")
         return h + bias
@@ -179,12 +179,12 @@ def test_cache_isolation():
 # ---- JIT path tests (COO to bypass prebuilt) ----
 
 
-def test_compile_spmm_bias_relu_coo():
+def test_fuse_spmm_bias_relu_coo():
     """JIT fused kernel matches eager for COO input."""
     adj, x = _make_coo_and_dense()
     bias = torch.rand(x.size(1))
 
-    @scorch.compile
+    @scorch.fuse
     def fused(adj, x, bias):
         h = scorch.matmul(adj, x, format="dd")
         h = h + bias
@@ -199,11 +199,11 @@ def test_compile_spmm_bias_relu_coo():
     assert torch.allclose(result, expected, atol=1e-4)
 
 
-def test_compile_relu_only():
+def test_fuse_relu_only():
     """MATMUL -> RELU without bias."""
     adj, x = _make_csr_and_dense()
 
-    @scorch.compile
+    @scorch.fuse
     def fused(adj, x):
         h = scorch.matmul(adj, x, format="dd")
         return torch.relu(h)

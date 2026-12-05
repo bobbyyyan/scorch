@@ -124,7 +124,7 @@ _STRUCTURE_READERS = {
 
 # The functions outside the autograd modules (and this file) that read ``values`` of an
 # STensor whose values autograd tracks.  Both hand it to torch, never to native code:
-# sparse_linear_fm to its float64 fallback and to autograd.linear_fm, and scorch.compile
+# sparse_linear_fm to its float64 fallback and to autograd.linear_fm, and scorch.fuse
 # to its check for negative, conjugate and forward-tangent inputs.
 _VALUES_READERS = {
     ("scorch._core.ops", "sparse_linear_fm"),
@@ -602,7 +602,7 @@ def test_constructors_carry_a_parameters_gradient(build):
     _close(w.grad, reference.grad * mask)
 
 
-# -- sparse_linear_fm, sparse_linear, fast_transpose, scorch.compile ----------------
+# -- sparse_linear_fm, sparse_linear, fast_transpose, scorch.fuse ----------------
 
 
 @pytest.mark.parametrize("activation", [None, "relu", "sigmoid"])
@@ -974,7 +974,7 @@ def test_compile_chain_with_parameters():
     x = torch.rand(5, 3, dtype=torch.float32, requires_grad=True)
     bias = torch.nn.Parameter(torch.rand(3, dtype=torch.float32))
 
-    @scorch.compile
+    @scorch.fuse
     def layer(adj, x, bias):
         return torch.relu(scorch.matmul(adj, x, format="dd") + bias)
 

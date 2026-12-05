@@ -3,7 +3,7 @@
 The user guide is the conceptual heart of the documentation. It explains how to
 build and convert sparse tensors, the format notation that names every layout,
 the core operations, the fused neural-network kernels, tracing with
-`@scorch.compile`, and the autotuning ladder.
+`@scorch.fuse`, and the autotuning ladder.
 
 ::::{grid} 1 1 2 2
 :gutter: 3
@@ -32,8 +32,8 @@ Level types, format strings, and how CSR / COO / DCSR map onto them.
 Fused `sparse_linear`, `sparse_attention`, `sparse_softmax_csr`, `fast_transpose`.
 :::
 
-:::{grid-item-card} {octicon}`workflow;1.5em;sd-text-primary` `@scorch.compile`
-:link: scorch_compile
+:::{grid-item-card} {octicon}`workflow;1.5em;sd-text-primary` `@scorch.fuse`
+:link: scorch_fuse
 :link-type: doc
 Trace a function and fuse contraction + elementwise chains.
 :::
@@ -53,6 +53,6 @@ sparse_tensors
 format_system
 operations
 neural_network_ops
-scorch_compile
+scorch_fuse
 autotuning
 ```

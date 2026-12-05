@@ -329,14 +329,14 @@ def scorch_gcn_forward(
     return F.log_softmax(x, dim=1)
 
 
-@scorch.compile
+@scorch.fuse
 def _fused_spmm_bias_relu(adj, x, bias):
     h = scorch.matmul(adj, x, format="dd")
     h = h + bias
     return torch.relu(h)
 
 
-@scorch.compile
+@scorch.fuse
 def _fused_spmm_bias(adj, x, bias):
     h = scorch.matmul(adj, x, format="dd")
     return h + bias
@@ -347,7 +347,7 @@ def scorch_fused_gcn_forward(
     adj_scorch: STensor,
     weights: Dict[str, torch.Tensor],
 ) -> torch.Tensor:
-    """Scorch GCN forward with @scorch.compile fused kernels."""
+    """Scorch GCN forward with @scorch.fuse fused kernels."""
     # Layer 1: transform -> fused(SpMM + bias + ReLU)
     x = F.linear(x, weights["conv1.lin.weight"])
     x = _fused_spmm_bias_relu(adj_scorch, x, weights["conv1.bias"])

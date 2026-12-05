@@ -1501,7 +1501,7 @@ def _user_stacklevel() -> int:
 
     A fixed number cannot do that. How many scorch frames lie between the user and the
     selector depends on the route: ops.matmul directly, ``x @ A`` through autograd.py,
-    ``scorch.compile``'s fused path, or a torch CSR operand that the C entry point
+    ``scorch.fuse``'s fused path, or a torch CSR operand that the C entry point
     hands back to ops.matmul. torch's frames are skipped too: a ``torch`` call the shim
     serves would otherwise name torch's own dispatch line. When every frame is a
     library frame, the outermost one is named."""
@@ -1557,7 +1557,7 @@ def _confirm_vs_baseline(
     22. Memoized by the caller, so a shape pays this once.
 
     ``epilogue`` is timed as part of the tiled candidate. A caller whose baseline
-    folds an elementwise tail into the SpMM -- ``scorch.compile``'s fused
+    folds an elementwise tail into the SpMM -- ``scorch.fuse``'s fused
     SpMM+bias+act -- must pay for that tail on the tiled side too, since the tiled
     kernels have no fused epilogue and run it as a separate pass over the output.
     Timing the bare tiled kernel against a fused baseline would credit the tiled
@@ -1593,7 +1593,7 @@ def _confirm_vs_baseline(
 
     # The "v2" sentinel keeps its historical name at every level of this module and
     # in the on-disk cache; it means "run the caller's own baseline path", which is
-    # the drop-in SpMM for `matmul` and the fused kernel for `scorch.compile`.
+    # the drop-in SpMM for `matmul` and the fused kernel for `scorch.fuse`.
     if _clears_noise(t_win, t_first, t_last):
         return (kind, param)
     return ("v2", None)
@@ -1628,7 +1628,7 @@ def maybe_dispatch(
     `baseline_fn(nthreads)` is the caller's own alternative, and `baseline_tag`
     names it. Two callers dispatch this kernel family and they are asking different
     questions: `ops.matmul`'s baseline is the drop-in SpMM `spmm_csr_float_v2`,
-    while `scorch.compile`'s fused path baseline is a fused SpMM+bias+act kernel,
+    while `scorch.fuse`'s fused path baseline is a fused SpMM+bias+act kernel,
     which folds the elementwise tail into the SpMM's row epilogue and so is faster
     than the drop-in SpMM plus a separate pass. "tile-j beats the drop-in SpMM" does
     NOT imply "tile-j plus a separate tail beats the fused kernel", so each verdict

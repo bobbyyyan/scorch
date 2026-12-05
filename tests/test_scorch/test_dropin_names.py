@@ -16,13 +16,23 @@ import torch
 import scorch
 
 # The PyTorch names that ``scorch`` answers itself.
-REPLACEMENTS = {"compile", "einsum", "matmul", "set_num_threads", "sparse"}
+REPLACEMENTS = {"einsum", "matmul", "set_num_threads", "sparse"}
 
 # The ``torch.sparse`` names that ``scorch.sparse`` answers itself.
 SPARSE_REPLACEMENTS = {"spsolve"}
 
-# PyTorch modules that Scorch modules of the same name used to hide.
-TORCH_MODULES = ["autograd", "compiler", "layout", "ops", "storage", "trace", "utils"]
+# PyTorch names that Scorch names used to hide: seven Scorch modules, and the fusion
+# decorator, which is ``scorch.fuse`` now.
+TORCH_NAMES = [
+    "autograd",
+    "compile",
+    "compiler",
+    "layout",
+    "ops",
+    "storage",
+    "trace",
+    "utils",
+]
 
 
 def _import_every_submodule():
@@ -58,8 +68,8 @@ def test_scorch_sparse_hides_only_the_names_it_replaces():
     assert hidden == SPARSE_REPLACEMENTS
 
 
-@pytest.mark.parametrize("name", TORCH_MODULES + ["_native"])
-def test_a_torch_module_is_torchs_under_the_alias(name):
+@pytest.mark.parametrize("name", TORCH_NAMES + ["_native"])
+def test_a_torch_name_is_torchs_under_the_alias(name):
     if not hasattr(torch, name):
         pytest.skip(f"this PyTorch has no torch.{name}")
     _import_every_submodule()

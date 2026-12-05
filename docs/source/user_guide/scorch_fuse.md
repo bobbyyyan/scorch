@@ -1,21 +1,25 @@
-# Tracing with `@scorch.compile`
+# Tracing with `@scorch.fuse`
 
-`scorch.compile` is a function-level decorator that traces a small Python
+`scorch.fuse` is a function-level decorator that traces a small Python
 function with `torch.fx`, finds a sparse contraction followed by a chain of
 elementwise operations (bias, scale, activation), and dispatches that whole
 subgraph to a single fused kernel. Where the per-op compiler optimizes *one*
-`scorch.matmul` call at a time, `scorch.compile` fuses the matmul **and** its
+`scorch.matmul` call at a time, `scorch.fuse` fuses the matmul **and** its
 epilogue — the pattern at the heart of a GCN or MLP layer — so the intermediate
 result never round-trips through memory.
 
 This page explains what it fuses, how to use it, and — just as importantly —
 what it deliberately refuses to trace.
 
+`scorch.fuse` is not `torch.compile`, and `scorch.compile` is PyTorch's
+`torch.compile`. TorchDynamo cannot trace into Scorch's operations, so in a function
+passed to `torch.compile` each Scorch call ends a compiled graph and runs eagerly.
+
 ## A motivating example
 
 A graph-convolution layer is a sparse matmul, a bias add, and a ReLU. Written
 eagerly, each step materializes a full dense tensor. Wrapped in
-`@scorch.compile`, the three steps collapse into one kernel call:
+`@scorch.fuse`, the three steps collapse into one kernel call:
 
 ```python
 import torch
@@ -32,7 +36,7 @@ x = torch.rand(64, 16)                              # dense torch.Tensor
 bias = torch.rand(16)
 
 
-@scorch.compile
+@scorch.fuse
 def gcn_layer(adj, x, bias):
     h = scorch.matmul(adj, x, format="dd")   # contraction (traced as a leaf)
     h = h + bias                             # operator.add  -> fused "add"
@@ -61,17 +65,17 @@ with `format="dd"`.
 Scorch has two compilers, and they operate at different granularities. The
 per-op compiler (described in {doc}`the compiler pipeline </compiler/pipeline>`)
 fires implicitly on *every* `scorch.matmul` / `scorch.einsum` call and lowers
-that single operation through CIN → LLIR → codegen. `scorch.compile` sits one
+that single operation through CIN → LLIR → codegen. `scorch.fuse` sits one
 level up: it traces a *whole function* and fuses the contraction with its
 elementwise epilogue.
 
-| Aspect       | `@scorch.compile`                              | Per-op compiler                         |
+| Aspect       | `@scorch.fuse`                              | Per-op compiler                         |
 |--------------|------------------------------------------------|-----------------------------------------|
 | Granularity  | Whole function: matmul + postop chain          | A single op (`matmul`, `einsum`, …)     |
 | Front end    | `torch.fx` symbolic trace of Python            | Index-notation CIN AST                   |
 | Goal         | **Fuse** contraction + bias/activation         | Lower one op to an optimized kernel      |
 | Dispatch     | Prebuilt fused C++ **or** JIT fallback         | Fast path → prebuilt → CIN/LLIR pipeline |
-| Trigger      | Explicit `@scorch.compile` decorator           | Implicit on every matmul/einsum call     |
+| Trigger      | Explicit `@scorch.fuse` decorator           | Implicit on every matmul/einsum call     |
 | Cache key    | Per-arg `(format, dtype)` / rank               | `(format_a, format_b, format_out)`       |
 
 The two compose. Inside a decorated function the `scorch.matmul` node is treated
@@ -80,13 +84,13 @@ leaf still routes through the per-op compiler on the fallback path (below).
 
 ## Usage and options
 
-`scorch.compile` is a class whose instances are callable, so it works both bare
+`scorch.fuse` is a class whose instances are callable, so it works both bare
 and parameterized.
 
 **Bare** — the common case:
 
 ```python
-@scorch.compile
+@scorch.fuse
 def layer(adj, x, bias):
     return torch.relu(scorch.matmul(adj, x, format="dd") + bias)
 ```
@@ -96,7 +100,7 @@ a thread-local autotune scope, equivalent to wrapping every call in
 `with scorch.autotune(level)`:
 
 ```python
-@scorch.compile(autotune="max")
+@scorch.fuse(autotune="max")
 def layer(adj, x, bias):
     return torch.relu(scorch.matmul(adj, x, format="dd") + bias)
 ```
@@ -155,7 +159,7 @@ The recognized spellings are exact:
 
 ## Dispatch: prebuilt vs. JIT fallback
 
-Once the fused subgraph is identified, `scorch.compile` first tries to match a
+Once the fused subgraph is identified, `scorch.fuse` first tries to match a
 hand-written prebuilt C++ kernel and otherwise falls back to a correctness path.
 
 **Prebuilt (in-kernel fused).** Reached only for a CSR left-hand side times a
@@ -181,7 +185,7 @@ order.
 adj_coo = STensor.from_torch(vals, "A").to_sparse("oo")
 
 
-@scorch.compile
+@scorch.fuse
 def fused(adj, x, bias):
     h = scorch.matmul(adj, x, format="dd")
     h = h + bias
@@ -203,7 +207,7 @@ unfused sequence would.
 
 ## Limitations
 
-`scorch.compile` is a targeted pattern matcher, not a general graph compiler.
+`scorch.fuse` is a targeted pattern matcher, not a general graph compiler.
 Be explicit with yourself about what it will and won't handle:
 
 - **Exactly one `scorch.matmul`.** A function with no matmul raises
@@ -232,5 +236,5 @@ letting the per-op compiler optimize each `scorch.matmul` on its own.
   traced leaf and the JIT fallback route through.
 - {doc}`Autotuning </user_guide/autotuning>` — the levels accepted by the
   `autotune=` escape hatch and what they tune.
-- {doc}`compile API reference </api/compile>` — the `scorch.compile` object and
+- {doc}`fuse API reference </api/fuse>` — the `scorch.fuse` object and
   its signature.

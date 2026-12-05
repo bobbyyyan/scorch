@@ -29,7 +29,7 @@ from ._core.format import LevelFormat, LevelType, TensorFormat, parse_format
 from ._core.layout import TensorLayout, TensorMetadata, TensorSpec
 from ._core.storage import SparseStorage, TensorIndex
 from ._core.compiler.scheduler import RelayoutSpec, Schedule, TileSpec, schedule_force
-from ._core.trace import compile
+from ._core.trace import fuse
 from ._core.threads import set_num_threads
 from ._core.tiling import (
     autotune,
@@ -119,13 +119,13 @@ __all__ = [
     "autotune",
     "clear_autotune_cache",
     "compiler_schedule_search_space",
-    "compile",
     "einsum",
     "fast_transpose",
     "from_torch",
     "from_coo",
     "from_csr",
     "from_components",
+    "fuse",
     "get_autotune",
     "matmul",
     "schedule_force",

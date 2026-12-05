@@ -244,7 +244,7 @@ def test_the_generated_kernel_s_product_has_the_einsums_derivative(generated, dt
 
 @pytest.mark.parametrize("size", ["small", "large"])
 def test_a_compiled_function_applies_its_later_operations_to_the_product(size):
-    """``scorch.compile`` applies the traced operations after the product to what
+    """``scorch.fuse`` applies the traced operations after the product to what
     ``matmul`` returns, so they need the ``torch.Tensor``.  Which kernel computes the
     product inside the compiled function is not checked here."""
 
@@ -258,7 +258,7 @@ def test_a_compiled_function_applies_its_later_operations_to_the_product(size):
     def fn(matrix, vector):
         return torch.relu(scorch.matmul(matrix, vector))
 
-    result = scorch.compile(fn)(stored(a, "oo", "A"), x)
+    result = scorch.fuse(fn)(stored(a, "oo", "A"), x)
 
     assert type(result) is torch.Tensor
     assert_matches(result, torch.relu(product), torch.float64)

@@ -21,8 +21,9 @@
 
 Scorch generates, compiles and caches a C++ kernel for each sparse tensor
 operation and each combination of operand storage formats. It works on ordinary
-PyTorch tensors: under `import scorch as torch`, `torch.matmul` and `torch.einsum`
-run on Scorch, and every other name is PyTorch's own.
+PyTorch tensors: under `import scorch as torch`, `torch.matmul`, `torch.einsum` and
+`torch.sparse.spsolve` run on Scorch, `torch.set_num_threads` also sets the thread
+count of Scorch's kernels, and every other name is PyTorch's own.
 
 ```python
 import scorch as torch                    # torch.matmul and torch.einsum now run on Scorch
@@ -110,9 +111,10 @@ covers platform details and troubleshooting.
 
 ### Run existing PyTorch code on Scorch
 
-`import scorch as torch` replaces two functions, `torch.matmul` and `torch.einsum`,
-with Scorch's. Every other attribute is read from PyTorch, so the rest of the
-program is unchanged. Operands stay `torch.Tensor`s, sparse or dense, and a dense
+`import scorch as torch` replaces four functions with Scorch's: `torch.matmul`,
+`torch.einsum`, `torch.sparse.spsolve`, and `torch.set_num_threads`, which also sets
+the thread count of Scorch's kernels. Every other attribute is read from PyTorch,
+`torch.compile` included, so the rest of the program is unchanged. Operands stay `torch.Tensor`s, sparse or dense, and a dense
 result comes back as a `torch.Tensor`.
 
 ```python
@@ -261,7 +263,7 @@ stage in detail.
 | `scorch.sparse_linear(x, weight, bias, activation)` | `F.linear` with a sparse weight | Bias and activation fused into the product. |
 | `scorch.sparse_attention(crow, col, Q, K, V, scale)` | Multi-head attention masked by a CSR pattern | Fused; the mask is shared by all heads. |
 | `scorch.sparse_softmax_csr(crow, values, scale)` | Row-wise softmax over the nonzeros of a CSR matrix | |
-| `@scorch.compile` | Traces a function with `torch.fx` | Fuses a contraction with the elementwise operations after it. |
+| `@scorch.fuse` | Traces a function with `torch.fx` | Fuses a contraction with the elementwise operations after it. |
 | `scorch.set_autotune(level)`, `scorch.autotune(level)` | Tiling selection for CSR × dense SpMM | Levels `off`, `analytic` (default), `balanced`, `max`, `learned`. |
 | `scorch.set_num_threads(n)` | Thread count | Applies to PyTorch and to every Scorch kernel. |
 
@@ -292,8 +294,12 @@ The benchmark harnesses for these workloads are in [`bench/`](bench);
   Windows is untested. A native Windows build would need MSVC equivalents of the
   GCC/Clang flags Scorch compiles with. WSL2 provides a Linux environment where the
   Linux install should apply, but that is untested too.
-- `import scorch as torch` replaces `torch.matmul` and `torch.einsum` only.
-  `torch.mm`, `torch.sparse.mm` and the `@` operator run PyTorch's kernels.
+- `import scorch as torch` replaces `torch.matmul`, `torch.einsum`,
+  `torch.sparse.spsolve` and `torch.set_num_threads` only. `torch.mm`,
+  `torch.sparse.mm` and the `@` operator run PyTorch's kernels.
+- `torch.compile` cannot trace into Scorch's operations: each Scorch call ends a
+  compiled graph and runs eagerly. `@scorch.fuse` fuses a Scorch product with the
+  elementwise operations after it.
 - `STensor` defines no `@` operator; call `scorch.matmul`.
 - `einsum` needs an explicit output, as in `"ij,jk->ik"`.
 - The first call for a new combination of operation, formats and dtype compiles
@@ -304,7 +310,7 @@ The benchmark harnesses for these workloads are in [`bench/`](bench);
 ## Documentation
 
 - [Getting started](docs/source/getting_started/index.md): installation, quickstart, key concepts
-- [User guide](docs/source/user_guide/index.md): sparse tensors, formats, operations, neural-network layers, `scorch.compile`, autotuning
+- [User guide](docs/source/user_guide/index.md): sparse tensors, formats, operations, neural-network layers, `scorch.fuse`, autotuning
 - [Compiler](docs/source/compiler/index.md): concrete index notation, lowering, workspaces, code generation
 - [Performance](docs/source/performance/index.md): benchmarks and tuning
 - [API reference](docs/source/api/index.md)

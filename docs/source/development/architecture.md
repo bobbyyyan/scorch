@@ -24,7 +24,7 @@ scorch/
 │   ├── ops.py             #   matmul / einsum / spmv dispatch + generic entry
 │   ├── prebuilt_kernels.py #  registry mapping ops → hand-written C++ kernels
 │   ├── tiling.py          #   runtime autotune selector over prebuilt SpMM
-│   ├── trace.py           #   @scorch.compile (torch.fx fusion decorator)
+│   ├── trace.py           #   @scorch.fuse (torch.fx fusion decorator)
 │   ├── utils.py           #   JIT compile + .so cache + compiler flags
 │   ├── csrc/              #   packaged native sources, headers, JIT resources
 │   └── compiler/          #   the sparse-tensor compiler (the heart)
@@ -99,10 +99,10 @@ work lands.
   {func}`~scorch.get_autotune`); see {doc}`/user_guide/autotuning`.
 
 `trace.py`
-: {func}`~scorch.compile` — a `torch.fx`-based decorator that traces a user
+: {func}`~scorch.fuse` — a `torch.fx`-based decorator that traces a user
   function, finds fusible contraction + elementwise chains, and dispatches to
   prebuilt or JIT-fused kernels. Distinct from the per-op compiler. See
-  {doc}`/user_guide/scorch_compile`.
+  {doc}`/user_guide/scorch_fuse`.
 
 `utils.py`
 : The JIT backend. `_load_kernel()` wraps `torch.utils.cpp_extension.load_inline`,

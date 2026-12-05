@@ -9,6 +9,17 @@ Scorch is at version **0.0.1**. The public API may change between releases as th
 compiler and kernel set evolve.
 ```
 
+## Unreleased
+
+- **`@scorch.compile` is now `@scorch.fuse`.** `scorch.compile` is PyTorch's
+  `torch.compile`, so under `import scorch as torch` the name means what it means in
+  PyTorch.
+- **Under `import scorch as torch`, every PyTorch module is PyTorch's.** Scorch's
+  implementation moved into the private package `scorch._core`, so `torch.utils`,
+  `torch.autograd`, `torch.ops`, `torch.trace`, `torch.compiler`, `torch.layout` and
+  `torch.storage` no longer resolve to Scorch modules of the same name. The error
+  classes stay public in `scorch.exceptions`.
+
 ## 0.0.1
 
 Initial research release accompanying the [CGO 2026 paper](https://ieeexplore.ieee.org/abstract/document/11394842).
@@ -28,6 +39,6 @@ Highlights:
   {func}`~scorch.sparse_softmax_csr`, and {func}`~scorch.fast_transpose`.
 - **Autotuning** — the `off` / `analytic` / `balanced` / `max` / `learned`
   optimization-level ladder over a no-regression SpMM tiling selector.
-- **`@scorch.compile`** — an FX-based decorator that fuses contraction +
+- **`@scorch.fuse`** — an FX-based decorator that fuses contraction +
   elementwise chains.
 ```

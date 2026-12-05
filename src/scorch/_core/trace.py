@@ -1,4 +1,4 @@
-"""Semantics-preserving torch.fx subgraph fusion for ``scorch.compile``."""
+"""Semantics-preserving torch.fx subgraph fusion for ``scorch.fuse``."""
 
 from __future__ import annotations
 
@@ -418,7 +418,7 @@ def _try_tiled_fused(
 
     Without this, a fused graph could never reach the tiled kernels at all: the
     selector is gated on the ``spmm_csr_float_v2`` symbol, and a fused graph resolves
-    to ``spmm_csr_bias_relu_float``, so ``scorch.compile`` silently opted every user
+    to ``spmm_csr_bias_relu_float``, so ``scorch.fuse`` silently opted every user
     out of tiling. On a high-degree operand that overflows the last-level cache
     (reddit/products-class) that is the difference between the tiled kernel and a
     kernel thrashing on B.
@@ -602,14 +602,14 @@ def _rewrite_fused_subgraph(
 
 
 # ---------------------------------------------------------------------------
-# @scorch.compile decorator
+# @scorch.fuse decorator
 # ---------------------------------------------------------------------------
 
 
-class compile:
+class fuse:
     """Trace a function with torch.fx and fuse its contraction + elementwise chain.
 
-    ``@scorch.compile`` is a *function-level* fusion decorator, distinct from
+    ``@scorch.fuse`` is a *function-level* fusion decorator, distinct from
     scorch's per-op sparse compiler. It uses ``torch.fx`` to symbolically trace
     the decorated function, locates a single ``scorch.matmul`` contraction
     followed by a linear chain of supported elementwise "post-ops" (bias add,
@@ -618,8 +618,8 @@ class compile:
     suffixes, branches, reused values, and structured outputs are preserved. If
     tracing or the fusion proof fails, the original function runs eagerly.
 
-    Usable bare (``@scorch.compile``) or parameterized with a per-call autotune
-    level escape hatch (``@scorch.compile(autotune="max")``); the traced function
+    Usable bare (``@scorch.fuse``) or parameterized with a per-call autotune
+    level escape hatch (``@scorch.fuse(autotune="max")``); the traced function
     then runs inside that autotune scope (thread-local, like ``with
     scorch.autotune(level)``). The autotune level tunes the SpMM tiling selector
     (see ``scorch.set_autotune``); it does not change the fused kernel's numerics.
@@ -628,8 +628,8 @@ class compile:
     ----------
     fn : Callable, optional
         The function to wrap. Supplied positionally in the bare form
-        ``@scorch.compile``. When ``None`` (the parameterized form
-        ``@scorch.compile(autotune=...)``), the instance is left pending and
+        ``@scorch.fuse``. When ``None`` (the parameterized form
+        ``@scorch.fuse(autotune=...)``), the instance is left pending and
         binds the function on the next call.
     autotune : str, optional, keyword-only
         Autotune level forwarded to ``scorch._core.tiling.autotune(...)`` as a
@@ -641,13 +641,13 @@ class compile:
 
     Returns
     -------
-    compile
+    fuse
         A callable instance that preserves the wrapped function's return value.
 
     Raises
     ------
     TypeError
-        If the parameterized form ``@scorch.compile(autotune=...)`` is applied
+        If the parameterized form ``@scorch.fuse(autotune=...)`` is applied
         to something that is not a single callable.
 
     Notes
@@ -702,7 +702,7 @@ class compile:
     >>> adj = STensor.from_csr(vals.to_sparse_csr(), "A")   # format "d,s" (CSR)
     >>> x = torch.rand(64, 16)                              # dense torch.Tensor
     >>> bias = torch.rand(16)
-    >>> @scorch.compile
+    >>> @scorch.fuse
     ... def gcn_layer(adj, x, bias):
     ...     h = scorch.matmul(adj, x, format="dd")  # contraction (traced leaf)
     ...     h = h + bias                            # operator.add -> fused "add"
@@ -714,7 +714,7 @@ class compile:
 
     The parameterized form scopes SpMM autotuning around each call:
 
-    >>> @scorch.compile(autotune="max")
+    >>> @scorch.fuse(autotune="max")
     ... def fused(adj, x, bias):
     ...     h = scorch.matmul(adj, x, format="dd")
     ...     return torch.relu(h + bias)
@@ -738,8 +738,8 @@ class compile:
         # instance, which is then called with the function to wrap.
         if self._pending:
             if kwargs or len(args) != 1 or not callable(args[0]):
-                raise TypeError("scorch.compile(autotune=...) must decorate a callable")
-            return compile(args[0], autotune=self._autotune)
+                raise TypeError("scorch.fuse(autotune=...) must decorate a callable")
+            return fuse(args[0], autotune=self._autotune)
 
         if self._autotune is not None:
             from .tiling import autotune as _autotune_scope

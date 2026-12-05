@@ -6,7 +6,7 @@ Nothing gives the product its shape afterwards, so it is a tensor of its own, as
 torch.matmul's is, and a new operand's first call makes no shaping call. Before this, each
 kernel returned a flat buffer and every caller shaped it: with ``reshape`` or ``view``, which
 make a view (a custom autograd Function's forward must not return one, and
-``scorch.compile``'s fused path and ``sparse_linear_fm`` returned one), or with ``resize_``
+``scorch.fuse``'s fused path and ``sparse_linear_fm`` returned one), or with ``resize_``
 in place behind a use-count check, on every new operand.
 
 Each test below fails on that code: the first two on the buffer's rank, the third on a view,
@@ -197,7 +197,7 @@ def test_the_tiled_fused_and_panelled_kernels_return_the_matrix(kernel, panel_li
     _check_matrix(out, expected)
 
 
-@scorch.compile
+@scorch.fuse
 def _bias_relu(a, b, bias):
     return torch.relu(scorch.matmul(a, b) + bias)
 
@@ -205,7 +205,7 @@ def _bias_relu(a, b, bias):
 # The two Python paths that took a flat buffer's ``view`` or ``reshape`` as their result.
 
 
-def test_scorch_compile_s_fused_product_is_not_a_view():
+def test_scorch_fuse_s_fused_product_is_not_a_view():
     a_dense = _dense_operand(torch.float32)
     a = STensor.from_torch(a_dense.to_sparse_csr())
     b = _dense(COLS, K, torch.float32, seed=4)
@@ -215,7 +215,7 @@ def test_scorch_compile_s_fused_product_is_not_a_view():
     # reshape: the same values whichever rank the kernel's buffer has
     expected = native.fn(*_native_args(a_dense, b), bias).storage.value.reshape(ROWS, K)
     assert torch.equal(fused, expected), "the fused kernel did not serve the call"
-    assert fused._base is None, "scorch.compile's fused product is a view"
+    assert fused._base is None, "scorch.fuse's fused product is a view"
 
 
 def test_sparse_linear_fm_s_product_is_not_a_view():

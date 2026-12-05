@@ -14,7 +14,7 @@ to PyTorch via `scorch.__getattr__`, so `scorch.relu`, `scorch.nn`, and
 | {doc}`Tensors <tensors>` | {class}`~scorch.STensor`, {func}`~scorch.from_torch`, {func}`~scorch.from_coo`, `from_csr` |
 | {doc}`Formats <formats>` | {class}`~scorch.TensorFormat`, `LevelType`, `LevelFormat` |
 | {doc}`Autotuning <autotune>` | {class}`~scorch.autotune`, {func}`~scorch.set_autotune`, {func}`~scorch.get_autotune`, {func}`~scorch.clear_autotune_cache`, {func}`~scorch.compiler_schedule_search_space` |
-| {doc}`Compile <compile>` | {func}`~scorch.compile` |
+| {doc}`Fuse <fuse>` | {func}`~scorch.fuse` |
 
 ```{toctree}
 :hidden:
@@ -23,5 +23,5 @@ operations
 tensors
 formats
 autotune
-compile
+fuse
 ```

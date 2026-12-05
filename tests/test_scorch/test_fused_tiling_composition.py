@@ -1,8 +1,8 @@
-"""``scorch.compile``'s fused SpMM+bias+act path composed with the tiling selector.
+"""``scorch.fuse``'s fused SpMM+bias+act path composed with the tiling selector.
 
 Before this composition existed, a fused graph could not reach the tiled kernels at
 all: the selector is gated on the ``spmm_csr_float_v2`` symbol and a fused graph
-resolves to ``spmm_csr_bias_relu_float``, so ``scorch.compile`` opted every user out
+resolves to ``spmm_csr_bias_relu_float``, so ``scorch.fuse`` opted every user out
 of tiling. On a high-degree operand that overflows the last-level cache that is the
 difference between the tiled kernel and one thrashing on B.
 
@@ -62,12 +62,12 @@ def vector(size, seed, dtype=torch.float32):
     return torch.randn(size, generator=generator, dtype=dtype)
 
 
-@scorch.compile
+@scorch.fuse
 def bias_relu(a, b, bias):
     return torch.relu(scorch.matmul(a, b) + bias)
 
 
-@scorch.compile
+@scorch.fuse
 def bias_only(a, b, bias):
     return scorch.matmul(a, b) + bias
 
