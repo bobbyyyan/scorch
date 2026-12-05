@@ -301,18 +301,19 @@ def test_working_directory_is_part_of_the_key(
     tmp_path: Path,
 ) -> None:
     base = _snapshot()
-    environ = {"CXX": "./relative-cxx", "PATH": base.build.executable_search_path}
+    # The links must be named c++: see test_failed_resolution_is_not_kept.
+    environ = {"CXX": "./c++", "PATH": base.build.executable_search_path}
     resolved: list[str] = []
     for name in ("first", "second"):
         directory = tmp_path / name
         directory.mkdir()
-        (directory / "relative-cxx").symlink_to(base.build.cxx_compiler_path)
+        (directory / "c++").symlink_to(base.build.cxx_compiler_path)
         monkeypatch.chdir(directory)
         resolved.append(_snapshot(environ).build.cxx_compiler_path)
 
     assert resolved == [
-        str(tmp_path / "first" / "relative-cxx"),
-        str(tmp_path / "second" / "relative-cxx"),
+        str(tmp_path / "first" / "c++"),
+        str(tmp_path / "second" / "c++"),
     ]
 
 
@@ -433,7 +434,11 @@ def test_failed_resolution_is_not_kept(
     resolutions: list[dict[str, object]],
 ) -> None:
     base = _snapshot()
-    compiler = tmp_path / "missing-compiler"
+    # The link made below must be named c++. On macOS the compiler is /usr/bin/c++,
+    # which picks the Xcode tool to run from the name it is started under; resolving
+    # the snapshot runs the compiler, and any other name opens the Command Line Tools
+    # install dialog.
+    compiler = tmp_path / "c++"
     environ = {"CXX": str(compiler), "PATH": str(tmp_path)}
 
     for _ in range(2):

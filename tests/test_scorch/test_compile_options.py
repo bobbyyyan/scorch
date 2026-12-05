@@ -1497,12 +1497,15 @@ def test_relative_cxx_path_is_resolved_and_detached(
     tmp_path: Path,
 ) -> None:
     base = _default_options()
-    relative_compiler = tmp_path / "relative-cxx"
+    # The link must be named c++. On macOS the compiler is /usr/bin/c++, which picks
+    # the Xcode tool to run from the name it is started under; resolving the snapshot
+    # runs the compiler, and any other name opens the Command Line Tools install dialog.
+    relative_compiler = tmp_path / "c++"
     relative_compiler.symlink_to(base.build.cxx_compiler_path)
     monkeypatch.chdir(tmp_path)
 
     options = CompileOptions.from_environment(
-        environ={"CXX": "./relative-cxx", "PATH": base.build.executable_search_path},
+        environ={"CXX": "./c++", "PATH": base.build.executable_search_path},
         forced_schedule=None,
         regblock_override=None,
         verify_cin_override=False,
