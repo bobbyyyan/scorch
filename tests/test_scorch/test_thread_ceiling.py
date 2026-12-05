@@ -176,36 +176,6 @@ if kernel != "policy":
 print("REPORT " + json.dumps(report))
 '''
 
-_ULTRA_CHILD = r'''
-import json, sys
-import torch
-import scorch
-import scorch_ops
-from scorch import STensor
-
-load_count = torch.get_num_threads()
-fn = getattr(scorch_ops, sys.argv[1])
-
-
-def call(rows, density):
-    g = torch.Generator().manual_seed(rows)
-    a = torch.rand((rows, 512), generator=g) * (torch.rand((rows, 512), generator=g) < density)
-    b = torch.rand((512, 64), generator=g)
-    sa = STensor.from_torch(a, "A").to_sparse("ds")
-    sb = STensor.from_torch(b, "B")
-    out = fn([rows, 64], list(sa.shape), sa.index.mode_indices, sa.values, list(sb.shape),
-             sb.index.mode_indices, sb.values)
-    got = out.storage.value.view(rows, 64)
-    assert torch.allclose(got, a @ b, atol=1e-3, rtol=1e-3)
-
-
-call(500, 0.05)  # fewer than 1000 rows: the kernel takes min(count, 4) workers
-after_small = torch.get_num_threads()
-call(12000, 0.05)  # 12000 rows of about 26 nonzeros: the kernel takes the whole count
-print("REPORT " + json.dumps({"load_count": load_count, "after_small": after_small,
-                              "after_large": torch.get_num_threads()}))
-'''
-
 
 def _run(source, *args, env_extra=None, timeout=900):
     env = {k: v for k, v in os.environ.items() if k not in ("OMP_NUM_THREADS", "MKL_NUM_THREADS")}
@@ -379,14 +349,3 @@ def test_drop_in_spelling_gives_torch_ops_the_count():
     r = _team("alias_set_2", "dense")
     assert r["torch_count"] == 2
     assert r["added"] == 1, r
-
-
-@pytest.mark.parametrize("name", ["spmm_csr_float_ultra", "spmm_csr_float_apex"])
-def test_experimental_kernels_leave_the_count_alone(name):
-    """They took min(count, 4) workers on a small input by setting the process's count, and their
-    "restore" read back the value just set, so one small call left torch's count at 4."""
-    r = _run(_ULTRA_CHILD, name)
-    if r["load_count"] <= 4:
-        pytest.skip("torch's count is 4 or fewer, so a fall to 4 cannot show")
-    assert r["after_small"] == r["load_count"]
-    assert r["after_large"] == r["load_count"]

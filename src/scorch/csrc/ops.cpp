@@ -70,11 +70,6 @@ using BinaryKernelWithTileFn = Tensor (*)(std::vector<int>, std::vector<int>,
                                           std::vector<std::vector<torch::Tensor>>,
                                           torch::Tensor, int);
 
-using BinaryKernelWithTwoTilesFn = Tensor (*)(
-    std::vector<int>, std::vector<int>, std::vector<std::vector<torch::Tensor>>,
-    torch::Tensor, std::vector<int>, std::vector<std::vector<torch::Tensor>>,
-    torch::Tensor, int, int);
-
 template <typename scalar_t>
 Tensor prebuilt_spmm_csr(
     std::vector<int> result_shape, std::vector<int> A_shape,
@@ -486,45 +481,6 @@ void bind_binary_kernel_with_tile(py::module_& m, const char* name,
         py::arg("tile_size") = default_tile);
 }
 
-void bind_binary_kernel_with_two_tiles(py::module_& m, const char* name,
-                                       BinaryKernelWithTwoTilesFn fn,
-                                       const char* doc, int default_i_tile,
-                                       int default_k_tile,
-                                       scorch_native::BinaryContract contract,
-                                       torch::ScalarType dtype) {
-  m.def(name,
-        [fn, label = std::string(name), contract, dtype](
-            std::vector<int64_t> result_shape, std::vector<int64_t> A_shape,
-            std::vector<std::vector<torch::Tensor>> A_mode_indices,
-            torch::Tensor A_values, std::vector<int64_t> B_shape,
-            std::vector<std::vector<torch::Tensor>> B_mode_indices,
-            torch::Tensor B_values, int i_tile_size, int k_tile_size) {
-          // The kernel's name, owned by this function object: `name` may point into a
-          // temporary of the caller's (bind_typed_prebuilt_kernels builds its names).
-          const char* const op = label.c_str();
-          scorch_native::validate_binary_inputs(
-              op, contract, dtype, result_shape, A_shape, A_mode_indices,
-              A_values, B_shape, B_mode_indices, B_values);
-          i_tile_size = scorch_native::validate_tile_size(
-              i_tile_size, op, "i_tile_size", A_shape[0]);
-          k_tile_size = scorch_native::validate_tile_size(
-              k_tile_size, op, "k_tile_size", B_shape[1]);
-          scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, op);
-          return fn(
-              scorch_native::narrow_legacy_shape(result_shape, op,
-                                                  "result_shape"),
-              scorch_native::narrow_legacy_shape(A_shape, op, "A_shape"),
-              A_mode_indices, A_values,
-              scorch_native::narrow_legacy_shape(B_shape, op, "B_shape"),
-              B_mode_indices, B_values, i_tile_size, k_tile_size);
-        },
-        doc, py::arg("result_shape"), py::arg("A_shape"),
-        py::arg("A_mode_indices"), py::arg("A_values"), py::arg("B_shape"),
-        py::arg("B_mode_indices"), py::arg("B_values"),
-        py::arg("i_tile_size") = default_i_tile,
-        py::arg("k_tile_size") = default_k_tile);
-}
-
 template <typename scalar_t>
 void bind_typed_prebuilt_kernels(py::module_& m) {
   const std::string suffix = scorch_dtype_suffix<scalar_t>();
@@ -570,32 +526,7 @@ void bind_prebuilt_kernel_family(py::module_& m) {
                      torch::kFloat32);
 }
 
-void bind_experimental_spmm_variants(py::module_& m) {
-  bind_binary_kernel_with_two_tiles(
-      m, "spmm_csr_float_tiled_i_k", &spmm_csr_float_tiled_i_k,
-      "Sparse matrix multiplication with i and k tiling (CSR)", 16, 32,
-      scorch_native::BinaryContract::CsrDenseMatmul, torch::kFloat32);
-  bind_binary_kernel_with_tile(
-      m, "spmm_csr_float_optimized", &spmm_csr_float_optimized,
-      "Optimized sparse matrix multiplication (CSR)", 128,
-      scorch_native::BinaryContract::CsrDenseMatmul, torch::kFloat32);
-  bind_binary_kernel_with_tile(
-      m, "spmm_csr_float_turbo", &spmm_csr_float_turbo,
-      "Turbo-optimized sparse matrix multiplication (CSR)", 128,
-      scorch_native::BinaryContract::CsrDenseMatmul, torch::kFloat32);
-  bind_binary_kernel_with_tile(
-      m, "spmm_csr_float_ultra", &spmm_csr_float_ultra,
-      "Ultra-optimized sparse matrix multiplication (CSR)", 256,
-      scorch_native::BinaryContract::CsrDenseMatmul, torch::kFloat32);
-  bind_binary_kernel_with_tile(
-      m, "spmm_csr_float_apex", &spmm_csr_float_apex,
-      "Apex-optimized sparse matrix multiplication (CSR)", 256,
-      scorch_native::BinaryContract::CsrDenseMatmul, torch::kFloat32);
-
-  bind_binary_kernel(m, "spmm_csr_float_untiled", &spmm_csr_float_untiled,
-                     "Sparse matrix multiplication (CSR) (untiled)",
-                     scorch_native::BinaryContract::CsrDenseMatmul,
-                     torch::kFloat32);
+void bind_spmm_variants(py::module_& m) {
   bind_binary_kernel(m, "spmm_coo_float", &spmm_coo_float,
                      "Sparse matrix multiplication (COO)",
                      scorch_native::BinaryContract::CooDenseMatmul,
@@ -605,39 +536,6 @@ void bind_experimental_spmm_variants(py::module_& m) {
                      scorch_native::BinaryContract::CooCooMatmul,
                      torch::kFloat32);
 
-  // Novel SpMM variants
-  bind_binary_kernel(m, "spmm_csr_float_direct", &spmm_csr_float_direct,
-                     "Direct-to-C accumulation SpMM (no workspace)",
-                     scorch_native::BinaryContract::CsrDenseMatmul,
-                     torch::kFloat32);
-  bind_binary_kernel(m, "spmm_csr_float_neon", &spmm_csr_float_neon,
-                     "Explicit ARM NEON vectorized SpMM",
-                     scorch_native::BinaryContract::CsrDenseMatmul,
-                     torch::kFloat32);
-  bind_binary_kernel(m, "spmm_csr_float_row_panel", &spmm_csr_float_row_panel,
-                     "Multi-row panel SpMM with B-row reuse",
-                     scorch_native::BinaryContract::CsrDenseMatmul,
-                     torch::kFloat32);
-  bind_binary_kernel(m, "spmm_csr_float_k_parallel", &spmm_csr_float_k_parallel,
-                     "K-parallel SpMM with direct output",
-                     scorch_native::BinaryContract::CsrDenseMatmul,
-                     torch::kFloat32);
-  bind_binary_kernel(m, "spmm_csr_float_sorted_rows", &spmm_csr_float_sorted_rows,
-                     "Row-sorted SpMM with density-specific code paths",
-                     scorch_native::BinaryContract::CsrDenseMatmul,
-                     torch::kFloat32);
-  bind_binary_kernel(m, "spmm_csr_float_neon2", &spmm_csr_float_neon2,
-                     "NEON 2-NNZ unroll with deep prefetch",
-                     scorch_native::BinaryContract::CsrDenseMatmul,
-                     torch::kFloat32);
-  bind_binary_kernel(m, "spmm_csr_float_neon4", &spmm_csr_float_neon4,
-                     "NEON 4-NNZ unroll with deep prefetch",
-                     scorch_native::BinaryContract::CsrDenseMatmul,
-                     torch::kFloat32);
-  bind_binary_kernel(m, "spmm_csr_float_tiled_neon", &spmm_csr_float_tiled_neon,
-                     "Large-tile NEON (128) with direct accumulation",
-                     scorch_native::BinaryContract::CsrDenseMatmul,
-                     torch::kFloat32);
   // Bound explicitly (not via bind_binary_kernel_with_tile) because v2 carries two
   // extra optional composition hints the drop-in matmul dispatch passes: the host
   // thread count (nthreads_override, avoids host<->kernel team reshape) and
@@ -1097,7 +995,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     bind_prebuilt_kernel_family(m);
     bind_generated_kernels(m);
     bind_kernel_timing(m);
-    bind_experimental_spmm_variants(m);
+    bind_spmm_variants(m);
     bind_fused_spmm_variants(m);
     bind_sddmm_variants(m);
 

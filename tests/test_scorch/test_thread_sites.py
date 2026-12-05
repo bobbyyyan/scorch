@@ -22,7 +22,6 @@ import re
 CEILING = "scorch-sized: scorch_nthreads, the SpMM thread decision or the zero-fill, each capped by scorch_thread_ceiling()"
 RUNTIME = "runtime-sized: no num_threads clause, so the OpenMP count -- the caller's"
 POOL = "torch's intra-op pool (at::parallel_for / at::parallel_reduce): the caller's count"
-TORCH_COUNT = "at::get_num_threads(), or 4 when fewer suit the input: the caller's count"
 PASSED = "the count its generated caller passes, the region's own team count"
 
 SITES = {
@@ -37,16 +36,11 @@ SITES = {
     ("sparse_grad.h", "#pragma omp parallel num_threads(nthreads)"): (2, CEILING),
     ("sparse_grad.h", "at::parallel_for(0, (int64_t)nthreads, 1, [&](int64_t wbeg, int64_t wend) {"): (1, POOL),
     ("sparse_grad.h", "at::parallel_for(0, n, (n + pool - 1) / pool,"): (2, POOL),
-    ("spmm.h", "#pragma omp parallel"): (3, RUNTIME),
-    ("spmm.h", "#pragma omp parallel for"): (3, RUNTIME),
-    ("spmm.h", "#pragma omp parallel for schedule(dynamic)"): (1, RUNTIME),
-    ("spmm.h", "#pragma omp parallel for schedule(dynamic, 16)"): (6, RUNTIME),
+    ("spmm.h", "#pragma omp parallel for schedule(dynamic, 16)"): (1, RUNTIME),
     ("spmm.h", "#pragma omp parallel for schedule(dynamic, 16) num_threads(nthreads)"): (1, CEILING),
     ("spmm.h", "#pragma omp parallel for schedule(dynamic, 64) num_threads(nthreads)"): (2, CEILING),
-    ("spmm.h", "#pragma omp parallel for schedule(static)"): (2, RUNTIME),
     ("spmm.h", "#pragma omp parallel for schedule(static) num_threads(nthreads)"): (3, CEILING),
     ("spmm.h", "#pragma omp parallel num_threads(nthreads)"): (4, CEILING),
-    ("spmm.h", "#pragma omp parallel num_threads(num_threads)"): (2, TORCH_COUNT),
     ("spmm.h", "at::parallel_for(0, (int64_t)C1_size, fold_grain, [&](int64_t j0, int64_t j1) {"): (1, POOL),
     ("spmm.h", "at::parallel_for(0, (int64_t)nthreads, 1, [&](int64_t wbeg, int64_t wend) {"): (2, POOL),
     ("spmm.h", "at::parallel_for(0, S, 8, [&](int64_t r0, int64_t r1) {"): (1, POOL),

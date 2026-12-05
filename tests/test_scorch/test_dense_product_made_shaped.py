@@ -120,38 +120,6 @@ def test_every_dispatchable_dense_spmm_kernel_returns_the_matrix(
     _check_matrix(out, _reference(a_dense, b))
 
 
-# The older float32 SpMM kernels the extension still binds (benches and tests call them);
-# matmul dispatches none of them, and each allocates its product as the matrix too.
-OLDER_FLOAT_KERNELS = [
-    "spmm_csr_float_" + name
-    for name in (
-        "untiled",
-        "optimized",
-        "turbo",
-        "ultra",
-        "apex",
-        "tiled_i_k",
-        "direct",
-        "neon",
-        "row_panel",
-        "k_parallel",
-        "sorted_rows",
-        "neon2",
-        "neon4",
-        "tiled_neon",
-    )
-]
-
-
-@pytest.mark.parametrize("symbol", OLDER_FLOAT_KERNELS)
-def test_every_older_float_spmm_kernel_returns_the_matrix(symbol):
-    fn = getattr(scorch_ops, symbol)
-    a_dense = _dense_operand(torch.float32)
-    b = _dense(COLS, K, torch.float32, seed=4)
-    out = fn(*_native_args(a_dense, b)).storage.value
-    _check_matrix(out, _reference(a_dense, b))
-
-
 @pytest.fixture
 def panel_limit():
     """Lowers the int32 row-panel bound for one test and restores it after (as

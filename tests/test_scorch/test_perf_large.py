@@ -56,13 +56,8 @@ def test_spmm_variants_and_compiler_large_tensor():
     a_scorch, b_scorch, kernel_args = _to_kernel_args(a_dense, b_dense)
 
     variant_fns: Dict[str, Callable] = {
-        "spmm_csr_float_untiled": ops.spmm_csr_float_untiled,
         "spmm_csr_float": ops.spmm_csr_float,
-        "spmm_csr_float_optimized": ops.spmm_csr_float_optimized,
-        "spmm_csr_float_turbo": ops.spmm_csr_float_turbo,
-        "spmm_csr_float_ultra": ops.spmm_csr_float_ultra,
-        "spmm_csr_float_apex": ops.spmm_csr_float_apex,
-        "spmm_csr_float_tiled_i_k": ops.spmm_csr_float_tiled_i_k,
+        "spmm_csr_float_v2": ops.spmm_csr_float_v2,
     }
 
     variant_medians: Dict[str, float] = {}
@@ -97,11 +92,9 @@ def test_spmm_variants_and_compiler_large_tensor():
     assert torch.allclose(compiler_result, reference, atol=1e-3, rtol=1e-3)
 
     compiler_median = statistics.median(compiler_eval_times)
-    untiled_median = variant_medians["spmm_csr_float_untiled"]
-    best_handwritten = min(variant_medians.values())
+    reference_median = variant_medians["spmm_csr_float"]
 
-    assert best_handwritten < untiled_median
-    assert compiler_median <= untiled_median * 2.0
+    assert compiler_median <= reference_median * 2.0
 
 
 @pytest.mark.perf

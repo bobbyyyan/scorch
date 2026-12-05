@@ -219,8 +219,10 @@ def test_native_rectangular_coo_spgemm_sizes_workspace_from_output_columns():
 
 
 def test_native_extreme_tile_is_safely_normalized_to_runtime_extent():
+    # The largest tile the binding accepts is clamped to the dense operand's column
+    # count before the kernel tiles those columns by it.
     rows = 32
-    result = scorch_ops.spmm_csr_float_tiled_i_k(
+    result = scorch_ops.spmm_csr_float_v2(
         [rows, 1],
         [rows, 1],
         [
@@ -234,12 +236,10 @@ def test_native_extreme_tile_is_safely_normalized_to_runtime_extent():
         [1, 1],
         [[], []],
         torch.ones(1),
-        i_tile_size=(2**31) - 16,
-        k_tile_size=1,
+        tile_size=(2**31) - 16,
     )
 
-    # the [rows, 1] product itself: the kernel allocates it in that shape (spmm.h)
-    assert result.storage.value.tolist() == [[1.0]] * rows
+    assert result.storage.value.reshape(rows).tolist() == [1.0] * rows
 
 
 def test_jit_abi_rejects_noncanonical_coo_order_on_cached_entry():
