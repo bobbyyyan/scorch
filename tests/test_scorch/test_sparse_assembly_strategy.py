@@ -54,7 +54,7 @@ from dataclasses import replace
 import pytest
 import torch
 
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -62,31 +62,31 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.compilation_context import CompilationContext, CompilerStageId
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.diagnostics import InvalidSchedule, UnsupportedFeature
-from scorch.compiler.loop_plan import LoopPlan, verify_loop_plan
-from scorch.compiler.loopir import assembly_selection
-from scorch.compiler.loopir import lower_llir as lower_llir_module
-from scorch.compiler.loopir import pipeline as pipeline_module
-from scorch.compiler.loopir.assembly_selection import (
+from scorch._core.compiler.compilation_context import CompilationContext, CompilerStageId
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.diagnostics import InvalidSchedule, UnsupportedFeature
+from scorch._core.compiler.loop_plan import LoopPlan, verify_loop_plan
+from scorch._core.compiler.loopir import assembly_selection
+from scorch._core.compiler.loopir import lower_llir as lower_llir_module
+from scorch._core.compiler.loopir import pipeline as pipeline_module
+from scorch._core.compiler.loopir.assembly_selection import (
     AUTOMATIC_PARALLEL_PREFERENCE,
     PARALLEL_FROM_EXTENT,
     AssemblyDecision,
     automatic_assembly,
     complete_automatic_plan,
 )
-from scorch.compiler.loopir.nodes import AssemblyStrategy
-from scorch.compiler.loopir.parallel_chunk_assembly import ROWS_PER_THREAD
-from scorch.compiler.loopir.pipeline import compile_cin_via_loopir
-from scorch.compiler.loopir.schedule_passes import apply_schedule_plan
-from scorch.compiler.loopir.plan_identity import (
+from scorch._core.compiler.loopir.nodes import AssemblyStrategy
+from scorch._core.compiler.loopir.parallel_chunk_assembly import ROWS_PER_THREAD
+from scorch._core.compiler.loopir.pipeline import compile_cin_via_loopir
+from scorch._core.compiler.loopir.schedule_passes import apply_schedule_plan
+from scorch._core.compiler.loopir.plan_identity import (
     CANONICAL_PLAN_SCHEMA,
     canonical_plan_dump,
 )
-from scorch.compiler.loopir.printer import CANONICAL_SCHEMA
-from scorch.compiler.scheduler import Schedule, Scheduler
-from scorch.compiler.sparse_assembly import (
+from scorch._core.compiler.loopir.printer import CANONICAL_SCHEMA
+from scorch._core.compiler.scheduler import Schedule, Scheduler
+from scorch._core.compiler.sparse_assembly import (
     DEFAULT_SERIAL_STRATEGY,
     PARALLEL_ASSEMBLY_STRATEGIES,
     SINGLE_PASS_STRATEGIES,
@@ -96,7 +96,7 @@ from scorch.compiler.sparse_assembly import (
     is_assembly_strategy,
     partitionable_receiver_levels,
 )
-from scorch.format import LevelType
+from scorch._core.format import LevelType
 
 _F32 = torch.float32
 _D = LevelType.DENSE
@@ -731,7 +731,7 @@ def test_the_automatic_plan_records_a_parallel_strategy_from_32_rows(case, chose
 def _cpp_through_the_target_entry(program, shapes, result_shape):
     """The C++ of ``program`` handed to target lowering directly, as it is."""
 
-    from scorch.ops import _lower_generated_llir
+    from scorch._core.ops import _lower_generated_llir
 
     options = auto_options()
     context = CompilationContext(options)
@@ -902,8 +902,8 @@ def test_erasing_the_schedule_erases_the_recorded_strategy():
     stage recorded; the erased program is the base program.
     """
 
-    from scorch.compiler.loopir.printer import canonical_program_dump
-    from scorch.compiler.loopir.schedule_passes import erase_schedule
+    from scorch._core.compiler.loopir.printer import canonical_program_dump
+    from scorch._core.compiler.loopir.schedule_passes import erase_schedule
 
     kernel = _compile_choice_case("ordered-append family")
     schedule = kernel.schedule
@@ -952,7 +952,7 @@ def test_a_family_with_one_strategy_records_it_at_every_extent():
         compile_options=options,
         compilation_context=context,
     )
-    from scorch.ops import _lower_generated_llir
+    from scorch._core.ops import _lower_generated_llir
 
     assert _lower_generated_llir(function, options, context) == kernel.generated_source
 
@@ -1319,8 +1319,8 @@ def test_the_two_pass_strategies_reproduce_the_single_pass_storage(
     level and both are indexed by the outermost loop's coordinate.
     """
 
-    from scorch.compiler.loopir.pipeline import execute_cin_via_loopir
-    from scorch.stensor import STensor
+    from scorch._core.compiler.loopir.pipeline import execute_cin_via_loopir
+    from scorch._core.stensor import STensor
 
     rows = 2 * ROWS_PER_THREAD
     # The extent at which a row loop first reaches two workers; torch's count must allow them
@@ -1454,7 +1454,7 @@ def test_the_plan_round_trips_through_the_legacy_schedule_seam():
     """A field dropped by ``materialize_legacy_schedule`` would silently downgrade
     an explicit request to the default, which is unobservable to the caller."""
 
-    from scorch.compiler.scheduler import materialize_legacy_schedule
+    from scorch._core.compiler.scheduler import materialize_legacy_schedule
 
     cin = ttm_cin("dss", "ss", "dss")
     order = tuple(

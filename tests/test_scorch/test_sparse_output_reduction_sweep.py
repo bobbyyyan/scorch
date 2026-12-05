@@ -33,13 +33,13 @@ import pytest
 import torch
 
 import scorch
-from scorch.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.loopir.lower_cin import LoopIRLoweringError
-from scorch.compiler.loopir.lower_llir import LoopIRTargetError
-from scorch.compiler.loopir.pipeline import execute_cin_via_loopir
-from scorch.compiler.scheduler import Schedule
-from scorch.stensor import STensor
+from scorch._core.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.loopir.lower_cin import LoopIRLoweringError
+from scorch._core.compiler.loopir.lower_llir import LoopIRTargetError
+from scorch._core.compiler.loopir.pipeline import execute_cin_via_loopir
+from scorch._core.compiler.scheduler import Schedule
+from scorch._core.stensor import STensor
 
 ATOL = RTOL = 1e-3
 

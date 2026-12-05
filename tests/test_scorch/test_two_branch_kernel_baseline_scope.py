@@ -32,9 +32,9 @@ import pytest
 import torch
 
 import scorch
-from scorch import ops
-from scorch.compiler import llir
-from scorch.compiler.codegen import KERNEL_INTERFACE_HEADING, LLIRLowerer
+from scorch._core import ops
+from scorch._core.compiler import llir
+from scorch._core.compiler.codegen import KERNEL_INTERFACE_HEADING, LLIRLowerer
 from tests.test_scorch.level_array_support import (
     assert_matches,
     emitted_einsum_cpp,

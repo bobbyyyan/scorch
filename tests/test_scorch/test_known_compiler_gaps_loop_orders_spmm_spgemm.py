@@ -4,9 +4,9 @@ import pytest
 import torch
 
 import scorch
-import scorch.ops as ops
+import scorch._core.ops as ops
 from scorch import STensor
-from scorch.compiler.scheduler import Scheduler
+from scorch._core.compiler.scheduler import Scheduler
 
 # The forced orders name their loop order with ``schedule=``, which the einsum
 # dispatch cache and the kernel caches key, so a test that runs after another in the

@@ -26,7 +26,7 @@ from dataclasses import replace
 import pytest
 import torch
 
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -34,15 +34,15 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.loopir import lower_llir as lower_llir_module
-from scorch.compiler.loopir.parallel_chunk_assembly import ROWS_PER_THREAD
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.loopir import lower_llir as lower_llir_module
+from scorch._core.compiler.loopir.parallel_chunk_assembly import ROWS_PER_THREAD
+from scorch._core.compiler.loopir.pipeline import (
     compile_cin_via_loopir,
     execute_cin_via_loopir,
 )
-from scorch.compiler.scheduler import Schedule
-from scorch.stensor import STensor
+from scorch._core.compiler.scheduler import Schedule
+from scorch._core.stensor import STensor
 
 _F64 = torch.float64
 SERIAL = "single_pass_serial"

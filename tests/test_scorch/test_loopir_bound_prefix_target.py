@@ -42,7 +42,7 @@ from dataclasses import replace
 import pytest
 import torch
 
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -50,29 +50,29 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.cin_analysis import normalize_cin
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.identity import IndexId
-from scorch.compiler.loop_plan_legality import InvalidSchedule
-from scorch.compiler.loopir.levels import LevelTensorStorage
-from scorch.compiler.loopir.lower_cin import (
+from scorch._core.compiler.cin_analysis import normalize_cin
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.identity import IndexId
+from scorch._core.compiler.loop_plan_legality import InvalidSchedule
+from scorch._core.compiler.loopir.levels import LevelTensorStorage
+from scorch._core.compiler.loopir.lower_cin import (
     _ordered_key_split,
     _SparseOutputReduction,
     lower_normalized_cin_to_loopir,
 )
-from scorch.compiler.loopir.lower_llir import (
+from scorch._core.compiler.loopir.lower_llir import (
     LoopIRTargetError,
     _bound_prefix_assembly_chain,
     _multi_compressed_assembly_chain,
 )
-from scorch.compiler.loopir.oracle import run_program
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.loopir.oracle import run_program
+from scorch._core.compiler.loopir.pipeline import (
     compile_cin_via_loopir,
     execute_cin_via_loopir,
 )
-from scorch.compiler.scheduler import Schedule, Scheduler
-from scorch.format import LevelType
-from scorch.stensor import STensor
+from scorch._core.compiler.scheduler import Schedule, Scheduler
+from scorch._core.format import LevelType
+from scorch._core.stensor import STensor
 
 EXTENT = {"i": 3, "j": 4, "k": 5, "l": 2}
 
@@ -286,8 +286,8 @@ def test_the_legacy_comparand_still_refuses_this_family(cell):
     before the repair and is a structured ``UnsupportedFeature`` after it.
     """
 
-    from scorch.compiler.diagnostics import UnsupportedFeature
-    from scorch.compiler.loopir.pipeline import legacy_generated_cpp
+    from scorch._core.compiler.diagnostics import UnsupportedFeature
+    from scorch._core.compiler.loopir.pipeline import legacy_generated_cpp
 
     operand_fmt, result_fmt, operand_indices, result_indices = cell
     shape, result_shape = shapes_for(operand_indices, result_indices)
@@ -620,8 +620,8 @@ def test_the_legacy_refusal_is_structured_and_not_repair_induced():
 
     import traceback
 
-    from scorch.compiler.diagnostics import UnsupportedFeature
-    from scorch.compiler.loopir.pipeline import legacy_generated_cpp
+    from scorch._core.compiler.diagnostics import UnsupportedFeature
+    from scorch._core.compiler.loopir.pipeline import legacy_generated_cpp
 
     cell = ("ss", "s", "ij", "i")
     operand_fmt, result_fmt, operand_indices, result_indices = cell
@@ -686,7 +686,7 @@ def test_the_two_halves_gate_together(cell):
     family reverted; it cannot be stated in one interpreter.)
     """
 
-    from scorch.compiler.loop_plan import LoopPlan, verify_loop_plan
+    from scorch._core.compiler.loop_plan import LoopPlan, verify_loop_plan
 
     operand_fmt, result_fmt, operand_indices, result_indices = cell
     options = auto_options(False)

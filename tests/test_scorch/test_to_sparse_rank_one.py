@@ -24,12 +24,12 @@ output is built.
 import pytest
 import torch
 
-import scorch.stensor as stensor_module  # type: ignore[import-untyped]
-from scorch.compiler.compilation_context import CompilationContext
-from scorch.compiler.compile_options import CompileOptions
+import scorch._core.stensor as stensor_module  # type: ignore[import-untyped]
+from scorch._core.compiler.compilation_context import CompilationContext
+from scorch._core.compiler.compile_options import CompileOptions
 from scorch.exceptions import TensorFormatError, TensorStorageError, TensorTypeError
-from scorch.format import LevelFormat, LevelType, TensorFormat
-from scorch.stensor import STensor
+from scorch._core.format import LevelFormat, LevelType, TensorFormat
+from scorch._core.stensor import STensor
 
 VECTOR = [0.0, 1.0, 0.0, 0.0, 2.0, 0.0]
 

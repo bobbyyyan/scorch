@@ -33,7 +33,7 @@ operand converted to that order
 import pytest
 import torch
 
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -41,19 +41,19 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.diagnostics import VerificationError
-from scorch.compiler.loop_plan_legality import InvalidSchedule
-from scorch.compiler.loopir.levels import LevelTensorStorage
-from scorch.compiler.loopir.nodes import LevelKind
-from scorch.compiler.loopir.oracle import run_program
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.diagnostics import VerificationError
+from scorch._core.compiler.loop_plan_legality import InvalidSchedule
+from scorch._core.compiler.loopir.levels import LevelTensorStorage
+from scorch._core.compiler.loopir.nodes import LevelKind
+from scorch._core.compiler.loopir.oracle import run_program
+from scorch._core.compiler.loopir.pipeline import (
     compile_cin_via_loopir,
     execute_cin_via_loopir,
     legacy_generated_cpp,
 )
-from scorch.compiler.loopir.printer import canonical_program_dump
-from scorch.compiler.loopir.schedule_passes import erase_schedule
-from scorch.stensor import STensor
+from scorch._core.compiler.loopir.printer import canonical_program_dump
+from scorch._core.compiler.loopir.schedule_passes import erase_schedule
+from scorch._core.stensor import STensor
 from tests.test_scorch.loopir_executed_programs import (
     assert_program_matches_pytorch,
 )
@@ -708,7 +708,7 @@ def test_routing_claims_the_whole_family_for_the_assembly_target(result_fmt, sha
     """Routing is structural, so the owning target -- not the generic one --
     lowers every member of the family."""
 
-    from scorch.compiler.loopir.lower_llir import (
+    from scorch._core.compiler.loopir.lower_llir import (
         _multi_compressed_assembly_chain,
     )
 
@@ -727,7 +727,7 @@ def test_routing_claims_the_whole_family_for_the_assembly_target(result_fmt, sha
 def test_canonical_csr_keeps_its_dedicated_route():
     """``ds`` -- one dense parent, one compressed level -- must not move."""
 
-    from scorch.compiler.loopir.lower_llir import (
+    from scorch._core.compiler.loopir.lower_llir import (
         _multi_compressed_assembly_chain,
     )
 

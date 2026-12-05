@@ -50,8 +50,8 @@ import torch
 from tests.test_scorch.native_test_extension import load_native_test_extension
 
 import scorch
-from scorch.compiler import llir
-from scorch.compiler.cin import (
+from scorch._core.compiler import llir
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -59,23 +59,23 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.cin_lowerer import CINLowerer
-from scorch.compiler.llir_traversal import LLIRPath, LLIRTraversalContext, LLIRWalker
-from scorch.compiler.loopir.lower_llir import LoopIRTargetError
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.cin_lowerer import CINLowerer
+from scorch._core.compiler.llir_traversal import LLIRPath, LLIRTraversalContext, LLIRWalker
+from scorch._core.compiler.loopir.lower_llir import LoopIRTargetError
+from scorch._core.compiler.loopir.pipeline import (
     compile_cin_via_loopir,
     execute_cin_via_loopir,
 )
-from scorch.compiler.scheduler import Scheduler
-from scorch.compiler.sparse_assembly import TWO_PASS_STRATEGIES
-from scorch.compiler.torch_cpp_abi import (
+from scorch._core.compiler.scheduler import Scheduler
+from scorch._core.compiler.sparse_assembly import TWO_PASS_STRATEGIES
+from scorch._core.compiler.torch_cpp_abi import (
     DRAINED_ENTRIES_CHECK,
     LEVEL_TOTAL_CHECK,
     drained_entries_check,
     level_total_check,
 )
 from scorch.exceptions import IndexCapacityError, raise_if_native_coded
-from scorch.stensor import STensor
+from scorch._core.stensor import STensor
 from tests.test_scorch.kernel_cache_support import empty_kernel_caches
 from tests.test_scorch.test_cin_lowerer import _build_outer_workspace_statement
 from tests.test_scorch.test_dense_block_position_check import (

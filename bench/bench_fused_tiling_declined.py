@@ -24,13 +24,13 @@ import torch
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 import scorch  # noqa: E402
-from scorch import ops, tiling  # noqa: E402
-from scorch.prebuilt_kernels import (  # noqa: E402
+from scorch._core import ops, tiling  # noqa: E402
+from scorch._core.prebuilt_kernels import (  # noqa: E402
     resolve_prebuilt_fused,
     resolve_prebuilt_matmul,
 )
-from scorch.stensor import STensor  # noqa: E402
-from scorch.trace import (  # noqa: E402
+from scorch._core.stensor import STensor  # noqa: E402
+from scorch._core.trace import (  # noqa: E402
     _TILED_TAILS,
     _fused_kernel_args,
     _try_tiled_fused,

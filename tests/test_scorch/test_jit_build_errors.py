@@ -2,7 +2,7 @@
 ``ScorchRuntimeError``.
 
 A kernel builds in two steps, the compiler and then the linker driver, each run
-directly (``scorch.utils._compile_generated_kernel``); no torch header is compiled, so a
+directly (``scorch._core.utils._compile_generated_kernel``); no torch header is compiled, so a
 build takes about a second and these tests run real ones. A step that fails, a compiler
 that cannot be started, and a source that cannot be written each raise
 ``jit_build_failed`` with the failed command and its output, and the build's files are
@@ -29,12 +29,12 @@ import pytest
 import torch
 
 import scorch
-import scorch.utils as utils  # type: ignore[import-untyped]
-from scorch import ops
-from scorch.compiler import llir
-from scorch.compiler.codegen import GeneratedSource, LLIRLowerer
-from scorch.compiler.compilation_context import CompilationContext
-from scorch.compiler.compile_options import (  # type: ignore[import-untyped]
+import scorch._core.utils as utils  # type: ignore[import-untyped]
+from scorch._core import ops
+from scorch._core.compiler import llir
+from scorch._core.compiler.codegen import GeneratedSource, LLIRLowerer
+from scorch._core.compiler.compilation_context import CompilationContext
+from scorch._core.compiler.compile_options import (  # type: ignore[import-untyped]
     CompileOptions,
 )
 from scorch.exceptions import (

@@ -72,7 +72,7 @@ import torch
 
 import scorch
 from scorch import STensor
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -80,14 +80,14 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.diagnostics import UnsupportedFeature
-from scorch.compiler.loop_plan_legality import InvalidSchedule
-from scorch.compiler.loopir.lower_cin import LoopIRLoweringError
-from scorch.compiler.loopir.lower_llir import LoopIRTargetError
-from scorch.compiler.loopir.pipeline import execute_cin_via_loopir
-from scorch.compiler.loopir.schedule_passes import SchedulePassError
-from scorch.compiler.scheduler import Schedule
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.diagnostics import UnsupportedFeature
+from scorch._core.compiler.loop_plan_legality import InvalidSchedule
+from scorch._core.compiler.loopir.lower_cin import LoopIRLoweringError
+from scorch._core.compiler.loopir.lower_llir import LoopIRTargetError
+from scorch._core.compiler.loopir.pipeline import execute_cin_via_loopir
+from scorch._core.compiler.loopir.schedule_passes import SchedulePassError
+from scorch._core.compiler.scheduler import Schedule
 
 DTYPE = torch.float64
 TOLERANCE = 1e-12

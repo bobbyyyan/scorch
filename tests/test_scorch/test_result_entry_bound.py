@@ -4,7 +4,7 @@ A kernel that assembles a sparse result one entry at a time appends without a ch
 result past ``2**31 - 1`` entries was refused only after every entry was in memory, or the
 process was killed for memory first.  Now each call whose result shape can pass the bound
 at a sparse level bounds every such level from the shapes and the operands' stored counts
-(scorch/result_bound.py) and refuses with ``index_position_exceeds_int32`` before the
+(scorch/_core/result_bound.py) and refuses with ``index_position_exceeds_int32`` before the
 kernel is built (a cold call: after lowering, which says which levels the kernel checks
 itself) or run (a warm call).  A level the two-pass assembly checks exactly (patch 0038c's
 ``scorch_check_level_total``) is left to that check.
@@ -27,16 +27,16 @@ import pytest
 import torch
 
 import scorch
-from scorch import ops, result_bound, stensor
+from scorch._core import ops, result_bound, stensor
 from scorch.exceptions import (
     IndexCapacityError,
     ScorchAssertionError,
     TensorValidationError,
     defect_code,
 )
-from scorch.format import MAX_INDEX_POSITION, LevelType
-from scorch.result_bound import entry_bound, level_totals_in_source
-from scorch.stensor import STensor
+from scorch._core.format import MAX_INDEX_POSITION, LevelType
+from scorch._core.result_bound import entry_bound, level_totals_in_source
+from scorch._core.stensor import STensor
 from tests.test_scorch.peak_rss import assert_peak_rise_below
 
 CODE = "index_position_exceeds_int32"

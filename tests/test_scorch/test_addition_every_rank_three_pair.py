@@ -21,7 +21,7 @@ import itertools
 import pytest
 import torch
 
-from scorch.stensor import STensor
+from scorch._core.stensor import STensor
 from tests.test_scorch.level_array_support import assert_matches, logical_dense, stored
 from tests.test_scorch.test_addition_carried_position import pair
 from tests.test_scorch.test_sum_coordinate_result_stores_each_level_once import (

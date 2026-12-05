@@ -155,13 +155,18 @@ def load(kernel: dict, copy_dir: str):
 def scorch_ops_path(tree: str) -> str:
     """The compiled ``scorch_ops`` of ``tree``.
 
-    A tree that compiles it on first import (``src/scorch/_native.py``) keeps it in
-    Scorch's cache, under a name only its loader computes, so a child process with the
-    tree on its path imports it (compiling it if the capture step did not) and prints
-    where it is; this process stays without ``scorch``. An older tree has it built in
-    place, in ``src``."""
+    A tree that compiles it on first import (``src/scorch/_core/_native.py``, or
+    ``src/scorch/_native.py`` in trees from before the implementation moved to
+    ``scorch._core``) keeps it in Scorch's cache, under a name only its loader computes,
+    so a child process with the tree on its path imports it (compiling it if the capture
+    step did not) and prints where it is; this process stays without ``scorch``. An
+    older tree has it built in place, in ``src``."""
 
-    if os.path.isfile(os.path.join(tree, "src", "scorch", "_native.py")):
+    package = os.path.join(tree, "src", "scorch")
+    if any(
+        os.path.isfile(os.path.join(package, *parts))
+        for parts in (("_core", "_native.py"), ("_native.py",))
+    ):
         environment = dict(os.environ, PYTHONPATH=os.path.join(tree, "src"))
         completed = subprocess.run(
             [sys.executable, "-c", "import scorch_ops; print(scorch_ops.__file__)"],

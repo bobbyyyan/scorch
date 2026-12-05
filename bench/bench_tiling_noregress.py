@@ -21,7 +21,7 @@ import os, sys, glob, time, statistics
 import numpy as np, scipy.sparse, scipy.io, torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import scorch
-from scorch import tiling
+from scorch._core import tiling
 import bench_tilej_vs_v2 as T
 import bench_tiling_autotuner as A
 

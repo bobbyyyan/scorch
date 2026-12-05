@@ -33,7 +33,7 @@ from dataclasses import replace
 import pytest
 import torch
 
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -41,15 +41,15 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.cin_analysis import normalize_cin
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.cin_analysis import normalize_cin
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.loopir.pipeline import (
     compile_cin_via_loopir,
     execute_cin_via_loopir,
     legacy_generated_cpp,
 )
-from scorch.compiler.scheduler import Schedule, Scheduler
-from scorch.stensor import STensor
+from scorch._core.compiler.scheduler import Schedule, Scheduler
+from scorch._core.stensor import STensor
 from tests.test_scorch.loopir_executed_programs import (
     assert_program_matches_pytorch,
 )

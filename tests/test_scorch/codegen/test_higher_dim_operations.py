@@ -2,7 +2,7 @@
 Tests for higher dimensional tensor operations (3D and 4D) in the CIN compiler.
 """
 
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     IndexVar,
     TensorVar,
     ForAll,

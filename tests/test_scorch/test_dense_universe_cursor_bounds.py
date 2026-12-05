@@ -24,7 +24,7 @@ import pytest
 import torch
 
 import scorch
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -32,10 +32,10 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.diagnostics import UnsupportedFeature
-from scorch.compiler.loopir.pipeline import legacy_generated_cpp
-from scorch.stensor import STensor
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.diagnostics import UnsupportedFeature
+from scorch._core.compiler.loopir.pipeline import legacy_generated_cpp
+from scorch._core.stensor import STensor
 
 _RANK2 = ["ss", "ds", "sd", "dd"]
 

@@ -36,8 +36,8 @@ import time
 import numpy as np
 import torch
 
-from scorch import ops
-from scorch.stensor import STensor
+from scorch._core import ops
+from scorch._core.stensor import STensor
 
 
 def require_hook(SO):

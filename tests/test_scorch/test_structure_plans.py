@@ -19,7 +19,7 @@ import torch
 
 import scorch
 import scorch_ops
-from scorch import plan as plan_mod
+from scorch._core import plan as plan_mod
 
 INDEX_DTYPES = [torch.int32, torch.int64]
 VALUE_DTYPES = [torch.float32, torch.float64]

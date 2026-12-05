@@ -13,7 +13,7 @@ import pytest
 import torch
 
 import scorch
-from scorch.stensor import STensor
+from scorch._core.stensor import STensor
 
 OUT_F, IN_F, BATCH = 20, 16, 6
 ACTIVATIONS = (None, "relu", "sigmoid")

@@ -26,9 +26,9 @@ import torch
 
 import scorch
 import scorch_ops
-from scorch import ops
-from scorch.prebuilt_kernels import _MATMUL_PREBUILT_SPECS, resolve_prebuilt_fused
-from scorch.stensor import STensor
+from scorch._core import ops
+from scorch._core.prebuilt_kernels import _MATMUL_PREBUILT_SPECS, resolve_prebuilt_fused
+from scorch._core.stensor import STensor
 
 # Odd extents, so that a flat buffer and the matrix differ in more than their rank.
 ROWS, COLS, K = 37, 29, 5
@@ -363,7 +363,7 @@ def _pinned(route, step):
     return {name: n for name, n in calls.items() if n}
 
 
-_AUTOGRAD_PY = os.path.join("scorch", "autograd.py")
+_AUTOGRAD_PY = os.path.join("scorch", "_core", "autograd.py")
 # List, dict and set comprehensions are left out of the count: Python 3.12 inlines them
 # into the function that holds them (PEP 709), so they are frames of their own, and
 # calls, only on 3.11. Generator expressions are frames on both.

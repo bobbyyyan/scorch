@@ -141,7 +141,7 @@ def build():
     from torch.utils.cpp_extension import load_inline
     # platform-aware OpenMP flags (macOS: -Xpreprocessor -fopenmp + torch libomp;
     # Linux: -fopenmp + bundled libgomp) — reuse scorch's own build helpers.
-    from scorch.utils import get_extra_cflags, get_extra_ldflags
+    from scorch._core.utils import get_extra_cflags, get_extra_ldflags
     cflags = get_extra_cflags(["-O3", "-march=native", "-ffast-math", "-funroll-loops"])
     print(f"compiling unified kernels... (cflags={cflags})", flush=True)
     return load_inline(name="tiling_autotuner", cpp_sources=[CPP],

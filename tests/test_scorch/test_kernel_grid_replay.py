@@ -27,9 +27,9 @@ import torch
 
 import scorch_ops
 from scorch import STensor
-from scorch.compiler.cin import ForAll, IndexVar, TensorAssign, TensorVar
-from scorch.compiler.cin_lowerer import CINLowerer
-from scorch.compiler.codegen import LLIRLowerer
+from scorch._core.compiler.cin import ForAll, IndexVar, TensorAssign, TensorVar
+from scorch._core.compiler.cin_lowerer import CINLowerer
+from scorch._core.compiler.codegen import LLIRLowerer
 from tests.test_scorch.generated_kernel_support import build_generated_kernel
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "bench" / "kernel_grid"))

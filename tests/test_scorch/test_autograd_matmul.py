@@ -1,4 +1,4 @@
-"""Gradients through scorch.matmul's sparse x dense products (scorch/autograd.py).
+"""Gradients through scorch.matmul's sparse x dense products (scorch/_core/autograd.py).
 
 Every product is checked against torch's own: the forward value, the dense operand's
 gradient and, for a torch sparse operand that requires grad, A.grad (a sparse tensor with
@@ -19,10 +19,10 @@ import scorch
 import scorch_ops
 from scorch import STensor
 from scorch.exceptions import TensorIndexError
-from scorch import autograd as grad_mod
-from scorch import einsum_grad as einsum_grad_mod
-from scorch import plan as plan_mod
-from scorch.plan import plans_of
+from scorch._core import autograd as grad_mod
+from scorch._core import einsum_grad as einsum_grad_mod
+from scorch._core import plan as plan_mod
+from scorch._core.plan import plans_of
 
 pytestmark = pytest.mark.skipif(
     not hasattr(scorch_ops, "sddmm_csr"), reason="the gradient kernels are not built"
@@ -1301,7 +1301,7 @@ def test_the_prebuilt_route_s_result_is_its_own_buffer(recorded, monkeypatch):
     operand is not a plain tensor, so no plan serves the product and every call takes that
     route: in _TorchSparseMM's forward (recorded) or in an ordinary call; the spy on the kernel's
     call fails the test where a call does not."""
-    from scorch import ops
+    from scorch._core import ops
 
     taken = []
     execute = ops.execute_prebuilt_binary_kernel

@@ -50,7 +50,7 @@ locked below; the four run against dense PyTorch in
 import pytest
 import torch
 
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -58,13 +58,13 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.loop_plan_legality import InvalidSchedule
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.loop_plan_legality import InvalidSchedule
+from scorch._core.compiler.loopir.pipeline import (
     compile_cin_via_loopir,
     legacy_generated_cpp,
 )
-from scorch.compiler.scheduler import Schedule
+from scorch._core.compiler.scheduler import Schedule
 from tests.test_scorch.test_loopir_sparse_workspace_target import auto_options
 
 
@@ -363,7 +363,7 @@ def test_dense_receivers_keep_their_automatic_tile(arm):
     must still get exactly the tile it got before.
     """
 
-    from scorch.compiler.scheduler import Scheduler
+    from scorch._core.compiler.scheduler import Scheduler
 
     dense_receiver = _reduction_cell("ddd ijk->ik", "ddd", "dd", "ijk", "ik")
     _name, cin, _result_shape, _bindings = dense_receiver

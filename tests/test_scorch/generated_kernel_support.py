@@ -5,8 +5,8 @@ import re
 from pathlib import Path
 from typing import Any, Tuple, Union
 
-from scorch import utils
-from scorch.compiler.codegen import GeneratedSource
+from scorch._core import utils
+from scorch._core.compiler.codegen import GeneratedSource
 
 _KERNEL_ABI_HEADER = (
     Path(__file__).resolve().parents[2] / "src" / "scorch" / "csrc" / "kernel_abi.h"

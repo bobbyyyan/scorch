@@ -66,7 +66,7 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import scorch  # noqa: E402
-from scorch import tiling  # noqa: E402
+from scorch._core import tiling  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)

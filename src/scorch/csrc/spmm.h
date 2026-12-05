@@ -6916,7 +6916,7 @@ Tensor spmm_csr_double_v2(std::vector<int> result_shape, std::vector<int> A_shap
 // spmm_csr_float_tilej — column-panel ("tile-j") SpMM for the HIGH-DEGREE,
 // OPERAND-OVER-LLC thrash regime (reddit/products-class graphs, and any wide-B
 // scattered general-library workload). Reached ONLY when the adaptive tiling
-// selector (src/scorch/tiling.py, wired in ops.matmul) fires — i.e. when the
+// selector (src/scorch/_core/tiling.py, wired in ops.matmul) fires — i.e. when the
 // dense operand B (J*4N bytes) exceeds the last-level cache AND the degree is
 // high enough that column-blocking recovers more B-reuse than it costs in output
 // re-traffic (the thrash-and-tile rule). On every OTHER shape the selector routes
@@ -7057,7 +7057,7 @@ Tensor spmm_csr_float_tilej(std::vector<int> result_shape, std::vector<int> A_sh
 // time (each B element is read exactly once total across all strips; the only
 // extra memory is the reused J*Nc strip buffer + the C0*Nc Cp, NOT a full 2nd
 // copy of B). It runs INSIDE this kernel per call, so the runtime micro-probe
-// (src/scorch/tiling.py) that routes here times the FULL cost (relayout + compute)
+// (src/scorch/_core/tiling.py) that routes here times the FULL cost (relayout + compute)
 // against tile-j and v2 -> the relayout is never hidden. For a general SpMM
 // library each call is one-shot (B reuse is not assumed), so paying it per call is
 // the honest accounting; the probe only keeps tile-ijk when relayout + linear-C

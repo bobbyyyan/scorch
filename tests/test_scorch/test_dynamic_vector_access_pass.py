@@ -2,17 +2,17 @@ from typing import List, cast
 
 import pytest
 
-from scorch.compiler import llir
-from scorch.compiler.codegen import LLIRLowerer
-from scorch.compiler.dynamic_vector_access_pass import (
+from scorch._core.compiler import llir
+from scorch._core.compiler.codegen import LLIRLowerer
+from scorch._core.compiler.dynamic_vector_access_pass import (
     DYNAMIC_VECTOR_ACCESS_CONTEXT,
     rewrite_dynamic_vector_accesses,
 )
-from scorch.compiler.llir_traversal import (
+from scorch._core.compiler.llir_traversal import (
     LLIRStatementValue,
     LLIRTraversalError,
 )
-from scorch.compiler.torch_cpp_abi import (
+from scorch._core.compiler.torch_cpp_abi import (
     result_array_data,
     result_array_empty,
     result_array_from_vector,
@@ -364,7 +364,7 @@ def test_fill_base_offset_loads_are_detached_and_never_deduplicated() -> None:
 
 def test_known_nnz_coordinate_owner_pair_is_detached_without_lexical_rewrite() -> None:
     # A coordinate level's result array and its pointer, as the result assembler
-    # emits them (scorch.compiler.torch_cpp_abi).
+    # emits them (scorch._core.compiler.torch_cpp_abi).
     source: List[llir.Stmt] = [
         llir.VarInit(
             _var("Result0_crd_array", llir.DataType.SCORCH_ARRAY),
@@ -664,7 +664,7 @@ def test_direct_initialized_vector_is_detached_but_not_classified_as_dynamic() -
 
 
 def test_dynamic_vector_pass_detaches_vector_moves_and_qualified_names() -> None:
-    # A vector moved into a result array (scorch.compiler.torch_cpp_abi) and a
+    # A vector moved into a result array (scorch._core.compiler.torch_cpp_abi) and a
     # namespace-qualified constant: the pass copies both and rewrites neither.
     source: List[llir.Stmt] = [
         llir.VarInit(

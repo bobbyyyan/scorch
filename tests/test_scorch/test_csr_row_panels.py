@@ -11,7 +11,7 @@ import pytest
 import torch
 
 import scorch
-import scorch.tiling as tiling
+import scorch._core.tiling as tiling
 import scorch_ops
 from scorch import STensor
 
@@ -107,7 +107,7 @@ def test_an_operand_past_the_bound_is_never_planned(panel_limit, operand):
     none, and every call reaches the boundary and is panelled. (A matrix really past INT32_MAX
     could not be planned anyway: its positions do not narrow. The lowered bound has to be
     declined explicitly, or these calls would be served whole by a plan.)"""
-    from scorch import plan as plan_mod
+    from scorch._core import plan as plan_mod
 
     a = _csr(300, 250, seed=17)
     b = torch.rand(250, 8)

@@ -21,7 +21,7 @@ import os, sys, time, statistics, random
 import numpy as np, scipy.sparse, torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import scorch_ops as ops
-from scorch import tiling
+from scorch._core import tiling
 
 
 def csr_args(csr):

@@ -62,10 +62,10 @@ def _private_autotune_files(tmp_path_factory):
     }
     old_values = {name: os.environ.get(name) for name in paths}
     os.environ.update(paths)
-    if "scorch.tiling" in sys.modules:
+    if "scorch._core.tiling" in sys.modules:
         # Read either file again, from the new paths, if anything read it already. The
         # module is loaded, so the import only binds it, with its types for a checker.
-        from scorch import tiling
+        from scorch._core import tiling
 
         tiling._cache_loaded = False
         tiling._persist_cache = None
@@ -96,7 +96,7 @@ def _validate_kernel_results():
     produces a malformed result -- rather than as unchecked pointer arithmetic in a kernel
     on a user's machine. It costs the suite a walk per generated result and is worth it.
 
-    Set at the cell, because `scorch.storage` reads the variable once, at import, and
+    Set at the cell, because `scorch._core.storage` reads the variable once, at import, and
     pytest may already have imported it -- AND in the environment, because the cell is
     per-process. A test that runs scorch in a subprocess (a disposable worker, an
     import-isolation probe) imports it fresh, reads `SCORCH_VALIDATE_KERNEL_RESULTS`, and
@@ -104,7 +104,7 @@ def _validate_kernel_results():
     defective legacy routes in test_loopir_ordered_key_workspace_target.py, whose worker
     is a subprocess, read a malformed result as "ok".
     """
-    from scorch import storage as storage_module
+    from scorch._core import storage as storage_module
 
     old_value = storage_module._VALIDATE_KERNEL_RESULTS[0]
     old_env = os.environ.get("SCORCH_VALIDATE_KERNEL_RESULTS")

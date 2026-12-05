@@ -17,12 +17,12 @@ import torch
 
 import scorch
 import scorch_ops
-from scorch import ops
-from scorch import plan as plan_mod
-from scorch import storage as storage_mod
-from scorch import tiling
+from scorch._core import ops
+from scorch._core import plan as plan_mod
+from scorch._core import storage as storage_mod
+from scorch._core import tiling
 from scorch.exceptions import TensorIndexError, TensorValidationError
-from scorch.plan import plans_of
+from scorch._core.plan import plans_of
 
 warnings.filterwarnings("ignore", message=".*Sparse.*")
 

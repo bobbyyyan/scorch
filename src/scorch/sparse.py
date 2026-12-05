@@ -11,7 +11,7 @@ from typing import Any, List
 import torch
 
 from .exceptions import SparseSolveUnsupportedError, TensorTypeError
-from .stensor import STensor
+from ._core.stensor import STensor
 
 # torch.sparse.spsolve's operator in torch's dispatcher.
 _SPSOLVE_OPERATOR = "aten::_spsolve"

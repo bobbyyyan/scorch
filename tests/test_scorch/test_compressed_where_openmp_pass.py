@@ -7,21 +7,21 @@ from typing import List, Set, Tuple, cast
 import pytest
 import torch
 
-from scorch.compiler import llir
-from scorch.compiler import compressed_where_openmp_pass as compressed_where_module
-from scorch.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
-from scorch.compiler.cin_lowerer import CINLowerer
-from scorch.compiler.codegen import LLIRLowerer
-from scorch.compiler.compressed_where_openmp_pass import (
+from scorch._core.compiler import llir
+from scorch._core.compiler import compressed_where_openmp_pass as compressed_where_module
+from scorch._core.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
+from scorch._core.compiler.cin_lowerer import CINLowerer
+from scorch._core.compiler.codegen import LLIRLowerer
+from scorch._core.compiler.compressed_where_openmp_pass import (
     CompressedWhereOpenMPContext,
     CompressedWhereOpenMPPolicy,
     CompressedWhereOpenMPResult,
     OuterCellDomain,
     transform_compressed_where_for_openmp,
 )
-from scorch.compiler.identity import AccessId, IndexId, SymbolId  # type: ignore[import-untyped]
-from scorch.format import LevelType
-from scorch.compiler.llir_traversal import (
+from scorch._core.compiler.identity import AccessId, IndexId, SymbolId  # type: ignore[import-untyped]
+from scorch._core.format import LevelType
+from scorch._core.compiler.llir_traversal import (
     LLIRRewriter,
     LLIRStatementValue,
     LLIRTraversalContext,
@@ -29,9 +29,9 @@ from scorch.compiler.llir_traversal import (
     LLIRValue,
     LLIRWalker,
 )
-from scorch.compiler.llir_pass_manager import DEBUG_LLIR_PASS_OPTIONS
-from scorch.compiler.scheduler import Scheduler
-from scorch.compiler.torch_cpp_abi import (  # type: ignore[import-untyped]
+from scorch._core.compiler.llir_pass_manager import DEBUG_LLIR_PASS_OPTIONS
+from scorch._core.compiler.scheduler import Scheduler
+from scorch._core.compiler.torch_cpp_abi import (  # type: ignore[import-untyped]
     ResultTensorAssembler,
 )
 from tests.test_scorch.generated_kernel_support import without_push_pop_macro
@@ -2810,7 +2810,7 @@ def test_parallel_policy_typed_value_matches_its_rendered_spelling(
     body: List[llir.Stmt],
     update: llir.Assign | None,
 ) -> None:
-    from scorch.compiler.compressed_where_openmp_pass import _build_phase_loop
+    from scorch._core.compiler.compressed_where_openmp_pass import _build_phase_loop
 
     phase = _build_phase_loop(
         _compatible_loop(body, update=update),
@@ -2829,7 +2829,7 @@ def test_parallel_policy_typed_value_matches_its_rendered_spelling(
 
 
 def test_parallel_policy_typed_trip_count_uses_the_minimal_spelling() -> None:
-    from scorch.compiler.compressed_where_openmp_pass import _build_phase_loop
+    from scorch._core.compiler.compressed_where_openmp_pass import _build_phase_loop
 
     body: List[llir.Stmt] = [llir.RawStmt("work")]
     phase = _build_phase_loop(
@@ -2857,7 +2857,7 @@ def test_parallel_policy_typed_trip_count_uses_the_minimal_spelling() -> None:
 
 
 def test_spgemm_flop_policy_typed_value_owns_the_select_and_long_cast() -> None:
-    from scorch.compiler.compressed_where_openmp_pass import _build_phase_loop
+    from scorch._core.compiler.compressed_where_openmp_pass import _build_phase_loop
 
     body = _ds_work_body()
     phase = _build_phase_loop(
@@ -3141,7 +3141,7 @@ def test_free_form_workspace_ctype_preserves_the_legacy_hoisted_pool() -> None:
 def test_free_form_policy_grain_uses_the_legacy_pool_without_var_relocation(
     grain: str,
 ) -> None:
-    from scorch.compiler.compressed_where_openmp_pass import _build_phase_loop
+    from scorch._core.compiler.compressed_where_openmp_pass import _build_phase_loop
 
     policy = CompressedWhereOpenMPPolicy(flop_grain=grain)
     context = _context(policy=policy)
@@ -4761,7 +4761,7 @@ def test_the_refusal_surface_is_exactly_the_documented_set():
 
     import re as _re
 
-    import scorch.compiler.compressed_where_openmp_pass as pass_module
+    import scorch._core.compiler.compressed_where_openmp_pass as pass_module
 
     source = open(pass_module.__file__).read()
     found = set()

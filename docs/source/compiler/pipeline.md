@@ -2,7 +2,7 @@
 
 Scorch is a **sparse-tensor compiler** in the [TACO](https://tensor-compiler.org)
 lineage. A single sparse operation — `scorch.matmul`, `scorch.einsum`,
-`scorch.ops.spmv`, and friends — is *not* interpreted at runtime. Instead it is
+`scorch._core.ops.spmv`, and friends — is *not* interpreted at runtime. Instead it is
 compiled, once per unique *(operation × operand formats × output format)*
 combination, into a bespoke C++ `evaluate()` function that is JIT-compiled to a
 shared library and cached. This page walks the seven stages that turn a user call
@@ -45,7 +45,7 @@ non-prebuilt combinations descend into the compiler.
 ## Stage 1 — Dispatch
 
 Before the compiler ever runs, {func}`~scorch.matmul` / {func}`~scorch.einsum` /
-{func}`~scorch.ops.spmv` try progressively cheaper paths and stop at the first that
+{func}`~scorch._core.ops.spmv` try progressively cheaper paths and stop at the first that
 applies:
 
 1. **Both real dense `torch.Tensor`** → delegate straight to `torch.matmul`.

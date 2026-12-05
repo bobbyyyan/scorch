@@ -16,8 +16,8 @@ from dataclasses import replace
 import pytest
 import torch
 
-import scorch.ops as ops
-from scorch.compiler.cin import (
+import scorch._core.ops as ops
+from scorch._core.compiler.cin import (
     BinaryOp,
     ForAll,
     IndexVar,
@@ -27,16 +27,16 @@ from scorch.compiler.cin import (
     Where,
     Workspace,
 )
-from scorch.compiler.cin_analysis import normalize_cin
-from scorch.compiler.cin_lowerer import CINLowerer
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.diagnostics import UnsupportedFeature
-from scorch.compiler.loopir.lower_cin import (
+from scorch._core.compiler.cin_analysis import normalize_cin
+from scorch._core.compiler.cin_lowerer import CINLowerer
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.diagnostics import UnsupportedFeature
+from scorch._core.compiler.loopir.lower_cin import (
     LoopIRLoweringError,
     lower_normalized_cin_to_loopir,
 )
-from scorch.compiler.loopir.pipeline import legacy_generated_cpp
-from scorch.compiler.scheduler import Schedule
+from scorch._core.compiler.loopir.pipeline import legacy_generated_cpp
+from scorch._core.compiler.scheduler import Schedule
 from tests.test_scorch.level_array_support import level_arrays, logical_dense, stored
 
 F64 = torch.float64

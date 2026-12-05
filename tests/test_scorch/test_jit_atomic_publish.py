@@ -29,7 +29,7 @@ from pathlib import Path
 import pytest
 
 import scorch  # type: ignore[import-untyped]
-from scorch.compiler import compile_options  # type: ignore[import-untyped]
+from scorch._core.compiler import compile_options  # type: ignore[import-untyped]
 
 NAME = "kernel_atomic_publish_test"
 # A kernel library whose rank-1 dense result holds result_shape[0] sevens.
@@ -73,7 +73,7 @@ def _prelude(name: str, source: str) -> str:
 
     return textwrap.dedent(f"""
         import json, os, subprocess, sys, time
-        import scorch.utils as utils
+        import scorch._core.utils as utils
 
         options = utils._resolve_compile_options(None)
         prepared = utils._prepare_jit_build(

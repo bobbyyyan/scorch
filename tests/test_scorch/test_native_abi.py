@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-import scorch.ops as ops
+import scorch._core.ops as ops
 import scorch_ops
 from scorch import STensor
 

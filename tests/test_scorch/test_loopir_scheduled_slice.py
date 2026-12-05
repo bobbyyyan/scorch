@@ -37,7 +37,7 @@ import sys
 import pytest
 import torch
 
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -45,23 +45,23 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.compilation_context import (
+from scorch._core.compiler.compilation_context import (
     CompilationContext,
     CompilationContextError,
     CompilerStageId,
 )
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.loop_plan import LoopPart, PlacementKind
-from scorch.compiler.loopir.lower_llir import LoopIRTargetError
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.loop_plan import LoopPart, PlacementKind
+from scorch._core.compiler.loopir.lower_llir import LoopIRTargetError
+from scorch._core.compiler.loopir.pipeline import (
     compare_generated_sources,
     compile_cin_via_loopir,
     execute_cin_via_loopir,
     execute_shadow,
 )
-from scorch.compiler.loopir.schedule_passes import SchedulePassError
-from scorch.compiler.scheduler import Schedule, Scheduler, TileSpec
-from scorch.stensor import STensor
+from scorch._core.compiler.loopir.schedule_passes import SchedulePassError
+from scorch._core.compiler.scheduler import Schedule, Scheduler, TileSpec
+from scorch._core.stensor import STensor
 from tests.test_scorch.test_loopir_storage_order_form import stored_in_order
 
 F32 = torch.float32
@@ -489,7 +489,7 @@ def test_scheduled_artifact_carries_plan_and_provenance():
         (LoopPart.INNER, True),
     ]
     # The unscheduled base program is retained and unscheduled.
-    from scorch.compiler.loopir.printer import canonical_program_dump
+    from scorch._core.compiler.loopir.printer import canonical_program_dump
 
     assert "tile_outer_for" not in canonical_program_dump(scheduled.base_program)
     assert "tile_outer_for" in canonical_program_dump(scheduled.program)
@@ -520,7 +520,7 @@ def test_scheduled_stage_sequence_and_failure_ownership():
     # A plan family the passes refuse fails the schedule-application stage:
     # no record is published for it and the context refuses later work,
     # naming the failed stage.
-    from scorch.compiler.compilation_context import CompilationContextError
+    from scorch._core.compiler.compilation_context import CompilationContextError
 
     failing = Schedule(
         loop_order=("i", "j", "k"),
@@ -878,7 +878,7 @@ def test_matmul_tile_f64_execution_matches_torch_and_oracle():
     )
     assert kernel.schedule is not None
     assert torch.allclose(result.values.reshape(3, 7), a @ b, atol=1e-9, rtol=1e-9)
-    from scorch.compiler.loopir.oracle import run_program
+    from scorch._core.compiler.loopir.oracle import run_program
 
     lowering = kernel.lowering
     oracle_out = run_program(
@@ -1028,11 +1028,11 @@ def _scheduled_alignment(cin, loop_order, operands):
     operand is copied into (``None``: passed as the caller stored it).
     """
 
-    from scorch.compiler.loopir.pipeline import (
+    from scorch._core.compiler.loopir.pipeline import (
         _apply_requested_schedule,
         _plan_mode_orders_to_planned_order,
     )
-    from scorch.ops import _snapshot_runtime_tensors
+    from scorch._core.ops import _snapshot_runtime_tensors
 
     options = scheduled_options(Schedule(loop_order=loop_order))
     normalized, plan = _apply_requested_schedule(
@@ -1111,7 +1111,7 @@ def test_scheduled_entry_refuses_a_dense_operand_left_in_an_undeclared_order():
     check; operands stored as declared pass it.
     """
 
-    from scorch.compiler.loopir.pipeline import (
+    from scorch._core.compiler.loopir.pipeline import (
         _require_dense_operands_in_declared_order,
     )
     from scorch.exceptions import CompileSpecError
@@ -1639,7 +1639,7 @@ def test_randomized_stack_execution_matches_torch_and_oracle():
     torch.manual_seed(2623)
     import random as _random
 
-    from scorch.compiler.loopir.oracle import run_program
+    from scorch._core.compiler.loopir.oracle import run_program
 
     rng = _random.Random(20260724)
     for _ in range(3):
@@ -1852,7 +1852,7 @@ def test_panel_artifact_carries_plan_and_provenance():
         (LoopPart.INNER, True),
         (LoopPart.LOGICAL, False),
     ]
-    from scorch.compiler.loopir.printer import canonical_program_dump
+    from scorch._core.compiler.loopir.printer import canonical_program_dump
 
     assert "panel_outer_for" not in canonical_program_dump(scheduled.base_program)
     assert "panel_outer_for" in canonical_program_dump(scheduled.program)
@@ -1949,8 +1949,8 @@ def test_panel_randomized_execution_matches_torch_and_oracle():
     torch.manual_seed(2626)
     import random as _random
 
-    from scorch.compiler.loopir.levels import CsrMatrix
-    from scorch.compiler.loopir.oracle import run_program
+    from scorch._core.compiler.loopir.levels import CsrMatrix
+    from scorch._core.compiler.loopir.oracle import run_program
 
     rng = _random.Random(20260724)
     for round_index in range(3):
@@ -1997,7 +1997,7 @@ def test_panel_schedule_validation_failure_owns_its_stage():
     """A panel schedule without its mandatory parallel row loop fails in
     the shared Scheduler validation with a terminal scheduling stage."""
 
-    from scorch.compiler.diagnostics import InvalidSchedule, UnsupportedFeature
+    from scorch._core.compiler.diagnostics import InvalidSchedule, UnsupportedFeature
 
     schedule = Schedule(
         loop_order=("i", "j", "k"),
@@ -2026,7 +2026,7 @@ def test_panel_schedule_validation_failure_owns_its_stage():
 
 
 def relayout_schedule(scope, tag, width=3, strip=4, accum="direct"):
-    from scorch.compiler.scheduler import RelayoutSpec
+    from scorch._core.compiler.scheduler import RelayoutSpec
 
     return Schedule(
         loop_order=("i", "j", "k"),
@@ -2152,7 +2152,7 @@ def test_relayout_source_is_byte_identical_to_legacy(case):
 
 
 def test_relayout_artifact_carries_plan_and_provenance():
-    from scorch.compiler.loopir.printer import canonical_program_dump
+    from scorch._core.compiler.loopir.printer import canonical_program_dump
 
     kernel = compile_cin_via_loopir(
         build_spmm(),
@@ -2331,8 +2331,8 @@ def test_relayout_randomized_execution_matches_torch_and_oracle():
     torch.manual_seed(2726)
     import random as _random
 
-    from scorch.compiler.loopir.levels import CsrMatrix
-    from scorch.compiler.loopir.oracle import run_program
+    from scorch._core.compiler.loopir.levels import CsrMatrix
+    from scorch._core.compiler.loopir.oracle import run_program
 
     rng = _random.Random(20260725)
     for round_index in range(3):
@@ -2437,7 +2437,7 @@ def permuted_result_heap_schedule(tag, strip=3):
 
 
 def heap_relayout_schedule(scope, tag, width=3, strip=4):
-    from scorch.compiler.scheduler import RelayoutSpec
+    from scorch._core.compiler.scheduler import RelayoutSpec
 
     return Schedule(
         loop_order=("i", "j", "k"),
@@ -2712,7 +2712,7 @@ def test_heap_source_is_byte_identical_to_legacy(case):
 
 
 def test_heap_artifact_carries_plan_and_provenance():
-    from scorch.compiler.loopir.printer import canonical_program_dump
+    from scorch._core.compiler.loopir.printer import canonical_program_dump
 
     kernel = compile_cin_via_loopir(
         build_spmm(),
@@ -2866,7 +2866,7 @@ def ttm_stensor(tensor, name):
     this milestone; see the Phase-6 review's limitations).
     """
 
-    from scorch.storage import TensorIndex, TensorStorage
+    from scorch._core.storage import TensorIndex, TensorStorage
 
     outer, inner, reduction = tensor.shape
     flat = tensor.reshape(outer * inner, reduction)
@@ -3109,8 +3109,8 @@ def test_heap_randomized_execution_matches_torch_and_oracle():
     torch.manual_seed(2929)
     import random as _random
 
-    from scorch.compiler.loopir.levels import CsrMatrix
-    from scorch.compiler.loopir.oracle import run_program
+    from scorch._core.compiler.loopir.levels import CsrMatrix
+    from scorch._core.compiler.loopir.oracle import run_program
 
     rng = _random.Random(20260726)
     for round_index in range(3):
@@ -3559,8 +3559,8 @@ def test_auto_artifact_carries_the_verified_auto_plan():
         CompilerStageId.LLIR_TO_CPP_GENERATION,
     ]
     # Erasure strips schedule state and returns the base semantics.
-    from scorch.compiler.loopir.printer import canonical_program_dump
-    from scorch.compiler.loopir.schedule_passes import erase_schedule
+    from scorch._core.compiler.loopir.printer import canonical_program_dump
+    from scorch._core.compiler.loopir.schedule_passes import erase_schedule
 
     assert canonical_program_dump(
         erase_schedule(scheduled.program)
@@ -3659,8 +3659,8 @@ def test_auto_stack_form_artifact_carries_the_verified_plan():
         CompilerStageId.LOOPIR_TO_LLIR_LOWERING,
         CompilerStageId.LLIR_TO_CPP_GENERATION,
     ]
-    from scorch.compiler.loopir.printer import canonical_program_dump
-    from scorch.compiler.loopir.schedule_passes import erase_schedule
+    from scorch._core.compiler.loopir.printer import canonical_program_dump
+    from scorch._core.compiler.loopir.schedule_passes import erase_schedule
 
     assert canonical_program_dump(
         erase_schedule(scheduled.program)

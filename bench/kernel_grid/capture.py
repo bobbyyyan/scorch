@@ -83,8 +83,8 @@ PART, PARTS = (int(sys.argv[5]), int(sys.argv[6])) if len(sys.argv) > 6 else (0,
 import torch  # noqa: E402
 
 import scorch  # noqa: E402
-import scorch.utils as U  # noqa: E402
-from scorch.stensor import STensor  # noqa: E402
+import scorch._core.utils as U  # noqa: E402
+from scorch._core.stensor import STensor  # noqa: E402
 
 assert os.path.realpath(scorch.__file__).startswith(TREE + "/"), scorch.__file__
 
@@ -147,14 +147,14 @@ def _recording_load(prepared):
 
 
 U._load_validated_prepared_kernel = _recording_load
-for _name in ("scorch.ops", "scorch.stensor"):
+for _name in ("scorch._core.ops", "scorch._core.stensor"):
     _module = sys.modules.get(_name)
     if _module is not None and hasattr(_module, "_load_validated_prepared_kernel"):
         _module._load_validated_prepared_kernel = _recording_load
 
 # The program einsum hands to its scheduler, deep-copied before the call rebinds operand
 # orders (the new compiler's input).
-from scorch.compiler.scheduler import Scheduler  # noqa: E402
+from scorch._core.compiler.scheduler import Scheduler  # noqa: E402
 
 OPERAND_NAMES = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 SCHEDULED: dict = {"cin": None}
@@ -433,10 +433,10 @@ def run_shipped(pair, cell, key, denses):
 def run_new(pair, cell, key, denses, other_setting=False):
     from dataclasses import replace
 
-    from scorch.compiler.cin import ForAll, TensorAccess, TensorAssign
-    from scorch.compiler.compile_options import CompileOptions
-    from scorch.compiler.loopir.pipeline import execute_cin_via_loopir
-    from scorch.compiler.scheduler import Schedule
+    from scorch._core.compiler.cin import ForAll, TensorAccess, TensorAssign
+    from scorch._core.compiler.compile_options import CompileOptions
+    from scorch._core.compiler.loopir.pipeline import execute_cin_via_loopir
+    from scorch._core.compiler.scheduler import Schedule
 
     options = CompileOptions.from_environment()
     if other_setting:
@@ -444,7 +444,7 @@ def run_new(pair, cell, key, denses, other_setting=False):
     options = replace(options, requested_schedule=Schedule())
 
     SCHEDULED["cin"] = None
-    getattr(scorch.ops, "_einsum_dispatch_cache", {}).clear()
+    getattr(scorch._core.ops, "_einsum_dispatch_cache", {}).clear()
     operands = [
         build(dense, fmt, OPERAND_NAMES[n])
         for n, (dense, fmt) in enumerate(zip(denses, pair["operand_formats"]))

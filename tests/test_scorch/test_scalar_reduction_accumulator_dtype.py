@@ -29,12 +29,12 @@ import torch
 
 import scorch
 from scorch import STensor
-from scorch.compiler import llir
-from scorch.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
-from scorch.compiler.cin_lowerer import CINLowerer
-from scorch.compiler.codegen import LLIRLowerer
-from scorch.compiler.diagnostics import UnsupportedFeature
-from scorch.compiler.scheduler import Scheduler, regblock_force
+from scorch._core.compiler import llir
+from scorch._core.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
+from scorch._core.compiler.cin_lowerer import CINLowerer
+from scorch._core.compiler.codegen import LLIRLowerer
+from scorch._core.compiler.diagnostics import UnsupportedFeature
+from scorch._core.compiler.scheduler import Scheduler, regblock_force
 
 FLOAT64_RELATIVE_TOLERANCE = 1e-12
 FLOAT32_RELATIVE_TOLERANCE = 1e-5

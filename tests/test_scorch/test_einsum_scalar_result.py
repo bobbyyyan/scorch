@@ -36,27 +36,27 @@ import pytest
 import torch
 
 import scorch
-from scorch import ops, stensor, utils
-from scorch.compiler.cin import (
+from scorch._core import ops, stensor, utils
+from scorch._core.compiler.cin import (
     ForAll,
     IndexVar,
     Operation,
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.diagnostics import UnsupportedFeature
-from scorch.compiler.loopir.lower_cin import LoopIRLoweringError
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.diagnostics import UnsupportedFeature
+from scorch._core.compiler.loopir.lower_cin import LoopIRLoweringError
+from scorch._core.compiler.loopir.pipeline import (
     compile_cin_via_loopir,
     execute_cin_via_loopir,
     legacy_generated_cpp,
 )
-from scorch.compiler.scheduler import Schedule
+from scorch._core.compiler.scheduler import Schedule
 from scorch.exceptions import CompileSpecError, EinsumScalarResultError
-from scorch.format import TensorFormat
-from scorch.layout import TensorSpec
-from scorch.stensor import STensor
+from scorch._core.format import TensorFormat
+from scorch._core.layout import TensorSpec
+from scorch._core.stensor import STensor
 from tests.test_scorch.generated_kernel_support import without_push_pop_macro
 from tests.test_scorch.level_array_support import (
     assert_matches,

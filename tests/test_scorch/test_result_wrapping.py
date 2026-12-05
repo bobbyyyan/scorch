@@ -31,12 +31,12 @@ import pytest
 import torch
 
 import scorch
-import scorch.stensor as stensor_module
-import scorch.storage as storage_module
+import scorch._core.stensor as stensor_module
+import scorch._core.storage as storage_module
 from scorch import STensor
 from scorch.exceptions import TensorIndexError, TensorTypeError
-from scorch.stensor import _wrap_generated_result
-from scorch.storage import TensorIndex
+from scorch._core.stensor import _wrap_generated_result
+from scorch._core.storage import TensorIndex
 
 
 def sparse_csr(rows, cols, degree, seed=0):
@@ -220,7 +220,7 @@ def test_adoption_is_on_by_default_where_it_is_safe():
     Pinned because the win is silent: nothing fails if adoption regresses to copying,
     it just costs 14-22% of every sparse-result wrap again.
     """
-    from scorch import stensor as stensor_module
+    from scorch._core import stensor as stensor_module
 
     assert stensor_module._ADOPT_CELL[0], (
         "adoption is off; the generated path's output arrays come from torch::empty "

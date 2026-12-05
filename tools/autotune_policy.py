@@ -51,7 +51,7 @@ Flow
    ``SCORCH_TUNE_THREADS`` / ``SCORCH_TUNE_CHUNK`` env vars — no rebuild per cell.
    The shipped library never sets that define, so the hooks compile out. Scorch
    compiles scorch_ops on first import and keys each build on the environment
-   variables that change it (``scorch._native.BUILD_ENVIRONMENT``), so the
+   variables that change it (``scorch._core._native.BUILD_ENVIRONMENT``), so the
    instrumented build (``SCORCH_BUILD_TUNE_HOOKS=1``) sits beside the clean one in
    its cache, and only a process with that variable set loads it.
 2. Sweep a panel across a threads x chunk grid, BACK-TO-BACK in one process

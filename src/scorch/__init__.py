@@ -2,8 +2,8 @@ import torch
 
 # Compiles scorch_ops, Scorch's native extension, on the first import (later imports
 # load the compiled copy); every module imported below uses it.
-from . import _native  # noqa: F401
-from .ops import (
+from ._core import _native
+from ._core.ops import (
     einsum,
     fast_transpose,
     matmul,
@@ -13,7 +13,7 @@ from .ops import (
     sparse_linear_fm,
     sparse_softmax_csr,
 )
-from .stensor import STensor
+from ._core.stensor import STensor
 from .exceptions import (
     CompileSpecError,
     ScorchError,
@@ -25,13 +25,13 @@ from .exceptions import (
     TensorTypeError,
     TensorValidationError,
 )
-from .format import LevelFormat, LevelType, TensorFormat, parse_format
-from .layout import TensorLayout, TensorMetadata, TensorSpec
-from .storage import SparseStorage, TensorIndex
-from .compiler.scheduler import RelayoutSpec, Schedule, TileSpec, schedule_force
-from .trace import compile
-from .threads import set_num_threads
-from .tiling import (
+from ._core.format import LevelFormat, LevelType, TensorFormat, parse_format
+from ._core.layout import TensorLayout, TensorMetadata, TensorSpec
+from ._core.storage import SparseStorage, TensorIndex
+from ._core.compiler.scheduler import RelayoutSpec, Schedule, TileSpec, schedule_force
+from ._core.trace import compile
+from ._core.threads import set_num_threads
+from ._core.tiling import (
     autotune,
     clear_autotune_cache,
     compiler_schedule_search_space,
@@ -43,6 +43,37 @@ from .tiling import (
 # scorch.sparse is torch.sparse's namespace with the calls Scorch answers itself;
 # without this import the module __getattr__ below would return torch.sparse.
 from . import sparse  # noqa: F401
+
+# The import of _native is for its side effect, and torch has a _native of its own.
+del _native
+
+
+def _keep_pre_core_module_names():
+    """Pickles written before the implementation moved to ``scorch._core`` name the
+    modules its classes lived in then (``scorch.format.TensorFormat``,
+    ``scorch.storage.SparseStorage``, ...); an STensor saved with ``torch.save`` is such
+    a pickle. Each of those names stays in ``sys.modules`` as the module that defines the
+    classes now, so the pickles still load. Nothing is bound in this package: under
+    ``import scorch as torch``, ``torch.layout`` and ``torch.storage`` stay PyTorch's."""
+
+    import importlib
+    import sys
+
+    for name in (
+        "compiler.scheduler",
+        "format",
+        "layout",
+        "stensor",
+        "storage",
+        "tiling",
+        "trace",
+    ):
+        module = importlib.import_module(f"{__name__}._core.{name}")
+        sys.modules[f"{__name__}.{name}"] = module
+
+
+_keep_pre_core_module_names()
+del _keep_pre_core_module_names
 
 from_torch = STensor.from_torch
 from_coo = STensor.from_coo

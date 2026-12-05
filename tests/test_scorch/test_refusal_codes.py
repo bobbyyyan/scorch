@@ -20,7 +20,7 @@ import torch
 
 import scorch
 from scorch import STensor
-from scorch.compiler.diagnostics import (
+from scorch._core.compiler.diagnostics import (
     CodegenError,
     CompileOptionsDiagnostic,
     CompilerInvariantError,

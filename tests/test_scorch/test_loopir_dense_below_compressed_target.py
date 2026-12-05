@@ -20,7 +20,7 @@ can convert an operand to the result's order.
 import pytest
 import torch
 
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -28,10 +28,10 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.loop_plan_legality import InvalidSchedule
-from scorch.compiler.loopir.lower_cin import LoopIRLoweringError
-from scorch.compiler.loopir.lower_llir import LoopIRTargetError
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.loop_plan_legality import InvalidSchedule
+from scorch._core.compiler.loopir.lower_cin import LoopIRLoweringError
+from scorch._core.compiler.loopir.lower_llir import LoopIRTargetError
+from scorch._core.compiler.loopir.pipeline import (
     compile_cin_via_loopir,
     execute_cin_via_loopir,
     legacy_generated_cpp,

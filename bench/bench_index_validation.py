@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """What it costs Scorch to accept a sparse matrix, and what each fix to that was worth.
 
-`_validate_index_storage` (src/scorch/storage.py) runs on every STensor built over a
+`_validate_index_storage` (src/scorch/_core/storage.py) runs on every STensor built over a
 compressed or coordinate level: `from_torch`, `from_csr`, `from_coo`, `to_sparse`, a
 relayout, and the result of every generated kernel. Four things were wrong with it, and
 this harness is how each was measured. Every arm is the SAME binary and the same tree --
@@ -41,10 +41,10 @@ import numpy as np
 import torch
 
 import scorch
-import scorch.storage as storage_module
+import scorch._core.storage as storage_module
 from scorch import STensor
 from scorch.exceptions import TensorIndexError
-from scorch.storage import SparseStorage
+from scorch._core.storage import SparseStorage
 
 # What the module ships with, so the sweep restores it rather than a literal.
 DEFAULT_GRAIN = storage_module._WRAP_GRAIN
@@ -253,7 +253,7 @@ def adopt_ab(reps):
     *disagreement* on identity, since "adoption is on" is otherwise indistinguishable from
     "the flag did nothing".
     """
-    from scorch import stensor as stensor_module
+    from scorch._core import stensor as stensor_module
 
     cases = []
     for rows, degree in ((200, 4), (2000, 8), (20000, 16)):

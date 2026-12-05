@@ -403,7 +403,7 @@ inline int64_t planned_matmul_nthreads(const PlannedMatmul& s) {
 
 // Whether a gradient is wanted through the STensor `a`: grad mode is on and its requires_grad
 // is set, read as the property reads it (a._metadata.requires_grad). Such a call is the Python
-// function's, which records it (scorch/autograd.py); a plan would serve it and the result would
+// function's, which records it (scorch/_core/autograd.py); a plan would serve it and the result would
 // carry no gradient. Under no_grad the operand's plan still serves it, so a trained sparse
 // weight evaluated for inference keeps its planned path. Asked only of a call a plan would
 // serve, and grad mode first, so a call under no_grad pays one thread-local read for it and a
@@ -843,7 +843,7 @@ inline PyObject* planned_matmul_torch_call(const PlannedMatmul& s, PyObject* a, 
 // Whether a gradient is wanted through `t`: grad mode is on and it requires grad, or
 // forward-mode AD has given it a tangent (torch supports one forward-AD level, level 0). A
 // call with such an input is the Python function's, which records it for autograd
-// (scorch/autograd.py); a plan would serve it and the result would carry no gradient.
+// (scorch/_core/autograd.py); a plan would serve it and the result would carry no gradient.
 //
 // A tensor without autograd metadata can do neither, and that is every tensor of a call made
 // without gradients, so the metadata pointer is asked first. Each of these accessors is a call
@@ -861,7 +861,7 @@ inline bool planned_matmul_wants_grad(const at::Tensor& t) {
 //
 // A training step through a small matrix spent its cold time in front of the kernel, not in it.
 // On an M5, one cold forward of a 112 x 112 CSR operand with 72 nonzeros times an 8-column dense
-// matrix took 49 us through scorch/autograd.py: the kernel call was 18 us of it, and the bare
+// matrix took 49 us through scorch/_core/autograd.py: the kernel call was 18 us of it, and the bare
 // machinery of a Python torch.autograd.Function 23 us -- more than torch's whole cold forward of
 // the same product (19 us). So the reverse-mode product of a torch CSR operand that has a plan is
 // recorded here, by a C++ autograd Function whose forward is the plan's kernel. Its backward is

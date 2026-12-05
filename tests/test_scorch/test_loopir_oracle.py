@@ -9,15 +9,15 @@ import random
 
 import pytest
 
-from scorch.compiler.identity import SymbolId
-from scorch.compiler.loopir.build import LoopIRBuilder
-from scorch.compiler.loopir.nodes import BinaryOp, ReduceOp, ScalarType
-from scorch.compiler.loopir.oracle import (
+from scorch._core.compiler.identity import SymbolId
+from scorch._core.compiler.loopir.build import LoopIRBuilder
+from scorch._core.compiler.loopir.nodes import BinaryOp, ReduceOp, ScalarType
+from scorch._core.compiler.loopir.oracle import (
     MAX_ORACLE_RANK,
     LoopIROracleError,
     run_program,
 )
-from scorch.compiler.loopir.verifier import verify_program
+from scorch._core.compiler.loopir.verifier import verify_program
 
 from tests.test_scorch.test_loopir_printer import build_matvec
 from tests.test_scorch.test_loopir_verifier import (
@@ -327,7 +327,7 @@ def test_output_extent_participates_in_dimension_resolution():
 
 
 def test_extent_mismatch_is_rejected_before_output_allocation(monkeypatch):
-    import scorch.compiler.loopir.oracle as oracle_module
+    import scorch._core.compiler.loopir.oracle as oracle_module
 
     fixture = build_vector_add()
 
@@ -362,7 +362,7 @@ def test_invalid_output_shape_fails_closed():
 def test_oracle_verifies_first():
     fixture = build_vector_add()
     forge(fixture.program.tensors[1], dtype=ScalarType.FLOAT64)
-    from scorch.compiler.loopir.verifier import LoopIRVerificationError
+    from scorch._core.compiler.loopir.verifier import LoopIRVerificationError
 
     with pytest.raises(LoopIRVerificationError):
         run_program(
@@ -401,18 +401,18 @@ def test_oracle_owns_inputs_before_consulting_output_shape_mapping():
 
 # -- Phase-5 sparse subset ----------------------------------------------------
 
-from scorch.compiler.loopir.build import LoopIRBuilder as _Builder  # noqa: E402
-from scorch.compiler.loopir.levels import (  # noqa: E402
+from scorch._core.compiler.loopir.build import LoopIRBuilder as _Builder  # noqa: E402
+from scorch._core.compiler.loopir.levels import (  # noqa: E402
     CsrMatrix,
     LevelTensorStorage,
 )
-from scorch.compiler.loopir.nodes import LevelKind  # noqa: E402
+from scorch._core.compiler.loopir.nodes import LevelKind  # noqa: E402
 
 from tests.test_scorch.test_loopir_verifier import (  # noqa: E402
     build_csr_spmv,
     build_union_add,
 )
-from scorch.compiler.loopir.nodes import MergeMode  # noqa: E402
+from scorch._core.compiler.loopir.nodes import MergeMode  # noqa: E402
 
 
 def csr_from_dense(dense):
@@ -543,7 +543,7 @@ def test_union_add_stores_explicit_zero_on_cancellation():
 
 
 def test_sparse_extent_mismatch_is_rejected_before_builder_allocation(monkeypatch):
-    import scorch.compiler.loopir.oracle as oracle_module
+    import scorch._core.compiler.loopir.oracle as oracle_module
 
     fixture = build_union_add()
 
@@ -804,7 +804,7 @@ def test_oracle_zero_fills_the_cells_of_a_dense_block_no_append_addressed():
 def test_oracle_wraps_level_assembly_failures():
     """A block too large to hold is reported as the output's assembly failure."""
 
-    from scorch.compiler.loopir.levels import CompressedLevel
+    from scorch._core.compiler.loopir.levels import CompressedLevel
 
     program, source, output = _one_stored_cell_into_compressed_over_dense()
     huge = 10**30
@@ -836,7 +836,7 @@ def test_out_of_order_appends_fail_closed():
     two-pass record and a relabelled copy of one input admit it; the oracle's
     order-checked builder fails closed on the same program run unverified.
     """
-    from scorch.compiler.loopir.verifier import LoopIRVerificationError
+    from scorch._core.compiler.loopir.verifier import LoopIRVerificationError
 
     builder = _Builder()
     dim_i = builder.dimension("i")
@@ -1008,7 +1008,7 @@ def test_point_loop_outside_its_origin_fails_closed_at_runtime():
     """Defensive boundary: the verifier's scope rule normally precludes this,
     so the oracle's runtime guard is exercised on the raw execution state."""
 
-    from scorch.compiler.loopir.oracle import _Oracle
+    from scorch._core.compiler.loopir.oracle import _Oracle
     from tests.test_scorch.test_loopir_verifier import build_tiled_matvec
 
     fixture = build_tiled_matvec(width=4)
@@ -1114,7 +1114,7 @@ def test_workspace_access_outside_region_fails_closed_at_runtime():
     """Defensive boundary: the verifier's region scope rule normally
     precludes this, so the oracle's runtime guard is exercised directly."""
 
-    from scorch.compiler.loopir.oracle import _Oracle
+    from scorch._core.compiler.loopir.oracle import _Oracle
     from tests.test_scorch.test_loopir_verifier import build_stack_matmul
 
     fixture = build_stack_matmul(width=4)
@@ -1236,7 +1236,7 @@ def test_window_outside_its_panel_fails_closed_at_runtime():
     """Defensive boundary: the verifier's panel scope rule normally
     precludes this, so the oracle's runtime guard is exercised directly."""
 
-    from scorch.compiler.loopir.oracle import _Oracle
+    from scorch._core.compiler.loopir.oracle import _Oracle
     from tests.test_scorch.test_loopir_verifier import build_panel_spmm
 
     fixture = build_panel_spmm(width=4)
@@ -1251,7 +1251,7 @@ def test_window_outside_its_panel_fails_closed_at_runtime():
 
 
 def test_relayout_spmm_matches_the_unstaged_reference_exactly():
-    from scorch.compiler.loopir.nodes import RelayoutScope
+    from scorch._core.compiler.loopir.nodes import RelayoutScope
 
     from tests.test_scorch.test_loopir_verifier import build_relayout_spmm
 
@@ -1287,7 +1287,7 @@ def test_relayout_counts_each_stored_entry_and_column_exactly_once():
     own staging-placement and freshness evidence.
     """
 
-    from scorch.compiler.loopir.nodes import RelayoutScope
+    from scorch._core.compiler.loopir.nodes import RelayoutScope
 
     from tests.test_scorch.test_loopir_verifier import build_relayout_spmm
 
@@ -1312,7 +1312,7 @@ def test_relayout_counts_each_stored_entry_and_column_exactly_once():
 
 
 def test_relayout_zero_extents_execute():
-    from scorch.compiler.loopir.nodes import RelayoutScope
+    from scorch._core.compiler.loopir.nodes import RelayoutScope
 
     for scope in (RelayoutScope.PANEL, RelayoutScope.PACK_AXIS):
         from tests.test_scorch.test_loopir_verifier import build_relayout_spmm
@@ -1365,8 +1365,8 @@ def test_staged_read_outside_its_region_fails_closed_at_runtime():
     """Defensive boundary: the verifier normally precludes these, so the
     oracle's runtime guards are exercised directly."""
 
-    from scorch.compiler.loopir.nodes import RelayoutScope
-    from scorch.compiler.loopir.oracle import _Oracle
+    from scorch._core.compiler.loopir.nodes import RelayoutScope
+    from scorch._core.compiler.loopir.oracle import _Oracle
 
     from tests.test_scorch.test_loopir_verifier import build_relayout_spmm
 
@@ -1419,8 +1419,8 @@ def test_staged_read_outside_its_region_fails_closed_at_runtime():
 
 
 def test_staged_read_outside_the_staged_domain_fails_closed_at_runtime():
-    from scorch.compiler.loopir.nodes import RelayoutScope
-    from scorch.compiler.loopir.oracle import _Oracle
+    from scorch._core.compiler.loopir.nodes import RelayoutScope
+    from scorch._core.compiler.loopir.oracle import _Oracle
 
     from tests.test_scorch.test_loopir_verifier import build_relayout_spmm
 
@@ -1602,7 +1602,7 @@ def test_tiled_reduce_outside_its_region_fails_closed_at_runtime():
     """Defensive boundary: the verifier normally precludes these, so the
     oracle's runtime guards are exercised directly."""
 
-    from scorch.compiler.loopir.oracle import _Oracle
+    from scorch._core.compiler.loopir.oracle import _Oracle
 
     from tests.test_scorch.test_loopir_verifier import build_heap_spmm
 
@@ -1631,7 +1631,7 @@ def test_tiled_reduce_outside_its_region_fails_closed_at_runtime():
 
 
 def test_tiled_reduce_outside_the_compact_domain_fails_closed_at_runtime():
-    from scorch.compiler.loopir.oracle import _Oracle
+    from scorch._core.compiler.loopir.oracle import _Oracle
 
     from tests.test_scorch.test_loopir_verifier import build_heap_spmm
 
@@ -1688,7 +1688,7 @@ def test_position_load_copy_matches_the_dense_reference():
 def test_position_load_preserves_stored_explicit_zeros_per_row():
     """A stored row's dense leaf serves explicit zeros, not pruned holes."""
 
-    from scorch.compiler.loopir.levels import CompressedLevel, DenseLevel
+    from scorch._core.compiler.loopir.levels import CompressedLevel, DenseLevel
 
     from tests.test_scorch.test_loopir_verifier import (
         build_mixed_leaf_operand_copy,
@@ -1739,8 +1739,8 @@ def test_position_load_materializes_an_all_dense_input_lazily():
 def test_position_load_outside_leaf_storage_fails_closed_at_runtime():
     """A malformed runtime position is an oracle error, not a wrong value."""
 
-    from scorch.compiler.loopir.levels import CompressedLevel, DenseLevel
-    from scorch.compiler.loopir.oracle import _Oracle
+    from scorch._core.compiler.loopir.levels import CompressedLevel, DenseLevel
+    from scorch._core.compiler.loopir.oracle import _Oracle
 
     from tests.test_scorch.test_loopir_verifier import (
         build_mixed_leaf_operand_copy,
@@ -1772,7 +1772,7 @@ def test_binding_mapping_cannot_mutate_position_load_after_verification(
 ):
     """Caller mapping callbacks run before the oracle trusts the program."""
 
-    from scorch.compiler.loopir.verifier import LoopIRVerificationError
+    from scorch._core.compiler.loopir.verifier import LoopIRVerificationError
 
     from tests.test_scorch.test_loopir_verifier import (
         build_mixed_leaf_operand_copy,
@@ -1812,7 +1812,7 @@ def test_binding_mapping_cannot_mutate_position_load_after_verification(
 def test_malformed_position_load_fails_before_binding_mapping_callbacks():
     """The initial verifier remains cheaper than caller-controlled mappings."""
 
-    from scorch.compiler.loopir.verifier import LoopIRVerificationError
+    from scorch._core.compiler.loopir.verifier import LoopIRVerificationError
 
     from tests.test_scorch.test_loopir_verifier import (
         build_mixed_leaf_operand_copy,
@@ -1888,8 +1888,8 @@ def test_nested_dense_binding_ownership_precedes_output_shape_lookup():
 def test_oracle_binding_key_mutation_during_lookup_fails_closed():
     """Mutating a SymbolId key inside ``__getitem__`` cannot pass snapshot."""
 
-    from scorch.compiler.loopir.levels import LevelTensorStorage as _Storage
-    from scorch.compiler.loopir.nodes import LevelKind as _Kind
+    from scorch._core.compiler.loopir.levels import LevelTensorStorage as _Storage
+    from scorch._core.compiler.loopir.nodes import LevelKind as _Kind
 
     from tests.test_scorch.test_loopir_verifier import (
         build_mixed_leaf_operand_copy,
@@ -2065,7 +2065,7 @@ def test_rank_mismatched_insertion_fails_closed_in_the_oracle():
     ``_Oracle`` idiom the tile-scope fail-closed tests use.
     """
 
-    from scorch.compiler.loopir.oracle import _Oracle
+    from scorch._core.compiler.loopir.oracle import _Oracle
 
     _, program, region, _ = build_rank_k_workspace_program(2)
     insert = rank_k_insert(region)
@@ -2077,7 +2077,7 @@ def test_rank_mismatched_insertion_fails_closed_in_the_oracle():
 
 
 def test_rank_mismatched_drain_fails_closed_in_the_oracle():
-    from scorch.compiler.loopir.oracle import _Oracle
+    from scorch._core.compiler.loopir.oracle import _Oracle
 
     _, program, _, drain = build_rank_k_workspace_program(2)
     forge(drain, indices=drain.indices[:1])
@@ -2098,7 +2098,7 @@ def test_rank_mismatched_drain_fails_closed_in_the_oracle():
 
 import itertools  # noqa: E402
 
-from scorch.compiler.loopir.levels import (  # noqa: E402
+from scorch._core.compiler.loopir.levels import (  # noqa: E402
     CoordinateLevel,
     LevelTensor,
 )
@@ -2108,7 +2108,7 @@ _COMPRESSED = LevelKind.COMPRESSED
 
 
 def _execute_unverified(program, inputs, output_shapes):
-    from scorch.compiler.loopir.oracle import _Oracle
+    from scorch._core.compiler.loopir.oracle import _Oracle
 
     return _Oracle(program, inputs, output_shapes).run()
 
@@ -2710,7 +2710,7 @@ def test_run_program_binds_a_coordinate_input(monkeypatch):
     # coordinate levels is tested in its own file.  Verification is replaced
     # by a no-op here so that the rest of the entry point runs on a
     # coordinate input: the input snapshot, the layout check, execution.
-    import scorch.compiler.loopir.oracle as oracle_module
+    import scorch._core.compiler.loopir.oracle as oracle_module
 
     monkeypatch.setattr(oracle_module, "verify_program", lambda program: None)
     shape, dense = _RANK2_CASES["runs"]

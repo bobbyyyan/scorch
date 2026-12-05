@@ -22,12 +22,12 @@ import pytest
 import torch
 from torch.utils.cpp_extension import include_paths
 
-from scorch import _native, utils
-from scorch.compiler import llir
-from scorch.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
-from scorch.compiler.cin_lowerer import CINLowerer
-from scorch.compiler.codegen import LLIRLowerer
-from scorch.compiler.compile_options import CompileOptions, TargetOS
+from scorch._core import _native, utils
+from scorch._core.compiler import llir
+from scorch._core.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
+from scorch._core.compiler.cin_lowerer import CINLowerer
+from scorch._core.compiler.codegen import LLIRLowerer
+from scorch._core.compiler.compile_options import CompileOptions, TargetOS
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -125,7 +125,7 @@ def test_a_generated_kernel_is_standard_cxx17(tmp_path: Path) -> None:
 
 
 def _scorch_ops_sources() -> List[str]:
-    """The sources scorch_ops is compiled from (``scorch._native.SOURCES``), as test
+    """The sources scorch_ops is compiled from (``scorch._core._native.SOURCES``), as test
     parameters: paths relative to the repository."""
 
     return [f"src/scorch/csrc/{name}" for name in _native.SOURCES]
@@ -134,8 +134,8 @@ def _scorch_ops_sources() -> List[str]:
 def _scorch_ops_syntax_command(options: CompileOptions, source: Path) -> List[str]:
     """scorch_ops' compile of ``source`` as torch 2.6 to 2.11 run it (``-std=c++17``),
     checking syntax only: the torch and Python include paths, the defines torch's builder
-    and ``scorch._native.EXTRA_COMPILE_ARGS`` add, and the OpenMP flag
-    ``ScorchBuildExtension`` (``scorch/_native_build.py``) adds."""
+    and ``scorch._core._native.EXTRA_COMPILE_ARGS`` add, and the OpenMP flag
+    ``ScorchBuildExtension`` (``scorch/_core/_native_build.py``) adds."""
 
     command = [options.build.cxx_compiler, "-std=c++17"]
     command += list(options.build.direct_extension_cflags)

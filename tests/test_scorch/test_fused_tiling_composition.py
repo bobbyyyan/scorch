@@ -26,14 +26,14 @@ import pytest
 import torch
 
 import scorch
-from scorch import ops, tiling
-from scorch.prebuilt_kernels import (
+from scorch._core import ops, tiling
+from scorch._core.prebuilt_kernels import (
     _FUSED_PREBUILT_SPECS,
     resolve_prebuilt_fused,
     resolve_prebuilt_matmul,
 )
-from scorch.stensor import STensor
-from scorch.trace import _TILED_TAILS
+from scorch._core.stensor import STensor
+from scorch._core.trace import _TILED_TAILS
 
 # Chosen against tiling's gate, not by taste, and copied from test_dispatch_plans:
 # with the LLC forced to 128 KiB, B is 800*4*64 = 200 KiB (> C, so it thrashes) and

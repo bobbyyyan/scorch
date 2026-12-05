@@ -19,7 +19,7 @@ import torch
 
 import scorch
 from scorch import STensor
-from scorch.ops import lower_and_exec_cin
+from scorch._core.ops import lower_and_exec_cin
 from tests.test_scorch import test_sparse_workspace_dense_result as direct_cin
 
 STALE = "/stale/library/of/an/earlier/call.so"
@@ -80,7 +80,7 @@ GENERATED: Dict[str, Callable[[dict], object]] = {
     "matmul csr x vector": lambda d: scorch.matmul(
         _csr(), _dense(7), use_cache=False, time_dict=d
     ),
-    "spmv": lambda d: scorch.ops.spmv(
+    "spmv": lambda d: scorch._core.ops.spmv(
         _csr(), STensor.from_torch(_dense(7)), time_dict=d
     ),
     "einsum csr x dense": lambda d: scorch.einsum(
@@ -207,7 +207,7 @@ REFUSED_KEYWORD: Dict[str, Callable[[dict], object]] = {
     "einsum": lambda d: scorch.einsum(
         "ij,jk->ik", _csr(), _dense(7, 5), time_dict=d, unknown=1
     ),
-    "spmv": lambda d: scorch.ops.spmv(
+    "spmv": lambda d: scorch._core.ops.spmv(
         _csr(), STensor.from_torch(_dense(7)), time_dict=d, unknown=1
     ),
     "lower_and_exec_cin": lambda d: lower_and_exec_cin(

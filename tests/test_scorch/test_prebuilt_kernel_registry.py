@@ -1,7 +1,7 @@
 import torch
 
 from scorch import STensor
-from scorch.prebuilt_kernels import resolve_prebuilt_matmul
+from scorch._core.prebuilt_kernels import resolve_prebuilt_matmul
 
 
 def test_resolve_prebuilt_spmm_float64_symbol():

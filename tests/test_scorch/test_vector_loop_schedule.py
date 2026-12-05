@@ -43,30 +43,30 @@ from typing import List, Optional
 import pytest
 import torch
 
-from scorch.compiler.diagnostics import InvalidSchedule, VerificationError
-from scorch.compiler.loop_plan import LoopPart, LoopRef, verify_loop_plan
-from scorch.compiler.loopir.build import LoopIRBuilder
-from scorch.compiler.loopir.lower_llir import LoopIRTargetError, lower_loopir_to_llir
-from scorch.compiler.loopir.nodes import (
+from scorch._core.compiler.diagnostics import InvalidSchedule, VerificationError
+from scorch._core.compiler.loop_plan import LoopPart, LoopRef, verify_loop_plan
+from scorch._core.compiler.loopir.build import LoopIRBuilder
+from scorch._core.compiler.loopir.lower_llir import LoopIRTargetError, lower_loopir_to_llir
+from scorch._core.compiler.loopir.nodes import (
     DenseFor,
     MergedSparseFor,
     SparseFor,
     VectorLoopPart,
 )
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.loopir.pipeline import (
     compile_cin_via_loopir,
     execute_cin_via_loopir,
     legacy_generated_cpp,
 )
-from scorch.compiler.loopir.plan_identity import canonical_plan_dump
-from scorch.compiler.loopir.printer import canonical_program_dump
-from scorch.compiler.loopir.schedule_passes import erase_schedule
-from scorch.compiler.loopir.verifier import (
+from scorch._core.compiler.loopir.plan_identity import canonical_plan_dump
+from scorch._core.compiler.loopir.printer import canonical_program_dump
+from scorch._core.compiler.loopir.schedule_passes import erase_schedule
+from scorch._core.compiler.loopir.verifier import (
     LoopIRVerificationError,
     _walk_declared_schema,
     verify_program,
 )
-from scorch.compiler.scheduler import Schedule, Scheduler
+from scorch._core.compiler.scheduler import Schedule, Scheduler
 from tests.test_scorch.test_loopir_coordinate_levels import (
     coordinate_entries,
     label,

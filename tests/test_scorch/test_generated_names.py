@@ -46,8 +46,8 @@ import torch
 
 import scorch
 from scorch import STensor
-from scorch.compiler import llir
-from scorch.compiler.cin import (
+from scorch._core.compiler import llir
+from scorch._core.compiler.cin import (
     ForAll,
     IndexVar,
     Operation,
@@ -56,8 +56,8 @@ from scorch.compiler.cin import (
     Where,
     Workspace,
 )
-from scorch.compiler.cin_lowerer import CINLowerer
-from scorch.compiler.codegen import (
+from scorch._core.compiler.cin_lowerer import CINLowerer
+from scorch._core.compiler.codegen import (
     KERNEL_CALL_IDENTIFIER,
     KERNEL_INTERFACE_HEADING,
     LLIRLowerer,
@@ -66,11 +66,11 @@ from scorch.compiler.codegen import (
     generated_name_conflicts,
     generated_names,
 )
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.diagnostics import CodegenError
-from scorch.compiler.loopir.pipeline import execute_cin_via_loopir
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.diagnostics import CodegenError
+from scorch._core.compiler.loopir.pipeline import execute_cin_via_loopir
 from scorch.exceptions import ScorchTypeError, defect_code
-from scorch.ops import lower_and_exec_cin
+from scorch._core.ops import lower_and_exec_cin
 
 # Names a caller may give that, before the two rules, named something the generated code
 # also uses: a helper's prefix (``scorch_input`` makes ``scorch_input_shape``), the
@@ -138,7 +138,7 @@ def _refused_copy() -> None:
     """Run the copy's kernel on an input of the wrong length, so scorch_ops refuses it
     against the interface table, which names the input."""
 
-    from scorch import utils
+    from scorch._core import utils
 
     function = CINLowerer().lower_IndexStmt(_vector_copy("scorch_input"))
     source = utils.jit_preamble_text() + "\n" + LLIRLowerer().lower_llir(function)
@@ -348,11 +348,11 @@ def test_the_raw_value_allocation_names_the_parameter_past_a_conflicting_local(
     (``compressed_where_openmp_pass._legacy_value_allocation``), rendered in a function
     that declares a local ``scorch_call``: the allocation passes the parameter."""
 
-    from scorch.compiler.compressed_where_openmp_pass import (
+    from scorch._core.compiler.compressed_where_openmp_pass import (
         CompressedWhereOpenMPContext,
         _legacy_value_allocation,
     )
-    from scorch.compiler.identity import SymbolId
+    from scorch._core.compiler.identity import SymbolId
     from tests.test_scorch.test_compressed_where_openmp_pass import _result_assembler
 
     context = CompressedWhereOpenMPContext(
@@ -468,7 +468,7 @@ def _every_lowering(statement, shape, operands):
 
 
 def test_the_macro_names_are_macros_of_the_kernel_preamble() -> None:
-    from scorch import utils
+    from scorch._core import utils
 
     macros = utils.kernel_macro_names(utils._resolve_compile_options(None).build)
     assert set(_MACRO_NAMES) <= macros
@@ -506,7 +506,7 @@ def test_the_macros_of_a_packaged_header_are_in_the_inventory() -> None:
     """A kernel that names a type of a packaged header has that header's text ahead of
     its function, so its macros are the kernel's too."""
 
-    from scorch import utils
+    from scorch._core import utils
 
     build = utils._resolve_compile_options(None).build
     assert "SCORCH_WORKSPACE_POOL_H" not in utils.kernel_macro_names(build)
@@ -524,8 +524,8 @@ def test_the_macro_inventory_follows_the_headers_the_preprocessor_read(
 
     import dataclasses
 
-    from scorch import utils
-    from scorch.compiler import compile_options
+    from scorch._core import utils
+    from scorch._core.compiler import compile_options
 
     header = tmp_path / "probe.h"
     header.write_text("#define SCORCH_TEST_PROBE_FIRST 1\n")
@@ -674,7 +674,7 @@ def test_a_function_renders_where_the_compiler_is_missing(
     the source later has macros nobody can list here, so every name the function
     declares is undefined as a macro for the function's length."""
 
-    from scorch.compiler import compile_options
+    from scorch._core.compiler import compile_options
 
     function = llir.Function(name="f", args=[], body=[], return_type=llir.DataType.VOID)
     kernel = CINLowerer().lower_IndexStmt(_copy_2d("src", "EOF", "j"))
@@ -786,8 +786,8 @@ def _run_direct(statement, shape, operands, options: CompileOptions):
     source. The entry takes a snapshot as ``_compile_options`` and ignores keywords it
     does not know, so the compilation is checked to receive ``options`` itself."""
 
-    import scorch.ops as ops_module
-    import scorch.stensor as stensor_module
+    import scorch._core.ops as ops_module
+    import scorch._core.stensor as stensor_module
 
     received: list = []
     compile_direct_cin = ops_module._compile_direct_cin
@@ -924,7 +924,7 @@ def test_rename_apart_renames_a_branch_s_declarations_and_their_reads() -> None:
     branch that reads the enclosing ``end`` before declaring its own, that read keeps
     the name; a branch with no clash is returned as it is."""
 
-    from scorch.compiler.codegen import rename_apart
+    from scorch._core.compiler.codegen import rename_apart
 
     enclosing = llir.Function(
         name="evaluate",
@@ -1013,7 +1013,7 @@ def test_a_raw_statements_declarations_are_checked() -> None:
             return_type=llir.DataType.VOID,
         )
 
-    from scorch.compiler.codegen import _hidden_declaration
+    from scorch._core.compiler.codegen import _hidden_declaration
 
     assert _hidden_declaration(loop(())) is None
     assert _hidden_declaration(loop(("x",))) == "x"
@@ -1049,7 +1049,7 @@ def test_sibling_scopes_may_declare_one_name() -> None:
         body=[loop("k"), loop("k")],
         return_type=llir.DataType.VOID,
     )
-    from scorch.compiler.codegen import _hidden_declaration
+    from scorch._core.compiler.codegen import _hidden_declaration
 
     assert _hidden_declaration(function) is None
     function.body.append(
@@ -1115,7 +1115,7 @@ def test_a_lambda_may_bind_the_names_of_the_function_it_is_in() -> None:
     hide neither those nor the function's, and the lambda's own bindings may not hide
     each other."""
 
-    from scorch.compiler.codegen import _hidden_declaration
+    from scorch._core.compiler.codegen import _hidden_declaration
 
     def parameters(*names: str):
         return [_int64("lo"), *(llir.Var(n, llir.DataType.AUTO_REF) for n in names)]
@@ -1317,7 +1317,7 @@ def test_a_range_based_loop_reads_its_range_before_its_variable() -> None:
     renaming apart of the loop's variable leaves the range as it is, and a renaming of
     an enclosing variable named like a macro reaches the range."""
 
-    from scorch.compiler.codegen import rename_apart
+    from scorch._core.compiler.codegen import rename_apart
 
     vector = llir.DataType.AUTO
     enclosing = llir.Function(
@@ -1446,7 +1446,7 @@ def test_a_function_rendered_without_a_compiler_builds_with_one_later(
     ``EOF`` and a local named ``NULL`` builds later beside ``<cstdio>``: its names are
     undefined as macros for its length."""
 
-    from scorch.compiler import compile_options
+    from scorch._core.compiler import compile_options
 
     int64 = llir.DataType.INT64
     function = llir.Function(
@@ -1495,7 +1495,7 @@ def test_a_renamed_index_keeps_the_caller_s_name_in_the_kernel_interface() -> No
     """The native extent check names an index whose extents disagree by the name the
     kernel interface holds: after a lowering with indices renamed, the caller's."""
 
-    from scorch.ops import _name_caller_indices_in_interfaces
+    from scorch._core.ops import _name_caller_indices_in_interfaces
 
     interface = llir.KernelInterface(
         function_name="evaluate",
@@ -1655,7 +1655,7 @@ def _run_openmp_program(source: str, tmp_path: pathlib.Path) -> str:
     import os
     import subprocess
 
-    from scorch import utils
+    from scorch._core import utils
 
     build = utils._resolve_compile_options(None).build
     (tmp_path / "program.cpp").write_text(source)
@@ -1862,7 +1862,7 @@ def test_a_parallel_region_s_prelude_is_in_scope_in_its_loop(
     ``<cstdlib>``, renamed with its reads too. The pragmas need no OpenMP to compile
     and one thread runs the region either way."""
 
-    from scorch.compiler.codegen import rename_apart
+    from scorch._core.compiler.codegen import rename_apart
 
     int_ = llir.DataType.INT
     expected = "6" if post else "3"
@@ -1968,7 +1968,7 @@ def test_a_macro_read_outside_a_local_of_its_name_survives_rendering_without_a_c
     macro after it, is renamed instead, so the read keeps the macro: 9 and -1, as
     rendered with the compiler."""
 
-    from scorch.compiler import compile_options
+    from scorch._core.compiler import compile_options
 
     int_ = llir.DataType.INT
     function = llir.Function(
@@ -2079,7 +2079,7 @@ def test_codegen_s_own_identifiers_are_no_macro_of_the_kernel(
     name in the kernel's preamble replaced them, and the kernel did not build. They also
     avoid the translation unit's macros now."""
 
-    from scorch.compiler import compile_options as compile_options_module
+    from scorch._core.compiler import compile_options as compile_options_module
 
     options = _with_preamble_macros(
         CompileOptions.from_environment().with_regblock_enabled(regblock_enabled), name
@@ -2107,8 +2107,8 @@ def test_codegen_s_own_identifiers_are_undefined_without_a_compiler(
 
     import subprocess
 
-    from scorch import utils
-    from scorch.compiler import compile_options as compile_options_module
+    from scorch._core import utils
+    from scorch._core.compiler import compile_options as compile_options_module
 
     statement = CINLowerer().lower_IndexStmt(_scatter_product("i", "j"))
     build = utils._resolve_compile_options(None).build
@@ -2153,7 +2153,7 @@ def test_a_member_named_like_a_macro_keeps_its_macro_without_a_compiler(
     the macro for its length and the member was not found. The member's word is no
     variable, so the local is renamed away from it, and the macro stays."""
 
-    from scorch.compiler import compile_options as compile_options_module
+    from scorch._core.compiler import compile_options as compile_options_module
 
     int64, auto = llir.DataType.INT64, llir.DataType.AUTO
     member = llir.MemberAccess(llir.Var("info", auto), "st_mtime")
@@ -2249,7 +2249,7 @@ def test_the_type_names_of_every_coordinate_workspace_rank_are_type_names() -> N
     function holds it, and are among the type names of the listed members, so no new
     one can be chosen as a spelling."""
 
-    from scorch.compiler.codegen import _TYPE_NAMES, _analyze_names
+    from scorch._core.compiler.codegen import _TYPE_NAMES, _analyze_names
 
     rank_six = llir.DataType("coo_workspace<double, 6>")
     function = llir.Function(
@@ -2274,8 +2274,8 @@ def test_an_index_named_like_a_unicode_macro_of_the_tuning_header_is_copied(
 
     import shutil
 
-    from scorch import utils
-    from scorch.compiler import compile_options
+    from scorch._core import utils
+    from scorch._core.compiler import compile_options
 
     shape, operands, reference = _copy_operands()
     plain = _every_lowering(_copy_2d("src", name, "j"), shape, operands)
@@ -2475,7 +2475,7 @@ def test_a_fresh_spelling_is_no_member_the_function_names(
     returned 10 for 6. A fresh spelling is now no member, class or namespace the
     function names either."""
 
-    from scorch.compiler import compile_options as compile_options_module
+    from scorch._core.compiler import compile_options as compile_options_module
 
     integer, auto = llir.DataType.INT, llir.DataType.AUTO
     p = llir.Var("p", auto)
@@ -2565,7 +2565,7 @@ def test_the_lexemes_of_text_are_c_plus_plus_tokens() -> None:
     names, and is read as the identifier it spells; comments are left out, a literal
     is one lexeme, and a line splice joins its lines."""
 
-    from scorch.compiler.codegen import _LITERAL_LEXEME, _text_lexemes, _words
+    from scorch._core.compiler.codegen import _LITERAL_LEXEME, _text_lexemes, _words
 
     assert _text_lexemes("q́ + x\\u0301y - $a::b->c.d") == [
         "q́",
@@ -2622,7 +2622,7 @@ def test_text_reading_an_identifier_with_a_combining_mark_reads_its_variable(
     read is now of the local, which cannot be renamed in the text, so the function is
     refused; a typed read is renamed with the local."""
 
-    from scorch.compiler import compile_options as compile_options_module
+    from scorch._core.compiler import compile_options as compile_options_module
 
     options = _with_preamble_definitions(CompileOptions.from_environment(), {name: 0})
     integer = llir.DataType.INT
@@ -2666,7 +2666,7 @@ def test_a_workspace_named_like_a_unicode_macro_computes_the_product(
     ``q`` and an accent. It is now read whole, and the direct path lowers the
     statement again with the workspace renamed."""
 
-    from scorch.compiler import compile_options as compile_options_module
+    from scorch._core.compiler import compile_options as compile_options_module
 
     options = _with_preamble_definitions(
         CompileOptions.from_environment(), {workspace: 0}
@@ -2685,7 +2685,7 @@ def _interface_identifiers(cpp: str) -> set:
     literals, less C++'s keywords, the standard integer types and the headers' own
     macros."""
 
-    from scorch.compiler.codegen import _is_word, _text_lexemes
+    from scorch._core.compiler.codegen import _is_word, _text_lexemes
 
     table = "\n".join(
         line
@@ -2708,7 +2708,7 @@ def test_the_interface_s_fixed_names_are_every_name_its_headers_give_it() -> Non
     headers fix (``KERNEL_INTERFACE_NAMES``), which is undefined as a macro around it
     where it is one."""
 
-    from scorch.compiler.codegen import KERNEL_INTERFACE_NAMES
+    from scorch._core.compiler.codegen import KERNEL_INTERFACE_NAMES
 
     statement = CINLowerer().lower_IndexStmt(_scatter_product("i", "j"))
     words = _interface_identifiers(LLIRLowerer().lower_llir(statement))
@@ -2734,7 +2734,7 @@ def test_the_kernel_interface_is_no_macro_of_the_kernel(
     the function and its interface; the kernel builds, loads and computes the
     product."""
 
-    from scorch.compiler import compile_options as compile_options_module
+    from scorch._core.compiler import compile_options as compile_options_module
 
     options = CompileOptions.from_environment().with_regblock_enabled(regblock_enabled)
     statement = CINLowerer().lower_IndexStmt(_scatter_product("i", "j"))
@@ -2767,8 +2767,8 @@ def test_the_kernel_interface_survives_any_macro_without_a_compiler(
 
     import subprocess
 
-    from scorch import utils
-    from scorch.compiler import compile_options as compile_options_module
+    from scorch._core import utils
+    from scorch._core.compiler import compile_options as compile_options_module
 
     statement = CINLowerer().lower_IndexStmt(_scatter_product("i", "j"))
     build = utils._resolve_compile_options(None).build
@@ -2863,7 +2863,7 @@ def _entry_point_output(
 
     import dataclasses
 
-    from scorch.compiler import compile_options as compile_options_module
+    from scorch._core.compiler import compile_options as compile_options_module
 
     options = CompileOptions.from_environment()
     function = llir.Function(
@@ -2961,8 +2961,8 @@ def _install_tuning_header(
 
     import shutil
 
-    from scorch import utils
-    from scorch.compiler import compile_options
+    from scorch._core import utils
+    from scorch._core.compiler import compile_options
 
     package = tmp_path / "csrc"
     shutil.copytree(utils._NATIVE_RESOURCES, package)
@@ -2994,7 +2994,7 @@ def test_a_tuning_header_macro_leaves_the_kernel_s_interface_whole(
     names generated code spells for its own length, and the public dot product of two
     compressed float32 vectors gives PyTorch's 13.5."""
 
-    from scorch.compiler import compile_options
+    from scorch._core.compiler import compile_options
 
     _install_tuning_header(f"#define {definition}\n", tmp_path, monkeypatch)
     a = torch.tensor([0, 1.5, 0, 2, 0.5], dtype=torch.float32)
@@ -3018,8 +3018,8 @@ def test_the_runtime_header_undefines_every_name_generated_code_spells() -> None
     kernel's interface and entry point spell (``KERNEL_INTERFACE_NAMES``, the element
     type tags), and restores each in the reverse order."""
 
-    from scorch import utils
-    from scorch.compiler.codegen import _KERNEL_DTYPE_NAMES, KERNEL_INTERFACE_NAMES
+    from scorch._core import utils
+    from scorch._core.compiler.codegen import _KERNEL_DTYPE_NAMES, KERNEL_INTERFACE_NAMES
 
     text = utils.native_resource_text("kernel_runtime.h")
     pushed = re.findall(r'#pragma push_macro\("(\w+)"\)\n#undef (\w+)\n', text)
@@ -3040,7 +3040,7 @@ def test_a_raw_statement_s_declarations_take_time_linear_in_their_number() -> No
     import statistics
     import time
 
-    from scorch.compiler.codegen import _analyze_names
+    from scorch._core.compiler.codegen import _analyze_names
 
     def median_read(count: int) -> float:
         names = tuple(f"slot_{position}" for position in range(count))
@@ -3087,7 +3087,7 @@ def test_a_macro_the_inventory_misses_leaves_the_kernel_its_names(
     matrix's, with a function-like macro of that name too, which a check that the name
     is no macro had refused though it never expands there."""
 
-    from scorch.compiler import codegen
+    from scorch._core.compiler import codegen
 
     _install_tuning_header(f"#define {macro}\n", tmp_path, monkeypatch)
     listed = codegen._kernel_macro_names
@@ -3172,7 +3172,7 @@ def test_the_identifier_pattern_accepts_what_one_character_at_a_time_accepts() -
 
     import random
 
-    from scorch.compiler import codegen
+    from scorch._core.compiler import codegen
 
     character = rf"(?:{codegen._IDENTIFIER_START}|{codegen._UNIVERSAL_CHARACTER_NAME})"
     one_at_a_time = re.compile(rf"{character}(?:[0-9]|{character})*")
@@ -3226,7 +3226,7 @@ def test_raw_text_spelling_a_macro_may_read_any_variable_in_scope(
     the call is white space to Clang: the call is read, and the function is
     refused."""
 
-    from scorch.compiler import compile_options as compile_options_module
+    from scorch._core.compiler import compile_options as compile_options_module
 
     options = _with_preamble_definitions(CompileOptions.from_environment(), {})
     if macro:
@@ -3315,8 +3315,8 @@ def test_a_compiler_command_macro_leaves_the_kernel_s_interface_whole(
 
     import os
 
-    from scorch import utils
-    from scorch.compiler import compile_options
+    from scorch._core import utils
+    from scorch._core.compiler import compile_options
 
     compiler = tmp_path / "compiler"
     real = utils._resolve_compile_options(None).build.cxx_compiler_path
@@ -3347,7 +3347,7 @@ def test_the_abi_header_undefines_every_name_it_declares() -> None:
     kernel_runtime.h or generated code spells, and restores each in the reverse
     order."""
 
-    from scorch import utils
+    from scorch._core import utils
 
     text = utils.native_resource_text("kernel_abi.h")
     pushed = re.findall(r'#pragma push_macro\("(\w+)"\)\n#undef (\w+)\n', text)

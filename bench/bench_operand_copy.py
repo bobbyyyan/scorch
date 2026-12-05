@@ -42,7 +42,7 @@ import numpy as np
 import torch
 
 import scorch
-import scorch.stensor as stensor_module
+import scorch._core.stensor as stensor_module
 from scorch import STensor
 
 NATIVE_TRANSPOSE = stensor_module._NATIVE_TRANSPOSE

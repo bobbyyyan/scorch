@@ -1,4 +1,4 @@
-"""``scorch.ops.spmv`` computes ``A @ x`` for an ``A`` stored in either mode order.
+"""``scorch._core.ops.spmv`` computes ``A @ x`` for an ``A`` stored in either mode order.
 
 Its kernel reads ``A`` by rows in storage order and took the stored shape for the
 logical one, so an ``A`` stored transposed (``mode_order=[1, 0]``) gave the product with
@@ -14,7 +14,7 @@ import pytest
 import torch
 
 from scorch import STensor
-from scorch.ops import spmv
+from scorch._core.ops import spmv
 
 F64 = torch.float64
 ROWS, COLS = 7, 5

@@ -68,11 +68,11 @@ character per mode — see the {doc}`format system </user_guide/format_system>`.
 ## Why does `scorch.spmv` raise `AttributeError`?
 
 Because `spmv` is not part of the public surface. It is a real function in
-`scorch.ops`, but it is not re-exported, so `scorch.spmv` falls through
+`scorch._core.ops`, but it is not re-exported, so `scorch.spmv` falls through
 `__getattr__` to `getattr(torch, "spmv")` — and PyTorch has no `spmv` either,
 which is the `AttributeError` you see. The supported way to do a sparse
 matrix-vector product is {func}`~scorch.matmul` with a 1-D operand, which
-dispatches to the prebuilt CSR SpMV kernel (or {func}`~scorch.ops.spmv`
+dispatches to the prebuilt CSR SpMV kernel (or {func}`~scorch._core.ops.spmv`
 internally on a miss):
 
 ```python

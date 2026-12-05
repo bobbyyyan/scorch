@@ -30,7 +30,7 @@ import pytest
 import torch
 
 import scorch
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -38,9 +38,9 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.loopir.oracle import LoopIROracleError, run_program
-from scorch.compiler.loopir.pipeline import execute_cin_via_loopir
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.loopir.oracle import LoopIROracleError, run_program
+from scorch._core.compiler.loopir.pipeline import execute_cin_via_loopir
 from tests.test_scorch import level_array_support
 from tests.test_scorch.test_high_rank_programs import _level_arrays, _storage_order
 from tests.test_scorch.test_loopir_sparse_workspace_target import auto_options
@@ -262,7 +262,7 @@ def test_integer_program_matches_int64_einsum(cell, result_fmt, dtype, arm, comp
             if combine == "add":
                 # A sum has no public einsum spelling; it enters the shipped
                 # compiler's generic path, as test_loopir_dense_union does.
-                result = scorch.ops.lower_and_exec_cin(
+                result = scorch._core.ops.lower_and_exec_cin(
                     _statement(expr, combine, fmts, result_fmt, dtype),
                     tuple(extents[c] for c in output),
                     *operands,
@@ -340,8 +340,8 @@ def test_the_value_pointer_spelling_moves_only_int32():
     int32 (``int*`` before, ``int32_t*`` now, as the shared result ABI spells
     it)."""
 
-    from scorch.compiler import llir
-    from scorch.compiler.loopir.lower_llir import _value_pointer_type
+    from scorch._core.compiler import llir
+    from scorch._core.compiler.loopir.lower_llir import _value_pointer_type
 
     for dtype in (torch.float32, torch.float64, torch.int64, torch.int8, torch.uint8):
         assert _value_pointer_type(dtype) is llir.DataType.ptr_type(dtype)

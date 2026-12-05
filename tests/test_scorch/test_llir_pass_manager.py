@@ -7,26 +7,26 @@ from typing import Callable, List, NoReturn, Set, Tuple, cast
 import pytest
 import torch
 
-from scorch.compiler import llir  # type: ignore[import-untyped]
-from scorch.compiler.codegen import LLIRLowerer  # type: ignore[import-untyped]
-import scorch.compiler.llir_pass_manager as pass_manager_module  # type: ignore[import-untyped]
-import scorch.compiler.result_write_pass as result_write_module  # type: ignore[import-untyped]
-from scorch.compiler.compile_options import CompileOptions  # type: ignore[import-untyped]
-from scorch.compiler.compressed_where_openmp_pass import (  # type: ignore[import-untyped]
+from scorch._core.compiler import llir  # type: ignore[import-untyped]
+from scorch._core.compiler.codegen import LLIRLowerer  # type: ignore[import-untyped]
+import scorch._core.compiler.llir_pass_manager as pass_manager_module  # type: ignore[import-untyped]
+import scorch._core.compiler.result_write_pass as result_write_module  # type: ignore[import-untyped]
+from scorch._core.compiler.compile_options import CompileOptions  # type: ignore[import-untyped]
+from scorch._core.compiler.compressed_where_openmp_pass import (  # type: ignore[import-untyped]
     CompressedWhereOpenMPContext,
     CompressedWhereOpenMPResult,
     transform_compressed_where_for_openmp,
 )
-from scorch.compiler.dynamic_vector_access_pass import (  # type: ignore[import-untyped]
+from scorch._core.compiler.dynamic_vector_access_pass import (  # type: ignore[import-untyped]
     DYNAMIC_VECTOR_ACCESS_CONTEXT,
     DynamicVectorAccessContext,
     rewrite_dynamic_vector_accesses,
 )
-from scorch.compiler.dense_pointer_hoist_pass import (  # type: ignore[import-untyped]
+from scorch._core.compiler.dense_pointer_hoist_pass import (  # type: ignore[import-untyped]
     DensePointerHoistContext,
     hoist_dense_pointers,
 )
-from scorch.compiler.llir_pass_manager import (  # type: ignore[import-untyped]
+from scorch._core.compiler.llir_pass_manager import (  # type: ignore[import-untyped]
     COMPRESSED_WHERE_OPENMP_PASS,
     CURRENT_LLIR_PASS_DESCRIPTORS,
     CURRENT_LLIR_PASSES,
@@ -61,39 +61,39 @@ from scorch.compiler.llir_pass_manager import (  # type: ignore[import-untyped]
     SingleIterationLoopEliminationPassSpec,
     SparsePrefetchPassSpec,
 )
-from scorch.compiler.llir_traversal import (  # type: ignore[import-untyped]
+from scorch._core.compiler.llir_traversal import (  # type: ignore[import-untyped]
     LLIRTraversalDiagnostic,
     LLIRTraversalError,
     LLIRValue,
     LLIRWalker,
 )
-from scorch.compiler.identity import (  # type: ignore[import-untyped]
+from scorch._core.compiler.identity import (  # type: ignore[import-untyped]
     AccessId,
     IndexId,
     SymbolId,
 )
-from scorch.compiler.torch_cpp_abi import (  # type: ignore[import-untyped]
+from scorch._core.compiler.torch_cpp_abi import (  # type: ignore[import-untyped]
     ResultTensorAssembler,
     kernel_call,
     result_array_from_vector,
 )
-from scorch.format import LevelType
-from scorch.compiler.loop_invariant_factor_pass import (  # type: ignore[import-untyped]
+from scorch._core.format import LevelType
+from scorch._core.compiler.loop_invariant_factor_pass import (  # type: ignore[import-untyped]
     LOOP_INVARIANT_FACTOR_HOIST_CONTEXT,
     LoopInvariantFactorHoistContext,
     hoist_loop_invariant_factors,
 )
-from scorch.compiler.result_write_pass import (  # type: ignore[import-untyped]
+from scorch._core.compiler.result_write_pass import (  # type: ignore[import-untyped]
     ResultWriteContext,
     ResultWriteMode,
     rewrite_result_writes,
 )
-from scorch.compiler.single_iteration_loop_pass import (  # type: ignore[import-untyped]
+from scorch._core.compiler.single_iteration_loop_pass import (  # type: ignore[import-untyped]
     SINGLE_ITERATION_LOOP_ELIMINATION_CONTEXT,
     SingleIterationLoopEliminationContext,
     eliminate_single_iteration_loops,
 )
-from scorch.compiler.sparse_prefetch_pass import (  # type: ignore[import-untyped]
+from scorch._core.compiler.sparse_prefetch_pass import (  # type: ignore[import-untyped]
     SparsePrefetchContext,
 )
 
@@ -1914,7 +1914,7 @@ def test_dynamic_runner_detaches_structured_initializer_list_arguments() -> None
 
 
 def test_vector_move_and_qualified_name_survive_repeated_production_pipeline() -> None:
-    # A vector moved into a result array (scorch.compiler.torch_cpp_abi) and a
+    # A vector moved into a result array (scorch._core.compiler.torch_cpp_abi) and a
     # namespace-qualified constant leave every production pass equal and detached.
     compile_options = _compile_options()
     manager = LLIRPassManager.from_compile_options(compile_options)

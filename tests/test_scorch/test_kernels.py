@@ -7,9 +7,10 @@ import pytest
 import torch
 
 import scorch
-import scorch.ops as scorch_ops
-from scorch import STensor, einsum, utils
-from scorch.compiler.cin import (
+import scorch._core.ops as scorch_ops
+from scorch import STensor, einsum
+from scorch._core import utils
+from scorch._core.compiler.cin import (
     ForAll,
     Where,
     TensorAssign,
@@ -19,11 +20,11 @@ from scorch.compiler.cin import (
     Workspace,
     TileSizeVar,
 )
-from scorch.compiler.cin_lowerer import CINLowerer
-from scorch.compiler.codegen import LLIRLowerer
-from scorch.ops import lower_and_exec_cin, matmul
-from scorch.storage import TensorIndex
-from scorch.utils import parse_format
+from scorch._core.compiler.cin_lowerer import CINLowerer
+from scorch._core.compiler.codegen import LLIRLowerer
+from scorch._core.ops import lower_and_exec_cin, matmul
+from scorch._core.storage import TensorIndex
+from scorch._core.utils import parse_format
 from tests.test_scorch.generated_kernel_support import build_generated_kernel
 
 # indent 2 pretty print

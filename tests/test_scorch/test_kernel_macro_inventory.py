@@ -62,10 +62,11 @@ import pytest
 import torch
 
 import scorch
-from scorch import STensor, utils
-from scorch.compiler import compile_options
-from scorch.compiler.compile_options import CompileOptions
-from scorch.ops import lower_and_exec_cin
+from scorch import STensor
+from scorch._core import utils
+from scorch._core.compiler import compile_options
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.ops import lower_and_exec_cin
 
 # The directory the scorch under test was imported from, for the other process.
 _SOURCE_ROOT = str(pathlib.Path(scorch.__file__).resolve().parents[1])
@@ -93,7 +94,7 @@ def _new_process_macros(
 
     probe = (
         "import dataclasses, json, sys\n"
-        "from scorch import utils\n"
+        "from scorch._core import utils\n"
         "utils._KERNEL_COMPILE_FLAGS += tuple("
         "'-I' + d for d in json.loads(sys.argv[2])) + tuple(json.loads(sys.argv[3]))\n"
         "build = dataclasses.replace(utils._resolve_compile_options(None).build, "
@@ -693,7 +694,7 @@ def test_a_refresh_asks_the_compiler_again_and_another_process_does_not(
 
     probe = (
         "import dataclasses, subprocess, sys\n"
-        "from scorch import utils\n"
+        "from scorch._core import utils\n"
         "def no_compiler(*args, **kwargs):\n"
         "    raise AssertionError('the compiler was asked again')\n"
         "build = dataclasses.replace(utils._resolve_compile_options(None).build, "
@@ -1844,7 +1845,7 @@ def test_two_threads_ask_for_inventories_at_once(
 
 
 def _vector_copy(index: str, tensor: str):
-    from scorch.compiler.cin import ForAll, IndexVar, TensorAssign, TensorVar
+    from scorch._core.compiler.cin import ForAll, IndexVar, TensorAssign, TensorVar
 
     i = IndexVar(index)
     source = TensorVar(tensor, fmt="d", dtype=torch.float32)
@@ -2233,10 +2234,11 @@ def test_a_path_beside_the_translation_unit_is_followed_as_the_system_does(
 _SUM_IN_A_NEW_PROCESS = """\
 import dataclasses, json, sys
 import torch
-from scorch import STensor, utils
-from scorch.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
-from scorch.compiler.compile_options import CompileOptions
-from scorch.ops import lower_and_exec_cin
+from scorch import STensor
+from scorch._core import utils
+from scorch._core.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.ops import lower_and_exec_cin
 
 utils._KERNEL_COMPILE_FLAGS += tuple("-I" + d for d in json.loads(sys.argv[2]))
 options = CompileOptions.from_environment()

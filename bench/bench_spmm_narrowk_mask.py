@@ -35,7 +35,7 @@ import torch
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import scorch_ops as SO  # noqa: E402
-from scorch import tiling  # noqa: E402  (only for query_llc in the banner)
+from scorch._core import tiling  # noqa: E402  (only for query_llc in the banner)
 
 
 def load_bin(path: str):

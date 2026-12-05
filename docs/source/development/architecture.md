@@ -49,10 +49,10 @@ Two facts to anchor on:
 
 - **`import scorch` is a shim.** Anything Scorch does not define falls through to
   real PyTorch via `__getattr__` in `src/scorch/__init__.py`. Only the sparse ops
-  Scorch implements — `matmul`, `einsum`, {func}`~scorch.ops.spmv`, and the neural
+  Scorch implements — `matmul`, `einsum`, {func}`~scorch._core.ops.spmv`, and the neural
   primitives — are intercepted.
 - **The public API is a thin surface over a compiler.** `ops.py` is the doorway;
-  everything under `src/scorch/compiler/` is the machinery that turns an index
+  everything under `src/scorch/_core/compiler/` is the machinery that turns an index
   expression into a compiled `.so`.
 
 ## The public API layer (`src/scorch`)
@@ -118,7 +118,7 @@ appears only in the application tutorials ({doc}`/tutorials/gcn`,
 transparently swapping PyTorch for Scorch is the teaching point.
 :::
 
-## The compiler package (`src/scorch/compiler`)
+## The compiler package (`src/scorch/_core/compiler`)
 
 This is where an operation is lowered through progressively lower IRs until it
 becomes emittable C++. Each file owns one stage. The full narrative — with worked
@@ -207,12 +207,12 @@ The `src/scorch/csrc/` directory holds the hand-written C++ compiled into the
 `scorch_ops` pybind extension — the fast prebuilt kernels — plus the packaged
 runtime support that JIT-generated kernels are compiled against. The wheel ships
 these files, and the first `import scorch` compiles `scorch_ops` from them on the
-user's machine (`src/scorch/_native.py`, `src/scorch/_native_build.py`), so the
+user's machine (`src/scorch/_core/_native.py`, `src/scorch/_core/_native_build.py`), so the
 distribution is self-contained and works with any PyTorch from 2.6 on.
 
 | File | Role |
 |------|------|
-| `ops.cpp` | The main compilation unit of `scorch_ops` (`scorch._native.SOURCES` lists them all); hosts the prebuilt kernel entry points. |
+| `ops.cpp` | The main compilation unit of `scorch_ops` (`scorch._core._native.SOURCES` lists them all); hosts the prebuilt kernel entry points. |
 | `spmm.h` | Hand-optimized SpMM kernels (the tiling variants, thread policy). |
 | `kernels.h` | Other prebuilt kernels (SpMV, SDDMM, fused neural ops). |
 | `header.h` | Canonical runtime prepended to every JIT kernel: tensor result types, checked `std::vector` assembly, and move-only workspaces. |
@@ -222,8 +222,8 @@ distribution is self-contained and works with any PyTorch from 2.6 on.
 :::{warning}
 `src/scorch/csrc/pybind.cpp` and the top-level `CMakeLists.txt` are **legacy /
 IDE-indexing only**. The supported build path is the compile on first import
-(`src/scorch/_native.py`, with the PyTorch `BuildExtension` subclass in
-`src/scorch/_native_build.py`), not CMake. Do not add production build logic to
+(`src/scorch/_core/_native.py`, with the PyTorch `BuildExtension` subclass in
+`src/scorch/_core/_native_build.py`), not CMake. Do not add production build logic to
 either legacy file.
 :::
 

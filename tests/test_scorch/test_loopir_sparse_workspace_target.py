@@ -17,8 +17,8 @@ from dataclasses import replace
 import pytest
 import torch
 
-from scorch.compiler.codegen import GeneratedSource
-from scorch.compiler.cin import (
+from scorch._core.compiler.codegen import GeneratedSource
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -26,35 +26,35 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.compilation_context import (
+from scorch._core.compiler.compilation_context import (
     CompilationContext,
     CompilerStageId,
 )
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.loopir.build import LoopIRBuilder
-from scorch.compiler.loopir.levels import LevelTensorStorage
-from scorch.compiler.loopir.lower_llir import (
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.loopir.build import LoopIRBuilder
+from scorch._core.compiler.loopir.levels import LevelTensorStorage
+from scorch._core.compiler.loopir.lower_llir import (
     LoopIRTargetError,
     lower_loopir_to_llir,
 )
-from scorch.compiler.loopir.nodes import (
+from scorch._core.compiler.loopir.nodes import (
     BinaryOp as LoopIRBinaryOp,
     LevelKind,
     MergeMode,
     ReduceOp,
     ScalarType,
 )
-from scorch.compiler.loopir.oracle import run_program
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.loopir.oracle import run_program
+from scorch._core.compiler.loopir.pipeline import (
     compare_generated_sources,
     compile_cin_via_loopir,
     execute_cin_via_loopir,
     legacy_generated_cpp,
 )
-from scorch.compiler.loopir.printer import canonical_program_dump
-from scorch.compiler.loopir.schedule_passes import verify_scheduled_loopir
-from scorch.compiler.scheduler import Schedule
-from scorch.stensor import STensor
+from scorch._core.compiler.loopir.printer import canonical_program_dump
+from scorch._core.compiler.loopir.schedule_passes import verify_scheduled_loopir
+from scorch._core.compiler.scheduler import Schedule
+from scorch._core.stensor import STensor
 
 _CC_KINDS = (LevelKind.COMPRESSED, LevelKind.COMPRESSED)
 _INDEPENDENT_LEGACY_MARKER = "// scorch-test: independently keyed legacy execution"
@@ -202,7 +202,7 @@ def execute_legacy_module(cpp_source, result_shape, st_a, st_b, options):
     through the in-memory or persistent JIT cache.
     """
 
-    from scorch.ops import (
+    from scorch._core.ops import (
         _load_validated_prepared_kernel,
         _prepare_generated_kernel_build,
         _snapshot_runtime_tensors,
@@ -230,7 +230,7 @@ def execute_legacy_module(cpp_source, result_shape, st_a, st_b, options):
 def test_legacy_execution_marker_changes_every_native_build_identity():
     """The legacy differential cannot resolve to the candidate JIT module."""
 
-    from scorch.ops import _prepare_generated_kernel_build
+    from scorch._core.ops import _prepare_generated_kernel_build
 
     options = auto_options(False, jit=True)
     cpp_source = legacy_generated_cpp(
@@ -389,7 +389,7 @@ def test_sparse_workspace_name_cannot_enter_cpp_reserved_namespace(
 def test_sparse_workspace_capacity_is_an_exact_integral_literal(monkeypatch):
     """The typed INT literal must not hide a legacy string primitive."""
 
-    from scorch.compiler.loopir import lower_llir as target
+    from scorch._core.compiler.loopir import lower_llir as target
 
     original = target._SparseWorkspaceLowering._region_statements
     observed = []
@@ -426,7 +426,7 @@ def test_sparse_workspace_capacity_is_an_exact_integral_literal(monkeypatch):
 
 
 def test_sparse_workspace_fails_closed_if_vector_rewrite_is_lost(monkeypatch):
-    import scorch.compiler.llir_pass_manager as pass_manager
+    import scorch._core.compiler.llir_pass_manager as pass_manager
 
     monkeypatch.setattr(
         pass_manager,
@@ -444,7 +444,7 @@ def test_sparse_workspace_fails_closed_if_vector_rewrite_is_lost(monkeypatch):
 
 
 def test_sparse_completion_matcher_rejects_cycles_and_shared_ownership():
-    from scorch.compiler.loopir import lower_llir as target
+    from scorch._core.compiler.loopir import lower_llir as target
 
     actual_cycle = []
     expected_cycle = []
@@ -491,9 +491,9 @@ def test_sparse_workspace_census_rejects_hidden_duplicate_effects(
 
     from copy import deepcopy
 
-    import scorch.compiler.llir_pass_manager as pass_manager
-    from scorch.compiler import llir
-    from scorch.compiler.llir_traversal import (
+    import scorch._core.compiler.llir_pass_manager as pass_manager
+    from scorch._core.compiler import llir
+    from scorch._core.compiler.llir_traversal import (
         LLIRRewriter,
         LLIRStatementSequence,
         LLIRTraversalContext,
@@ -778,7 +778,7 @@ def test_sparse_workspace_census_rejects_hidden_duplicate_effects(
 
 
 def _find_outer_row_loop(statements):
-    from scorch.compiler import llir
+    from scorch._core.compiler import llir
 
     for statement in statements:
         if (
@@ -802,9 +802,9 @@ def _reachable_completion_owners(root):
     alive across the comparison.
     """
 
-    from scorch.compiler import llir
-    from scorch.compiler.identity import AccessId, IndexId, SymbolId
-    from scorch.compiler.loopir.nodes import LoopIRNode
+    from scorch._core.compiler import llir
+    from scorch._core.compiler.identity import AccessId, IndexId, SymbolId
+    from scorch._core.compiler.loopir.nodes import LoopIRNode
 
     owners = []
     seen = set()
@@ -851,8 +851,8 @@ def test_pipeline_entry_header_mutation_fails_closed(monkeypatch, mutation):
     die at the completion boundary, not ride a shared snapshot through it.
     """
 
-    import scorch.compiler.llir_pass_manager as pass_manager
-    from scorch.compiler import llir
+    import scorch._core.compiler.llir_pass_manager as pass_manager
+    from scorch._core.compiler import llir
 
     original = pass_manager.insert_sparse_prefetch
     state = {"mutated": False}
@@ -898,8 +898,8 @@ def test_completion_reference_owns_no_pipeline_entry_state(monkeypatch):
     what makes an id intersection mean aliasing and nothing else.
     """
 
-    import scorch.compiler.llir_pass_manager as pass_manager
-    from scorch.compiler.loopir import lower_llir as target
+    import scorch._core.compiler.llir_pass_manager as pass_manager
+    from scorch._core.compiler.loopir import lower_llir as target
 
     entry_owners = []
     original_prefetch = pass_manager.insert_sparse_prefetch
@@ -943,7 +943,7 @@ def test_completion_reference_owns_no_pipeline_entry_state(monkeypatch):
 def test_completion_owner_capture_outlives_its_root():
     """The capture holds its objects, so their addresses cannot be reused."""
 
-    from scorch.compiler import llir
+    from scorch._core.compiler import llir
 
     root = [llir.Increment(var=llir.Var("pC0", llir.DataType.INT))]
     owners = _reachable_completion_owners(root)
@@ -961,7 +961,7 @@ def test_completion_owner_ids_report_a_shared_node():
     doing if it still detects the aliasing it exists to detect.
     """
 
-    from scorch.compiler import llir
+    from scorch._core.compiler import llir
 
     shared = llir.Var("pC0", llir.DataType.INT)
     left = _reachable_completion_owners([llir.Increment(var=shared)])
@@ -972,7 +972,7 @@ def test_completion_owner_ids_report_a_shared_node():
 def _first_tensor_access_metadata(root):
     """Find one exact metadata value without trusting recursive visitors."""
 
-    from scorch.compiler import llir
+    from scorch._core.compiler import llir
 
     seen = set()
     pending = [root]
@@ -996,7 +996,7 @@ def test_pass_visible_metadata_cannot_mutate_reference_identities(
 ):
     """A final metadata-identity edit must fail the exact completion check."""
 
-    import scorch.compiler.llir_pass_manager as pass_manager
+    import scorch._core.compiler.llir_pass_manager as pass_manager
 
     original = pass_manager.rewrite_dynamic_vector_accesses
     state = {"mutated": False}
@@ -1050,8 +1050,8 @@ def test_pass_cannot_mutate_shared_llir_enum_spelling(
 ):
     """Global enum singletons cannot make actual and expected drift together."""
 
-    import scorch.compiler.llir_pass_manager as pass_manager
-    from scorch.compiler import llir
+    import scorch._core.compiler.llir_pass_manager as pass_manager
+    from scorch._core.compiler import llir
 
     member = {
         "data_type": llir.DataType.INT,
@@ -1087,8 +1087,8 @@ def test_completion_enum_validation_is_cached_only_within_one_comparison(
 ):
     """Repeated enum leaves validate once, but no result survives the boundary."""
 
-    from scorch.compiler import llir
-    from scorch.compiler.loopir import lower_llir as target
+    from scorch._core.compiler import llir
+    from scorch._core.compiler.loopir import lower_llir as target
 
     enum_key = (llir.DataType, id(llir.DataType.INT))
     calls = []
@@ -1128,8 +1128,8 @@ def test_completion_enum_validation_is_cached_only_within_one_comparison(
 def test_pass_cannot_mutate_enum_identity_state(monkeypatch, tamper):
     """Enum member name and attribute-set state are pinned, not only values."""
 
-    import scorch.compiler.llir_pass_manager as pass_manager
-    from scorch.compiler import llir
+    import scorch._core.compiler.llir_pass_manager as pass_manager
+    from scorch._core.compiler import llir
 
     member = llir.DataType.INT64
     original_name = member._name_
@@ -1164,7 +1164,7 @@ def test_pass_cannot_mutate_enum_identity_state(monkeypatch, tamper):
 def test_enum_mutation_between_compiles_fails_the_next_compile():
     """No enum-validation state survives one compile into the next one."""
 
-    from scorch.compiler import llir
+    from scorch._core.compiler import llir
 
     def compile_once():
         return compile_cin_via_loopir(
@@ -1193,7 +1193,7 @@ def test_duplicated_outer_row_loop_fails_closed(monkeypatch, duplicate):
 
     from copy import deepcopy
 
-    import scorch.compiler.llir_pass_manager as pass_manager
+    import scorch._core.compiler.llir_pass_manager as pass_manager
 
     original = pass_manager.insert_sparse_prefetch
     state = {"done": False}
@@ -1231,8 +1231,8 @@ def test_structurally_identical_aliased_statement_fails_closed(monkeypatch):
     census can reject it.
     """
 
-    import scorch.compiler.llir_pass_manager as pass_manager
-    from scorch.compiler import llir
+    import scorch._core.compiler.llir_pass_manager as pass_manager
+    from scorch._core.compiler import llir
 
     original = pass_manager.rewrite_dynamic_vector_accesses
     state = {"done": False}
@@ -1269,8 +1269,8 @@ def test_structurally_identical_aliased_statement_fails_closed(monkeypatch):
 def test_sparse_completion_matcher_censuses_shared_empty_lists():
     """Only the interned empty tuple may be shared; empty lists may not."""
 
-    from scorch.compiler import llir
-    from scorch.compiler.loopir import lower_llir as target
+    from scorch._core.compiler import llir
+    from scorch._core.compiler.loopir import lower_llir as target
 
     def drain_loop(body):
         return llir.ForLoopAuto(
@@ -1294,8 +1294,8 @@ def test_sparse_completion_matcher_censuses_shared_empty_lists():
 def test_sparse_completion_matcher_rejects_self_containing_loop():
     """A node-level cycle (a loop whose body holds itself) is rejected."""
 
-    from scorch.compiler import llir
-    from scorch.compiler.loopir import lower_llir as target
+    from scorch._core.compiler import llir
+    from scorch._core.compiler.loopir import lower_llir as target
 
     cyclic = llir.ForLoopAuto(
         var=llir.Var("it", llir.DataType.CONST_AUTO_REF),
@@ -1324,7 +1324,7 @@ def test_dynamic_vector_rewrite_is_idempotent_on_b1(monkeypatch):
     holds) or the completion boundary rejects the drift.
     """
 
-    import scorch.compiler.llir_pass_manager as pass_manager
+    import scorch._core.compiler.llir_pass_manager as pass_manager
 
     original = pass_manager.rewrite_dynamic_vector_accesses
 
@@ -1765,7 +1765,7 @@ def test_hand_built_b1_program_lowers_and_matches_pipeline_source():
         result_shape=(4, 5),
         compile_options=CompileOptions.from_environment(environ={}),
     )
-    from scorch.ops import _lower_generated_llir
+    from scorch._core.ops import _lower_generated_llir
 
     options = CompileOptions.from_environment(environ={})
     cpp = _lower_generated_llir(function, options, CompilationContext(options)).text
@@ -1880,7 +1880,7 @@ def build_mixed_leaf_broadcast_cin(rank3=False, dtype=torch.float32):
 def test_mixed_leaf_target_checks_graph_before_reading_result_name(monkeypatch):
     """A malformed declaration cannot escape before the B2 graph guard."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     original = lower_llir_module._DenseDomainMixedLowering.raw_loop_statements
 
@@ -2075,7 +2075,7 @@ def test_mixed_leaf_source_is_route_stable_and_erases_to_base():
         )
         sources.add(kernel.cpp_source)
         if kernel.schedule is not None:
-            from scorch.compiler.loopir.schedule_passes import erase_schedule
+            from scorch._core.compiler.loopir.schedule_passes import erase_schedule
 
             verify_scheduled_loopir(kernel.schedule)
             assert canonical_program_dump(
@@ -2334,7 +2334,7 @@ def test_mixed_leaf_hand_built_program_matches_pipeline_source():
         result_shape=(4, 5),
         compile_options=CompileOptions.from_environment(environ={}),
     )
-    from scorch.ops import _lower_generated_llir
+    from scorch._core.ops import _lower_generated_llir
 
     options = CompileOptions.from_environment(environ={})
     cpp = _lower_generated_llir(function, options, CompilationContext(options)).text

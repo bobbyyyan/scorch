@@ -1,7 +1,7 @@
 import torch
 
 from scorch import STensor, einsum
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     ForAll,
     IndexVar,
     Operation,
@@ -10,9 +10,9 @@ from scorch.compiler.cin import (
     Where,
     Workspace,
 )
-from scorch.compiler.cin_lowerer import CINLowerer
-from scorch.compiler.codegen import LLIRLowerer
-from scorch.compiler.scheduler import Scheduler
+from scorch._core.compiler.cin_lowerer import CINLowerer
+from scorch._core.compiler.codegen import LLIRLowerer
+from scorch._core.compiler.scheduler import Scheduler
 
 
 def _lower_to_cpp(cin_stmt) -> str:

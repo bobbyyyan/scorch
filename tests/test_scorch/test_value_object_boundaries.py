@@ -4,7 +4,7 @@ import warnings
 import pytest
 import torch
 
-import scorch.ops as ops
+import scorch._core.ops as ops
 from scorch import (
     CompileSpecError,
     ScorchError,
@@ -23,7 +23,7 @@ from scorch import (
     TensorValidationError,
     parse_format,
 )
-from scorch.utils import parse_format as utils_parse_format
+from scorch._core.utils import parse_format as utils_parse_format
 
 
 def _dense_storage(
@@ -315,7 +315,7 @@ def test_a_kernel_result_with_repeated_coordinates_is_still_rejected():
     """Only a caller's storage is repaired. The same defect in a kernel's result means the
     compiler emitted something wrong, so with result validation on -- as the suite runs,
     tests/conftest.py -- it is an error."""
-    from scorch import storage as storage_module
+    from scorch._core import storage as storage_module
 
     assert storage_module._VALIDATE_KERNEL_RESULTS[0] is True
     layout = TensorLayout.from_physical_shape((2, 3), "ds", index_dtype=torch.int64)

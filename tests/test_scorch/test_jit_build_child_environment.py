@@ -1,7 +1,7 @@
 """The environment a kernel build's compiler and linker run in.
 
 A kernel is built by two programs, the compiler and then the linker driver
-(``scorch.utils._compile_generated_kernel``), each started with exactly
+(``scorch._core.utils._compile_generated_kernel``), each started with exactly
 ``KernelBuildOptions.build_child_environment``, the closed environment the toolchain
 identity keys on. Nothing of this process's environment reaches them: not a variable the
 snapshot did not take, and not a sanitizer runtime's (``LD_PRELOAD``,
@@ -18,8 +18,8 @@ import shlex
 import sys
 from pathlib import Path
 
-import scorch.utils as utils  # type: ignore[import-untyped]
-from scorch.compiler.compile_options import (  # type: ignore[import-untyped]
+import scorch._core.utils as utils  # type: ignore[import-untyped]
+from scorch._core.compiler.compile_options import (  # type: ignore[import-untyped]
     CompileOptions,
 )
 

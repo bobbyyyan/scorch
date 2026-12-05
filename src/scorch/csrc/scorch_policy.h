@@ -7,7 +7,7 @@
 //
 //   * JIT codegen (compiler/codegen.py): the generated kernels call these two
 //     helpers. scorch/csrc/header.h — the packaged JIT preamble — includes this
-//     file, and src/scorch/utils.py expands both resources into one self-contained
+//     file, and src/scorch/_core/utils.py expands both resources into one self-contained
 //     translation unit. The codegen flop path
 //     passes SCORCH_GRAIN_CODEGEN_SPGEMM; A_nnz sites use the SCORCH_GRAIN_DEFAULT
 //     default arg.
@@ -42,7 +42,7 @@
 //     running the autotune — the defaults below, tuned on the i9-14900K, apply
 //     and this header compiles standalone. This is the always-safe fallback.
 //
-// CACHE NOTE: the JIT kernel cache key (_kernel_name in src/scorch/utils.py) folds
+// CACHE NOTE: the JIT kernel cache key (_kernel_name in src/scorch/_core/utils.py) folds
 // in the text of THIS file and the tuned header, so retuning busts stale .so's.
 // The prebuilt scorch_ops is rebuilt by the autotune, so it picks up new values
 // directly.

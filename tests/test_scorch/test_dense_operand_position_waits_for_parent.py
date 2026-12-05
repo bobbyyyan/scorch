@@ -47,11 +47,11 @@ from typing import Dict, List
 import pytest
 import torch
 
-from scorch.compiler import llir
-from scorch.compiler.cin import ForAll, IndexVar, TensorAssign, TensorVar
-from scorch.compiler.cin_lowerer import CINLowerer
-from scorch.compiler.codegen import LLIRLowerer
-from scorch.compiler.iter_lattice import _declarable_now, _parents_first
+from scorch._core.compiler import llir
+from scorch._core.compiler.cin import ForAll, IndexVar, TensorAssign, TensorVar
+from scorch._core.compiler.cin_lowerer import CINLowerer
+from scorch._core.compiler.codegen import LLIRLowerer
+from scorch._core.compiler.iter_lattice import _declarable_now, _parents_first
 from tests.test_scorch.generated_kernel_support import without_push_pop_macro
 from tests.test_scorch.level_array_support import emitted_einsum_cpp
 
@@ -322,7 +322,7 @@ def _child(formats, dtype_name):
     """Run in the child: both inputs through the public call, judged; one JSON row."""
 
     import scorch
-    from scorch import ops
+    from scorch._core import ops
     from tests.test_scorch.level_array_support import (
         assert_matches,
         logical_dense,

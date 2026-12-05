@@ -17,7 +17,7 @@ import pytest
 import torch
 
 import scorch
-from scorch.stensor import STensor
+from scorch._core.stensor import STensor
 
 
 def sparse(dense, name, fmt):

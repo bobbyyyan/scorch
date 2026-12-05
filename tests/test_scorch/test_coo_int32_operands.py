@@ -30,9 +30,9 @@ import torch
 
 import scorch
 import scorch_ops
-from scorch import ops
-from scorch.prebuilt_kernels import resolve_prebuilt_matmul
-from scorch.stensor import STensor
+from scorch._core import ops
+from scorch._core.prebuilt_kernels import resolve_prebuilt_matmul
+from scorch._core.stensor import STensor
 
 ROWS, INNER, COLS = 37, 29, 23
 

@@ -39,8 +39,8 @@ from dataclasses import replace
 import pytest
 import torch
 
-from scorch.compiler import llir
-from scorch.compiler.cin import (
+from scorch._core.compiler import llir
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -48,31 +48,31 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.llir_traversal import (
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.llir_traversal import (
     LLIRRewriter,
     LLIRStatementSequence,
     LLIRTraversalContext,
 )
-from scorch.compiler.loopir.levels import (
+from scorch._core.compiler.loopir.levels import (
     CompressedLevel,
     LevelTensorStorage,
 )
-from scorch.compiler.loopir.lower_cin import LoopIRLoweringError
-from scorch.compiler.loopir.lower_llir import LoopIRTargetError
-from scorch.compiler.loopir.nodes import LevelKind
-from scorch.compiler.loopir.oracle import run_program
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.loopir.lower_cin import LoopIRLoweringError
+from scorch._core.compiler.loopir.lower_llir import LoopIRTargetError
+from scorch._core.compiler.loopir.nodes import LevelKind
+from scorch._core.compiler.loopir.oracle import run_program
+from scorch._core.compiler.loopir.pipeline import (
     compile_cin_via_loopir,
     execute_cin_via_loopir,
     legacy_generated_cpp,
 )
-from scorch.compiler.loopir.printer import canonical_program_dump
-from scorch.compiler.loopir.schedule_passes import erase_schedule
-from scorch.compiler.loopir.verifier import verify_program
-from scorch.compiler.scheduler import Schedule
-from scorch.storage import TensorIndex
-from scorch.stensor import STensor
+from scorch._core.compiler.loopir.printer import canonical_program_dump
+from scorch._core.compiler.loopir.schedule_passes import erase_schedule
+from scorch._core.compiler.loopir.verifier import verify_program
+from scorch._core.compiler.scheduler import Schedule
+from scorch._core.storage import TensorIndex
+from scorch._core.stensor import STensor
 from tests.test_scorch.loopir_executed_programs import (
     assert_program_matches_pytorch,
 )
@@ -408,7 +408,7 @@ def test_target_uses_no_layout_string_or_rendered_name_discovery():
     import inspect
     import textwrap
 
-    from scorch.compiler.loopir import lower_llir
+    from scorch._core.compiler.loopir import lower_llir
 
     source = textwrap.dedent(
         inspect.getsource(lower_llir._OrderedKeySparseWorkspaceLowering)
@@ -528,7 +528,7 @@ def final_metadata(root):
 def install_hostile_pass(monkeypatch, tamper):
     """Run the real dynamic-vector pass, then let ``tamper`` corrupt its result."""
 
-    import scorch.compiler.llir_pass_manager as pass_manager
+    import scorch._core.compiler.llir_pass_manager as pass_manager
 
     original = pass_manager.rewrite_dynamic_vector_accesses
     state = {"changed": False}
@@ -997,7 +997,7 @@ def test_ordered_key_completion_rejects_workspace_effect_tampering(
 ):
     """Managed passes cannot change or relocate any workspace-owned effect."""
 
-    import scorch.compiler.llir_pass_manager as pass_manager
+    import scorch._core.compiler.llir_pass_manager as pass_manager
 
     original = pass_manager.rewrite_dynamic_vector_accesses
     state = {"changed": False}
@@ -1025,7 +1025,7 @@ def test_ordered_key_completion_rejects_legacy_atomic_ancestor_mutation(
 ):
     """Every codegen-active field of an enclosing loop is checkpointed."""
 
-    import scorch.compiler.llir_pass_manager as pass_manager
+    import scorch._core.compiler.llir_pass_manager as pass_manager
 
     original = pass_manager.rewrite_dynamic_vector_accesses
 
@@ -1076,7 +1076,7 @@ def test_ordered_key_completion_rejects_legacy_atomic_ancestor_mutation(
 def test_ordered_key_completion_rejects_enclosing_openmp_mutation(monkeypatch):
     """An enclosing loop cannot acquire a parallel discipline after the fact."""
 
-    import scorch.compiler.llir_pass_manager as pass_manager
+    import scorch._core.compiler.llir_pass_manager as pass_manager
 
     original = pass_manager.rewrite_dynamic_vector_accesses
 
@@ -1131,7 +1131,7 @@ def test_ordered_key_completion_rejects_final_metadata_mutation(monkeypatch, fie
     moved both sides at once -- the comparison accepted its own corruption.
     """
 
-    from scorch.compiler.identity import AccessId, IndexId, SymbolId
+    from scorch._core.compiler.identity import AccessId, IndexId, SymbolId
 
     identities = {"access_id": AccessId, "tensor_id": SymbolId}
 
@@ -1271,7 +1271,7 @@ def test_exact_completion_comparator_rejects_shared_statement_lists():
     is therefore locked directly, on a pair that differs in ownership alone.
     """
 
-    from scorch.compiler.loopir.lower_llir import _exact_sparse_completion_matches
+    from scorch._core.compiler.loopir.lower_llir import _exact_sparse_completion_matches
 
     def leaf():
         return [llir.Comment("shared"), llir.BlankLine()]
@@ -1296,7 +1296,7 @@ def test_exact_completion_comparator_rejects_shared_statement_lists():
 def test_ordered_key_checkpoint_never_runs_foreign_object_hooks(monkeypatch):
     """Malformed managed state is rejected without invoking its callbacks."""
 
-    import scorch.compiler.llir_pass_manager as pass_manager
+    import scorch._core.compiler.llir_pass_manager as pass_manager
 
     original = pass_manager.rewrite_dynamic_vector_accesses
     calls = []
@@ -1369,8 +1369,8 @@ def test_ordered_key_checkpoint_shares_no_forgeable_state_with_the_pipeline():
 
     from enum import Enum
 
-    from scorch.compiler.identity import AccessId, IndexId, SymbolId
-    from scorch.compiler.loopir import lower_llir
+    from scorch._core.compiler.identity import AccessId, IndexId, SymbolId
+    from scorch._core.compiler.loopir import lower_llir
 
     captured = {}
 
@@ -2084,7 +2084,7 @@ def test_the_shipped_plan_refusal_is_a_plan_diagnostic_not_a_defect_code(
     also means there is no shipped text to compare the new compiler's with.
     """
 
-    from scorch.compiler.diagnostics import InvalidSchedule
+    from scorch._core.compiler.diagnostics import InvalidSchedule
 
     operand_fmt, result_fmt, operand_indices, result_indices, shape = cell
     result_shape = tuple(shape[operand_indices.index(c)] for c in result_indices)
@@ -2223,7 +2223,7 @@ def test_post_assembly_drain_duplication_is_rejected(monkeypatch):
     the post-checkpoint window that a change elsewhere could plausibly reach.
     """
 
-    import scorch.compiler.torch_cpp_abi as torch_cpp_abi
+    import scorch._core.compiler.torch_cpp_abi as torch_cpp_abi
 
     original = torch_cpp_abi.TorchCppKernelABI.assemble_function
     state = {"duplicated": False}
@@ -2253,7 +2253,7 @@ def test_post_assembly_statement_substitution_is_rejected(monkeypatch):
     verification forward requires the same objects, not merely equal ones.
     """
 
-    import scorch.compiler.torch_cpp_abi as torch_cpp_abi
+    import scorch._core.compiler.torch_cpp_abi as torch_cpp_abi
 
     original = torch_cpp_abi.TorchCppKernelABI.assemble_function
     state = {"substituted": False}
@@ -2290,7 +2290,7 @@ def test_a_post_assembly_completion_stage_is_rejected(monkeypatch):
     ``test_no_completion_stage_constructs_a_new_function``.
     """
 
-    from scorch.compiler.loopir import lower_llir
+    from scorch._core.compiler.loopir import lower_llir
 
     original = lower_llir._TargetLowering.complete_relayout
     state = {"rewrapped": False}
@@ -2495,7 +2495,7 @@ def test_ordered_key_completion_rejects_pre_pipeline_mutation(monkeypatch):
     already-detached reference.
     """
 
-    from scorch.compiler.loopir import lower_llir
+    from scorch._core.compiler.loopir import lower_llir
 
     original = lower_llir._ordered_key_expected_checkpoint
     state = {"mutated": False}
@@ -2536,7 +2536,7 @@ def test_for_loop_update_is_the_only_non_sequence_assign_position():
     import collections.abc
     import typing
 
-    from scorch.compiler.llir_traversal import SUPPORTED_LLIR_NODE_TYPES
+    from scorch._core.compiler.llir_traversal import SUPPORTED_LLIR_NODE_TYPES
 
     sequence_origins = {
         list,
@@ -2595,12 +2595,12 @@ def test_the_expected_body_mirror_reproduces_the_shared_pass():
 
     from enum import Enum
 
-    from scorch.compiler.dynamic_vector_access_pass import (
+    from scorch._core.compiler.dynamic_vector_access_pass import (
         DYNAMIC_VECTOR_ACCESS_CONTEXT,
         rewrite_dynamic_vector_accesses,
     )
-    from scorch.compiler.llir_traversal import SUPPORTED_LLIR_NODE_TYPES
-    from scorch.compiler.loopir import lower_llir
+    from scorch._core.compiler.llir_traversal import SUPPORTED_LLIR_NODE_TYPES
+    from scorch._core.compiler.loopir import lower_llir
 
     node_types = frozenset(SUPPORTED_LLIR_NODE_TYPES)
     #: Typed values a statement can HOLD, as opposed to statements themselves.
@@ -2719,7 +2719,7 @@ def test_the_expected_body_mirror_reproduces_the_shared_pass():
 def _last_completion_stage_tamper(monkeypatch, tamper):
     """Run ``tamper`` on the function the last completion stage returns."""
 
-    from scorch.compiler.loopir import lower_llir
+    from scorch._core.compiler.loopir import lower_llir
 
     original = lower_llir._TargetLowering.complete_relayout
     state = {"landed": False}
@@ -2796,7 +2796,7 @@ def test_post_assembly_function_subclass_is_rejected(monkeypatch):
     is pinned at the boundary with the family's own defect code.
     """
 
-    import scorch.compiler.torch_cpp_abi as torch_cpp_abi
+    import scorch._core.compiler.torch_cpp_abi as torch_cpp_abi
 
     subclass = type("SubclassedFunction", (llir.Function,), {})
     original = torch_cpp_abi.TorchCppKernelABI.assemble_function
@@ -2827,7 +2827,7 @@ def test_the_completion_comparison_runs_exactly_once_per_compile(monkeypatch):
     what keeps the boundary inside its compile-latency ceiling.
     """
 
-    from scorch.compiler.loopir import lower_llir
+    from scorch._core.compiler.loopir import lower_llir
 
     original = lower_llir._exact_sparse_completion_matches
     calls = []
@@ -2849,7 +2849,7 @@ def test_the_completion_comparison_runs_exactly_once_per_compile(monkeypatch):
 def _install_hostile_completion_stage(monkeypatch, tamper):
     """Let ``tamper`` corrupt the function the LAST completion stage returns."""
 
-    from scorch.compiler.loopir import lower_llir
+    from scorch._core.compiler.loopir import lower_llir
 
     original = lower_llir._TargetLowering.complete_relayout
     state = {"landed": False}
@@ -3010,7 +3010,7 @@ def test_no_completion_stage_constructs_a_new_function():
     import inspect
     import textwrap
 
-    from scorch.compiler.loopir import lower_llir
+    from scorch._core.compiler.loopir import lower_llir
 
     for name in ("_complete_result_tile_impl", "_complete_relayout_impl"):
         source = textwrap.dedent(inspect.getsource(getattr(lower_llir, name)))
@@ -3054,8 +3054,8 @@ def test_the_signature_reference_is_the_abis_own_authority():
     assembled function's own state.
     """
 
-    from scorch.compiler.torch_cpp_abi import KernelTensorABI, TorchCppKernelABI
-    from scorch.format import LevelType
+    from scorch._core.compiler.torch_cpp_abi import KernelTensorABI, TorchCppKernelABI
+    from scorch._core.format import LevelType
 
     abi = TorchCppKernelABI(
         result_shape=(4, 5),
@@ -3123,8 +3123,8 @@ def test_completion_comparator_handles_the_result_storage_marker():
     comparator would accept a marker that says something else.
     """
 
-    from scorch.compiler.identity import SymbolId
-    from scorch.compiler.loopir.lower_llir import _exact_sparse_completion_matches
+    from scorch._core.compiler.identity import SymbolId
+    from scorch._core.compiler.loopir.lower_llir import _exact_sparse_completion_matches
 
     def marker(
         tensor=7,
@@ -3190,8 +3190,8 @@ def test_panel_comparator_handles_the_result_storage_marker():
     type but not another cannot pass it.
     """
 
-    from scorch.compiler.identity import SymbolId
-    from scorch.compiler.loopir.lower_llir import _TargetLowering
+    from scorch._core.compiler.identity import SymbolId
+    from scorch._core.compiler.loopir.lower_llir import _TargetLowering
 
     matches = _TargetLowering._exact_panel_state_matches
 
@@ -3238,7 +3238,7 @@ def test_panel_comparator_handles_the_result_storage_marker():
     # whichever types declare the field are the types that must compare.
     from typing import get_type_hints
 
-    from scorch.compiler.llir_traversal import SUPPORTED_LLIR_NODE_TYPES
+    from scorch._core.compiler.llir_traversal import SUPPORTED_LLIR_NODE_TYPES
 
     carriers = {
         node_type

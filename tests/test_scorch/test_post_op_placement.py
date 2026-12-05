@@ -34,9 +34,9 @@ from typing import List
 import pytest
 import torch
 
-from scorch import ops
-from scorch.compiler import llir
-from scorch.compiler.cin import (
+from scorch._core import ops
+from scorch._core.compiler import llir
+from scorch._core.compiler.cin import (
     ForAll,
     IndexVar,
     PostOp,
@@ -44,11 +44,11 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.cin_lowerer import CINLowerer, _result_tensor_abi_assembler
-from scorch.compiler.codegen import LLIRLowerer
-from scorch.compiler.torch_cpp_abi import ResultTensorAssembler
+from scorch._core.compiler.cin_lowerer import CINLowerer, _result_tensor_abi_assembler
+from scorch._core.compiler.codegen import LLIRLowerer
+from scorch._core.compiler.torch_cpp_abi import ResultTensorAssembler
 from scorch.exceptions import ScorchError, defect_code
-from scorch.format import LevelType
+from scorch._core.format import LevelType
 from tests.test_scorch.level_array_support import emitted_einsum_cpp
 
 D, S = LevelType.DENSE, LevelType.COMPRESSED
@@ -59,8 +59,9 @@ SPARSE_EXTRA = "post_op_extra_tensor_sparse_result"
 _PRELUDE = """
 import torch
 import scorch
-from scorch import STensor, ops
-from scorch.compiler.cin import PostOp, PostOps
+from scorch import STensor
+from scorch._core import ops
+from scorch._core.compiler.cin import PostOp, PostOps
 from scorch.exceptions import defect_code
 
 torch.manual_seed(0)
@@ -492,12 +493,12 @@ def test_a_copy_out_that_reaches_every_cell_applies_them_as_it_writes() -> None:
     """
 
     lines = _child("""
-        from scorch.compiler.cin import (
+        from scorch._core.compiler.cin import (
             ForAll, IndexVar, Operation, TensorAssign, TensorVar, Where, Workspace)
-        from scorch.compiler.cin_lowerer import CINLowerer
-        from scorch.compiler.codegen import LLIRLowerer
-        from scorch.compiler.compilation_context import CompilationContext
-        from scorch.compiler.compile_options import CompileOptions
+        from scorch._core.compiler.cin_lowerer import CINLowerer
+        from scorch._core.compiler.codegen import LLIRLowerer
+        from scorch._core.compiler.compilation_context import CompilationContext
+        from scorch._core.compiler.compile_options import CompileOptions
 
         options = CompileOptions.from_environment()
         f64 = torch.float64

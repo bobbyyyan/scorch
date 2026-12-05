@@ -1,6 +1,6 @@
 """A cached call plan must be indistinguishable from the path it replaces.
 
-``scorch.plan`` lets a repeated CSR x dense product skip resolution, the tiling
+``scorch._core.plan`` lets a repeated CSR x dense product skip resolution, the tiling
 selector, index validation and argument marshalling by holding them in a native
 plan object (``csrc/plan.h``). That is only legitimate if a planned call returns
 exactly what the ordinary dispatch would have returned, if the plan declines
@@ -22,8 +22,8 @@ import torch
 import scorch
 import scorch_ops
 from scorch import STensor
-from scorch import plan as plan_mod
-from scorch.plan import (
+from scorch._core import plan as plan_mod
+from scorch._core.plan import (
     MAX_FRUITLESS_DECLINES,
     MAX_PLANS_PER_OPERAND,
     plans_of,
@@ -308,7 +308,7 @@ def test_every_resolvable_csr_dense_symbol_has_a_plan_kind():
     This states the distinction the table cannot. Only the float dtypes are required
     to be plannable; int32/int64 resolve reference SpMMs that have no plan by design.
     """
-    from scorch import prebuilt_kernels as pk
+    from scorch._core import prebuilt_kernels as pk
 
     (spec,) = [
         candidate
@@ -1047,7 +1047,7 @@ def test_a_tiled_verdict_is_carried_into_the_plan():
     wins on this machine's cache. The shape still has to pass the gate, or the
     ordinary path runs v2 and there is no verdict to carry.
     """
-    from scorch import tiling
+    from scorch._core import tiling
 
     a, dense = scattered_csr(TILED_ROWS, TILED_DEGREE, seed=21)
     b = dense_rhs(TILED_ROWS, TILED_N, seed=22)
@@ -1092,7 +1092,7 @@ def test_a_memo_entry_the_gate_rejects_leaves_the_plan_on_v2():
     ordinary path running v2 -- bit-different output (4.8e-06 on a 400x400) from a
     path that is supposed to be indistinguishable.
     """
-    from scorch import tiling
+    from scorch._core import tiling
 
     a, dense = scattered_csr(TILED_ROWS, TILED_DEGREE, seed=25)
     narrow = 8  # B is now 25 KiB: under the forced LLC, so the gate says no
@@ -1131,7 +1131,7 @@ def test_a_memo_entry_the_gate_rejects_leaves_the_plan_on_v2():
 
 def test_a_v2_verdict_keeps_the_plan_on_v2():
     """The same shape with the selector's usual verdict stays on v2."""
-    from scorch import tiling
+    from scorch._core import tiling
 
     a, _ = random_csr(400, 400, 0.1, seed=23)
     b = dense_rhs(400, 32, seed=24)
@@ -1267,7 +1267,7 @@ def test_torch_operand_planned_output_is_bit_identical(
 def test_python_probe_serves_a_torch_operand_too():
     """The probe in the Python function, which a build without the C entry point uses,
     must serve the same plan."""
-    from scorch import ops
+    from scorch._core import ops
 
     a, _ = torch_csr(64, 64, 0.05)
     b = dense_rhs(64, 8)
@@ -1425,7 +1425,7 @@ needs_c_entry = pytest.mark.skipif(
 @pytest.fixture
 def installer_keys(monkeypatch):
     """The key of every call that reaches plan.install from ops.matmul."""
-    from scorch import ops
+    from scorch._core import ops
 
     keys = []
     real = ops._plan_install

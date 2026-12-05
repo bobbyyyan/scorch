@@ -23,8 +23,8 @@ import pytest
 import torch
 
 import scorch
-from scorch.prebuilt_kernels import resolve_prebuilt_matmul
-from scorch.stensor import STensor
+from scorch._core.prebuilt_kernels import resolve_prebuilt_matmul
+from scorch._core.stensor import STensor
 
 pytest.importorskip("scorch_ops")
 

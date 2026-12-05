@@ -63,7 +63,7 @@ def _assert_compiled_here() -> None:
     if not cache_value:
         raise AssertionError("SCORCH_CACHE_DIR must point to a fresh CI directory")
     if sys.modules["scorch_ops"] is not scorch_ops or scorch_ops is not (
-        scorch._native.load()
+        scorch._core._native.load()
     ):
         raise AssertionError("import scorch_ops does not bind the compiled module")
     library = Path(scorch_ops.__file__).resolve()
@@ -75,7 +75,7 @@ def _assert_compiled_here() -> None:
     identity = json.loads((build / "build.json").read_text(encoding="utf-8"))
     if identity["torch"][0] != str(torch.__version__):
         raise AssertionError(f"scorch_ops was compiled for torch {identity['torch']}")
-    for name, contents in scorch._native.native_files():
+    for name, contents in scorch._core._native.native_files():
         if (build / "src" / name).read_bytes() != contents:
             raise AssertionError(f"the build compiled a csrc/{name} not installed")
 
@@ -142,8 +142,8 @@ def _assert_workspace_pool_kernel() -> None:
     """A kernel that holds a coordinate-list workspace pool builds from the installed
     package: code generation reads csrc/workspace_pool.h at run time and places it in
     the kernel's own source, ahead of the function."""
-    from scorch import ops
-    from scorch.compiler.cin import (
+    from scorch._core import ops
+    from scorch._core.compiler.cin import (
         ForAll,
         IndexVar,
         Operation,

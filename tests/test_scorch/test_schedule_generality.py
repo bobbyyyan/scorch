@@ -4,8 +4,8 @@ import pytest
 import torch
 
 from scorch import STensor, einsum
-from scorch.compiler import llir
-from scorch.compiler.cin import (
+from scorch._core.compiler import llir
+from scorch._core.compiler.cin import (
     ForAll,
     IndexVar,
     Operation,
@@ -13,17 +13,17 @@ from scorch.compiler.cin import (
     TensorVar,
     Where,
 )
-from scorch.compiler.cin_lowerer import CINLowerer
-from scorch.compiler.codegen import LLIRLowerer
-from scorch.compiler.diagnostics import UnsupportedFeature
-from scorch.compiler.identity import AccessId, IndexId, SymbolId  # type: ignore[import-untyped]
-from scorch.compiler.legacy_cin_adapter import legacy_cin_working_copy
-from scorch.compiler.llir_traversal import (  # type: ignore[import-untyped]
+from scorch._core.compiler.cin_lowerer import CINLowerer
+from scorch._core.compiler.codegen import LLIRLowerer
+from scorch._core.compiler.diagnostics import UnsupportedFeature
+from scorch._core.compiler.identity import AccessId, IndexId, SymbolId  # type: ignore[import-untyped]
+from scorch._core.compiler.legacy_cin_adapter import legacy_cin_working_copy
+from scorch._core.compiler.llir_traversal import (  # type: ignore[import-untyped]
     LLIRTraversalContext,
     LLIRTraversalError,
     LLIRWalker,
 )
-from scorch.compiler.schedule_lowerer import (  # type: ignore[import-untyped]
+from scorch._core.compiler.schedule_lowerer import (  # type: ignore[import-untyped]
     _contains_tensor_access,
     _is_operand_prefetch_guard,
     _matches_tensor_access,
@@ -31,11 +31,11 @@ from scorch.compiler.schedule_lowerer import (  # type: ignore[import-untyped]
     _rewrite_expr_access,
     _rewrite_stmt_accesses,
 )
-from scorch.compiler.sparse_prefetch_pass import (  # type: ignore[import-untyped]
+from scorch._core.compiler.sparse_prefetch_pass import (  # type: ignore[import-untyped]
     SPARSE_PREFETCH_CONTEXT,
     insert_sparse_prefetch,
 )
-from scorch.compiler.scheduler import (
+from scorch._core.compiler.scheduler import (
     Schedule,
     Scheduler,
     TileSpec,

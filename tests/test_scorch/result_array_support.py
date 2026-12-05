@@ -1,5 +1,5 @@
 """Structural checks of a generated kernel's reads through its call and of its result
-arrays, as csrc/kernel_runtime.h spells them and scorch.compiler.torch_cpp_abi builds
+arrays, as csrc/kernel_runtime.h spells them and scorch._core.compiler.torch_cpp_abi builds
 them in LLIR.
 
 A result array is two statements::
@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from typing import Tuple, cast
 
-from scorch.compiler import llir  # type: ignore[import-untyped]
+from scorch._core.compiler import llir  # type: ignore[import-untyped]
 
 KERNEL_CALL = llir.KERNEL_CALL
 

@@ -6,15 +6,15 @@ from typing import Callable, List, NoReturn, Sequence, Set, Tuple, cast
 
 import pytest
 
-from scorch.compiler import llir  # type: ignore[import-untyped]
-import scorch.compiler.llir_pass_manager as pass_manager_module  # type: ignore[import-untyped]
-from scorch.compiler.identity import AccessId, IndexId, SymbolId  # type: ignore[import-untyped]
-from scorch.compiler.dense_pointer_hoist_pass import (  # type: ignore[import-untyped]
+from scorch._core.compiler import llir  # type: ignore[import-untyped]
+import scorch._core.compiler.llir_pass_manager as pass_manager_module  # type: ignore[import-untyped]
+from scorch._core.compiler.identity import AccessId, IndexId, SymbolId  # type: ignore[import-untyped]
+from scorch._core.compiler.dense_pointer_hoist_pass import (  # type: ignore[import-untyped]
     DENSE_POINTER_HOIST_TRAVERSAL_CONTEXT,
     DensePointerHoistContext,
     hoist_dense_pointers,
 )
-from scorch.compiler.llir_pass_manager import (  # type: ignore[import-untyped]
+from scorch._core.compiler.llir_pass_manager import (  # type: ignore[import-untyped]
     DEBUG_LLIR_PASS_OPTIONS,
     DENSE_POINTER_HOIST_PASS,
     LLIRPassArtifactType,
@@ -29,9 +29,9 @@ from scorch.compiler.llir_pass_manager import (  # type: ignore[import-untyped]
     PRODUCTION_LLIR_PASS_OPTIONS,
     DensePointerHoistPassSpec,
 )
-from scorch.compiler.codegen import LLIRLowerer  # type: ignore[import-untyped]
-from scorch.compiler.diagnostics import CodegenError  # type: ignore[import-untyped]
-from scorch.compiler.llir_traversal import (  # type: ignore[import-untyped]
+from scorch._core.compiler.codegen import LLIRLowerer  # type: ignore[import-untyped]
+from scorch._core.compiler.diagnostics import CodegenError  # type: ignore[import-untyped]
+from scorch._core.compiler.llir_traversal import (  # type: ignore[import-untyped]
     LLIRRewriter,
     LLIRTraversalContext,
     LLIRTraversalDiagnostic,

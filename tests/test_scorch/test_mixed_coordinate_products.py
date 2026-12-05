@@ -19,9 +19,9 @@ import torch
 
 import scorch
 from scorch import STensor, einsum
-from scorch.compiler.diagnostics import UnsupportedFeature
-from scorch.format import LevelFormat, LevelType
-from scorch.ops import _without_mixed_coordinate_levels
+from scorch._core.compiler.diagnostics import UnsupportedFeature
+from scorch._core.format import LevelFormat, LevelType
+from scorch._core.ops import _without_mixed_coordinate_levels
 
 ATOL = 1e-3
 RTOL = 1e-3

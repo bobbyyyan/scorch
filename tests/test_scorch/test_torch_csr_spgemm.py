@@ -23,7 +23,7 @@ import torch
 
 import scorch
 import scorch_ops
-from scorch import ops
+from scorch._core import ops
 
 warnings.filterwarnings("ignore", message=".*Sparse.*")
 
@@ -354,7 +354,7 @@ def test_a_forced_schedule_is_not_served_by_the_c_entry():
 
 
 def test_serve_flags_follow_the_registry():
-    from scorch.prebuilt_kernels import csr_csr_symbol
+    from scorch._core.prebuilt_kernels import csr_csr_symbol
 
     for dtype, suffix in (
         (torch.float32, "f32"),
@@ -397,7 +397,7 @@ def check_csc(result, a, b):
 
 
 def no_schedule_options():
-    from scorch.compiler.compile_options import CompileOptions
+    from scorch._core.compiler.compile_options import CompileOptions
 
     options = CompileOptions.from_environment()
     assert options.requested_schedule is None
@@ -405,7 +405,7 @@ def no_schedule_options():
 
 
 def no_schedule_context():
-    from scorch.compiler.compilation_context import CompilationContext
+    from scorch._core.compiler.compilation_context import CompilationContext
 
     options = no_schedule_options()
     return {"_compile_options": options, "_compilation_context": CompilationContext(options)}
@@ -518,8 +518,8 @@ def test_a_result_format_asks_for_scorchs_form(fmt):
     """format= names scorch's form: an STensor in that format, as on every other route, or
     for a dense format the dense torch tensor matmul returns for one; the same with
     output_format=, read as format=."""
-    from scorch.format import parse_format
-    from scorch.stensor import STensor
+    from scorch._core.format import parse_format
+    from scorch._core.stensor import STensor
 
     a, b = keyword_operands()
     want = reference(a, b)
@@ -537,7 +537,7 @@ def test_a_result_format_asks_for_scorchs_form(fmt):
 def test_a_schedule_asks_for_scorchs_form():
     """A schedule, as schedule= or forced by the context, and with a keyword that would leave
     torch's type: an STensor, the generated kernel's under that schedule."""
-    from scorch.stensor import STensor
+    from scorch._core.stensor import STensor
 
     a, b = keyword_operands()
     want = reference(a, b)

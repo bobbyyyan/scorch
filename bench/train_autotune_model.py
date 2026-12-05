@@ -41,24 +41,24 @@ REPO = os.path.dirname(HERE)
 sys.path.insert(0, os.path.join(REPO, "src"))
 # CANONICAL feature/walker definitions live in the shipped package -> import them so
 # training and the tiling.py runtime predictor are byte-identical (no train/serve drift).
-from scorch.tiling import (  # noqa: E402
+from scorch._core.tiling import (  # noqa: E402
     _FEATURES, _featurize, _build_stacked, _learned_model_file, _walker_predict)
 
-# tiling constants for the analytic baseline (mirror src/scorch/tiling.py defaults)
+# tiling constants for the analytic baseline (mirror src/scorch/_core/tiling.py defaults)
 DEG_FLOOR = float(os.environ.get("SCORCH_TILING_DEG_FLOOR", "64"))
 NIJK_MIN = int(os.environ.get("SCORCH_TILING_NIJK_MIN", "512"))
 LOC_MIN = float(os.environ.get("SCORCH_TILING_LOC_MIN", "0.3"))
 
 
 # --------------------------------------------------------------- features -----
-FEATURES = list(_FEATURES)                 # canonical order (from scorch.tiling)
+FEATURES = list(_FEATURES)                 # canonical order (from scorch._core.tiling)
 # feature groups for ablation (prove each carries signal)
 DEGREE_CV_FEATS = {"f_degree_cv"}
 ANALYTIC_BYTES_FEATS = {"f_log_cand_bytes", "f_cand_over_output"}
 
 
 def featurize_row(r):
-    """r: dict of CSV columns. Delegates to the CANONICAL scorch.tiling._featurize so
+    """r: dict of CSV columns. Delegates to the CANONICAL scorch._core.tiling._featurize so
     the trainer's features are byte-identical to the runtime predictor's."""
     vec = _featurize(r["M"], r["J"], r["nnz"], r["N"], r["C_llc"],
                      r["locality"], r["degree_cv"], r["kind"],
@@ -150,7 +150,7 @@ def export_gbr(model, feature_names):
             "init": init, "learning_rate": float(model.learning_rate), "trees": trees}
 
 
-# The stacked-array builder + fast walker are the CANONICAL scorch.tiling versions
+# The stacked-array builder + fast walker are the CANONICAL scorch._core.tiling versions
 # (imported), so the parity check below validates the EXACT runtime algorithm.
 build_stacked = _build_stacked
 walker_predict = _walker_predict

@@ -3,19 +3,19 @@ from typing import List, Literal, Set, Tuple, cast
 
 import pytest
 
-from scorch.compiler import llir  # type: ignore[import-untyped]
-from scorch.compiler.codegen import LLIRLowerer  # type: ignore[import-untyped]
-from scorch.compiler.identity import (  # type: ignore[import-untyped]
+from scorch._core.compiler import llir  # type: ignore[import-untyped]
+from scorch._core.compiler.codegen import LLIRLowerer  # type: ignore[import-untyped]
+from scorch._core.compiler.identity import (  # type: ignore[import-untyped]
     AccessId,
     IndexId,
     SymbolId,
 )
-from scorch.compiler.llir_traversal import (  # type: ignore[import-untyped]
+from scorch._core.compiler.llir_traversal import (  # type: ignore[import-untyped]
     LLIRStatementValue,
     LLIRTraversalContext,
     LLIRTraversalError,
 )
-from scorch.compiler.result_write_pass import (  # type: ignore[import-untyped]
+from scorch._core.compiler.result_write_pass import (  # type: ignore[import-untyped]
     RESULT_WRITE_TRAVERSAL_CONTEXT,
     ResultWriteContext,
     rewrite_result_writes,
@@ -1441,7 +1441,7 @@ def test_result_write_pass_defect_codes_are_the_locked_set() -> None:
 
     import re
 
-    import scorch.compiler.result_write_pass as pass_module
+    import scorch._core.compiler.result_write_pass as pass_module
 
     source = open(pass_module.__file__).read()
     found = set(re.findall(r"code=\"([a-z_]+)\"", source))

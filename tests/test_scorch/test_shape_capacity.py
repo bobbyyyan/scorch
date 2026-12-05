@@ -23,14 +23,14 @@ import torch
 
 import scorch
 from scorch import STensor
-from scorch.compiler import cin_analysis
-from scorch.compiler.cin import BinaryOp, ForAll, IndexVar, Operation, TensorAssign
-from scorch.compiler.cin import TensorVar
-from scorch.compiler.diagnostics import (
+from scorch._core.compiler import cin_analysis
+from scorch._core.compiler.cin import BinaryOp, ForAll, IndexVar, Operation, TensorAssign
+from scorch._core.compiler.cin import TensorVar
+from scorch._core.compiler.diagnostics import (
     ShapeCapacityVerificationError,
     VerificationError,
 )
-from scorch.compiler.torch_cpp_abi import _validate_known_shape_range
+from scorch._core.compiler.torch_cpp_abi import _validate_known_shape_range
 from scorch.exceptions import (
     INT64_MAX,
     CompileSpecError,
@@ -43,8 +43,8 @@ from scorch.exceptions import (
     TensorLayoutError,
     TensorValidationError,
 )
-from scorch.layout import TensorLayout, TensorSpec, _normalize_shape
-from scorch.ops import _checked_runtime_shape
+from scorch._core.layout import TensorLayout, TensorSpec, _normalize_shape
+from scorch._core.ops import _checked_runtime_shape
 
 from tests.test_scorch.level_array_support import emitted_einsum_cpp
 
@@ -318,7 +318,7 @@ def _outer_program():
 
 
 def test_the_new_compiler_refuses_a_result_past_int64_with_the_code():
-    from scorch.compiler.loopir.pipeline import compile_cin_via_loopir
+    from scorch._core.compiler.loopir.pipeline import compile_cin_via_loopir
 
     side = 2**22
     bindings = (((side,), torch.float64),) * 3
@@ -338,7 +338,7 @@ def test_the_new_compiler_refuses_a_result_past_int64_with_the_code():
 
 
 def test_the_new_compiler_refuses_an_operand_past_int64_with_the_code():
-    from scorch.compiler.loopir.pipeline import compile_cin_via_loopir
+    from scorch._core.compiler.loopir.pipeline import compile_cin_via_loopir
 
     shape = (2**22, 2**22, 2**22)
     with pytest.raises(ShapeCapacityVerificationError) as caught:
@@ -362,7 +362,7 @@ def test_the_new_compiler_refuses_an_operand_past_int64_with_the_code():
 
 
 def test_the_request_identity_refuses_an_extent_past_int64_with_the_code():
-    from scorch.compiler.loopir.plan_identity import _shape_payload
+    from scorch._core.compiler.loopir.plan_identity import _shape_payload
 
     with pytest.raises(ShapeCapacityVerificationError) as caught:
         _shape_payload([3, 1 << 20000], "loopir request result shape")
@@ -396,7 +396,7 @@ def test_the_shipped_compiler_emits_a_zero_extent_operand_and_result(
 
 @pytest.mark.parametrize("shape", ZERO_PLACES, ids=lambda s: "zero_at_%d" % s.index(0))
 def test_the_new_compiler_emits_a_zero_extent_operand_and_result(shape):
-    from scorch.compiler.loopir.pipeline import compile_cin_via_loopir
+    from scorch._core.compiler.loopir.pipeline import compile_cin_via_loopir
 
     kernel = compile_cin_via_loopir(
         _copy_program("oooo"), shape, ((shape, torch.float64),)
@@ -450,7 +450,7 @@ def test_the_two_codes_are_apart_on_the_shipped_route():
 
 
 def test_the_two_codes_are_apart_on_the_new_compilers_route():
-    from scorch.compiler.loopir.pipeline import execute_cin_via_loopir
+    from scorch._core.compiler.loopir.pipeline import execute_cin_via_loopir
 
     with pytest.raises(IndexCapacityError) as caught:
         execute_cin_via_loopir(_copy_program("o"), (N + 1,), _coo_vector(N + 1))

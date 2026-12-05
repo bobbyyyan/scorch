@@ -5,21 +5,21 @@ import torch
 
 import scorch
 from scorch import STensor
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     ForAll,
     IndexVar,
     Operation,
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.cin_analysis import canonical_cin_dump
-from scorch.compiler.compile_options import CompileOptions
+from scorch._core.compiler.cin_analysis import canonical_cin_dump
+from scorch._core.compiler.compile_options import CompileOptions
 from scorch.exceptions import (
     SparseSolveUnsupportedError,
     TensorIndexError,
     defect_code,
 )
-from scorch.ops import lower_and_exec_cin
+from scorch._core.ops import lower_and_exec_cin
 
 
 def _build_spmm_cin(
@@ -263,7 +263,7 @@ def _with_scheduler_workspace(cin_stmt):
     """``cin_stmt`` with the dense workspace the scheduler inserts for its loop order
     (as tools/tune_scheduler.py builds each candidate)."""
 
-    from scorch.compiler.scheduler import Scheduler
+    from scorch._core.compiler.scheduler import Scheduler
 
     loop_order_vars, _ = Scheduler._extract_loop_chain(cin_stmt)
     assert Scheduler.should_insert_workspace(cin_stmt, loop_order_vars)

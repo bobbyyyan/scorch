@@ -6,7 +6,7 @@ from typing import Dict, List, Union
 import pytest
 
 from tools import benchmark_compiler_ir
-from scorch.layout import TensorSpec  # type: ignore[import-untyped]
+from scorch._core.layout import TensorSpec  # type: ignore[import-untyped]
 
 JsonValue = Union[str, float, List[Dict[str, object]], Dict[str, object]]
 

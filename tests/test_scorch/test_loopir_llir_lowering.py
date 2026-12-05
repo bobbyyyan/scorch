@@ -19,8 +19,8 @@ from types import MappingProxyType
 import pytest
 import torch
 
-from scorch.compiler import llir
-from scorch.compiler.cin import (
+from scorch._core.compiler import llir
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -28,25 +28,25 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.compilation_context import (
+from scorch._core.compiler.compilation_context import (
     CompilationContext,
     CompilationContextError,
     CompilerStageId,
 )
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.identity import SymbolId
-from scorch.compiler.loop_plan import MAX_AFFINE_TILE_WIDTH
-from scorch.compiler.llir_pass_manager import LLIRPassManager
-from scorch.compiler.loopir.lower_llir import (
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.identity import SymbolId
+from scorch._core.compiler.loop_plan import MAX_AFFINE_TILE_WIDTH
+from scorch._core.compiler.llir_pass_manager import LLIRPassManager
+from scorch._core.compiler.loopir.lower_llir import (
     LoopIRTargetError,
     lower_loopir_to_llir,
 )
-from scorch.compiler.loopir.nodes import ScalarType
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.loopir.nodes import ScalarType
+from scorch._core.compiler.loopir.pipeline import (
     compare_generated_sources,
     compile_cin_via_loopir,
 )
-from scorch.compiler.loopir.verifier import LoopIRVerificationError
+from scorch._core.compiler.loopir.verifier import LoopIRVerificationError
 
 from tests.test_scorch.test_loopir_printer import build_matvec
 from tests.test_scorch.test_loopir_verifier import (
@@ -401,7 +401,7 @@ def test_a_forged_dense_result_permutation_is_level_mapped(regblock_enabled):
     its logical-order shape is refused.
     """
 
-    from scorch.ops import _lower_generated_llir
+    from scorch._core.ops import _lower_generated_llir
 
     options = CompileOptions.from_environment().with_regblock_enabled(regblock_enabled)
     fixture = forged_permuted_result_matmul()
@@ -464,7 +464,7 @@ def test_a_forged_compressed_permutation_fails_in_the_verifier():
     depth behind that boundary.
     """
 
-    from scorch.compiler.loopir.lower_cin import lower_normalized_cin_to_loopir
+    from scorch._core.compiler.loopir.lower_cin import lower_normalized_cin_to_loopir
 
     i, j = IndexVar("i"), IndexVar("j")
     a = TensorVar("A", fmt="ds")
@@ -487,7 +487,7 @@ def test_a_forged_compressed_permutation_fails_in_the_verifier():
 def test_permuted_access_metadata_remains_in_logical_index_order():
     """Physical flattening never rewrites stable logical access provenance."""
 
-    from scorch.compiler.loopir.lower_cin import lower_normalized_cin_to_loopir
+    from scorch._core.compiler.loopir.lower_cin import lower_normalized_cin_to_loopir
 
     i, j, k = IndexVar("i"), IndexVar("j"), IndexVar("k")
     source = TensorVar("A", fmt="ddd", mode_order=[1, 2, 0])
@@ -564,7 +564,7 @@ def test_unsupported_program_shape_multi_statement_block():
     fixture = build_vector_add()
     store = fixture.program.body.statements[0].body.statements[0]
     loop = fixture.program.body.statements[0]
-    from scorch.compiler.loopir.nodes import Block, LoopIRNodeId
+    from scorch._core.compiler.loopir.nodes import Block, LoopIRNodeId
 
     duplicate = Block(LoopIRNodeId(12_000), (store,))
     del duplicate
@@ -944,8 +944,8 @@ def _expect_post_construction_graph_rejection(
 ):
     """Exercise the retained target directly across its mutation window."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
-    from scorch.compiler.loopir.verifier import verify_program
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir.verifier import verify_program
 
     target = lower_llir_module._TargetLowering(
         program,
@@ -969,7 +969,7 @@ def _expect_post_construction_graph_rejection(
 def test_target_binds_the_complete_dense_program_graph(mutation):
     """Fresh verifier-valid graph twins cannot leave retained owners stale."""
 
-    from scorch.compiler.loopir.build import LoopIRBuilder
+    from scorch._core.compiler.loopir.build import LoopIRBuilder
 
     fixture = build_matmul()
     shapes = {fixture.a: (2, 3), fixture.b: (3, 4)}
@@ -1016,8 +1016,8 @@ def test_target_graph_snapshot_strongly_owns_replaced_root():
     import gc
     import weakref
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
-    from scorch.compiler.loopir.verifier import verify_program
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir.verifier import verify_program
 
     fixture = build_matmul()
     target = lower_llir_module._TargetLowering(
@@ -1126,8 +1126,8 @@ def test_graph_record_mismatch_replays_specific_structural_diagnostic(
 def test_graph_record_authority_does_not_make_field_order_semantic():
     """A verified dataclass state with reordered keys remains admissible."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
-    from scorch.compiler.loopir.verifier import verify_program
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir.verifier import verify_program
 
     fixture = build_matmul()
     state = object.__getattribute__(fixture.program, "__dict__")
@@ -1148,8 +1148,8 @@ def test_target_graph_registry_is_exhaustive_for_the_loopir_schema():
 
     from enum import EnumMeta
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
-    from scorch.compiler.loopir import nodes as loopir_nodes
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import nodes as loopir_nodes
 
     node_types = {
         candidate
@@ -1192,7 +1192,7 @@ def test_target_graph_registry_is_exhaustive_for_the_loopir_schema():
 def test_target_rejects_a_hostile_mapping_proxy_registry(monkeypatch, registry_name):
     """A proxy around a hostile Mapping cannot execute during emission."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     callbacks = []
 
@@ -1243,7 +1243,7 @@ def test_target_rejects_a_rebound_incomplete_schema_registry(
 ):
     """An ordinary replacement proxy cannot silently omit schema entries."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = build_matmul()
     target = lower_llir_module._TargetLowering(
@@ -1271,7 +1271,7 @@ def test_target_rejects_a_rebound_incomplete_schema_registry(
 def test_target_rejects_a_truncated_schema_authority(monkeypatch, arity):
     """Schema-authority arity is proved before any NamedTuple descriptor."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = build_matmul()
     target = lower_llir_module._TargetLowering(
@@ -1295,7 +1295,7 @@ def test_target_rejects_a_truncated_schema_authority(monkeypatch, arity):
 def test_unchanged_target_skips_redundant_narrow_integrity_scans(monkeypatch):
     """The complete graph guard is the successful-path ownership proof."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = build_matmul()
     target = lower_llir_module._TargetLowering(
@@ -1324,7 +1324,7 @@ def test_unchanged_target_skips_redundant_narrow_integrity_scans(monkeypatch):
 def test_unchanged_target_resolves_external_authority_once(monkeypatch):
     """One seal lookup owns the successful-path integrity validation."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = build_matmul()
     target = lower_llir_module._TargetLowering(
@@ -1362,7 +1362,7 @@ def test_unchanged_target_resolves_external_authority_once(monkeypatch):
 def test_target_integrity_seal_is_one_shot():
     """Constructor authority cannot be rebound even when state is unchanged."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = build_matmul()
     target = lower_llir_module._TargetLowering(
@@ -1380,7 +1380,7 @@ def test_target_integrity_seal_is_one_shot():
 def test_input_authority_exists_before_final_target_seal(monkeypatch):
     """Construction-time position checks can use external input authority."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     original = lower_llir_module._TargetLowering._seal_target_state
     observed = []
@@ -1412,7 +1412,7 @@ def test_input_authority_exists_before_final_target_seal(monkeypatch):
 def test_failed_constructor_cannot_finalize_partial_authority():
     """A retained late-failure target cannot resurrect itself by sealing."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = build_matmul()
     forge(fixture.program.tensors[-1], name="A_val")
@@ -1443,7 +1443,7 @@ def test_failed_constructor_cannot_finalize_partial_authority():
 def test_target_reseal_cannot_authorize_cache_mutation():
     """Deleted and forged instance state cannot bless a rejected target."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = build_matmul()
     target = lower_llir_module._TargetLowering(
@@ -1488,7 +1488,7 @@ def test_target_seal_registry_does_not_retain_finished_targets():
     import gc
     import weakref
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = build_matmul()
     target = lower_llir_module._TargetLowering(
@@ -1511,7 +1511,7 @@ def test_target_seal_registry_does_not_retain_finished_targets():
 def test_instance_snapshot_rebinding_cannot_replace_external_authority():
     """A forged excluded snapshot cannot bless a changed target cache."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = build_matmul()
     target = lower_llir_module._TargetLowering(
@@ -1544,7 +1544,7 @@ def test_instance_snapshot_rebinding_cannot_replace_external_authority():
 def test_external_authority_rebinding_cannot_replace_sealed_state(field):
     """A replaced tuple authority still has an instance-state anchor."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = build_matmul()
     target = lower_llir_module._TargetLowering(
@@ -1570,7 +1570,7 @@ def test_external_authority_rebinding_cannot_replace_sealed_state(field):
 def test_external_authority_rejects_a_truncated_named_tuple(arity):
     """Authority arity is proved before any NamedTuple descriptor is read."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = build_matmul()
     target = lower_llir_module._TargetLowering(
@@ -1596,7 +1596,7 @@ def test_external_authority_rejects_a_truncated_named_tuple(arity):
 def test_external_authority_rejects_a_hostile_target_reference(replacement):
     """Authority lookup proves the weak-reference type before invoking it."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     callbacks = []
 
@@ -1629,7 +1629,7 @@ def test_external_authority_rejects_a_hostile_target_reference(replacement):
 def test_hostile_input_value_snapshot_cannot_run_equality_callback():
     """Input checks consult primitive external authority before target state."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     class EqualityBomb:
         def __eq__(self, other):
@@ -1656,7 +1656,7 @@ def test_hostile_input_value_snapshot_cannot_run_equality_callback():
 def test_input_mutation_diagnostic_precedes_malformed_target_cache():
     """Cold diagnostic replay preserves the narrower input boundary."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = build_matmul()
     target = lower_llir_module._TargetLowering(
@@ -1679,7 +1679,7 @@ def test_input_mutation_diagnostic_precedes_malformed_target_cache():
 def test_hostile_state_key_cannot_run_before_external_authority(owner):
     """Stored-state key validation precedes every trusted string lookup."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     lookup = "_target_type_snapshot" if owner == "target" else "inputs"
 
@@ -1716,7 +1716,7 @@ def test_hostile_state_key_cannot_run_before_external_authority(owner):
 def test_hostile_program_key_cannot_run_during_input_snapshot():
     """Construction validates exact program keys before finding inputs."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     class EqualityBombKey:
         armed = False
@@ -1750,7 +1750,7 @@ def test_hostile_program_key_cannot_run_during_input_snapshot():
 def test_generated_name_reserver_is_retired_at_seal():
     """Construction-only mutable reservation state is absent during emission."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = build_matmul()
     target = lower_llir_module._TargetLowering(
@@ -1767,7 +1767,7 @@ def test_generated_name_reserver_is_retired_at_seal():
 def test_read_only_target_caches_are_privately_frozen_at_seal():
     """Successful emission cannot observe in-place cache mutations."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = build_matmul()
     target = lower_llir_module._TargetLowering(
@@ -1798,7 +1798,7 @@ def test_read_only_target_caches_are_privately_frozen_at_seal():
 def test_equal_read_only_cache_replacement_cannot_change_opaque_owner(field):
     """Fresh equal cache containers cannot replace the sealed private copy."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = build_matmul()
     target = lower_llir_module._TargetLowering(
@@ -1821,7 +1821,7 @@ def test_equal_read_only_cache_replacement_cannot_change_opaque_owner(field):
 def test_diagnostic_witness_replacement_cannot_mask_a_graph_change():
     """Frozen diagnostic caches cannot become an integrity authority."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = build_matmul()
     target = lower_llir_module._TargetLowering(
@@ -1880,7 +1880,7 @@ def test_diagnostic_witness_replacement_cannot_mask_a_graph_change():
 def test_target_rejects_hostile_diagnostic_witness_before_using_it(field):
     """A replaced witness cannot run callbacks at a narrow integrity check."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     class CallbackBomb:
         def __eq__(self, other):
@@ -1915,7 +1915,7 @@ def test_target_rejects_hostile_diagnostic_witness_before_using_it(field):
 @pytest.mark.parametrize("mutation", ["replace", "delete"], ids=str)
 def test_target_fails_closed_when_its_program_reference_changes(mutation):
     fixture = build_matmul()
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     target = lower_llir_module._TargetLowering(
         fixture.program,
@@ -1936,7 +1936,7 @@ def test_target_fails_closed_when_its_program_reference_changes(mutation):
 def test_target_binds_program_derived_caches_before_emission(mutation):
     """A pristine program cannot be interpreted through rewritten caches."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = build_matmul()
     target = lower_llir_module._TargetLowering(
@@ -1962,7 +1962,7 @@ def test_target_binds_program_derived_caches_before_emission(mutation):
 def test_target_validates_caches_before_interpreting_them(mutation):
     """Malformed retained caches fail closed without leaking attribute errors."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = build_matmul()
     target = lower_llir_module._TargetLowering(
@@ -1983,7 +1983,7 @@ def test_target_validates_caches_before_interpreting_them(mutation):
 def test_target_class_replacement_cannot_override_the_integrity_guard():
     """A swapped subclass cannot dynamically replace a base boundary check."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     hostile_callbacks = []
 
@@ -2025,7 +2025,7 @@ def test_target_class_replacement_cannot_override_the_integrity_guard():
 def test_target_binds_synthetic_cached_loopir_nodes_by_state():
     """Synthetic relayout views are not covered by the program-graph walk."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = relayout_program()
     target = lower_llir_module._TargetLowering(
@@ -2045,7 +2045,7 @@ def test_target_binds_synthetic_cached_loopir_nodes_by_state():
 def test_synthetic_cache_schema_permutation_cannot_collide(monkeypatch):
     """A coordinated field-schema rewrite cannot preserve a sealed cache."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = heap_program()
     target = lower_llir_module._TargetLowering(
@@ -2082,7 +2082,7 @@ def test_synthetic_cache_schema_permutation_cannot_collide(monkeypatch):
 def test_synthetic_cache_rejects_a_missing_schema_entry(monkeypatch):
     """A rebound private registry cannot leak a raw key lookup failure."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = heap_program()
     target = lower_llir_module._TargetLowering(
@@ -2140,10 +2140,10 @@ def test_stack_region_lowers_through_the_target():
 def test_workspace_target_rejects_post_construction_consumer_replacement(monkeypatch):
     """The actual consumer owner cannot diverge from its retained target view."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
-    from scorch.compiler.loopir.build import LoopIRBuilder
-    from scorch.compiler.loopir.nodes import BinaryOp
-    from scorch.compiler.loopir.verifier import verify_program
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir.build import LoopIRBuilder
+    from scorch._core.compiler.loopir.nodes import BinaryOp
+    from scorch._core.compiler.loopir.verifier import verify_program
 
     fixture = build_stack_matmul(width=4)
     shapes, result_shape = stack_matmul_shapes(fixture)
@@ -2187,7 +2187,7 @@ def test_workspace_target_rejects_post_construction_consumer_replacement(monkeyp
 def test_workspace_target_binds_both_region_branches_and_declaration(mutation):
     """The current graph must still reach the exact retained workspace state."""
 
-    from scorch.compiler.loopir.build import LoopIRBuilder
+    from scorch._core.compiler.loopir.build import LoopIRBuilder
 
     fixture = build_stack_matmul(width=4)
     shapes, result_shape = stack_matmul_shapes(fixture)
@@ -2229,9 +2229,9 @@ def test_workspace_target_binds_both_region_branches_and_declaration(mutation):
 def test_workspace_producer_needs_a_reduction_loop():
     """A bare point-loop producer is verifier-legal but outside the family."""
 
-    from scorch.compiler.loopir.build import LoopIRBuilder
-    from scorch.compiler.loopir.nodes import ReduceOp, ScalarType
-    from scorch.compiler.loopir.verifier import verify_program
+    from scorch._core.compiler.loopir.build import LoopIRBuilder
+    from scorch._core.compiler.loopir.nodes import ReduceOp, ScalarType
+    from scorch._core.compiler.loopir.verifier import verify_program
 
     builder = LoopIRBuilder()
     dim_i = builder.dimension("i")
@@ -2301,9 +2301,9 @@ def test_workspace_producer_needs_a_reduction_loop():
 
 
 def test_workspace_consumer_must_be_the_exact_copy_out_form():
-    from scorch.compiler.loopir.build import LoopIRBuilder
-    from scorch.compiler.loopir.nodes import BinaryOp, ReduceOp
-    from scorch.compiler.loopir.verifier import verify_program
+    from scorch._core.compiler.loopir.build import LoopIRBuilder
+    from scorch._core.compiler.loopir.nodes import BinaryOp, ReduceOp
+    from scorch._core.compiler.loopir.verifier import verify_program
 
     fixture = build_stack_matmul(width=4)
     builder = LoopIRBuilder.resuming(fixture.program)
@@ -2334,9 +2334,9 @@ def test_workspace_target_rejects_distinct_indices_sharing_a_dimension():
     tiled point coordinate.
     """
 
-    from scorch.compiler.loopir.build import LoopIRBuilder
-    from scorch.compiler.loopir.nodes import ReduceOp
-    from scorch.compiler.loopir.verifier import verify_program
+    from scorch._core.compiler.loopir.build import LoopIRBuilder
+    from scorch._core.compiler.loopir.nodes import ReduceOp
+    from scorch._core.compiler.loopir.verifier import verify_program
 
     builder = LoopIRBuilder()
     dim_i = builder.dimension("i")
@@ -2444,7 +2444,7 @@ def panel_spmm_shapes(fixture):
 
 
 def scheduled_panel_cpp(width=3, dtype=F32):
-    from scorch.compiler.scheduler import Schedule, TileSpec
+    from scorch._core.compiler.scheduler import Schedule, TileSpec
 
     ivs = {name: IndexVar(name) for name in ("i", "j", "k")}
     c = TensorVar("C", fmt="dd", dtype=dtype)
@@ -2550,7 +2550,7 @@ def test_panel_row_must_sit_between_origin_and_window():
         fixture.program.outputs,
         builder.block((row_loop,)),
     )
-    from scorch.compiler.loopir.verifier import verify_program
+    from scorch._core.compiler.loopir.verifier import verify_program
 
     verify_program(program)
     shapes, result_shape = panel_spmm_shapes(fixture)
@@ -2580,8 +2580,8 @@ def test_panel_width_beyond_constexpr_int_fails_at_target():
 def test_panel_parallel_row_must_partition_the_dense_result():
     """A bare verified LoopProgram must not bypass the LoopPlan race gate."""
 
-    from scorch.compiler.loopir.nodes import LevelKind
-    from scorch.compiler.loopir.verifier import verify_program
+    from scorch._core.compiler.loopir.nodes import LevelKind
+    from scorch._core.compiler.loopir.verifier import verify_program
     from tests.test_scorch.test_loopir_verifier import build_panel_spmm
 
     fixture = build_panel_spmm(width=3)
@@ -2755,7 +2755,7 @@ def test_panel_completion_fails_closed_on_post_pass_corruption(monkeypatch, corr
 
 
 def test_panel_completion_requires_the_parallel_marker_to_take_effect(monkeypatch):
-    from scorch.compiler.loopir import lower_llir as loopir_lower_llir
+    from scorch._core.compiler.loopir import lower_llir as loopir_lower_llir
 
     monkeypatch.setattr(
         loopir_lower_llir,
@@ -2777,7 +2777,7 @@ def test_panel_completion_requires_the_parallel_marker_to_take_effect(monkeypatc
     ),
 )
 def test_panel_completion_requires_the_exact_parallel_policy(monkeypatch, field, value):
-    from scorch.compiler.loopir import lower_llir as loopir_lower_llir
+    from scorch._core.compiler.loopir import lower_llir as loopir_lower_llir
 
     original = loopir_lower_llir.mark_first_for_loop_parallel
 
@@ -2796,7 +2796,7 @@ def test_panel_completion_requires_the_exact_parallel_policy(monkeypatch, field,
 
 
 def test_panel_completion_revalidates_the_owned_work_fact(monkeypatch):
-    from scorch.compiler.loopir import lower_llir as loopir_lower_llir
+    from scorch._core.compiler.loopir import lower_llir as loopir_lower_llir
 
     from tests.test_scorch.test_loopir_verifier import forge
 
@@ -2856,7 +2856,7 @@ def test_panel_completion_failure_owns_stage_and_keeps_completed_pass_records(
 
 
 def relayout_program(scope=None, width=3, strip=4):
-    from scorch.compiler.loopir.nodes import RelayoutScope
+    from scorch._core.compiler.loopir.nodes import RelayoutScope
 
     from tests.test_scorch.test_loopir_verifier import build_relayout_spmm
 
@@ -2895,7 +2895,7 @@ def relayout_llir_nodes(root):
 def test_relayout_target_emits_the_legacy_packed_source():
     """Direct structural activation on a bare verified LoopIR program."""
 
-    from scorch.compiler.loopir.nodes import RelayoutScope
+    from scorch._core.compiler.loopir.nodes import RelayoutScope
 
     fixture = relayout_program(RelayoutScope.PANEL)
     lowered = lower_loopir_to_llir(
@@ -2903,7 +2903,7 @@ def test_relayout_target_emits_the_legacy_packed_source():
         input_shapes=relayout_shapes(fixture),
         result_shape=(4, 6),
     )
-    from scorch.compiler.codegen import LLIRLowerer
+    from scorch._core.compiler.codegen import LLIRLowerer
 
     source = LLIRLowerer().lower_llir(lowered)
     assert (
@@ -2957,7 +2957,7 @@ def test_relayout_target_requires_the_exact_chain_shape():
     # A second staging region is outside the family.  Both regions are
     # read so the program stays verifier-legal; the target's collect gate
     # rejects the second region before validation.
-    from scorch.compiler.loopir.nodes import BinaryOp as LoopIRBinaryOp
+    from scorch._core.compiler.loopir.nodes import BinaryOp as LoopIRBinaryOp
 
     fixture = relayout_program()
     inner_decl = fixture.builder.relayout_decl(
@@ -3008,7 +3008,7 @@ def test_relayout_target_requires_the_exact_chain_shape():
     )
 
     # A region at the wrong depth for its scope.
-    from scorch.compiler.loopir.nodes import RelayoutScope
+    from scorch._core.compiler.loopir.nodes import RelayoutScope
 
     fixture = relayout_program(RelayoutScope.PACK_AXIS)
     forge(fixture.decl, scope=RelayoutScope.PANEL)
@@ -3046,7 +3046,7 @@ def test_relayout_target_requires_the_panel_family():
 def test_relayout_completion_requires_recorded_state(monkeypatch):
     """A lost panel-completion record fails closed, never guesses."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = relayout_program()
     original = lower_llir_module._TargetLowering.complete_panel
@@ -3068,7 +3068,7 @@ def test_relayout_completion_requires_recorded_state(monkeypatch):
 def test_relayout_completion_requires_the_window_coordinate(monkeypatch):
     """A corrupted resolved-coordinate declaration fails closed."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = relayout_program()
     original = lower_llir_module._TargetLowering.complete_panel
@@ -3093,7 +3093,7 @@ def test_relayout_completion_requires_the_window_coordinate(monkeypatch):
 def test_relayout_completion_rejects_relocated_window_coordinate(monkeypatch):
     """An unchanged declaration moved below its uses is not re-identified."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = relayout_program()
     original = lower_llir_module._TargetLowering.complete_panel
@@ -3122,7 +3122,7 @@ def test_relayout_completion_rejects_relocated_window_coordinate(monkeypatch):
 def test_relayout_completion_rejects_relocated_coordinate_context(monkeypatch):
     """Moving the intact context below its uses does not preserve dominance."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = relayout_program()
     original = lower_llir_module._TargetLowering.complete_panel
@@ -3157,7 +3157,7 @@ def test_relayout_completion_rejects_relocated_coordinate_context(monkeypatch):
 def test_relayout_completion_anchors_metadata_to_the_physical_access(monkeypatch):
     """Valid metadata moved to the wrong operand cannot redirect that operand."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = relayout_program()
     original = lower_llir_module._TargetLowering.complete_panel
@@ -3200,7 +3200,7 @@ def test_relayout_completion_anchors_metadata_to_the_physical_access(monkeypatch
 def test_relayout_completion_owns_a_detached_metadata_fingerprint(monkeypatch):
     """In-place provenance mutation cannot mutate the retained fingerprint."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = relayout_program()
     original = lower_llir_module._TargetLowering.complete_panel
@@ -3246,7 +3246,7 @@ def test_relayout_completion_owns_a_detached_metadata_fingerprint(monkeypatch):
 def test_relayout_completion_owns_malformed_access_state(monkeypatch, mutation):
     """Malformed post-pass access state stays inside the target diagnostic."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = relayout_program()
     original = lower_llir_module._TargetLowering.complete_panel
@@ -3308,7 +3308,7 @@ def test_relayout_completion_owns_malformed_access_state(monkeypatch, mutation):
 def test_relayout_completion_requires_one_sparse_prefetch(monkeypatch, mutation):
     """The typed completion never silently drops or deduplicates its prefetch."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = relayout_program()
     original = lower_llir_module._TargetLowering.complete_panel
@@ -3355,7 +3355,7 @@ def test_relayout_completion_requires_one_sparse_prefetch(monkeypatch, mutation)
 
 
 def heap_program(strip=3, dtype=None):
-    from scorch.compiler.loopir.nodes import ScalarType as _ScalarType
+    from scorch._core.compiler.loopir.nodes import ScalarType as _ScalarType
 
     from tests.test_scorch.test_loopir_verifier import build_heap_spmm
 
@@ -3378,7 +3378,7 @@ def test_heap_target_emits_the_legacy_compact_source():
         input_shapes=heap_shapes(fixture),
         result_shape=(4, 6),
     )
-    from scorch.compiler.codegen import LLIRLowerer
+    from scorch._core.compiler.codegen import LLIRLowerer
 
     source = LLIRLowerer().lower_llir(lowered)
     assert (
@@ -3404,8 +3404,8 @@ def test_heap_target_emits_the_legacy_compact_source():
 def test_heap_target_rejects_post_construction_semantic_leaf_replacement(monkeypatch):
     """The actual TiledReduce cannot diverge from its synthetic direct view."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
-    from scorch.compiler.loopir.verifier import verify_program
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir.verifier import verify_program
 
     fixture = heap_program()
     original = lower_llir_module._TargetLowering.raw_loop_statements
@@ -3441,7 +3441,7 @@ def test_heap_target_rejects_post_construction_semantic_leaf_replacement(monkeyp
 def test_heap_target_binds_region_body_leaf_and_declaration(mutation):
     """Heap completion cannot emit through stale retained region objects."""
 
-    from scorch.compiler.loopir.build import LoopIRBuilder
+    from scorch._core.compiler.loopir.build import LoopIRBuilder
 
     fixture = heap_program()
 
@@ -3481,7 +3481,7 @@ def test_heap_target_binds_region_body_leaf_and_declaration(mutation):
 def test_heap_target_rejects_post_construction_index_mutation(monkeypatch, mutation):
     """Shared index children cannot redirect a compact write or raw-escape."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = heap_program()
     original = lower_llir_module._TargetLowering.raw_loop_statements
@@ -3512,8 +3512,8 @@ def test_heap_target_rejects_post_construction_index_mutation(monkeypatch, mutat
 def test_heap_generated_names_reserve_flattened_container_declarations():
     """Name allocation uses every declaration in the emitted C++ scope."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
-    from scorch.compiler.schedule_lowerer import _heap_result_tile_names
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.schedule_lowerer import _heap_result_tile_names
 
     # Codegen flattens nested statement containers without adding a scope.
     function = llir.Function(
@@ -3546,8 +3546,8 @@ def test_heap_generated_names_reserve_flattened_container_declarations():
 def test_heap_generated_names_reserve_codegen_declarations(declaration_owner):
     """Auxiliary OpenMP declarations participate in compact-name allocation."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
-    from scorch.compiler.schedule_lowerer import _heap_result_tile_names
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.schedule_lowerer import _heap_result_tile_names
 
     chunk = llir.Var("chunk", llir.DataType.INT)
     bound = llir.Var("bound", llir.DataType.INT)
@@ -3601,7 +3601,7 @@ def test_heap_generated_names_reserve_codegen_declarations(declaration_owner):
 def test_heap_completion_anchors_metadata_to_the_physical_write(monkeypatch):
     """Valid metadata moved to the wrong access cannot redirect that access."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = heap_program()
     original = lower_llir_module._TargetLowering.complete_panel
@@ -3642,7 +3642,7 @@ def test_heap_completion_anchors_metadata_to_the_physical_write(monkeypatch):
 def test_heap_completion_owns_a_detached_metadata_fingerprint(monkeypatch):
     """In-place provenance mutation cannot mutate the retained fingerprint."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = heap_program()
     original = lower_llir_module._TargetLowering.complete_panel
@@ -3680,7 +3680,7 @@ def test_heap_completion_owns_a_detached_metadata_fingerprint(monkeypatch):
 def test_heap_completion_owns_malformed_write_state(monkeypatch, mutation):
     """Malformed post-pass write state stays inside the target diagnostic."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = heap_program()
     original = lower_llir_module._TargetLowering.complete_panel
@@ -4041,7 +4041,7 @@ def test_heap_completion_owns_the_write_effect_and_function_state(
 ):
     """Completion recognizes the complete effect, not just access metadata."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = heap_program()
     original = lower_llir_module._TargetLowering.complete_panel
@@ -4492,7 +4492,7 @@ def test_heap_completion_owns_the_write_effect_and_function_state(
 def test_heap_completion_requires_exactly_one_generated_zero(monkeypatch, mutation):
     """The copy-out coverage proof requires exactly one dense-result zero."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = heap_program()
     original = lower_llir_module._TargetLowering.complete_panel
@@ -4539,7 +4539,7 @@ def test_heap_completion_requires_exactly_one_generated_zero(monkeypatch, mutati
 def test_heap_completion_rejects_a_corrupted_chain(monkeypatch):
     """A post-pass header mutation of the pack origin fails re-identification."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = heap_program()
     original = lower_llir_module._TargetLowering.complete_panel
@@ -4560,7 +4560,7 @@ def test_heap_completion_rejects_a_corrupted_chain(monkeypatch):
 
 
 def multi_prefix_heap_program(strip=3, dtype=None):
-    from scorch.compiler.loopir.nodes import ScalarType as _ScalarType
+    from scorch._core.compiler.loopir.nodes import ScalarType as _ScalarType
 
     from tests.test_scorch.test_loopir_verifier import build_heap_ttm
 
@@ -4583,7 +4583,7 @@ def test_multi_prefix_heap_target_emits_the_legacy_compact_source():
         input_shapes=multi_prefix_heap_shapes(fixture),
         result_shape=(3, 4, 6),
     )
-    from scorch.compiler.codegen import LLIRLowerer
+    from scorch._core.compiler.codegen import LLIRLowerer
 
     source = LLIRLowerer().lower_llir(lowered)
     # The compact extent is the product of every dense prefix level.
@@ -4671,7 +4671,7 @@ def test_heap_target_rejects_a_misplaced_region():
 def test_heap_binding_rejects_atomic_names_before_declaration(hidden_name):
     """Synthetic atomic names are invisible until codegen declares them."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     chunk = llir.Var("chunk", llir.DataType.INT)
     bound = llir.Var("bound", llir.DataType.INT)
@@ -4719,7 +4719,7 @@ def test_heap_binding_rejects_atomic_names_before_declaration(hidden_name):
 def test_multi_prefix_heap_completion_owns_protected_state(monkeypatch, mutation):
     """The rank-3 kernel's own position and text boundaries are owned."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = multi_prefix_heap_program()
     original = lower_llir_module._TargetLowering.complete_panel
@@ -4808,7 +4808,7 @@ def bare_matmul_shapes(fixture):
 def test_bare_parallel_selection_marks_the_selected_loop():
     """Direct structural activation: the selection marks ``j``, not the row."""
 
-    from scorch.compiler.codegen import LLIRLowerer
+    from scorch._core.compiler.codegen import LLIRLowerer
 
     fixture = bare_matmul_with_selection()
     lowered = lower_loopir_to_llir(
@@ -4828,8 +4828,8 @@ def test_bare_parallel_selection_marks_the_selected_loop():
 def test_bare_heap_selection_adopts_the_inner_prefix_anchor():
     """A bare rank-3 heap program realizes the lifted inner-prefix anchor."""
 
-    from scorch.compiler.codegen import LLIRLowerer
-    from scorch.compiler.loopir.nodes import ParallelDiscipline
+    from scorch._core.compiler.codegen import LLIRLowerer
+    from scorch._core.compiler.loopir.nodes import ParallelDiscipline
 
     from tests.test_scorch.test_loopir_verifier import (
         attach_selection,
@@ -4855,8 +4855,8 @@ def test_bare_heap_selection_adopts_the_inner_prefix_anchor():
 
 
 def test_heap_completion_revalidates_the_owned_work_fact(monkeypatch):
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
-    from scorch.compiler.loopir.nodes import ParallelDiscipline
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir.nodes import ParallelDiscipline
 
     from tests.test_scorch.test_loopir_verifier import (
         attach_selection,
@@ -4895,8 +4895,8 @@ def test_heap_completion_revalidates_the_owned_work_fact(monkeypatch):
 
 @pytest.mark.parametrize("mutation", ["work_fact", "retained_row_policy"])
 def test_heap_panel_handoff_revalidates_parallel_state(monkeypatch, mutation):
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
-    from scorch.compiler.loopir.schedule_passes import apply_schedule_plan
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir.schedule_passes import apply_schedule_plan
 
     from tests.test_scorch.test_loopir_schedule_passes import (
         build_ttm_abcd,
@@ -4940,7 +4940,7 @@ def test_heap_panel_handoff_revalidates_parallel_state(monkeypatch, mutation):
 
 
 def test_relayout_handoff_revalidates_the_panel_row_policy(monkeypatch):
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     from tests.test_scorch.test_loopir_schedule_passes import scheduled_relayout
 
@@ -4988,7 +4988,7 @@ def test_relayout_handoff_revalidates_the_panel_row_policy(monkeypatch):
 def test_parallel_completion_owns_the_selected_loop(monkeypatch, mutation):
     """Post-assembly loss of the selection is stage-owned, never guessed."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     fixture = bare_matmul_with_selection()
     original = lower_llir_module._TargetLowering.complete_parallel

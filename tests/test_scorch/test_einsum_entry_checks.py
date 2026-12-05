@@ -32,13 +32,13 @@ import torch
 import torch.autograd.forward_ad as fwad
 
 import scorch  # type: ignore[import-untyped]
-import scorch.ops as ops  # type: ignore[import-untyped]
+import scorch._core.ops as ops  # type: ignore[import-untyped]
 from scorch import STensor  # type: ignore[import-untyped]
-from scorch.compiler.scheduler import (  # type: ignore[import-untyped]
+from scorch._core.compiler.scheduler import (  # type: ignore[import-untyped]
     Schedule,
     schedule_force,
 )
-from scorch.format import LevelFormat, TensorFormat  # type: ignore[import-untyped]
+from scorch._core.format import LevelFormat, TensorFormat  # type: ignore[import-untyped]
 
 
 @pytest.fixture(autouse=True)

@@ -33,23 +33,23 @@ from itertools import product
 import pytest
 import torch
 
-from scorch.compiler.cin import BinaryOp as CINBinaryOp
-from scorch.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
-from scorch.compiler.cin_analysis import normalize_cin
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.loopir.lower_cin import (
+from scorch._core.compiler.cin import BinaryOp as CINBinaryOp
+from scorch._core.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
+from scorch._core.compiler.cin_analysis import normalize_cin
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.loopir.lower_cin import (
     LoopIRLoweringError,
     lower_normalized_cin_to_loopir,
 )
-from scorch.compiler.loopir.lower_llir import LoopIRTargetError
-from scorch.compiler.loopir.nodes import AppendEntry, Block, Store, StoreReduce
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.loopir.lower_llir import LoopIRTargetError
+from scorch._core.compiler.loopir.nodes import AppendEntry, Block, Store, StoreReduce
+from scorch._core.compiler.loopir.pipeline import (
     compile_cin_via_loopir,
     execute_cin_via_loopir,
 )
-from scorch.compiler.scheduler import Schedule
-from scorch.format import LevelType
-from scorch.stensor import STensor
+from scorch._core.compiler.scheduler import Schedule
+from scorch._core.format import LevelType
+from scorch._core.stensor import STensor
 
 ATOL = RTOL = 1e-3
 SHAPES = {2: (4, 5), 3: (3, 4, 5)}

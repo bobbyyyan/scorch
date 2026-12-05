@@ -34,12 +34,12 @@ from typing import Dict, List, Tuple
 import pytest
 import torch
 
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.loopir.pipeline import (
     compile_cin_via_loopir,
     execute_cin_via_loopir,
     legacy_generated_cpp,
 )
-from scorch.compiler.scheduler import Schedule
+from scorch._core.compiler.scheduler import Schedule
 from tests.test_scorch.test_high_rank_programs import (
     Program,
     _cin,

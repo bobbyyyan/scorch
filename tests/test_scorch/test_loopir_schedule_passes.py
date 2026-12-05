@@ -14,7 +14,7 @@ import random
 
 import pytest
 
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -22,10 +22,10 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.cin_analysis import normalize_cin
-from scorch.compiler.diagnostics import InvalidSchedule
-from scorch.compiler.identity import IndexId
-from scorch.compiler.loop_plan import (
+from scorch._core.compiler.cin_analysis import normalize_cin
+from scorch._core.compiler.diagnostics import InvalidSchedule
+from scorch._core.compiler.identity import IndexId
+from scorch._core.compiler.loop_plan import (
     AUTO_ORIGIN_POLICY_SCHEMA,
     MAX_AFFINE_TILE_WIDTH,
     AutoOriginPolicy,
@@ -38,10 +38,10 @@ from scorch.compiler.loop_plan import (
     WorkspaceInsertion,
     verify_loop_plan,
 )
-from scorch.compiler.loopir.build import LoopIRBuilder
-from scorch.compiler.loopir.levels import LevelTensorStorage
-from scorch.compiler.loopir.lower_cin import lower_normalized_cin_to_loopir
-from scorch.compiler.loopir.nodes import (
+from scorch._core.compiler.loopir.build import LoopIRBuilder
+from scorch._core.compiler.loopir.levels import LevelTensorStorage
+from scorch._core.compiler.loopir.lower_cin import lower_normalized_cin_to_loopir
+from scorch._core.compiler.loopir.nodes import (
     BinaryOp as LoopIRBinaryOp,
     Block,
     DenseFor,
@@ -50,9 +50,9 @@ from scorch.compiler.loopir.nodes import (
     TileInnerFor,
     TileOuterFor,
 )
-from scorch.compiler.loopir.oracle import run_program
-from scorch.compiler.loopir.printer import canonical_program_dump, print_program
-from scorch.compiler.loopir.schedule_passes import (
+from scorch._core.compiler.loopir.oracle import run_program
+from scorch._core.compiler.loopir.printer import canonical_program_dump, print_program
+from scorch._core.compiler.loopir.schedule_passes import (
     ScheduledLoopIR,
     SchedulePassError,
     apply_affine_tile,
@@ -64,7 +64,7 @@ from scorch.compiler.loopir.schedule_passes import (
     select_parallel_loop,
     verify_scheduled_loopir,
 )
-from scorch.compiler.loopir.verifier import verify_program
+from scorch._core.compiler.loopir.verifier import verify_program
 
 
 def outermost_placement():
@@ -241,7 +241,7 @@ def test_root_anchored_rank_k_sparse_workspace_erases_and_executes(key_rank):
 def test_root_rank_k_erasure_preserves_rotated_keys_and_contraction():
     """A non-symmetric reduction distinguishes key order from loop order."""
 
-    from scorch.compiler.loopir.schedule_passes import _chain_provenance
+    from scorch._core.compiler.loopir.schedule_passes import _chain_provenance
     from tests.test_scorch.test_loopir_oracle import _level_entries
     from tests.test_scorch.test_loopir_verifier import (
         build_rank_k_workspace_program,
@@ -1098,7 +1098,7 @@ def test_apply_schedule_plan_replays_the_tiled_stack_form_on_either_setting():
     ``test_loopir_tiled_dense_reductions.py`` executes both settings.
     """
 
-    from scorch.compiler.loop_plan import WorkspaceInsertion
+    from scorch._core.compiler.loop_plan import WorkspaceInsertion
 
     cin, (i, k, j) = build_matmul_ikj()
     lowering = lower(cin)
@@ -1193,9 +1193,9 @@ def _stack_form_auto_plan(lowering, i, k, j, **overrides):
 def test_apply_schedule_plan_admits_the_regblock_stack_form():
     """The measured workspace+tile pair lowers through the stack-tile pass."""
 
-    from scorch.compiler.loopir.nodes import WorkspaceRegion
-    from scorch.compiler.loopir.printer import canonical_program_dump
-    from scorch.compiler.loopir.schedule_passes import erase_schedule
+    from scorch._core.compiler.loopir.nodes import WorkspaceRegion
+    from scorch._core.compiler.loopir.printer import canonical_program_dump
+    from scorch._core.compiler.loopir.schedule_passes import erase_schedule
 
     cin, (i, k, j) = build_matmul_ikj()
     lowering = lower(cin)
@@ -1320,13 +1320,13 @@ def _reduce_out_auto_plan(lowering, i, k, j, *, regblock_enabled, **overrides):
 def test_apply_schedule_plan_admits_the_reduce_out_form(regblock_enabled):
     """The strip-mined reduction plus copy-out region is a migrated family."""
 
-    from scorch.compiler.loopir.nodes import (
+    from scorch._core.compiler.loopir.nodes import (
         TileInnerFor,
         TileOuterFor,
         WorkspaceRegion,
     )
-    from scorch.compiler.loopir.printer import canonical_program_dump
-    from scorch.compiler.loopir.schedule_passes import erase_schedule
+    from scorch._core.compiler.loopir.printer import canonical_program_dump
+    from scorch._core.compiler.loopir.schedule_passes import erase_schedule
 
     cin, (i, k, j) = build_matmul_ikj()
     lowering = lower(cin)
@@ -1650,7 +1650,7 @@ def test_reduce_out_form_shape_is_exact():
 
 
 def test_apply_schedule_plan_rejects_unmigrated_families():
-    from scorch.compiler.loop_plan import (
+    from scorch._core.compiler.loop_plan import (
         OperandRelayout,
         PanelBound,
         ResultTile,
@@ -1714,7 +1714,7 @@ def test_apply_schedule_plan_rejects_unmigrated_families():
     )
     # Explicit parallel-loop plans are a migrated family: the fact is
     # consumed into the scheduled program's abstract selection.
-    from scorch.compiler.loopir.nodes import ParallelIntent, ParallelPart
+    from scorch._core.compiler.loopir.nodes import ParallelIntent, ParallelPart
 
     parallel_artifact = apply_schedule_plan(
         lowering.program,
@@ -1840,7 +1840,7 @@ def test_scheduled_oracle_matches_base_on_randomized_dimensions():
 def test_scheduled_spmm_tile_matches_base_oracle():
     cin, (i, j, k) = build_spmm_ijk()
     lowering = lower(cin)
-    from scorch.compiler.loopir.levels import CsrMatrix
+    from scorch._core.compiler.loopir.levels import CsrMatrix
 
     dense_a = [
         [0.0, 2.0, 0.0, 3.0],
@@ -1868,7 +1868,7 @@ def test_scheduled_spmm_tile_matches_base_oracle():
 def test_scheduled_chain_shape_guard():
     """A verified program outside the single-chain shape fails closed."""
 
-    from scorch.compiler.loopir.build import LoopIRBuilder
+    from scorch._core.compiler.loopir.build import LoopIRBuilder
 
     i, j = IndexVar("i"), IndexVar("j")
     a = TensorVar("A", fmt="dd")
@@ -1937,7 +1937,7 @@ def stack_tile(index_id, width, placement=None, unroll=False):
 
 
 def region_of(program):
-    from scorch.compiler.loopir.nodes import WorkspaceRegion
+    from scorch._core.compiler.loopir.nodes import WorkspaceRegion
 
     body = program.body
     while isinstance(body, Block) and len(body.statements) == 1:
@@ -1951,7 +1951,7 @@ def region_of(program):
 
 
 def test_apply_stack_tile_builds_the_workspace_region_shape():
-    from scorch.compiler.loopir.nodes import (
+    from scorch._core.compiler.loopir.nodes import (
         SparseFor,
         StoreReduce,
         WorkspaceRead,
@@ -2342,7 +2342,7 @@ def test_stack_erasure_restores_the_base_program():
 
 
 def test_stack_erasure_requires_the_exact_copy_out_form():
-    from scorch.compiler.loopir.nodes import ReduceOp
+    from scorch._core.compiler.loopir.nodes import ReduceOp
 
     cin, (i, j, k) = build_spmm_ijk()
     lowering = lower(cin)
@@ -2375,7 +2375,7 @@ def test_stack_scheduled_iteration_matches_the_base_oracle_exactly():
     result.
     """
 
-    from scorch.compiler.loopir.levels import CsrMatrix
+    from scorch._core.compiler.loopir.levels import CsrMatrix
 
     cin, (i, j, k) = build_spmm_ijk()
     lowering = lower(cin)
@@ -2450,13 +2450,13 @@ def test_reorder_rejects_region_chains():
 
 # -- sparse panel windows (Phase-6 panel slice) --------------------------------
 
-from scorch.compiler.loop_plan import PanelBound  # noqa: E402
-from scorch.compiler.loopir.nodes import (  # noqa: E402
+from scorch._core.compiler.loop_plan import PanelBound  # noqa: E402
+from scorch._core.compiler.loopir.nodes import (  # noqa: E402
     PanelOuterFor,
     SparseFor,
     SparseWindowFor,
 )
-from scorch.compiler.loopir.schedule_passes import apply_panel_tile  # noqa: E402
+from scorch._core.compiler.loopir.schedule_passes import apply_panel_tile  # noqa: E402
 
 
 def panel_tile(index_id, width, placement=None, unroll=True):
@@ -2533,7 +2533,7 @@ def test_apply_panel_tile_accepts_and_consumes_both_unroll_values():
 
 
 def test_panel_canonical_dumps_are_stable_across_identity_histories():
-    from scorch.compiler.identity import new_index_id, new_symbol_id
+    from scorch._core.compiler.identity import new_index_id, new_symbol_id
 
     lowering, _ids, tile, bound, parallel = spmm_panel_parts(width=5)
     first = apply_panel_tile(lowering.program, tile, bound, parallel)
@@ -2680,7 +2680,7 @@ def test_apply_panel_tile_rejects_compressed_parent_windows():
     dim_j = builder.dimension("j")
     a = builder.new_symbol_id()
     y = builder.new_symbol_id()
-    from scorch.compiler.loopir.nodes import LevelKind, ReduceOp, ScalarType
+    from scorch._core.compiler.loopir.nodes import LevelKind, ReduceOp, ScalarType
 
     decl_a = builder.tensor(
         a,
@@ -2821,7 +2821,7 @@ def test_apply_panel_tile_placement_legality():
 
 
 def test_apply_panel_tile_consumes_a_consistent_bound():
-    from scorch.compiler.identity import SymbolId
+    from scorch._core.compiler.identity import SymbolId
 
     lowering, (i, j, k), tile, bound, parallel = spmm_panel_parts()
     expect_code(
@@ -3132,7 +3132,7 @@ def test_panel_scheduled_iteration_matches_the_base_oracle_exactly():
     and huge widths, with an empty CSR row and disjoint supports: a missed
     or doubled window entry changes the counted result."""
 
-    from scorch.compiler.loopir.levels import CsrMatrix
+    from scorch._core.compiler.loopir.levels import CsrMatrix
 
     a_dense = [
         [1.0, 0.0, 2.0, 0.0, 3.0],
@@ -3164,7 +3164,7 @@ def test_panel_scheduled_iteration_matches_the_base_oracle_exactly():
 
 
 def test_panel_scheduled_oracle_matches_base_on_randomized_dimensions():
-    from scorch.compiler.loopir.levels import CsrMatrix
+    from scorch._core.compiler.loopir.levels import CsrMatrix
 
     rng = random.Random(629)
     for _ in range(6):
@@ -3243,7 +3243,7 @@ def child_of_pack_placement(index_id):
 
 
 def spmm_relayout_parts(scope="panel", width=3, strip=4):
-    from scorch.compiler.loop_plan import OperandRelayout
+    from scorch._core.compiler.loop_plan import OperandRelayout
 
     cin, (i, j, k) = build_spmm_ijk()
     lowering = lower(cin)
@@ -3288,7 +3288,7 @@ def scheduled_relayout(scope="panel", width=3, strip=4):
 
 
 def relayout_chain_parts(program, scope):
-    from scorch.compiler.loopir.nodes import (
+    from scorch._core.compiler.loopir.nodes import (
         PanelOuterFor,
         RelayoutStage,
         SparseWindowFor,
@@ -3318,7 +3318,7 @@ def relayout_chain_parts(program, scope):
 
 @pytest.mark.parametrize("scope", ["panel", "pack"])
 def test_relayout_plan_applies_through_apply_schedule_plan(scope):
-    from scorch.compiler.loopir.nodes import RelayoutScope, StagedRead
+    from scorch._core.compiler.loopir.nodes import RelayoutScope, StagedRead
 
     lowering, (i, j, k), plan, artifact = scheduled_relayout(scope)
     verify_scheduled_loopir(artifact)
@@ -3351,8 +3351,8 @@ def test_relayout_plan_applies_through_apply_schedule_plan(scope):
 
 
 def test_apply_relayout_is_pure_and_deterministic():
-    from scorch.compiler.loopir.build import LoopIRBuilder
-    from scorch.compiler.loopir.schedule_passes import apply_relayout
+    from scorch._core.compiler.loopir.build import LoopIRBuilder
+    from scorch._core.compiler.loopir.schedule_passes import apply_relayout
 
     lowering, (i, j, k), pack, panel, bound, relayout = spmm_relayout_parts()
     plan = relayout_plan(lowering, pack, panel, bound, relayout, LoopRef(i.index_id))
@@ -3382,7 +3382,7 @@ def test_apply_relayout_is_pure_and_deterministic():
 
 
 def test_apply_relayout_requires_the_exact_family_shape():
-    from scorch.compiler.loopir.schedule_passes import apply_relayout
+    from scorch._core.compiler.loopir.schedule_passes import apply_relayout
     from dataclasses import replace as dc_replace
 
     lowering, (i, j, k), pack, panel, bound, relayout = spmm_relayout_parts()
@@ -3455,11 +3455,11 @@ def test_apply_relayout_requires_the_exact_family_shape():
 
 
 def test_apply_relayout_redirection_is_unique_and_complete():
-    from scorch.compiler.loopir.schedule_passes import (
+    from scorch._core.compiler.loopir.schedule_passes import (
         _collect_operand_loads,
         apply_relayout,
     )
-    from scorch.compiler.loopir.nodes import Load
+    from scorch._core.compiler.loopir.nodes import Load
     from dataclasses import replace as dc_replace
 
     from tests.test_scorch.test_loopir_verifier import forge
@@ -3485,7 +3485,7 @@ def test_apply_relayout_redirection_is_unique_and_complete():
     )
 
     # A second read occurrence of the operand makes redirection ambiguous.
-    from scorch.compiler.loopir.build import LoopIRBuilder
+    from scorch._core.compiler.loopir.build import LoopIRBuilder
 
     point = prescheduled.body.statements[0].body.statements[0]
     while not isinstance(point, TileInnerFor):
@@ -3527,7 +3527,7 @@ def test_relayout_erases_to_the_reordered_base(scope):
 def test_relayout_oracle_differential_is_exact():
     import random
 
-    from scorch.compiler.loopir.levels import CsrMatrix
+    from scorch._core.compiler.loopir.levels import CsrMatrix
 
     rng = random.Random(20260724)
     for scope in ("panel", "pack"):
@@ -3737,7 +3737,7 @@ from tests.test_scorch.test_loopir_oracle import csr_from_dense  # noqa: E402
 
 
 def heap_result_tile_fact(lowering, prefix, pack):
-    from scorch.compiler.loop_plan import ResultTile
+    from scorch._core.compiler.loop_plan import ResultTile
 
     return ResultTile(
         result_id=lowering.result_symbol,
@@ -3790,7 +3790,7 @@ def build_ttm_abcd():
 def dds_storage(rows_dense, batch, rows, inner):
     """Bind a ``dds`` operand: two dense levels over one compressed leaf."""
 
-    from scorch.compiler.loopir.levels import (
+    from scorch._core.compiler.loopir.levels import (
         CompressedLevel,
         DenseLevel,
         LevelTensorStorage,
@@ -3818,7 +3818,7 @@ def dds_storage(rows_dense, batch, rows, inner):
 
 
 def multi_prefix_result_tile_fact(lowering, prefix, pack):
-    from scorch.compiler.loop_plan import ResultTile
+    from scorch._core.compiler.loop_plan import ResultTile
 
     return ResultTile(
         result_id=lowering.result_symbol,
@@ -3862,7 +3862,7 @@ def heap_relayout_plan(lowering, pack, panel, bound, relayout, parallel, result_
 
 
 def test_heap_plan_applies_through_apply_schedule_plan():
-    from scorch.compiler.loopir.nodes import ResultTileRegion, TiledReduce
+    from scorch._core.compiler.loopir.nodes import ResultTileRegion, TiledReduce
 
     lowering, (i, j, k), plan, artifact = scheduled_heap_alone()
     verify_scheduled_loopir(artifact)
@@ -3895,7 +3895,7 @@ def test_heap_plan_applies_through_apply_schedule_plan():
 def test_multi_prefix_heap_plan_applies_through_apply_schedule_plan():
     """A rank-3 result yields one dense loop per prefix axis, in order."""
 
-    from scorch.compiler.loopir.nodes import ResultTileRegion, TiledReduce
+    from scorch._core.compiler.loopir.nodes import ResultTileRegion, TiledReduce
 
     lowering, (a, b, c, d), plan, artifact = scheduled_multi_prefix_heap()
     verify_scheduled_loopir(artifact)
@@ -4036,8 +4036,8 @@ def test_multi_prefix_heap_oracle_covers_zero_extents(batch, rows, inner, cols):
 def test_multi_prefix_heap_keeps_physical_and_logical_orders_distinct():
     """The pass maps a physical prefix through the result's logical modes."""
 
-    from scorch.compiler.loop_plan import ResultTile
-    from scorch.compiler.loopir.nodes import LevelKind, ResultTileRegion
+    from scorch._core.compiler.loop_plan import ResultTile
+    from scorch._core.compiler.loopir.nodes import LevelKind, ResultTileRegion
     from tests.test_scorch.test_loopir_verifier import forge
 
     cin, (a, b, c, d) = build_ttm_abcd()
@@ -4094,7 +4094,7 @@ def test_multi_prefix_heap_admits_every_prefix_parallel_anchor():
 
     from dataclasses import replace as dataclass_replace
 
-    from scorch.compiler.loopir.nodes import ParallelDiscipline, ParallelPart
+    from scorch._core.compiler.loopir.nodes import ParallelDiscipline, ParallelPart
 
     cin, (a, b, c, d) = build_ttm_abcd()
     lowering = lower(cin)
@@ -4164,7 +4164,7 @@ def test_multi_prefix_heap_composes_a_sparse_panel():
     prefix anchor keeps failing closed exactly as legacy does.
     """
 
-    from scorch.compiler.loopir.nodes import (
+    from scorch._core.compiler.loopir.nodes import (
         DenseFor as _DenseFor,
         PanelOuterFor,
         ParallelDiscipline,
@@ -4215,7 +4215,7 @@ def test_multi_prefix_heap_composes_a_sparse_panel():
 
 @pytest.mark.parametrize("scope", ["panel", "pack"])
 def test_heap_relayout_plan_applies_at_both_scopes(scope):
-    from scorch.compiler.loopir.nodes import (
+    from scorch._core.compiler.loopir.nodes import (
         PanelOuterFor,
         RelayoutStage,
         ResultTileRegion,
@@ -4263,7 +4263,7 @@ def test_heap_relayout_plan_applies_at_both_scopes(scope):
 
 
 def walk_stmts(root):
-    from scorch.compiler.loopir.nodes import LoopIRNode
+    from scorch._core.compiler.loopir.nodes import LoopIRNode
 
     pending = [root]
     while pending:
@@ -4277,7 +4277,7 @@ def walk_stmts(root):
 
 
 def test_apply_result_tile_is_pure_and_deterministic():
-    from scorch.compiler.loopir.schedule_passes import apply_result_tile
+    from scorch._core.compiler.loopir.schedule_passes import apply_result_tile
 
     cin, (i, j, k) = build_spmm_ijk()
     lowering = lower(cin)
@@ -4306,7 +4306,7 @@ def test_apply_result_tile_is_pure_and_deterministic():
 def test_apply_result_tile_requires_the_exact_family_shape():
     from dataclasses import replace as dc_replace
 
-    from scorch.compiler.loopir.schedule_passes import apply_result_tile
+    from scorch._core.compiler.loopir.schedule_passes import apply_result_tile
 
     cin, (i, j, k) = build_spmm_ijk()
     lowering = lower(cin)
@@ -4379,7 +4379,7 @@ def test_apply_result_tile_requires_the_exact_family_shape():
 def test_apply_result_tile_redirection_is_unique_and_complete():
     from dataclasses import replace as dc_replace
 
-    from scorch.compiler.loopir.schedule_passes import (
+    from scorch._core.compiler.loopir.schedule_passes import (
         _collect_result_writes,
         apply_result_tile,
     )
@@ -4529,7 +4529,7 @@ def test_heap_plan_gate_requires_the_exact_family():
     # In the composed family, the panel is exactly the pack origin's child.
     # Check this before replay so a broader panel pass cannot accidentally
     # admit a heap lifetime that the target cannot complete.
-    from scorch.compiler.loopir.schedule_passes import _check_heap_plan_family
+    from scorch._core.compiler.loopir.schedule_passes import _check_heap_plan_family
 
     (
         panel_lowering,
@@ -4649,7 +4649,7 @@ def test_rank_four_heap_plan_derives_three_prefix_loops():
     )
     cin = ForAll(a, ForAll(b, ForAll(c, ForAll(d, ForAll(e, assign)))))
     lowering = lower(cin)
-    from scorch.compiler.loop_plan import ResultTile
+    from scorch._core.compiler.loop_plan import ResultTile
 
     plan = LoopPlan(
         loop_order=lowering.loop_index_ids,
@@ -4679,8 +4679,8 @@ def test_rank_two_nonidentity_heap_oracle_differential_is_exact():
     rather than nesting depth.
     """
 
-    from scorch.compiler.loop_plan import ResultTile
-    from scorch.compiler.loopir.nodes import LevelKind
+    from scorch._core.compiler.loop_plan import ResultTile
+    from scorch._core.compiler.loopir.nodes import LevelKind
     from tests.test_scorch.test_loopir_verifier import forge
 
     rng = random.Random(4321)
@@ -4787,7 +4787,7 @@ def test_parallel_selection_cannot_be_paired_with_a_fact_free_plan():
 def test_scheduled_carrier_rejects_a_parallel_base():
     """A base program carrying a selection is not an unscheduled base."""
 
-    from scorch.compiler.loopir.nodes import (
+    from scorch._core.compiler.loopir.nodes import (
         ParallelDiscipline,
         ParallelIntent,
         ParallelPart,

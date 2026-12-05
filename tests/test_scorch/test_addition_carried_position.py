@@ -31,7 +31,7 @@ import re
 import pytest
 import torch
 
-from scorch import stensor
+from scorch._core import stensor
 from tests.test_scorch.kernel_cache_support import empty_kernel_caches
 from tests.test_scorch.level_array_support import assert_matches, stored
 

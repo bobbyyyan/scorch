@@ -49,8 +49,8 @@ from typing import List, Tuple
 
 import pytest
 
-from scorch.compiler.loopir.pipeline import execute_cin_via_loopir
-from scorch.compiler.scheduler import Schedule
+from scorch._core.compiler.loopir.pipeline import execute_cin_via_loopir
+from scorch._core.compiler.scheduler import Schedule
 from tests.test_scorch.test_high_rank_programs import (
     Program,
     _cin,

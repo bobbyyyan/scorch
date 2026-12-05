@@ -1,6 +1,6 @@
 import torch
 
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     ForAll,
     IndexVar,
     Operation,
@@ -8,8 +8,8 @@ from scorch.compiler.cin import (
     TensorVar,
     Where,
 )
-from scorch.compiler.cin_analysis import canonical_cin_dump
-from scorch.compiler.scheduler import Scheduler
+from scorch._core.compiler.cin_analysis import canonical_cin_dump
+from scorch._core.compiler.scheduler import Scheduler
 
 
 def _build_spmm_cin(

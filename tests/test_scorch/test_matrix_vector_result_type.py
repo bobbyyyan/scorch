@@ -27,7 +27,8 @@ import pytest
 import torch
 
 import scorch
-from scorch import STensor, ops
+from scorch import STensor
+from scorch._core import ops
 from tests.test_scorch.level_array_support import assert_matches, stored
 
 MATRIX = ["ds", "ss", "sd", "oo", "dd"]

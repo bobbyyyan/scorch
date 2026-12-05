@@ -37,7 +37,7 @@ import torch
 
 import scorch
 from scorch import STensor
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     ForAll,
     IndexVar,
     Operation,
@@ -46,21 +46,21 @@ from scorch.compiler.cin import (
     Where,
     Workspace,
 )
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.cin_analysis import (
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.cin_analysis import (
     CINAnalysis,
     full_cin_verification,
     verify_cin,
 )
-from scorch.compiler.diagnostics import VerificationError
-from scorch.compiler.loopir.lower_cin import LoopIRLoweringError
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.diagnostics import VerificationError
+from scorch._core.compiler.loopir.lower_cin import LoopIRLoweringError
+from scorch._core.compiler.loopir.pipeline import (
     _bind_runtime_metadata,
     execute_cin_via_loopir,
 )
-from scorch.compiler.scheduler import Schedule
-from scorch.format import parse_format
-from scorch.ops import spmv
+from scorch._core.compiler.scheduler import Schedule
+from scorch._core.format import parse_format
+from scorch._core.ops import spmv
 
 F64, F32 = torch.float64, torch.float32
 ROWS, COLS = 7, 5

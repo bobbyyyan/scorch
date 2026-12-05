@@ -23,9 +23,9 @@ from functools import lru_cache
 import pytest
 from torch.utils.cpp_extension import load_inline
 
-from scorch.compiler import llir
-from scorch.compiler.codegen import LLIRLowerer
-from scorch.compiler.compile_options import CompileOptions
+from scorch._core.compiler import llir
+from scorch._core.compiler.codegen import LLIRLowerer
+from scorch._core.compiler.compile_options import CompileOptions
 
 M = 2**31 - 1
 

@@ -49,16 +49,16 @@ import pytest
 import torch
 
 import scorch
-import scorch.ops as ops  # type: ignore[import-untyped]
+import scorch._core.ops as ops  # type: ignore[import-untyped]
 from scorch import STensor  # type: ignore[import-untyped]
-from scorch.compiler import (  # type: ignore[import-untyped]
+from scorch._core.compiler import (  # type: ignore[import-untyped]
     compile_options,
     scheduler as scheduler_module,
     sparse_accumulator,
     sparse_assembly,
 )
-from scorch.compiler.diagnostics import InvalidSchedule  # type: ignore[import-untyped]
-from scorch.compiler.scheduler import (  # type: ignore[import-untyped]
+from scorch._core.compiler.diagnostics import InvalidSchedule  # type: ignore[import-untyped]
+from scorch._core.compiler.scheduler import (  # type: ignore[import-untyped]
     RelayoutSpec,
     Schedule,
     TileSpec,

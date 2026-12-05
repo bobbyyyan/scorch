@@ -27,9 +27,9 @@ import pytest
 import torch
 
 import scorch
-from scorch import ops
-from scorch.compiler import llir
-from scorch.compiler.cin import (
+from scorch._core import ops
+from scorch._core.compiler import llir
+from scorch._core.compiler.cin import (
     ForAll,
     IndexVar,
     Operation,
@@ -38,16 +38,16 @@ from scorch.compiler.cin import (
     Where,
     Workspace,
 )
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.llir import AssignOp
-from scorch.compiler.loopir.lower_cin import LoopIRLoweringError
-from scorch.compiler.loopir.pipeline import execute_cin_via_loopir
-from scorch.compiler.scalar_workspace_visit import (
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.llir import AssignOp
+from scorch._core.compiler.loopir.lower_cin import LoopIRLoweringError
+from scorch._core.compiler.loopir.pipeline import execute_cin_via_loopir
+from scorch._core.compiler.scalar_workspace_visit import (
     place_visit_flag,
     visit_flag,
     visit_flag_set,
 )
-from scorch.stensor import STensor
+from scorch._core.stensor import STensor
 from tests.test_scorch.kernel_cache_support import empty_kernel_caches
 from tests.test_scorch.test_sparse_assembly_strategy import auto_options
 

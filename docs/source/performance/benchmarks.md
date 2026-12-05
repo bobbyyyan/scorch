@@ -132,7 +132,7 @@ per-machine model is installed) is trained by this offline pipeline:
 | Script | Role | How to run |
 |--------|------|------------|
 | `collect_autotune_data.py` | Emits a training CSV — one row per `(matrix, N, candidate)` with cheap features → measured median time / GFLOP/s. | `python bench/collect_autotune_data.py` |
-| `train_autotune_model.py` | Trains the gradient-boosted-tree cost model into a dependency-free tree walker; imports the feature builder from `scorch.tiling` so train and serve are byte-identical. | `python bench/train_autotune_model.py` |
+| `train_autotune_model.py` | Trains the gradient-boosted-tree cost model into a dependency-free tree walker; imports the feature builder from `scorch._core.tiling` so train and serve are byte-identical. | `python bench/train_autotune_model.py` |
 | `verify_learned.py` | Verifies the learned model against the analytic and oracle picks. | `python bench/verify_learned.py` |
 
 ### Infrastructure

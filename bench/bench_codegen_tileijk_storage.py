@@ -661,8 +661,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     import scorch
     import scorch_ops as native_ops
 
-    python_ops = importlib.import_module("scorch.ops")
-    tiling = importlib.import_module("scorch.tiling")
+    python_ops = importlib.import_module("scorch._core.ops")
+    tiling = importlib.import_module("scorch._core.tiling")
     llc_bytes = tiling.query_llc()
     configs = _build_configs(args, tiling, llc_bytes)
     if not configs:

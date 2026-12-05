@@ -24,7 +24,7 @@ import torch
 
 import scorch  # type: ignore[import-untyped]
 from scorch import STensor  # type: ignore[import-untyped]
-from scorch.compiler.compile_options import (  # type: ignore[import-untyped]
+from scorch._core.compiler.compile_options import (  # type: ignore[import-untyped]
     CompileOptions,
 )
 

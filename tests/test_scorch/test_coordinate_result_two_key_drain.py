@@ -30,10 +30,10 @@ import pytest
 import torch
 
 import scorch
-from scorch.compiler.cin import IndexVar, TensorAssign, TensorVar, Workspace
-from scorch.compiler.cin_lowerer import CINLowerer
-from scorch.compiler.codegen import LLIRLowerer
-from scorch.compiler.diagnostics import UnsupportedFeature
+from scorch._core.compiler.cin import IndexVar, TensorAssign, TensorVar, Workspace
+from scorch._core.compiler.cin_lowerer import CINLowerer
+from scorch._core.compiler.codegen import LLIRLowerer
+from scorch._core.compiler.diagnostics import UnsupportedFeature
 from tests.test_scorch.level_array_support import (
     assert_matches,
     emitted_einsum_cpp,

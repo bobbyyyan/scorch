@@ -1,6 +1,6 @@
 #pragma once
 
-// Kernels for the gradients of a sparse x dense product, used by scorch/autograd.py.
+// Kernels for the gradients of a sparse x dense product, used by scorch/_core/autograd.py.
 //
 // For out = A @ B with A sparse (m x n, CSR) and B dense (n x k):
 //   dL/dB          = A^T @ G           an SpMM against A's transpose

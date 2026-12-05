@@ -61,8 +61,8 @@ from dataclasses import replace
 import pytest
 import torch
 
-from scorch.compiler import llir
-from scorch.compiler.cin import (
+from scorch._core.compiler import llir
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -70,10 +70,10 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.diagnostics import InvalidSchedule, UnsupportedFeature
-from scorch.compiler.loopir import lower_llir as lower_llir_module
-from scorch.compiler.loopir.parallel_chunk_assembly import (
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.diagnostics import InvalidSchedule, UnsupportedFeature
+from scorch._core.compiler.loopir import lower_llir as lower_llir_module
+from scorch._core.compiler.loopir.parallel_chunk_assembly import (
     GENERATED_NAMES,
     PARALLEL_CHUNK_RUNTIME_SPELLINGS,
     ROWS_PER_THREAD,
@@ -82,13 +82,13 @@ from scorch.compiler.loopir.parallel_chunk_assembly import (
     chunked_vector_names,
     parallel_chunk_generated_names,
 )
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.loopir.pipeline import (
     compile_cin_via_loopir,
     execute_cin_via_loopir,
     legacy_generated_cpp,
 )
-from scorch.compiler.scheduler import Schedule
-from scorch.stensor import STensor
+from scorch._core.compiler.scheduler import Schedule
+from scorch._core.stensor import STensor
 
 _F32 = torch.float32
 
@@ -563,8 +563,8 @@ def test_transformation_keeps_the_original_statements_as_the_serial_arm():
 def test_codegen_emits_the_lambda_and_walks_its_body():
     """The new statement is a first-class LLIR node, not a raw escape hatch."""
 
-    from scorch.compiler.codegen import LLIRLowerer
-    from scorch.compiler.llir_traversal import LLIRRewriter, LLIRTraversalContext
+    from scorch._core.compiler.codegen import LLIRLowerer
+    from scorch._core.compiler.llir_traversal import LLIRRewriter, LLIRTraversalContext
 
     node = llir.LambdaDef(
         var=llir.Var(name="_assembly_body", type=llir.DataType.AUTO),

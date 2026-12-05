@@ -154,10 +154,10 @@ def _child(expr, result_fmt, programs):
     import torch
 
     import scorch
-    from scorch.compiler.cin import ForAll
-    from scorch.compiler.cin_lowerer import CINLowerer
-    from scorch.format import LevelType
-    from scorch.stensor import STensor
+    from scorch._core.compiler.cin import ForAll
+    from scorch._core.compiler.cin_lowerer import CINLowerer
+    from scorch._core.format import LevelType
+    from scorch._core.stensor import STensor
     from tests.test_scorch.kernel_cache_support import clear_kernel_caches
     from tests.test_scorch.test_dense_below_compressed_result import (
         _inputs,

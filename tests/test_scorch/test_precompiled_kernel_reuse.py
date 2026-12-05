@@ -21,9 +21,9 @@ import pytest
 import torch
 
 import scorch
-import scorch.ops as ops  # type: ignore[import-untyped]
+import scorch._core.ops as ops  # type: ignore[import-untyped]
 from scorch import STensor  # type: ignore[import-untyped]
-from scorch.layout import TensorSpec  # type: ignore[import-untyped]
+from scorch._core.layout import TensorSpec  # type: ignore[import-untyped]
 
 
 def _sparse(rows: int, cols: int) -> STensor:

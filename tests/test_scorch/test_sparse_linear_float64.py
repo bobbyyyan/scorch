@@ -17,7 +17,7 @@ import torch
 
 import scorch
 from scorch.exceptions import TensorValidationError, defect_code
-from scorch.stensor import STensor
+from scorch._core.stensor import STensor
 
 REL = 1e-12
 # The failing cell: a 2000 x 2000 weight at density 0.008 (16 stored per row), width

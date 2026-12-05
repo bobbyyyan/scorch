@@ -33,17 +33,17 @@ from itertools import combinations, product
 import pytest
 import torch
 
-from scorch.compiler.cin import BinaryOp as CINBinaryOp
-from scorch.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.loopir.lower_cin import LoopIRLoweringError
-from scorch.compiler.loopir.lower_llir import LoopIRTargetError
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.cin import BinaryOp as CINBinaryOp
+from scorch._core.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.loopir.lower_cin import LoopIRLoweringError
+from scorch._core.compiler.loopir.lower_llir import LoopIRTargetError
+from scorch._core.compiler.loopir.pipeline import (
     compare_generated_sources,
     execute_cin_via_loopir,
 )
-from scorch.compiler.scheduler import Schedule
-from scorch.stensor import STensor
+from scorch._core.compiler.scheduler import Schedule
+from scorch._core.stensor import STensor
 from tests.test_scorch.loopir_executed_programs import (
     assert_program_matches_pytorch,
 )

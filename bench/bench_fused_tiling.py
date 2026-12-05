@@ -47,9 +47,9 @@ import torch
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 import scorch  # noqa: E402
-from scorch import ops, tiling  # noqa: E402
-from scorch.prebuilt_kernels import resolve_prebuilt_matmul  # noqa: E402
-from scorch.stensor import STensor  # noqa: E402
+from scorch._core import ops, tiling  # noqa: E402
+from scorch._core.prebuilt_kernels import resolve_prebuilt_matmul  # noqa: E402
+from scorch._core.stensor import STensor  # noqa: E402
 
 
 def load_csr(path, keep_every=1):

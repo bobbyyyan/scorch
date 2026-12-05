@@ -17,7 +17,7 @@ import torch
 
 import scorch
 from scorch import STensor
-from scorch.plan import plans_of
+from scorch._core.plan import plans_of
 
 pytest.importorskip("scorch_ops")
 

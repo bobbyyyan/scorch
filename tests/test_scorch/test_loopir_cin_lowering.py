@@ -11,8 +11,8 @@ import difflib
 import pytest
 import torch
 
-import scorch.compiler.loopir.pipeline as loopir_pipeline_module
-from scorch.compiler.cin import (
+import scorch._core.compiler.loopir.pipeline as loopir_pipeline_module
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -23,15 +23,15 @@ from scorch.compiler.cin import (
     Where,
     Workspace,
 )
-from scorch.compiler.cin_analysis import canonical_cin_dump, normalize_cin
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.diagnostics import InvalidSchedule, VerificationError
-from scorch.compiler.loopir.build import LoopIRBuilder
-from scorch.compiler.loopir.lower_cin import (
+from scorch._core.compiler.cin_analysis import canonical_cin_dump, normalize_cin
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.diagnostics import InvalidSchedule, VerificationError
+from scorch._core.compiler.loopir.build import LoopIRBuilder
+from scorch._core.compiler.loopir.lower_cin import (
     LoopIRLoweringError,
     lower_normalized_cin_to_loopir,
 )
-from scorch.compiler.loopir.nodes import (
+from scorch._core.compiler.loopir.nodes import (
     BinaryOp,
     DenseFor,
     LevelKind,
@@ -40,18 +40,18 @@ from scorch.compiler.loopir.nodes import (
     Store,
     StoreReduce,
 )
-from scorch.compiler.loopir.printer import canonical_program_dump
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.loopir.printer import canonical_program_dump
+from scorch._core.compiler.loopir.pipeline import (
     compare_generated_sources,
     compile_cin_via_loopir,
     execute_cin_via_loopir,
     execute_shadow,
     legacy_generated_cpp,
 )
-from scorch.compiler.loopir.verifier import verify_program
-from scorch.compiler.scheduler import Schedule, Scheduler
+from scorch._core.compiler.loopir.verifier import verify_program
+from scorch._core.compiler.scheduler import Schedule, Scheduler
 from scorch.exceptions import defect_code
-from scorch.stensor import STensor
+from scorch._core.stensor import STensor
 
 
 def build_elementwise_add():
@@ -84,7 +84,7 @@ def expect_code(code, cin):
 def _walk_statements(node):
     """Yield every Stmt reachable from one statement tree node."""
 
-    from scorch.compiler.loopir.nodes import Block, Stmt
+    from scorch._core.compiler.loopir.nodes import Block, Stmt
 
     if isinstance(node, Block):
         for statement in node.statements:
@@ -282,7 +282,7 @@ def test_unsupported_format(fmt):
 
 
 def test_an_all_coordinate_result_is_declared_with_coordinate_levels():
-    from scorch.compiler.loopir.nodes import AppendEntry, LevelKind
+    from scorch._core.compiler.loopir.nodes import AppendEntry, LevelKind
 
     i, j = IndexVar("i"), IndexVar("j")
     a = TensorVar("A", fmt="oo")
@@ -310,7 +310,7 @@ def test_a_coordinate_level_beside_another_kind_is_refused(fmt):
 
 
 def test_an_all_coordinate_operand_lowers_to_one_sparse_loop_per_level():
-    from scorch.compiler.loopir.nodes import LevelKind, SparseFor
+    from scorch._core.compiler.loopir.nodes import LevelKind, SparseFor
 
     i, j = IndexVar("i"), IndexVar("j")
     a = TensorVar("A", fmt="oo")
@@ -333,7 +333,7 @@ def test_dense_leaf_below_compressed_operand_lowers_to_position_load():
     bound row position, never a coordinate load or a cursor value.
     """
 
-    from scorch.compiler.loopir.nodes import (
+    from scorch._core.compiler.loopir.nodes import (
         DensePosition,
         PositionLoad,
         PositionValue,
@@ -900,7 +900,7 @@ def test_non_index_stmt_rejected():
 
 # -- Phase-5 sparse families ---------------------------------------------------
 
-from scorch.compiler.loopir.nodes import (  # noqa: E402
+from scorch._core.compiler.loopir.nodes import (  # noqa: E402
     AppendEntry,
     CursorValue,
     DensePosition,

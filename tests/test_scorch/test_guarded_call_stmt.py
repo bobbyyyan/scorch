@@ -7,9 +7,9 @@ from typing import Set, cast, get_type_hints
 
 import pytest
 
-from scorch.compiler import llir
-from scorch.compiler.codegen import CodegenError, LLIRLowerer
-from scorch.compiler.llir_traversal import (
+from scorch._core.compiler import llir
+from scorch._core.compiler.codegen import CodegenError, LLIRLowerer
+from scorch._core.compiler.llir_traversal import (
     LLIRRewriter,
     LLIRTraversalContext,
     LLIRTraversalError,

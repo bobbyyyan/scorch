@@ -43,7 +43,7 @@ from dataclasses import replace
 import pytest
 import torch
 
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -51,29 +51,29 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.cin_lowerer import CINLowerer
-from scorch.compiler.codegen import LLIRLowerer
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.diagnostics import InvalidSchedule, UnsupportedFeature
-from scorch.compiler.loop_plan import LoopPlan, verify_loop_plan
-from scorch.compiler.loopir.nodes import AccumulatorStructure
-from scorch.compiler.loopir.plan_identity import (
+from scorch._core.compiler.cin_lowerer import CINLowerer
+from scorch._core.compiler.codegen import LLIRLowerer
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.diagnostics import InvalidSchedule, UnsupportedFeature
+from scorch._core.compiler.loop_plan import LoopPlan, verify_loop_plan
+from scorch._core.compiler.loopir.nodes import AccumulatorStructure
+from scorch._core.compiler.loopir.plan_identity import (
     CANONICAL_PLAN_SCHEMA,
     canonical_plan_dump,
     loopir_request_identity,
     plan_schedule_digest,
 )
-from scorch.compiler.loopir.pipeline import compile_cin_via_loopir
-from scorch.compiler.loopir.printer import CANONICAL_SCHEMA
-from scorch.compiler.scheduler import Schedule, Scheduler
-from scorch.compiler.sparse_accumulator import (
+from scorch._core.compiler.loopir.pipeline import compile_cin_via_loopir
+from scorch._core.compiler.loopir.printer import CANONICAL_SCHEMA
+from scorch._core.compiler.scheduler import Schedule, Scheduler
+from scorch._core.compiler.sparse_accumulator import (
     CHAINED_ACCUMULATOR_STRUCTURE,
     DECLARED_ACCUMULATOR_STRUCTURE,
     SPARSE_ACCUMULATOR_STRUCTURES,
     is_accumulator_structure,
     single_coordinate_key,
 )
-from scorch.stensor import STensor
+from scorch._core.stensor import STensor
 
 # -- the vocabulary -----------------------------------------------------------
 
@@ -153,7 +153,7 @@ def test_the_vocabulary_module_consults_no_extent_density_or_thread_count():
     import io
     import tokenize
 
-    import scorch.compiler.sparse_accumulator as module
+    import scorch._core.compiler.sparse_accumulator as module
 
     source = open(module.__file__).read()
     # Comments and docstrings are allowed to explain what is NOT here; the code
@@ -297,7 +297,7 @@ def test_the_plan_round_trips_through_the_legacy_schedule_seam():
     """A field dropped at the legacy seam would silently downgrade an explicit
     request, which is unobservable to the caller."""
 
-    from scorch.compiler.scheduler import materialize_legacy_schedule
+    from scorch._core.compiler.scheduler import materialize_legacy_schedule
 
     cin = spgemm_cin()
     order = plan_order(cin)
@@ -452,20 +452,20 @@ def test_the_transform_itself_refuses_a_body_it_has_nothing_to_substitute_in():
     """The pass is the only layer that knows whether the emitted body declares
     the accumulator where it can be hoisted, so the refusal is the pass's."""
 
-    from scorch.compiler import llir
-    from scorch.compiler.compressed_where_openmp_pass import (
+    from scorch._core.compiler import llir
+    from scorch._core.compiler.compressed_where_openmp_pass import (
         CompressedWhereOpenMPContext,
         transform_compressed_where_for_openmp,
     )
-    from scorch.compiler.llir_traversal import LLIRTraversalError
-    from scorch.compiler.torch_cpp_abi import ResultTensorAssembler
-    from scorch.format import LevelType
+    from scorch._core.compiler.llir_traversal import LLIRTraversalError
+    from scorch._core.compiler.torch_cpp_abi import ResultTensorAssembler
+    from scorch._core.format import LevelType
 
     def context(accumulator):
         return CompressedWhereOpenMPContext(
             result_name="Result",
             result_id=__import__(
-                "scorch.compiler.identity", fromlist=["SymbolId"]
+                "scorch._core.compiler.identity", fromlist=["SymbolId"]
             ).SymbolId(1),
             compressed_levels=(1,),
             result_assembler=ResultTensorAssembler(
@@ -535,8 +535,8 @@ def test_the_production_column_emits_what_the_ablation_probe_emitted(arm, assemb
     measuring something else.
     """
 
-    import scorch.compiler.compressed_where_openmp_pass as two_phase
-    from scorch.compiler import llir
+    import scorch._core.compiler.compressed_where_openmp_pass as two_phase
+    from scorch._core.compiler import llir
 
     cin_factory = lambda: spgemm_cin("ss", "ds", "ds")  # noqa: E731
     shape = (16, 12)
@@ -641,7 +641,7 @@ def test_the_family_that_cannot_emit_the_declared_structure_names_itself():
     pooled shape and refuses anything else, so listing only what it can emit
     turns an internal completion failure into an honest refusal."""
 
-    from scorch.compiler.loopir import lower_llir as lower_llir_module
+    from scorch._core.compiler.loopir import lower_llir as lower_llir_module
 
     parallel_family = lower_llir_module._ParallelSparseWorkspaceLowering
     assert parallel_family.supported_accumulators(parallel_family) == (
@@ -674,7 +674,7 @@ def test_keeping_the_declared_structure_reproduces_the_single_pass_bit_for_bit(
     which the substituted column does not, on this cell, by one unit in the last
     place."""
 
-    from scorch.compiler.loopir.pipeline import execute_cin_via_loopir
+    from scorch._core.compiler.loopir.pipeline import execute_cin_via_loopir
 
     torch.manual_seed(11)
     left = (torch.rand(24, 20) < 0.25).float() * torch.rand(24, 20)

@@ -2,7 +2,7 @@
 
 The public einsum writes its loop nest in a topological order of every tensor's
 storage order, computed by iterating a set (``topo_sort_characters`` in
-``scorch/utils.py``), so the written position of indices that no storage order
+``scorch/_core/utils.py``), so the written position of indices that no storage order
 relates follows ``PYTHONHASHSEED``.  The scheduler then selects a plan order of
 its own.  ``lower_normalized_cin_to_loopir`` used to build the base program in
 the written order and verify that order against the sparse family's rules
@@ -34,7 +34,7 @@ from dataclasses import replace
 import pytest
 import torch
 
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -42,9 +42,9 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.loopir.pipeline import compile_cin_via_loopir
-from scorch.compiler.scheduler import Schedule
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.loopir.pipeline import compile_cin_via_loopir
+from scorch._core.compiler.scheduler import Schedule
 
 EXTENT = {"i": 5, "j": 4, "k": 3, "l": 2}
 
@@ -181,11 +181,11 @@ CHILD = textwrap.dedent("""
     import torch
     import scorch
     from dataclasses import replace
-    from scorch.compiler.cin import ForAll
-    from scorch.compiler.compile_options import CompileOptions
-    from scorch.compiler.loopir.pipeline import compile_cin_via_loopir
-    from scorch.compiler.scheduler import Schedule, Scheduler
-    from scorch.layout import TensorSpec
+    from scorch._core.compiler.cin import ForAll
+    from scorch._core.compiler.compile_options import CompileOptions
+    from scorch._core.compiler.loopir.pipeline import compile_cin_via_loopir
+    from scorch._core.compiler.scheduler import Schedule, Scheduler
+    from scorch._core.layout import TensorSpec
 
     EXTENT = {"i": 5, "j": 4, "k": 3, "l": 2}
 

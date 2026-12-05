@@ -9,10 +9,10 @@ import dataclasses
 
 import pytest
 
-from scorch.compiler.identity import IndexId, SymbolId
-from scorch.compiler.loop_plan import MAX_AFFINE_TILE_WIDTH
-from scorch.compiler.loopir.build import LoopIRBuilder
-from scorch.compiler.loopir.nodes import (
+from scorch._core.compiler.identity import IndexId, SymbolId
+from scorch._core.compiler.loop_plan import MAX_AFFINE_TILE_WIDTH
+from scorch._core.compiler.loopir.build import LoopIRBuilder
+from scorch._core.compiler.loopir.nodes import (
     BinaryOp,
     Block,
     DenseFor,
@@ -47,7 +47,7 @@ from scorch.compiler.loopir.nodes import (
     WorkspaceReduce,
     WorkspaceRegion,
 )
-from scorch.compiler.loopir.verifier import (
+from scorch._core.compiler.loopir.verifier import (
     LoopIRVerificationError,
     MAX_LOOPIR_TILE_WIDTH,
     verify_program,
@@ -786,7 +786,7 @@ def test_defect_codes_are_the_documented_production_subset():
 
     import re
 
-    import scorch.compiler.loopir.verifier as verifier_module
+    import scorch._core.compiler.loopir.verifier as verifier_module
 
     source = open(verifier_module.__file__).read()
     found = set(re.findall(r"_fail\(\s*\"([a-z_]+)\"", source))
@@ -810,7 +810,7 @@ class CsrSpmvFixture:
 def build_csr_spmv() -> CsrSpmvFixture:
     """y[i] += A[i, j] * x[j] with A stored as canonical CSR."""
 
-    from scorch.compiler.loopir.nodes import ReduceOp as _ReduceOp
+    from scorch._core.compiler.loopir.nodes import ReduceOp as _ReduceOp
 
     builder = LoopIRBuilder()
     dim_i = builder.dimension("i")
@@ -880,7 +880,7 @@ class UnionAddFixture:
 def build_union_add(mode=None, with_defaults=True, op=None) -> UnionAddFixture:
     """C[i, j] = A[i, j] + B[i, j] over two CSR inputs into a CSR output."""
 
-    from scorch.compiler.loopir.nodes import MergeMode
+    from scorch._core.compiler.loopir.nodes import MergeMode
 
     if mode is None:
         mode = MergeMode.UNION
@@ -1113,7 +1113,7 @@ def test_union_add_program_verifies():
 
 
 def test_intersection_multiply_program_verifies():
-    from scorch.compiler.loopir.nodes import MergeMode
+    from scorch._core.compiler.loopir.nodes import MergeMode
 
     fixture = build_union_add(mode=MergeMode.INTERSECTION, with_defaults=False)
     verify_program(fixture.program)
@@ -1146,7 +1146,7 @@ def test_dcsr_single_cursor_descent_verifies():
     cursor_cols = builder.new_cursor_id()
     position_rows = builder.new_position_id()
     position_cols = builder.new_position_id()
-    from scorch.compiler.loopir.nodes import ReduceOp as _ReduceOp
+    from scorch._core.compiler.loopir.nodes import ReduceOp as _ReduceOp
 
     inner = builder.sparse_for(
         builder.sparse_cursor(cursor_cols, a, 1, builder.position_value(position_rows)),
@@ -1243,7 +1243,7 @@ def test_duplicate_position_binding():
 
 
 def test_unbound_cursor():
-    from scorch.compiler.loopir.nodes import CursorId
+    from scorch._core.compiler.loopir.nodes import CursorId
 
     fixture = build_csr_spmv()
     leaf = fixture.program.body.statements[0].body.statements[0].body.statements[0]
@@ -1408,7 +1408,7 @@ def test_dead_default_in_sparse_for():
 
 
 def test_dead_default_in_intersection():
-    from scorch.compiler.loopir.nodes import MergeMode
+    from scorch._core.compiler.loopir.nodes import MergeMode
 
     fixture = build_union_add(mode=MergeMode.INTERSECTION, with_defaults=True)
     expect_defect("dead_default", fixture.program)
@@ -1452,7 +1452,7 @@ def test_non_leaf_value():
     row = builder.new_index_id()
     cursor_rows = builder.new_cursor_id()
     position_rows = builder.new_position_id()
-    from scorch.compiler.loopir.nodes import ReduceOp as _ReduceOp
+    from scorch._core.compiler.loopir.nodes import ReduceOp as _ReduceOp
 
     outer = builder.sparse_for(
         builder.sparse_cursor(cursor_rows, a, 0, builder.root_position()),
@@ -1634,7 +1634,7 @@ def test_tile_ids_must_be_exact_typed_values():
     forge(fixture.outer, tile="tile0")
     expect_defect("invalid_tile_id", fixture.program)
     fixture = build_tiled_matvec()
-    from scorch.compiler.loopir.nodes import TileId
+    from scorch._core.compiler.loopir.nodes import TileId
 
     forge(fixture.inner, tile=TileId("0"))
     expect_defect("invalid_tile_id", fixture.program)
@@ -2227,7 +2227,7 @@ def build_panel_spmm(width=3, dtype=ScalarType.FLOAT32) -> PanelSpmmFixture:
     the legacy SpMM tile-j shape.
     """
 
-    from scorch.compiler.loopir.nodes import ReduceOp as _ReduceOp
+    from scorch._core.compiler.loopir.nodes import ReduceOp as _ReduceOp
 
     builder = LoopIRBuilder()
     dim_i = builder.dimension("i")
@@ -2384,7 +2384,7 @@ def test_panel_width_must_be_a_positive_exact_int():
     # Both reader surfaces verify before rendering, so an over-limit semantic
     # integer remains a controlled LoopIR defect rather than leaking
     # CPython's decimal-conversion ValueError.
-    from scorch.compiler.loopir.printer import (
+    from scorch._core.compiler.loopir.printer import (
         canonical_program_dump,
         print_program,
     )
@@ -2596,7 +2596,7 @@ def test_window_cursor_inherits_the_cursor_discipline():
 
 
 def test_panel_nodes_reject_hostile_subclasses_and_cycles():
-    from scorch.compiler.loopir.nodes import PanelOuterFor, SparseWindowFor
+    from scorch._core.compiler.loopir.nodes import PanelOuterFor, SparseWindowFor
 
     class HostilePanel(PanelOuterFor):
         pass
@@ -2689,7 +2689,7 @@ def build_relayout_spmm(
     reading B through :class:`StagedRead` in the compute leaf.
     """
 
-    from scorch.compiler.loopir.nodes import ReduceOp as _ReduceOp
+    from scorch._core.compiler.loopir.nodes import ReduceOp as _ReduceOp
 
     builder = LoopIRBuilder()
     dim_i = builder.dimension("i")
@@ -3841,7 +3841,7 @@ def test_parallel_selection_rejects_malformed_state(mutation):
     elif mutation == "nnz_not_typed":
         forge(selection.work, nnz=object())
     elif mutation == "nnz_undeclared_tensor":
-        from scorch.compiler.identity import new_symbol_id
+        from scorch._core.compiler.identity import new_symbol_id
 
         forge(selection.work, nnz=builder.sparse_work_source(new_symbol_id(), 1))
     elif mutation == "nnz_dense_level":

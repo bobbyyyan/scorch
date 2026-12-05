@@ -47,10 +47,10 @@ import pytest
 import torch
 
 import scorch
-from scorch import utils
-from scorch.compiler.compile_options import CompileOptions
+from scorch._core import utils
+from scorch._core.compiler.compile_options import CompileOptions
 from scorch.exceptions import CompileSpecError, EinsumLoopOrderError
-from scorch.utils import topo_sort_characters
+from scorch._core.utils import topo_sort_characters
 from tests.test_scorch import shipped_loop_order_sort as shipped
 from tests.test_scorch.level_array_support import assert_matches, reference, stored
 from tests.test_scorch.test_einsum_repeated_index import time_limit

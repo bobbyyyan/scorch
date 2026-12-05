@@ -9,9 +9,8 @@ from matplotlib import pyplot as plt
 import os
 
 import scorch
-from scorch import Tensor
-from scorch.storage import TensorIndex
-from scorch.utils import jit_preamble_text
+from scorch import Tensor, TensorIndex
+from scorch._core.utils import jit_preamble_text
 
 header_cpp_code = jit_preamble_text()
 

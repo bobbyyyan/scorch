@@ -24,8 +24,8 @@ import torch
 import scorch
 from scorch import STensor, TensorLayout
 from scorch.exceptions import TensorIndexError, TensorStorageError
-from scorch.format import LevelType
-from scorch.storage import SparseStorage, _validate_index_storage
+from scorch._core.format import LevelType
+from scorch._core.storage import SparseStorage, _validate_index_storage
 
 ATOL = 1e-3
 RTOL = 1e-3
@@ -437,7 +437,7 @@ def test_dense_times_an_unordered_csr_equals_torch():
 def test_a_repaired_structure_is_kept_across_calls():
     """The structure is keyed on the caller's arrays, not on the copy it holds, so a second
     ``x @ A`` over the same operand finds it instead of rebuilding it."""
-    from scorch.plan import GRAD_ATTR, torch_object_state
+    from scorch._core.plan import GRAD_ATTR, torch_object_state
 
     a = unordered_csr(32, 26, 6, torch.float32, seed=32)
     x = torch.rand(5, 32, generator=torch.Generator().manual_seed(4))

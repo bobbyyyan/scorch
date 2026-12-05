@@ -57,11 +57,11 @@ def test_a_storage_built_from_an_adopted_index_shares_its_arrays():
     its arrays (as ``from_torch`` / ``from_csr`` and kernel results build theirs) hands
     them to the storage without a copy."""
     _, crow, col = _csr()
-    index = scorch.storage.TensorIndex("ds", [[], [crow, col]], _adopt=True)
-    layout = scorch.layout.TensorLayout.from_physical_shape(
+    index = scorch._core.storage.TensorIndex("ds", [[], [crow, col]], _adopt=True)
+    layout = scorch._core.layout.TensorLayout.from_physical_shape(
         (6, 5), "ds", None, torch.int64
     )
-    storage = scorch.storage.SparseStorage(layout, torch.rand(4), index=index)
+    storage = scorch._core.storage.SparseStorage(layout, torch.rand(4), index=index)
     held = storage._mode_indices[1]
     assert held[0].data_ptr() == crow.data_ptr()
     assert held[1].data_ptr() == col.data_ptr()
@@ -74,7 +74,7 @@ def test_a_storage_built_from_another_storages_index_owns_copies():
     a, _, _ = _csr()
     st = STensor.from_torch(a)
     before = [t.data_ptr() for arrays in _stored(st) for t in arrays]
-    rebuilt = scorch.storage.SparseStorage(
+    rebuilt = scorch._core.storage.SparseStorage(
         st.storage.layout, st.storage.value, index=st.storage.index
     )
     after = [t.data_ptr() for arrays in rebuilt._mode_indices for t in arrays]
@@ -90,11 +90,11 @@ def test_a_storage_built_from_another_storages_index_owns_copies():
 def test_a_storage_given_something_that_is_not_an_index_fails_closed(bad):
     """The adoption check runs before the index audit, and must leave a non-index to that
     audit's structured error rather than raise the slot descriptor's TypeError."""
-    layout = scorch.layout.TensorLayout.from_physical_shape(
+    layout = scorch._core.layout.TensorLayout.from_physical_shape(
         (2, 2), "dd", None, torch.int64
     )
     with pytest.raises(TensorTypeError, match="index must be a TensorIndex"):
-        scorch.storage.SparseStorage(layout, torch.rand(4), index=bad)
+        scorch._core.storage.SparseStorage(layout, torch.rand(4), index=bad)
 
 
 def test_the_storage_audit_sees_exactly_its_three_fields():

@@ -121,10 +121,10 @@ def main():
 
     import scorch
     import scorch_ops
-    from scorch.stensor import STensor
+    from scorch._core.stensor import STensor
 
     try:
-        from scorch.plan import plans_of
+        from scorch._core.plan import plans_of
     except ImportError:  # a tree from before call plans existed, for A/B
         def plans_of(_tensor):
             return {}

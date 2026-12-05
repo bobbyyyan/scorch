@@ -24,12 +24,14 @@ from typing import Any, List, Optional
 import pytest
 import torch
 
-from scorch import STensor, utils
-from scorch.compiler import compile_options
-from scorch.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
-from scorch.compiler.cin_lowerer import CINLowerer
-from scorch.compiler.codegen import LLIRLowerer
-from scorch.compiler.compile_options import KernelCxxRuntime, TargetOS
+from scorch import STensor
+
+from scorch._core import utils
+from scorch._core.compiler import compile_options
+from scorch._core.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
+from scorch._core.compiler.cin_lowerer import CINLowerer
+from scorch._core.compiler.codegen import LLIRLowerer
+from scorch._core.compiler.compile_options import KernelCxxRuntime, TargetOS
 from tests.test_scorch.generated_kernel_support import build_generated_kernel
 
 # The probe's arguments; with a simulated driver they name no real program.

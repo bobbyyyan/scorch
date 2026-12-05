@@ -29,7 +29,8 @@ import torch
 from torch.utils.cpp_extension import load_inline
 
 import scorch
-from scorch import STensor, ops, utils
+from scorch import STensor
+from scorch._core import ops, utils
 from tests.test_scorch.generated_kernel_support import (
     build_kernel_library,
     interface_initializer,
@@ -451,7 +452,7 @@ def test_a_kernel_library_exports_its_interface_and_entry_point_and_no_more(
     On Linux the build names them in a version script (utils._KERNEL_EXPORTS_SCRIPT),
     and with a static C++ runtime (KernelCxxRuntime.STATIC) the library needs neither
     libstdc++ nor libgcc_s, so it loads whichever libstdc++ the process holds."""
-    from scorch.compiler.compile_options import KernelCxxRuntime, TargetOS
+    from scorch._core.compiler.compile_options import KernelCxxRuntime, TargetOS
 
     from tests.test_scorch.kernel_cache_support import empty_kernel_caches
 
@@ -511,7 +512,7 @@ def test_a_static_runtime_link_strips_debug_information_only_when_the_object_has
     The object's debug information is read from its ELF section headers: objects are
     built here with and without -g by the snapshot's compiler (for Linux, when it is
     clang on another host), and a file that is not ELF holds none."""
-    from scorch.compiler.compile_options import KernelCxxRuntime, TargetOS
+    from scorch._core.compiler.compile_options import KernelCxxRuntime, TargetOS
 
     build = utils._resolve_compile_options(None).build
     command = [build.cxx_compiler_path]
@@ -554,8 +555,8 @@ def test_a_static_cxx_runtime_is_chosen_only_when_a_trial_library_links(
     recipe that cannot link gives the shared runtime instead of a build that fails for
     every kernel. Where the driver finds no archive, the verdict is the shared runtime and
     nothing is kept (test_static_cxx_runtime.py covers both with a simulated driver)."""
-    from scorch.compiler import compile_options
-    from scorch.compiler.compile_options import KernelCxxRuntime, TargetOS
+    from scorch._core.compiler import compile_options
+    from scorch._core.compiler.compile_options import KernelCxxRuntime, TargetOS
 
     build = utils._resolve_compile_options(None).build
     if build.target_os is not TargetOS.LINUX:

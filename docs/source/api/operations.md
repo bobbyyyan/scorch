@@ -22,7 +22,7 @@ explanations and worked examples.
 ## Sparse matrix–vector product
 
 ```{eval-rst}
-.. autofunction:: scorch.ops.spmv
+.. autofunction:: scorch._core.ops.spmv
 ```
 
 ```{note}

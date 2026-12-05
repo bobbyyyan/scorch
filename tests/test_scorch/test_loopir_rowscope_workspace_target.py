@@ -19,7 +19,7 @@ unscheduled semantic form still fails closed at the general target.
 import pytest
 import torch
 
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -27,20 +27,20 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.loopir.levels import LevelTensorStorage
-from scorch.compiler.loopir.lower_llir import (
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.loopir.levels import LevelTensorStorage
+from scorch._core.compiler.loopir.lower_llir import (
     LoopIRTargetError,
     lower_loopir_to_llir,
 )
-from scorch.compiler.loopir.nodes import LevelKind
-from scorch.compiler.loopir.oracle import run_program
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.loopir.nodes import LevelKind
+from scorch._core.compiler.loopir.oracle import run_program
+from scorch._core.compiler.loopir.pipeline import (
     compile_cin_via_loopir,
     execute_cin_via_loopir,
     legacy_generated_cpp,
 )
-from scorch.stensor import STensor
+from scorch._core.stensor import STensor
 from tests.test_scorch.test_loopir_parallel_workspace_target import (
     dense_from_ds_storage,
     validated_ds_storage,
@@ -266,9 +266,9 @@ def test_deterministic_storage_across_repeated_executions():
 def test_unscheduled_semantic_form_stays_quarantined():
     """Without the workspace schedule the generic route still fails closed."""
 
-    from scorch.compiler.compilation_context import CompilationContext
-    from scorch.compiler.loopir.lower_cin import lower_normalized_cin_to_loopir
-    from scorch.compiler.cin_analysis import normalize_cin
+    from scorch._core.compiler.compilation_context import CompilationContext
+    from scorch._core.compiler.loopir.lower_cin import lower_normalized_cin_to_loopir
+    from scorch._core.compiler.cin_analysis import normalize_cin
 
     lowering = lower_normalized_cin_to_loopir(normalize_cin(build_rowscope_cin()))
     options = CompileOptions.from_environment(environ={})
@@ -289,8 +289,8 @@ def test_unscheduled_semantic_form_stays_quarantined():
 def test_pipeline_entry_header_mutation_fails_closed(monkeypatch):
     """The row-scope completion inherits the B1 fresh-ownership discipline."""
 
-    import scorch.compiler.llir_pass_manager as pass_manager
-    from scorch.compiler import llir
+    import scorch._core.compiler.llir_pass_manager as pass_manager
+    from scorch._core.compiler import llir
 
     original = pass_manager.insert_sparse_prefetch
     state = {"mutated": False}

@@ -1,6 +1,6 @@
 [build-system]
 # Pure Python at build time: scorch_ops, the C++ extension, is compiled on the machine
-# that imports Scorch (src/scorch/_native.py), so building a wheel needs neither torch
+# that imports Scorch (src/scorch/_core/_native.py), so building a wheel needs neither torch
 # nor a compiler, and the wheel works with any PyTorch from 2.6 on.
 requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
@@ -33,7 +33,7 @@ classifiers = [
     "Topic :: Software Development :: Compilers",
 ]
 dependencies = [
-    # Compiles scorch_ops' translation units in parallel (src/scorch/_native.py).
+    # Compiles scorch_ops' translation units in parallel (src/scorch/_core/_native.py).
     "ninja",
     "numpy",
     # torch.utils.cpp_extension, which builds scorch_ops, imports setuptools, and a

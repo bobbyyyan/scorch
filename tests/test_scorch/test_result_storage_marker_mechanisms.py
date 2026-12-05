@@ -54,9 +54,9 @@ from typing import Dict, FrozenSet, List, Optional, Set, Tuple, get_type_hints
 import pytest
 
 import scorch
-from scorch.compiler import llir
-from scorch.compiler.cin import SymbolId
-from scorch.compiler.llir_traversal import (  # type: ignore[import-untyped]
+from scorch._core.compiler import llir
+from scorch._core.compiler.cin import SymbolId
+from scorch._core.compiler.llir_traversal import (  # type: ignore[import-untyped]
     SUPPORTED_LLIR_NODE_TYPES,
     LLIRRewriter,
 )
@@ -144,7 +144,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
     # Readers and comparators that HANDLE the marker
     # ------------------------------------------------------------------
     Mechanism(
-        "compiler/llir_traversal.py::_validate_result_storage_metadata",
+        "_core/compiler/llir_traversal.py::_validate_result_storage_metadata",
         KIND_READER,
         HANDLES,
         "the marker's own validator; every managed pass runs it on every "
@@ -156,14 +156,14 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         ),
     ),
     Mechanism(
-        "compiler/loopir/lower_llir.py::_result_storage_state_matches",
+        "_core/compiler/loopir/lower_llir.py::_result_storage_state_matches",
         KIND_READER,
         HANDLES,
         "IS the marker branch of the sparse-completion comparator: compares "
         "tensor_id and the references tuple by stored state",
     ),
     Mechanism(
-        "compiler/loopir/lower_llir.py::_exact_sparse_completion_matches",
+        "_core/compiler/loopir/lower_llir.py::_exact_sparse_completion_matches",
         KIND_READER,
         HANDLES,
         "exhaustive type table with a fall-through 'return False'; without its "
@@ -175,7 +175,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         ),
     ),
     Mechanism(
-        "compiler/loopir/lower_llir.py::_TargetLowering._exact_panel_state_matches",
+        "_core/compiler/loopir/lower_llir.py::_TargetLowering._exact_panel_state_matches",
         KIND_READER,
         HANDLES,
         "the same shape as the sparse-completion comparator and the sixth "
@@ -189,7 +189,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         ),
     ),
     Mechanism(
-        "compiler/loopir/lower_llir.py::_capture_sparse_completion_enum_states",
+        "_core/compiler/loopir/lower_llir.py::_capture_sparse_completion_enum_states",
         KIND_READER,
         HANDLES,
         "the import-time enum-singleton snapshot the two comparators pin "
@@ -197,7 +197,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         "later mutation of either enum is observed rather than trusted",
     ),
     Mechanism(
-        "compiler/loopir/lower_llir.py::_OrderedKeyExpectedBody._node",
+        "_core/compiler/loopir/lower_llir.py::_OrderedKeyExpectedBody._node",
         KIND_READER,
         HANDLES,
         "clones each stored field through _value, whose exhaustive type table "
@@ -209,84 +209,84 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
     # Readers that cannot see the marker, by type
     # ------------------------------------------------------------------
     Mechanism(
-        "compiler/cin_lowerer.py::CINLowerer._coo_preallocation_receiver",
+        "_core/compiler/cin_lowerer.py::CINLowerer._coo_preallocation_receiver",
         KIND_READER,
         INERT,
         "vars() on an llir.Var; Var does not declare the field",
     ),
     Mechanism(
-        "compiler/cin_lowerer.py::CINLowerer._transform_coo_loop_for_openmp",
+        "_core/compiler/cin_lowerer.py::CINLowerer._transform_coo_loop_for_openmp",
         KIND_READER,
         INERT,
         "vars() on the loop's end-bound llir.Var; Var does not declare the field",
     ),
     Mechanism(
-        "compiler/cin_lowerer.py::"
+        "_core/compiler/cin_lowerer.py::"
         "CINLowerer._transform_coo_loop_for_openmp.preallocation_statements",
         KIND_READER,
         INERT,
         "the same read, seen again in the nested scope that encloses it",
     ),
     Mechanism(
-        "compiler/llir_traversal.py::_validate_tensor_access_metadata",
+        "_core/compiler/llir_traversal.py::_validate_tensor_access_metadata",
         KIND_READER,
         INERT,
         "validates TensorAccessMetadata, which describes an element ACCESS and "
         "is deliberately not this marker widened",
     ),
     Mechanism(
-        "compiler/loopir/lower_llir.py::_TargetLowering._panel_loop_header_matches",
+        "_core/compiler/loopir/lower_llir.py::_TargetLowering._panel_loop_header_matches",
         KIND_READER,
         INERT,
         "reads an llir.ForLoop's stored state and delegates every field value to "
         "the panel comparator, which handles the marker",
     ),
     Mechanism(
-        "compiler/loopir/lower_llir.py::_TargetLowering._panel_var_state_is_valid",
+        "_core/compiler/loopir/lower_llir.py::_TargetLowering._panel_var_state_is_valid",
         KIND_READER,
         INERT,
         "an llir.Var's five stored fields; Var does not declare the field",
     ),
     Mechanism(
-        "compiler/loopir/lower_llir.py::_metadata_state_matches",
+        "_core/compiler/loopir/lower_llir.py::_metadata_state_matches",
         KIND_READER,
         INERT,
         "the access-provenance leaf of the sparse-completion comparator, a "
         "different type from the marker",
     ),
     Mechanism(
-        "compiler/loopir/lower_llir.py::_require_ordered_key_completed_body",
+        "_core/compiler/loopir/lower_llir.py::_require_ordered_key_completed_body",
         KIND_READER,
         INERT,
         "an exact four-field check on an llir.Function; Function does not "
         "declare the field, and the statements inside are compared by identity",
     ),
     Mechanism(
-        "compiler/parallel_marking_pass.py::_validate_pool_spec_fields",
+        "_core/compiler/parallel_marking_pass.py::_validate_pool_spec_fields",
         KIND_READER,
         INERT,
         "a pass-local frozen dataclass, not an LLIR node",
     ),
     Mechanism(
-        "compiler/parallel_marking_pass.py::atomic_work_stealing_prelude",
+        "_core/compiler/parallel_marking_pass.py::atomic_work_stealing_prelude",
         KIND_READER,
         INERT,
         "the loop bound's llir.Var state; Var does not declare the field",
     ),
     Mechanism(
-        "compiler/schedule_lowerer.py::_is_plain_prefetch_reference",
+        "_core/compiler/schedule_lowerer.py::_is_plain_prefetch_reference",
         KIND_READER,
         INERT,
         "vars() on an llir.Var; Var does not declare the field",
     ),
     Mechanism(
-        "compiler/schedule_lowerer.py::_is_prefetch_int_literal",
+        "_core/compiler/schedule_lowerer.py::_is_prefetch_int_literal",
         KIND_READER,
         INERT,
         "vars() on an llir.Literal; Literal does not declare the field",
     ),
     Mechanism(
-        "compiler/torch_cpp_abi.py::"
+        "_core/compiler/torch_cpp_abi.py::"
         "ResultTensorAssembler.emit_first_compressed_position_allocation",
         KIND_READER,
         INERT,
@@ -294,14 +294,14 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         "declared field does break -- but on Var, which does not declare it",
     ),
     Mechanism(
-        "compiler/torch_cpp_abi.py::"
+        "_core/compiler/torch_cpp_abi.py::"
         "ResultTensorAssembler.emit_deeper_compressed_position_allocations",
         KIND_READER,
         INERT,
         "the same exact field-name set on an llir.Var",
     ),
     Mechanism(
-        "compiler/torch_cpp_abi.py::"
+        "_core/compiler/torch_cpp_abi.py::"
         "ResultTensorAssembler.emit_compressed_value_allocation",
         KIND_READER,
         INERT,
@@ -311,7 +311,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
     # Readers that DO see a marker-carrying statement and tolerate the field
     # ------------------------------------------------------------------
     Mechanism(
-        "compiler/loopir/lower_llir.py::_TargetLowering._nested_statement_lists",
+        "_core/compiler/loopir/lower_llir.py::_TargetLowering._nested_statement_lists",
         KIND_READER,
         INERT,
         "does read an llir.IfThenElse, which carries the field, but asks whether "
@@ -320,14 +320,14 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         "bodies and rebuilds nothing",
     ),
     Mechanism(
-        "compiler/loopir/lower_llir.py::_TargetLowering.complete_panel",
+        "_core/compiler/loopir/lower_llir.py::_TargetLowering.complete_panel",
         KIND_READER,
         INERT,
         "the same presence-not-exhaustiveness shape on an llir.VarInit's four "
         "named fields; its own reconstructions are classified separately below",
     ),
     Mechanism(
-        "compiler/parallel_marking_pass.py::_validate_cluster_fields",
+        "_core/compiler/parallel_marking_pass.py::_validate_cluster_fields",
         KIND_READER,
         INERT,
         "validates VarInit and MemberCallStmt pool templates through .get(), so "
@@ -337,7 +337,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
     # The one reader that sees the marker and must keep ignoring it
     # ------------------------------------------------------------------
     Mechanism(
-        "compiler/loop_invariant_factor_pass.py::_spelling_count",
+        "_core/compiler/loop_invariant_factor_pass.py::_spelling_count",
         KIND_READER,
         BLIND_BY_DESIGN,
         "recurses vars(value) to count the spellings of one identifier, so it "
@@ -349,7 +349,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         "decides only whether a hoist is applied; it rebuilds no statement.",
     ),
     Mechanism(
-        "compiler/single_iteration_loop_pass.py::_IdentifierSearch.enter_node",
+        "_core/compiler/single_iteration_loop_pass.py::_IdentifierSearch.enter_node",
         KIND_READER,
         BLIND_BY_DESIGN,
         "reads every stored field of every node through vars(node) for the "
@@ -363,7 +363,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         "dropped; it rebuilds no statement.",
     ),
     Mechanism(
-        "compiler/codegen.py::_NameAnalysis._record_types",
+        "_core/compiler/codegen.py::_NameAnalysis._record_types",
         KIND_READER,
         BLIND_BY_DESIGN,
         "reads every stored field of every node through __dict__ for the "
@@ -374,7 +374,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         "translation unit), and rebuilds no statement.",
     ),
     Mechanism(
-        "compiler/codegen.py::LLIRLowerer._validate_exact_codegen_tree",
+        "_core/compiler/codegen.py::LLIRLowerer._validate_exact_codegen_tree",
         KIND_READER,
         BLIND_BY_DESIGN,
         "recurses vars(value), so it DOES visit result_storage -- and must go on "
@@ -395,7 +395,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
     # LLIRRewriter subclasses
     # ------------------------------------------------------------------
     Mechanism(
-        "compiler/llir_traversal.py::LLIRRewriter",
+        "_core/compiler/llir_traversal.py::LLIRRewriter",
         KIND_REWRITER,
         HANDLES,
         "the base class, and the one that is load-bearing everywhere: "
@@ -404,7 +404,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         "a marker it drops is a marker the guard never sees on every program",
     ),
     Mechanism(
-        "compiler/result_write_pass.py::_ResultWriteRewriter",
+        "_core/compiler/result_write_pass.py::_ResultWriteRewriter",
         KIND_REWRITER,
         HANDLES,
         "the guard itself; it reads the marker rather than carrying it, and "
@@ -412,7 +412,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         "marker mean the rewrite left the statement alone",
     ),
     Mechanism(
-        "compiler/dynamic_vector_access_pass.py::_DynamicVectorAccessRewriter",
+        "_core/compiler/dynamic_vector_access_pass.py::_DynamicVectorAccessRewriter",
         KIND_REWRITER,
         HANDLES,
         "overrides rewrite_assign, so the base class's fix does not cover it; it "
@@ -420,21 +420,21 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         "the marker onto whichever shape it produces",
     ),
     Mechanism(
-        "compiler/compressed_where_openmp_pass.py::_WorkspaceInsertRewriter",
+        "_core/compiler/compressed_where_openmp_pass.py::_WorkspaceInsertRewriter",
         KIND_REWRITER,
         HANDLES,
         "overrides rewrite_statement_sequence and renames one workspace insert "
         "call; the rename threads the field",
     ),
     Mechanism(
-        "compiler/dense_pointer_hoist_pass.py::_DensePointerDetacher",
+        "_core/compiler/dense_pointer_hoist_pass.py::_DensePointerDetacher",
         KIND_REWRITER,
         HANDLES,
         "overrides _rewrite_stmt only to carry one legacy dynamic attribute, and "
         "delegates the statement itself to the base class",
     ),
     Mechanism(
-        "compiler/codegen.py::_RenamedVariables",
+        "_core/compiler/codegen.py::_RenamedVariables",
         KIND_REWRITER,
         HANDLES,
         "overrides rewrite_var, an expression, and "
@@ -443,7 +443,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         "goes through the base class",
     ),
     Mechanism(
-        "compiler/codegen.py::_RenamedCalls",
+        "_core/compiler/codegen.py::_RenamedCalls",
         KIND_REWRITER,
         HANDLES,
         "overrides rewrite_function_call, an expression, and "
@@ -452,7 +452,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         "statement goes through the base class",
     ),
     Mechanism(
-        "compiler/schedule_lowerer.py::_TensorAccessRewriter",
+        "_core/compiler/schedule_lowerer.py::_TensorAccessRewriter",
         KIND_REWRITER,
         HANDLES,
         "overrides _rewrite_expr only; statements go through the base class",
@@ -461,7 +461,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
     # Statement rebuilds that thread the field
     # ------------------------------------------------------------------
     Mechanism(
-        "compiler/cin_lowerer.py::CINLowerer._rewrite_val_refs",
+        "_core/compiler/cin_lowerer.py::CINLowerer._rewrite_val_refs",
         KIND_REBUILD,
         HANDLES,
         "rebuilds a MemberCallStmt and a FunctionCallStmt with rewritten "
@@ -469,7 +469,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         "drop here reaches result_write_pass",
     ),
     Mechanism(
-        "compiler/compressed_where_openmp_pass.py::"
+        "_core/compiler/compressed_where_openmp_pass.py::"
         "_WorkspaceInsertRewriter._rewrite_legacy_statement",
         KIND_REBUILD,
         HANDLES,
@@ -477,7 +477,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         "the one rebuild whose drop the guard itself would see",
     ),
     Mechanism(
-        "compiler/dense_pointer_hoist_pass.py::_rewrite_statement_references",
+        "_core/compiler/dense_pointer_hoist_pass.py::_rewrite_statement_references",
         KIND_REBUILD,
         HANDLES,
         "rebuilds FunctionCallStmt, GuardedCallStmt.call and MemberCallStmt with "
@@ -485,27 +485,27 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         "the field without help",
     ),
     Mechanism(
-        "compiler/single_iteration_loop_pass.py::_rewrite_statement_references",
+        "_core/compiler/single_iteration_loop_pass.py::_rewrite_statement_references",
         KIND_REBUILD,
         HANDLES,
         "the same three call shapes as the dense-pointer pass",
     ),
     Mechanism(
-        "compiler/schedule_lowerer.py::_rewrite_stmt_access_sequence",
+        "_core/compiler/schedule_lowerer.py::_rewrite_stmt_access_sequence",
         KIND_REBUILD,
         HANDLES,
         "rebuilds the three call shapes; Assign, VarInit and IfThenElse are "
         "mutated in place here",
     ),
     Mechanism(
-        "compiler/loop_invariant_factor_pass.py::_replace_body_assignment",
+        "_core/compiler/loop_invariant_factor_pass.py::_replace_body_assignment",
         KIND_REBUILD,
         HANDLES,
         "rebuilds the same Assign with a hoisted invariant factor: same target, "
         "same direction, same arrays named by the target",
     ),
     Mechanism(
-        "compiler/dynamic_vector_access_pass.py::"
+        "_core/compiler/dynamic_vector_access_pass.py::"
         "_DynamicVectorAccessRewriter.rewrite_assign",
         KIND_REBUILD,
         HANDLES,
@@ -516,7 +516,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
     # Statement rebuilds that deliberately do NOT thread the field
     # ------------------------------------------------------------------
     Mechanism(
-        "compiler/loopir/lower_llir.py::_TargetLowering.complete_panel",
+        "_core/compiler/loopir/lower_llir.py::_TargetLowering.complete_panel",
         KIND_REBUILD,
         UNTHREADED_BY_DESIGN,
         "the panel window's bound reconstruction: ONE VarInit becomes THREE, and "
@@ -529,7 +529,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         unthreaded_constructions=3,
     ),
     Mechanism(
-        "compiler/schedule_lowerer.py::_window_sparse_loop",
+        "_core/compiler/schedule_lowerer.py::_window_sparse_loop",
         KIND_REBUILD,
         UNTHREADED_BY_DESIGN,
         "the legacy twin of the panel window's bound reconstruction, and "
@@ -537,7 +537,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         unthreaded_constructions=3,
     ),
     Mechanism(
-        "compiler/loopir/parallel_chunk_assembly.py::_body_lambda",
+        "_core/compiler/loopir/parallel_chunk_assembly.py::_body_lambda",
         KIND_REBUILD,
         UNTHREADED_BY_DESIGN,
         "rebuilds the chunked loop's own init VarInit with the per-chunk lower "
@@ -546,7 +546,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         unthreaded_constructions=1,
     ),
     Mechanism(
-        "compiler/loopir/lower_llir.py::_RelabelledCopyAssemblyLowering._restricted",
+        "_core/compiler/loopir/lower_llir.py::_RelabelledCopyAssemblyLowering._restricted",
         KIND_REBUILD,
         UNTHREADED_BY_DESIGN,
         "the parallel relabelled copy's twin of _body_lambda: rebuilds the "
@@ -558,7 +558,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
     # Detector false positives: the copied attribute is not a statement field
     # ------------------------------------------------------------------
     Mechanism(
-        "compiler/cin_lowerer.py::CINLowerer.lower_TensorAssign",
+        "_core/compiler/cin_lowerer.py::CINLowerer.lower_TensorAssign",
         KIND_REBUILD,
         INERT,
         "not a rebuild: the detector sees 'ivar.name', an IndexVar's name, which "
@@ -566,7 +566,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         unthreaded_constructions=1,
     ),
     Mechanism(
-        "compiler/cin_lowerer.py::CINLowerer.lower_Where",
+        "_core/compiler/cin_lowerer.py::CINLowerer.lower_Where",
         KIND_REBUILD,
         INERT,
         "not a rebuild: 'wksp_ctype.value' is an enum member's value, which "
@@ -574,7 +574,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         unthreaded_constructions=2,
     ),
     Mechanism(
-        "compiler/loopir/lower_llir.py::"
+        "_core/compiler/loopir/lower_llir.py::"
         "_SparseWorkspaceLowering._workspace_init_statement",
         KIND_REBUILD,
         INERT,
@@ -582,7 +582,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         unthreaded_constructions=1,
     ),
     Mechanism(
-        "compiler/loopir/lower_llir.py::"
+        "_core/compiler/loopir/lower_llir.py::"
         "_OrderedKeyRegionEmission._workspace_init_statement",
         KIND_REBUILD,
         INERT,
@@ -591,7 +591,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         unthreaded_constructions=2,
     ),
     Mechanism(
-        "compiler/loopir/lower_llir.py::"
+        "_core/compiler/loopir/lower_llir.py::"
         "_ParallelSparseWorkspaceLowering._workspace_init_statement",
         KIND_REBUILD,
         INERT,
@@ -599,7 +599,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         unthreaded_constructions=1,
     ),
     Mechanism(
-        "compiler/loopir/lower_llir.py::_RelabelledCopyAssemblyLowering._radix_passes",
+        "_core/compiler/loopir/lower_llir.py::_RelabelledCopyAssemblyLowering._radix_passes",
         KIND_REBUILD,
         INERT,
         "not a rebuild: 'count.name' is the name of the radix sort's histogram "
@@ -608,7 +608,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         unthreaded_constructions=1,
     ),
     Mechanism(
-        "compiler/loopir/lower_llir.py::"
+        "_core/compiler/loopir/lower_llir.py::"
         "_RelabelledCopyAssemblyLowering._parallel_radix_passes",
         KIND_REBUILD,
         INERT,
@@ -617,7 +617,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         unthreaded_constructions=1,
     ),
     Mechanism(
-        "compiler/parallel_marking_pass.py::_workspace_pool_check",
+        "_core/compiler/parallel_marking_pass.py::_workspace_pool_check",
         KIND_REBUILD,
         INERT,
         "not a rebuild: 'spec.name' is the pool spec's workspace name, spelled "
@@ -626,7 +626,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         unthreaded_constructions=1,
     ),
     Mechanism(
-        "compiler/torch_cpp_abi.py::level_total_check",
+        "_core/compiler/torch_cpp_abi.py::level_total_check",
         KIND_REBUILD,
         INERT,
         "not a rebuild: 'total.name' is the name of the level's int64 total, an "
@@ -635,7 +635,7 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         unthreaded_constructions=1,
     ),
     Mechanism(
-        "compiler/torch_cpp_abi.py::drained_entries_check",
+        "_core/compiler/torch_cpp_abi.py::drained_entries_check",
         KIND_REBUILD,
         INERT,
         "not a rebuild: 'entries.name', the drain's int64 counter, an llir.Var "
@@ -1039,7 +1039,7 @@ def _indexed_store(marker: Marker, vector: str) -> llir.Assign:
 
 
 def _identity_rewrite(statement: llir.Stmt) -> llir.Stmt:
-    from scorch.compiler.llir_traversal import LLIRTraversalContext
+    from scorch._core.compiler.llir_traversal import LLIRTraversalContext
 
     context = LLIRTraversalContext(
         stage="LLIR transformation", pass_name="result_storage_marker_probe"
@@ -1086,7 +1086,7 @@ def _probe_rewriter_if(marker: Marker) -> Probe:
 
 
 def _dynamic_vector_rewrite(handed_in: llir.Assign, vector: str) -> llir.Stmt:
-    from scorch.compiler.dynamic_vector_access_pass import (
+    from scorch._core.compiler.dynamic_vector_access_pass import (
         DYNAMIC_VECTOR_ACCESS_CONTEXT,
         rewrite_dynamic_vector_accesses,
     )
@@ -1123,7 +1123,7 @@ def _probe_dynamic_vector_checked_set(marker: Marker) -> Probe:
 
 
 def _val_ref_rewrite(handed_in: llir.Stmt) -> llir.Stmt:
-    from scorch.compiler.cin_lowerer import CINLowerer
+    from scorch._core.compiler.cin_lowerer import CINLowerer
 
     body: List[llir.Stmt] = [handed_in]
     CINLowerer._rewrite_val_refs(body, {"_old": "_new"})
@@ -1146,12 +1146,12 @@ def _probe_val_refs_member_call(marker: Marker) -> Probe:
 def _probe_workspace_insert_rename(marker: Marker) -> Probe:
     import torch
 
-    from scorch.compiler.compressed_where_openmp_pass import (
+    from scorch._core.compiler.compressed_where_openmp_pass import (
         CompressedWhereOpenMPContext,
         _WorkspaceInsertRewriter,
     )
-    from scorch.compiler.torch_cpp_abi import ResultTensorAssembler
-    from scorch.format import LevelType
+    from scorch._core.compiler.torch_cpp_abi import ResultTensorAssembler
+    from scorch._core.format import LevelType
 
     context = CompressedWhereOpenMPContext(
         result_name="Result",
@@ -1211,19 +1211,19 @@ def _guarded(marker: Marker) -> Tuple[llir.FunctionCallStmt, llir.GuardedCallStm
 
 def _probe_dense_pointer_call(marker: Marker) -> Probe:
     handed_in = _call(marker)
-    module = "scorch.compiler.dense_pointer_hoist_pass"
+    module = "scorch._core.compiler.dense_pointer_hoist_pass"
     return handed_in, _reference_rewrite(module, handed_in)
 
 
 def _probe_dense_pointer_member_call(marker: Marker) -> Probe:
     handed_in = _member_call(marker)
-    module = "scorch.compiler.dense_pointer_hoist_pass"
+    module = "scorch._core.compiler.dense_pointer_hoist_pass"
     return handed_in, _reference_rewrite(module, handed_in)
 
 
 def _probe_dense_pointer_guarded_call(marker: Marker) -> Probe:
     inner, guarded = _guarded(marker)
-    module = "scorch.compiler.dense_pointer_hoist_pass"
+    module = "scorch._core.compiler.dense_pointer_hoist_pass"
     produced = _reference_rewrite(module, guarded)
     assert type(produced) is llir.GuardedCallStmt, produced
     return inner, produced.call
@@ -1231,19 +1231,19 @@ def _probe_dense_pointer_guarded_call(marker: Marker) -> Probe:
 
 def _probe_single_iteration_call(marker: Marker) -> Probe:
     handed_in = _call(marker)
-    module = "scorch.compiler.single_iteration_loop_pass"
+    module = "scorch._core.compiler.single_iteration_loop_pass"
     return handed_in, _reference_rewrite(module, handed_in)
 
 
 def _probe_single_iteration_member_call(marker: Marker) -> Probe:
     handed_in = _member_call(marker)
-    module = "scorch.compiler.single_iteration_loop_pass"
+    module = "scorch._core.compiler.single_iteration_loop_pass"
     return handed_in, _reference_rewrite(module, handed_in)
 
 
 def _probe_single_iteration_guarded_call(marker: Marker) -> Probe:
     inner, guarded = _guarded(marker)
-    module = "scorch.compiler.single_iteration_loop_pass"
+    module = "scorch._core.compiler.single_iteration_loop_pass"
     produced = _reference_rewrite(module, guarded)
     assert type(produced) is llir.GuardedCallStmt, produced
     return inner, produced.call
@@ -1253,8 +1253,8 @@ def _probe_single_iteration_guarded_call(marker: Marker) -> Probe:
 
 
 def _access_rewrite(handed_in: llir.Stmt) -> llir.Stmt:
-    from scorch.compiler.cin import IndexId
-    from scorch.compiler.schedule_lowerer import _rewrite_stmt_access_sequence
+    from scorch._core.compiler.cin import IndexId
+    from scorch._core.compiler.schedule_lowerer import _rewrite_stmt_access_sequence
 
     rewritten, _ = _rewrite_stmt_access_sequence(
         [handed_in],
@@ -1287,7 +1287,7 @@ def _probe_schedule_lowerer_guarded_call(marker: Marker) -> Probe:
 
 
 def _probe_loop_invariant_assign(marker: Marker) -> Probe:
-    from scorch.compiler.loop_invariant_factor_pass import _replace_body_assignment
+    from scorch._core.compiler.loop_invariant_factor_pass import _replace_body_assignment
 
     handed_in = llir.Assign(
         var=llir.ArrayAccess(array=_var("C1_crd"), index=_var("p")),
@@ -1382,10 +1382,10 @@ def _assembler(result_id: object = None) -> object:
 
     import torch
 
-    from scorch.compiler.torch_cpp_abi import (  # type: ignore[import-untyped]
+    from scorch._core.compiler.torch_cpp_abi import (  # type: ignore[import-untyped]
         ResultTensorAssembler,
     )
-    from scorch.format import LevelType  # type: ignore[import-untyped]
+    from scorch._core.format import LevelType  # type: ignore[import-untyped]
 
     return ResultTensorAssembler(
         name="C",
@@ -1500,7 +1500,7 @@ def test_both_sides_of_the_position_completion_carry_the_same_marker() -> None:
 
     from types import SimpleNamespace
 
-    from scorch.compiler.loopir.lower_llir import (  # type: ignore[import-untyped]
+    from scorch._core.compiler.loopir.lower_llir import (  # type: ignore[import-untyped]
         _SparseWorkspaceLowering,
         _TargetLowering,
     )
@@ -1529,7 +1529,7 @@ def test_both_sides_of_the_position_completion_carry_the_same_marker() -> None:
 #: Where a ``ResultTensorAssembler`` is built without handing over an identity,
 #: and why that is right there.  Keyed by ``module::function``.
 _IDENTITY_FREE_ASSEMBLERS = {
-    "compiler/cin_lowerer.py::_result_tensor_abi_assembler": (
+    "_core/compiler/cin_lowerer.py::_result_tensor_abi_assembler": (
         "the legacy route, whose result identity IS a name: it snapshots a "
         "TensorVar, which has no SymbolId to hand over.  Nothing legacy emits "
         "gains a marker, and that is what keeps the descriptor off the shipping "
@@ -1602,13 +1602,13 @@ _PAIRED_COMPLETION_REFERENCES = (
         "the level-index position sentinel: C{L}_pos[0] = 0, which the "
         "dynamic-vector pass rewrites into scorch_vector_set",
         (llir.ResultStorageArray.POS, 1, True),
-        "compiler/loopir/lower_llir.py" "::_completed_position_init_statement",
+        "_core/compiler/loopir/lower_llir.py" "::_completed_position_init_statement",
     ),
     (
         "the dense-result zero fill: scorch_zero_dense(C_values, C_capacity), a "
         "free function writing the value vector through an ARGUMENT",
         (llir.ResultStorageArray.VALUES, None, True),
-        "compiler/loopir/lower_llir.py::_complete_result_tile_impl::expected_zero",
+        "_core/compiler/loopir/lower_llir.py::_complete_result_tile_impl::expected_zero",
     ),
 )
 
@@ -1707,10 +1707,10 @@ def _dense_assembler(result_id: object = None) -> object:
 
     import torch
 
-    from scorch.compiler.torch_cpp_abi import (  # type: ignore[import-untyped]
+    from scorch._core.compiler.torch_cpp_abi import (  # type: ignore[import-untyped]
         ResultTensorAssembler,
     )
-    from scorch.format import LevelType  # type: ignore[import-untyped]
+    from scorch._core.format import LevelType  # type: ignore[import-untyped]
 
     return ResultTensorAssembler(
         name="C",
@@ -1748,7 +1748,7 @@ def test_the_dense_zero_fill_is_marked_on_both_sides() -> None:
     ] == [(llir.ResultStorageArray.VALUES, None, llir.ResultStorageDirection.WRITE)]
 
     assert _reference_triples_at(
-        "compiler/loopir/lower_llir.py::_complete_result_tile_impl::expected_zero"
+        "_core/compiler/loopir/lower_llir.py::_complete_result_tile_impl::expected_zero"
     ) == [triple]
 
 
@@ -1763,7 +1763,7 @@ def test_the_position_sentinel_reference_declares_a_position_write() -> None:
     """
 
     assert _reference_triples_at(
-        "compiler/loopir/lower_llir.py::_completed_position_init_statement"
+        "_core/compiler/loopir/lower_llir.py::_completed_position_init_statement"
     ) == [(llir.ResultStorageArray.POS, None, True)]
 
 
@@ -1836,7 +1836,7 @@ def test_the_result_abi_leaves_no_bare_storage_name_unmarked() -> None:
     contents.
     """
 
-    tree = dict(_SOURCES)["compiler/torch_cpp_abi.py"]
+    tree = dict(_SOURCES)["_core/compiler/torch_cpp_abi.py"]
     assembler = next(
         node
         for node in tree.body

@@ -20,17 +20,17 @@ import torch
 import torch.autograd.forward_ad as fwAD
 
 import scorch
-from scorch import autograd as scorch_autograd
-from scorch import stensor as stensor_module
-from scorch import stensor_grad
+from scorch._core import autograd as scorch_autograd
+from scorch._core import stensor as stensor_module
+from scorch._core import stensor_grad
 from scorch.exceptions import (
     EinsumDerivativeError,
     MatmulDerivativeError,
     ScorchError,
     SparseLinearDerivativeError,
 )
-from scorch.plan import GRAD_ATTR
-from scorch.stensor import STensor
+from scorch._core.plan import GRAD_ATTR
+from scorch._core.stensor import STensor
 from tests.test_scorch.kernel_cache_support import empty_kernel_caches, kernel_caches
 
 F64 = torch.float64
@@ -127,14 +127,14 @@ _STRUCTURE_READERS = {
 # sparse_linear_fm to its float64 fallback and to autograd.linear_fm, and scorch.compile
 # to its check for negative, conjugate and forward-tangent inputs.
 _VALUES_READERS = {
-    ("scorch.ops", "sparse_linear_fm"),
-    ("scorch.trace", "_prebuilt_inputs"),
+    ("scorch._core.ops", "sparse_linear_fm"),
+    ("scorch._core.trace", "_prebuilt_inputs"),
 }
 _AUTOGRAD_MODULES = {
-    "scorch.stensor",
-    "scorch.stensor_grad",
-    "scorch.autograd",
-    "scorch.einsum_grad",
+    "scorch._core.stensor",
+    "scorch._core.stensor_grad",
+    "scorch._core.autograd",
+    "scorch._core.einsum_grad",
 }
 
 
@@ -1255,16 +1255,16 @@ def test_only_the_autograd_modules_name_the_tracked_values():
             assert not pattern.search(path.read_text()), path
     # The modules that hand tensors to native code, the compiler's LoopIR ones included.
     assert {
-        "ops.py",
-        "trace.py",
-        "tiling.py",
-        "prebuilt_kernels.py",
-        "plan.py",
-        "compiler/loopir/pipeline.py",
-        "compiler/loopir/levels.py",
-        "compiler/loopir/oracle.py",
-        "compiler/loopir_spike/levels.py",
-        "compiler/loopir_spike/interp.py",
+        "_core/ops.py",
+        "_core/trace.py",
+        "_core/tiling.py",
+        "_core/prebuilt_kernels.py",
+        "_core/plan.py",
+        "_core/compiler/loopir/pipeline.py",
+        "_core/compiler/loopir/levels.py",
+        "_core/compiler/loopir/oracle.py",
+        "_core/compiler/loopir_spike/levels.py",
+        "_core/compiler/loopir_spike/interp.py",
     } <= scanned
 
 
@@ -1273,7 +1273,7 @@ def test_loopir_execution_on_tracked_operands_hands_native_code_their_storage():
     tracked STensor is the detached storage (the fixture above checks the native calls
     and the ``values`` readers)."""
 
-    from scorch.compiler.loopir.pipeline import execute_cin_via_loopir
+    from scorch._core.compiler.loopir.pipeline import execute_cin_via_loopir
 
     from tests.test_scorch.test_loopir_pipeline_execution import (
         build_spmm_csr_dense,

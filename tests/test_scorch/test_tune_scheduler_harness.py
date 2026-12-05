@@ -86,10 +86,10 @@ import threading
 import torch
 
 import scorch
-from scorch import ops as scorch_ops
-from scorch import utils
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.cin import (
+from scorch._core import ops as scorch_ops
+from scorch._core import utils
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.cin import (
     ForAll,
     IndexVar,
     Operation,
@@ -98,9 +98,9 @@ from scorch.compiler.cin import (
     Where,
     Workspace,
 )
-from scorch.compiler.cin_lowerer import CINLowerer
-from scorch.compiler.codegen import GeneratedSource, LLIRLowerer
-from scorch.compiler.scheduler import Scheduler
+from scorch._core.compiler.cin_lowerer import CINLowerer
+from scorch._core.compiler.codegen import GeneratedSource, LLIRLowerer
+from scorch._core.compiler.scheduler import Scheduler
 from scorch.exceptions import KernelBuildError, ScorchRuntimeError
 
 

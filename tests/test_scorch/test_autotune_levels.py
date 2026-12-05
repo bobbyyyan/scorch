@@ -1,5 +1,5 @@
 """Tests for the autotune optimization-level API (scorch.set_autotune /
-scorch.autotune) layered over the SpMM tiling selector (src/scorch/tiling.py).
+scorch.autotune) layered over the SpMM tiling selector (src/scorch/_core/tiling.py).
 
 Covers: the public surface + validation, thread-local context-manager/decorator
 semantics, env-var -> level mapping, memo keying by (signature, level), the
@@ -21,7 +21,7 @@ import pytest
 import torch
 
 import scorch
-import scorch.tiling as T
+import scorch._core.tiling as T
 from scorch import STensor
 
 

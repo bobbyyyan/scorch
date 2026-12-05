@@ -14,11 +14,11 @@ import random
 
 import pytest
 
-from scorch.compiler.loopir_spike import interp as loopir_interp
-from scorch.compiler.identity import new_index_id, new_symbol_id
-from scorch.compiler.loopir_spike.csr import CsrFormatError, CsrMatrix
-from scorch.compiler.loopir_spike.interp import LoopIRInterpreterError, run_program
-from scorch.compiler.loopir_spike.levels import (
+from scorch._core.compiler.loopir_spike import interp as loopir_interp
+from scorch._core.compiler.identity import new_index_id, new_symbol_id
+from scorch._core.compiler.loopir_spike.csr import CsrFormatError, CsrMatrix
+from scorch._core.compiler.loopir_spike.interp import LoopIRInterpreterError, run_program
+from scorch._core.compiler.loopir_spike.levels import (
     CompressedLevel,
     CsrOutputBuilder,
     DenseLevel,
@@ -26,7 +26,7 @@ from scorch.compiler.loopir_spike.levels import (
     LevelTensorStorage,
     from_csr,
 )
-from scorch.compiler.loopir_spike.nodes import (
+from scorch._core.compiler.loopir_spike.nodes import (
     AppendEntry,
     Block,
     CursorValue,
@@ -52,7 +52,7 @@ from scorch.compiler.loopir_spike.nodes import (
     new_loop_node_id,
     new_position_id,
 )
-from scorch.compiler.loopir_spike.programs import (
+from scorch._core.compiler.loopir_spike.programs import (
     build_csc_spmv_program,
     build_csf_row_contraction_program,
     build_csr_intersection_multiply_program,
@@ -1891,7 +1891,7 @@ def test_store_out_of_bounds_fails_closed():
 
 
 def test_unresolved_dimension_extent_fails_closed():
-    from scorch.compiler.loopir_spike.verifier import LoopIRVerificationError
+    from scorch._core.compiler.loopir_spike.verifier import LoopIRVerificationError
 
     dy = new_dimension_id()
     unresolved = new_dimension_id()
@@ -1934,7 +1934,7 @@ def test_unresolved_dimension_extent_fails_closed():
 
 
 def test_wrong_parent_program_is_rejected_before_execution():
-    from scorch.compiler.loopir_spike.verifier import LoopIRVerificationError
+    from scorch._core.compiler.loopir_spike.verifier import LoopIRVerificationError
 
     di, dj = new_dimension_id(), new_dimension_id()
     a, y = new_symbol_id(), new_symbol_id()
@@ -1979,7 +1979,7 @@ def test_wrong_parent_program_is_rejected_before_execution():
 
 
 def test_run_program_verifies_first():
-    from scorch.compiler.loopir_spike.verifier import LoopIRVerificationError
+    from scorch._core.compiler.loopir_spike.verifier import LoopIRVerificationError
 
     program, result = _append_only_program([(0, 0)])
     forged = LoopProgram(

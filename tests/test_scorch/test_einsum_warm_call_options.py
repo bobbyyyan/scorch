@@ -39,24 +39,24 @@ import pytest
 import torch
 
 import scorch
-import scorch.ops as ops  # type: ignore[import-untyped]
-import scorch.utils as utils  # type: ignore[import-untyped]
+import scorch._core.ops as ops  # type: ignore[import-untyped]
+import scorch._core.utils as utils  # type: ignore[import-untyped]
 from scorch import STensor  # type: ignore[import-untyped]
-from scorch.compiler import (  # type: ignore[import-untyped]
+from scorch._core.compiler import (  # type: ignore[import-untyped]
     cin_analysis as cin_analysis_module,
     compile_options,
     scheduler as scheduler_module,
 )
-from scorch.compiler.cin_analysis import (  # type: ignore[import-untyped]
+from scorch._core.compiler.cin_analysis import (  # type: ignore[import-untyped]
     full_cin_verification,
 )
-from scorch.compiler.compile_options import (  # type: ignore[import-untyped]
+from scorch._core.compiler.compile_options import (  # type: ignore[import-untyped]
     CompileOptions,
 )
-from scorch.compiler.diagnostics import (  # type: ignore[import-untyped]
+from scorch._core.compiler.diagnostics import (  # type: ignore[import-untyped]
     CompileOptionsError,
 )
-from scorch.compiler.scheduler import (  # type: ignore[import-untyped]
+from scorch._core.compiler.scheduler import (  # type: ignore[import-untyped]
     Schedule,
     TileSpec,
     regblock_force,

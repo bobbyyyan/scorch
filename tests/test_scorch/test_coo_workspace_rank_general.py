@@ -16,7 +16,7 @@ import pytest
 import torch
 
 import scorch
-from scorch.compiler import llir
+from scorch._core.compiler import llir
 from tests.test_scorch.level_array_support import (
     assert_matches,
     emitted_einsum_cpp,

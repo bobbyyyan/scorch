@@ -18,13 +18,13 @@ from dataclasses import replace
 import pytest
 import torch
 
-from scorch.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.diagnostics import VerificationError
-from scorch.compiler.loopir.lower_cin import LoopIRLoweringError
-from scorch.compiler.loopir.nodes import ScalarType
-from scorch.compiler.loopir.pipeline import compile_cin_via_loopir
-from scorch.compiler.scheduler import Schedule
+from scorch._core.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.diagnostics import VerificationError
+from scorch._core.compiler.loopir.lower_cin import LoopIRLoweringError
+from scorch._core.compiler.loopir.nodes import ScalarType
+from scorch._core.compiler.loopir.pipeline import compile_cin_via_loopir
+from scorch._core.compiler.scheduler import Schedule
 from scorch.exceptions import UnsupportedDtypePromotionError
 
 UNSUPPORTED = (
@@ -177,7 +177,7 @@ def test_a_value_that_is_not_a_dtype_is_still_a_malformed_request():
 
 
 def test_the_classification_has_one_owner():
-    from scorch.compiler.loopir.lower_cin import supported_scalar_type
+    from scorch._core.compiler.loopir.lower_cin import supported_scalar_type
 
     for dtype, scalar_type, _ in SUPPORTED:
         assert (

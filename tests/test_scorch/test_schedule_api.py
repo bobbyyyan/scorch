@@ -5,9 +5,9 @@ from typing import cast
 import pytest
 import torch
 
-from scorch.compiler import llir
-import scorch.compiler.schedule_lowerer as schedule_lowerer_module  # type: ignore[import-untyped]
-from scorch.compiler.cin import (
+from scorch._core.compiler import llir
+import scorch._core.compiler.schedule_lowerer as schedule_lowerer_module  # type: ignore[import-untyped]
+from scorch._core.compiler.cin import (
     BinaryOp,
     ForAll,
     IndexVar,
@@ -17,22 +17,22 @@ from scorch.compiler.cin import (
     UnaryOp,
     Where,
 )
-from scorch.compiler.cin_lowerer import CINLowerer
-from scorch.compiler.codegen import LLIRLowerer
-from scorch.compiler.diagnostics import (
+from scorch._core.compiler.cin_lowerer import CINLowerer
+from scorch._core.compiler.codegen import LLIRLowerer
+from scorch._core.compiler.diagnostics import (
     CompileOptionsError,
     InvalidSchedule,
     VerificationError,
 )
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.loop_plan import MAX_AFFINE_TILE_WIDTH, ScheduledCIN
-from scorch.compiler.legacy_cin_adapter import legacy_cin_working_copy
-from scorch.compiler.llir_traversal import (
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.loop_plan import MAX_AFFINE_TILE_WIDTH, ScheduledCIN
+from scorch._core.compiler.legacy_cin_adapter import legacy_cin_working_copy
+from scorch._core.compiler.llir_traversal import (
     LLIRRewriter,
     LLIRTraversalContext,
     LLIRWalker,
 )
-from scorch.compiler.scheduler import (
+from scorch._core.compiler.scheduler import (
     RelayoutSpec,
     Schedule,
     Scheduler,
@@ -41,7 +41,7 @@ from scorch.compiler.scheduler import (
     regblock_force,
     schedule_force,
 )
-from scorch.ops import _codegen_kernel_cache_key, _einsum_cache_key
+from scorch._core.ops import _codegen_kernel_cache_key, _einsum_cache_key
 
 
 def _build_spmm(loop_order=("i", "j", "k")) -> ForAll:
@@ -2127,7 +2127,7 @@ def test_apply_schedule_option_mismatch_precedes_structural_preflight():
 def test_apply_schedule_debug_verification_reports_missing_fields():
     """Full debug verification can no longer be preempted by a raw name walk."""
 
-    from scorch.compiler.cin_analysis import full_cin_verification
+    from scorch._core.compiler.cin_analysis import full_cin_verification
 
     program = _build_spmm()
     del program.stmt
@@ -2238,7 +2238,7 @@ def test_schedule_requires_exact_tile_and_relayout_types() -> None:
     """Subclass instances are caller code that would execute inside
     compiler-trusted scopes; admission is exact-type only."""
 
-    from scorch.compiler.scheduler import RelayoutSpec, Schedule, TileSpec
+    from scorch._core.compiler.scheduler import RelayoutSpec, Schedule, TileSpec
 
     class HostileTile(TileSpec):
         pass

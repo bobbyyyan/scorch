@@ -39,7 +39,7 @@ two-dimensional tensors.
 
 ## The four level types
 
-`LevelType` (in `scorch.format`) is a four-member enum. Each member decides both
+`scorch.LevelType` is a four-member enum. Each member decides both
 how a mode's coordinates are stored and how the compiler iterates them.
 
 ```python
@@ -124,7 +124,7 @@ A few clarifications:
 you can see how they line up:
 
 ```python
-from scorch.format import TensorFormat, LevelType, LevelFormat
+from scorch import TensorFormat, LevelType, LevelFormat
 
 # 1. A bare string — split one character per mode.
 csr = TensorFormat("ds")

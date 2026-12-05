@@ -48,8 +48,10 @@ from typing import Any, Tuple
 import pytest
 import torch
 
-from scorch import STensor, ops  # type: ignore[import-untyped]
-from scorch.compiler.cin import (  # type: ignore[import-untyped]
+from scorch import STensor  # type: ignore[import-untyped]
+
+from scorch._core import ops  # type: ignore[import-untyped]
+from scorch._core.compiler.cin import (  # type: ignore[import-untyped]
     ForAll,
     IndexVar,
     Operation,
@@ -58,17 +60,17 @@ from scorch.compiler.cin import (  # type: ignore[import-untyped]
     Where,
     Workspace,
 )
-from scorch.compiler.compile_options import (  # type: ignore[import-untyped]
+from scorch._core.compiler.compile_options import (  # type: ignore[import-untyped]
     CompileOptions,
 )
-from scorch.compiler.loopir.lower_cin import (  # type: ignore[import-untyped]
+from scorch._core.compiler.loopir.lower_cin import (  # type: ignore[import-untyped]
     LoopIRLoweringError,
 )
-from scorch.compiler.loopir.pipeline import (  # type: ignore[import-untyped]
+from scorch._core.compiler.loopir.pipeline import (  # type: ignore[import-untyped]
     execute_cin_via_loopir,
 )
-from scorch import utils  # type: ignore[import-untyped]
-from scorch.utils import (  # type: ignore[import-untyped]
+from scorch._core import utils  # type: ignore[import-untyped]
+from scorch._core.utils import (  # type: ignore[import-untyped]
     _kernel_name,
     jit_preamble_text,
     packaged_header_text,

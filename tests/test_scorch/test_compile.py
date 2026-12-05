@@ -4,7 +4,7 @@ import torch
 
 import scorch
 from scorch import STensor
-from scorch.trace import analyze_fx_graph, FusionSpec, compile as scorch_compile, _symbolic_trace
+from scorch._core.trace import analyze_fx_graph, FusionSpec, compile as scorch_compile, _symbolic_trace
 
 
 def _make_csr_and_dense(n=64, k=16, density=0.1, seed=42):
@@ -41,7 +41,7 @@ def test_trace_produces_fx_graph():
 
     traced = _symbolic_trace(fn)
     node_targets = [n.target for n in traced.graph.nodes if n.op == "call_function"]
-    assert scorch.ops.matmul in node_targets
+    assert scorch._core.ops.matmul in node_targets
 
 
 def test_fusion_analysis():

@@ -88,8 +88,8 @@ napoleon_preprocess_types = True
 napoleon_type_aliases = {
     "STensor": ":class:`~scorch.STensor`",
     "TensorFormat": ":class:`~scorch.TensorFormat`",
-    "LevelType": ":class:`~scorch.format.LevelType`",
-    "LevelFormat": ":class:`~scorch.format.LevelFormat`",
+    "LevelType": ":class:`~scorch.LevelType`",
+    "LevelFormat": ":class:`~scorch.LevelFormat`",
 }
 
 # Some docstring parameter/return types name external or internal objects that

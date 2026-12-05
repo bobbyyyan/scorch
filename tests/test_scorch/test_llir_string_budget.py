@@ -7,7 +7,7 @@ import re
 from typing import Optional
 
 _REPOSITORY_ROOT = Path(__file__).parents[2]
-_COMPILER_ROOT = _REPOSITORY_ROOT / "src" / "scorch" / "compiler"
+_COMPILER_ROOT = _REPOSITORY_ROOT / "src" / "scorch" / "_core" / "compiler"
 
 
 def _llir_constructor_calls(path: Path, constructor: str) -> list[ast.Call]:
@@ -410,7 +410,7 @@ def test_free_move_calls_cannot_return_to_var_names() -> None:
 
 def test_expression_producer_budgets_are_explicit() -> None:
     # The helpers that build a generated kernel's reads through its call and its
-    # result arrays (scorch.compiler.torch_cpp_abi, as csrc/kernel_runtime.h
+    # result arrays (scorch._core.compiler.torch_cpp_abi, as csrc/kernel_runtime.h
     # spells them).  Before the kernel library these were tensor_storage_member,
     # mode_index_tensor and tensor_data_ptr, which read torch tensors.
     helper_calls: Counter[tuple[str, str]] = Counter()

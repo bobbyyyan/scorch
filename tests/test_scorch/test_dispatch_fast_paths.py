@@ -15,12 +15,12 @@ import torch
 
 import scorch
 from scorch import STensor, TensorFormat, TensorLayout, parse_format
-from scorch.format import LevelFormat
-import scorch.ops as ops_module
-import scorch.stensor as stensor_module
+from scorch._core.format import LevelFormat
+import scorch._core.ops as ops_module
+import scorch._core.stensor as stensor_module
 from scorch.exceptions import CompileSpecError, TensorTypeError
-from scorch.ops import _einsum_cache_key, _logical_index_sizes, _validated_labels
-from scorch.stensor import _DENSE_PARTS_CACHE
+from scorch._core.ops import _einsum_cache_key, _logical_index_sizes, _validated_labels
+from scorch._core.stensor import _DENSE_PARTS_CACHE
 
 
 def _fields(t):

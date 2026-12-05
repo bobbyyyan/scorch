@@ -1,7 +1,7 @@
 """Operands that cannot be multiplied, refused by code on every route (patches 0074, 0074b).
 
 A generated kernel bounds the contracted loop by one operand's extent and reads the
-other operand by it.  ``matmul``'s matrix-vector branch and ``scorch.ops.spmv`` never
+other operand by it.  ``matmul``'s matrix-vector branch and ``scorch._core.ops.spmv`` never
 compared the two, so a vector shorter than the matrix's width was read past its end: the
 call returned a wrong answer, or, read far enough past the end, ended the process with
 SIGSEGV.  The prebuilt kernels refused a mismatch from their native checks with an
@@ -41,13 +41,13 @@ import pytest
 import torch
 
 import scorch
-from scorch import ops
-from scorch import plan as plan_mod
-from scorch.compiler.diagnostics import (
+from scorch._core import ops
+from scorch._core import plan as plan_mod
+from scorch._core.compiler.diagnostics import (
     ScheduleNotThreadedThroughSpMVError,
     VerificationError,
 )
-from scorch.compiler.scheduler import Schedule, schedule_force
+from scorch._core.compiler.scheduler import Schedule, schedule_force
 import scorch_ops
 from scorch.exceptions import (
     CompileSpecError,
@@ -59,8 +59,8 @@ from scorch.exceptions import (
     defect_code,
     raise_if_native_coded,
 )
-from scorch.prebuilt_kernels import _MATMUL_PREBUILT_SPECS, resolve_prebuilt_matmul
-from scorch.stensor import STensor
+from scorch._core.prebuilt_kernels import _MATMUL_PREBUILT_SPECS, resolve_prebuilt_matmul
+from scorch._core.stensor import STensor
 
 EXTENT = "einsum_index_extent_mismatch"
 ROWS, COLS, WIDTH = 7, 5, 3

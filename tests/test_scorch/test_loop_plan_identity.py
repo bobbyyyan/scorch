@@ -8,7 +8,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp,
     ForAll,
     IndexVar,
@@ -19,20 +19,20 @@ from scorch.compiler.cin import (
     TensorVar,
     UnaryOp,
 )
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.compilation_context import CompilationContext, CompilerStageId
-from scorch.compiler.diagnostics import (
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.compilation_context import CompilationContext, CompilerStageId
+from scorch._core.compiler.diagnostics import (
     InvalidSchedule,
     UnsupportedFeature,
     VerificationError,
 )
-from scorch.compiler.loop_plan import (
+from scorch._core.compiler.loop_plan import (
     LoopPart,
     LoopRef,
     WorkspaceInsertion,
     verify_loop_plan,
 )
-from scorch.compiler.loopir.plan_identity import (
+from scorch._core.compiler.loopir.plan_identity import (
     CANONICAL_PLAN_SCHEMA,
     CANONICAL_REQUEST_SCHEMA,
     canonical_plan_dump,
@@ -40,8 +40,8 @@ from scorch.compiler.loopir.plan_identity import (
     loopir_request_identity,
     plan_schedule_digest,
 )
-from scorch.compiler.scheduler import RelayoutSpec, Schedule, Scheduler, TileSpec
-from scorch.compiler.loopir.pipeline import compile_cin_via_loopir
+from scorch._core.compiler.scheduler import RelayoutSpec, Schedule, Scheduler, TileSpec
+from scorch._core.compiler.loopir.pipeline import compile_cin_via_loopir
 
 F32 = torch.float32
 MATMUL_BINDINGS = (((4, 5), F32), ((5, 6), F32))
@@ -668,7 +668,7 @@ def test_request_identity_does_not_reprobe_darwin_snapshot() -> None:
         pytest.skip("Darwin snapshot required for the host-probe regression")
 
     with patch(
-        "scorch.compiler.compile_options.os.path.isdir",
+        "scorch._core.compiler.compile_options.os.path.isdir",
         side_effect=AssertionError("identity must not re-probe the host"),
     ):
         request_identity(artifact, compile_options=options)
@@ -917,7 +917,7 @@ def test_every_element_type_the_lowering_accepts_has_a_request_token() -> None:
     # Request serialization raises for a dtype outside its table, so an element
     # type added to the lowering and not here would fail as an unstructured
     # error at serialization instead of compiling.
-    from scorch.compiler.loopir import lower_cin, plan_identity
+    from scorch._core.compiler.loopir import lower_cin, plan_identity
 
     assert set(plan_identity._DTYPE_TOKENS) == set(lower_cin._TORCH_TO_SCALAR)
     assert len(set(plan_identity._DTYPE_TOKENS.values())) == len(

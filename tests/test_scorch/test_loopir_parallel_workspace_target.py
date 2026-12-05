@@ -28,7 +28,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -36,38 +36,38 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.compilation_context import (
+from scorch._core.compiler.compilation_context import (
     CompilationContext,
     CompilerStageId,
 )
-from scorch.compiler.codegen import KERNEL_INTERFACE_HEADING
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.loopir.build import LoopIRBuilder
-from scorch.compiler.loopir.levels import LevelTensorStorage
-from scorch.compiler.loopir.lower_cin import LoopIRLoweringError
-from scorch.compiler.loopir.lower_llir import (
+from scorch._core.compiler.codegen import KERNEL_INTERFACE_HEADING
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.loopir.build import LoopIRBuilder
+from scorch._core.compiler.loopir.levels import LevelTensorStorage
+from scorch._core.compiler.loopir.lower_cin import LoopIRLoweringError
+from scorch._core.compiler.loopir.lower_llir import (
     LoopIRTargetError,
     lower_loopir_to_llir,
 )
-from scorch.compiler.loopir.nodes import (
+from scorch._core.compiler.loopir.nodes import (
     BinaryOp as LoopIRBinaryOp,
     LevelKind,
     ReduceOp,
     ScalarType,
 )
-from scorch.compiler.loopir.oracle import run_program
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.loopir.oracle import run_program
+from scorch._core.compiler.loopir.pipeline import (
     compare_generated_sources,
     compile_cin_via_loopir,
     execute_cin_via_loopir,
     legacy_generated_cpp,
 )
-from scorch.compiler.loopir.printer import canonical_program_dump
-from scorch.compiler.loopir.schedule_passes import (
+from scorch._core.compiler.loopir.printer import canonical_program_dump
+from scorch._core.compiler.loopir.schedule_passes import (
     erase_schedule,
     verify_scheduled_loopir,
 )
-from scorch.stensor import STensor
+from scorch._core.stensor import STensor
 from tests.test_scorch.generated_kernel_support import without_push_pop_macro
 from tests.test_scorch.test_loopir_sparse_workspace_target import (
     _first_tensor_access_metadata,
@@ -816,13 +816,13 @@ _THREAD_PROBE = """
 import json
 import torch
 from dataclasses import replace
-from scorch.compiler.cin import BinaryOp, ForAll, IndexVar, Operation, \
+from scorch._core.compiler.cin import BinaryOp, ForAll, IndexVar, Operation, \
     TensorAssign, TensorVar
-from scorch.compiler.codegen import KERNEL_INTERFACE_HEADING
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.scheduler import Schedule
-from scorch.compiler.loopir.pipeline import execute_cin_via_loopir
-from scorch.stensor import STensor
+from scorch._core.compiler.codegen import KERNEL_INTERFACE_HEADING
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.scheduler import Schedule
+from scorch._core.compiler.loopir.pipeline import execute_cin_via_loopir
+from scorch._core.stensor import STensor
 
 i, j, k = IndexVar("i"), IndexVar("j"), IndexVar("k")
 a = TensorVar("A", fmt="ds")
@@ -1014,7 +1014,7 @@ def test_hand_built_program_lowers_and_matches_pipeline_source():
         result_shape=(4, 5),
         compile_options=options,
     )
-    from scorch.ops import _lower_generated_llir
+    from scorch._core.ops import _lower_generated_llir
 
     cpp = _lower_generated_llir(function, options, CompilationContext(options))
     kernel = compile_cin_via_loopir(
@@ -1097,7 +1097,7 @@ def test_pass_ownership_loss_fails_closed(monkeypatch):
     """A detached no-op of the shared two-phase pass cannot degrade the
     family to an unallocated serial assembly."""
 
-    import scorch.compiler.compressed_where_openmp_pass as two_phase
+    import scorch._core.compiler.compressed_where_openmp_pass as two_phase
 
     monkeypatch.setattr(
         two_phase,
@@ -1115,7 +1115,7 @@ def test_pass_ownership_loss_fails_closed(monkeypatch):
 
 
 def _is_phase_loop(statement):
-    from scorch.compiler import llir
+    from scorch._core.compiler import llir
 
     return type(statement) is llir.ForLoop and statement.omp_parallel_for
 
@@ -1143,8 +1143,8 @@ def test_two_phase_completion_attacks_fail_closed(monkeypatch, tamper):
 
     from copy import deepcopy
 
-    import scorch.compiler.llir_pass_manager as pass_manager
-    from scorch.compiler import llir
+    import scorch._core.compiler.llir_pass_manager as pass_manager
+    from scorch._core.compiler import llir
 
     original = pass_manager.rewrite_dynamic_vector_accesses
     state = {"done": False}
@@ -1249,7 +1249,7 @@ def test_a_forged_interface_table_fails_closed(monkeypatch, field, forged):
 
     import dataclasses
 
-    from scorch.compiler.torch_cpp_abi import TorchCppKernelABI
+    from scorch._core.compiler.torch_cpp_abi import TorchCppKernelABI
 
     original = TorchCppKernelABI.assemble_function
     state = {"done": False}
@@ -1299,8 +1299,8 @@ def test_pipeline_entry_header_mutation_fails_closed(monkeypatch):
     completion reference rejects them.
     """
 
-    import scorch.compiler.llir_pass_manager as pass_manager
-    from scorch.compiler import llir
+    import scorch._core.compiler.llir_pass_manager as pass_manager
+    from scorch._core.compiler import llir
 
     original = pass_manager.LLIRPassManager.run_compressed_where_openmp
     state = {"mutated": False}
@@ -1339,7 +1339,7 @@ def test_pipeline_entry_header_mutation_fails_closed(monkeypatch):
 def test_dynamic_vector_rewrite_is_idempotent_on_two_phase(monkeypatch):
     """A duplicated trailing managed pass leaves the completed form intact."""
 
-    import scorch.compiler.llir_pass_manager as pass_manager
+    import scorch._core.compiler.llir_pass_manager as pass_manager
 
     original = pass_manager.rewrite_dynamic_vector_accesses
 
@@ -1373,9 +1373,9 @@ def test_dynamic_vector_rewrite_is_idempotent_on_two_phase(monkeypatch):
 def test_completion_matcher_compares_shared_metadata_by_value():
     """Frozen access provenance is value state, never censused ownership."""
 
-    from scorch.compiler import llir
-    from scorch.compiler.identity import AccessId, IndexId, SymbolId
-    from scorch.compiler.loopir import lower_llir as target
+    from scorch._core.compiler import llir
+    from scorch._core.compiler.identity import AccessId, IndexId, SymbolId
+    from scorch._core.compiler.loopir import lower_llir as target
 
     def metadata(access=7):
         return llir.TensorAccessMetadata(
@@ -1415,7 +1415,7 @@ def test_completion_matcher_compares_shared_metadata_by_value():
 def test_malformed_metadata_keys_fail_at_completion(monkeypatch, malformed_key):
     """Untrusted metadata dictionaries cannot leak sorting/type exceptions."""
 
-    import scorch.compiler.llir_pass_manager as pass_manager
+    import scorch._core.compiler.llir_pass_manager as pass_manager
 
     original = pass_manager.rewrite_dynamic_vector_accesses
     state = {"mutated": False}
@@ -1482,9 +1482,9 @@ def test_two_phase_pass_context_cannot_mutate_program_result_identity(monkeypatc
     postcondition cannot preempt it.
     """
 
-    from scorch.compiler.llir_traversal import LLIRTraversalError
+    from scorch._core.compiler.llir_traversal import LLIRTraversalError
 
-    import scorch.compiler.llir_pass_manager as pass_manager
+    import scorch._core.compiler.llir_pass_manager as pass_manager
 
     original = pass_manager.LLIRPassManager.run_compressed_where_openmp
     state = {"mutated": False}
@@ -1523,7 +1523,7 @@ def test_completion_actual_shares_nothing_with_reference(monkeypatch):
     boundary of an activating compile and prove the owner sets are disjoint.
     """
 
-    from scorch.compiler.loopir import lower_llir as target
+    from scorch._core.compiler.loopir import lower_llir as target
     from tests.test_scorch.test_loopir_sparse_workspace_target import (
         _owner_ids,
         _reachable_completion_owners,
@@ -1570,8 +1570,8 @@ def test_pass_cannot_swap_metadata_role_singleton(monkeypatch):
     role comparison can reject it.
     """
 
-    import scorch.compiler.llir_pass_manager as pass_manager
-    from scorch.compiler import llir
+    import scorch._core.compiler.llir_pass_manager as pass_manager
+    from scorch._core.compiler import llir
 
     original = pass_manager.rewrite_dynamic_vector_accesses
     state = {"mutated": False}
@@ -1611,7 +1611,7 @@ def test_frozen_pass_policy_mutation_fails_completion():
     pass-module singleton, so a frozen-policy mutation cannot drift both
     sides of the exact comparison together."""
 
-    from scorch.compiler.compressed_where_openmp_pass import (
+    from scorch._core.compiler.compressed_where_openmp_pass import (
         COMPRESSED_WHERE_OPENMP_POLICY,
     )
 

@@ -18,11 +18,11 @@ import pytest
 import torch
 
 import scorch
-from scorch.compiler.compilation_context import CompilationContext
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.scheduler import Schedule
-from scorch.ops import _conversion_compile_inputs
-from scorch.stensor import STensor
+from scorch._core.compiler.compilation_context import CompilationContext
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.scheduler import Schedule
+from scorch._core.ops import _conversion_compile_inputs
+from scorch._core.stensor import STensor
 
 ATOL = RTOL = 1e-3
 

@@ -3,7 +3,7 @@ Helper functions for testing CIN compiler functionality.
 These functions help with creating and testing CIN statements.
 """
 
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     IndexVar,
     TensorVar,
     ForAll,
@@ -14,9 +14,9 @@ from scorch.compiler.cin import (
     Where,
     TileSizeVar,
 )
-from scorch.compiler.cin_lowerer import CINLowerer
-from scorch.compiler.codegen import LLIRLowerer
-from scorch.compiler.scheduler import Scheduler
+from scorch._core.compiler.cin_lowerer import CINLowerer
+from scorch._core.compiler.codegen import LLIRLowerer
+from scorch._core.compiler.scheduler import Scheduler
 
 
 def lower_and_print(cin_stmt, filter_zeros=False, no_comments=False):

@@ -31,12 +31,12 @@ NEON-versus-workspace comparison in bench/bench_spmm_neon_regkernel.py.
 import pytest
 import torch
 
-from scorch import ops
-from scorch.prebuilt_kernels import (
+from scorch._core import ops
+from scorch._core.prebuilt_kernels import (
     execute_prebuilt_binary_kernel,
     resolve_prebuilt_matmul,
 )
-from scorch.stensor import STensor
+from scorch._core.stensor import STensor
 
 pytest.importorskip("scorch_ops")
 

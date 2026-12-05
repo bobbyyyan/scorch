@@ -56,7 +56,7 @@ import pytest
 import torch
 
 import scorch
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -64,17 +64,17 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.cin_analysis import normalize_cin
-from scorch.compiler.cin_lowerer import CINLowerer
-from scorch.compiler.compilation_context import CompilationContext
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.cin_analysis import normalize_cin
+from scorch._core.compiler.cin_lowerer import CINLowerer
+from scorch._core.compiler.compilation_context import CompilationContext
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.loopir.pipeline import (
     _bind_runtime_metadata,
     legacy_generated_cpp,
 )
-from scorch.compiler.scheduler import Scheduler
-from scorch.ops import _lower_generated_llir
-from scorch.stensor import STensor
+from scorch._core.compiler.scheduler import Scheduler
+from scorch._core.ops import _lower_generated_llir
+from scorch._core.stensor import STensor
 
 ATOL = RTOL = 1e-3
 FLOAT64_TOLERANCE = 1e-12

@@ -30,16 +30,16 @@ import pytest
 import torch
 
 import scorch
-import scorch.utils as utils  # type: ignore[import-untyped]
+import scorch._core.utils as utils  # type: ignore[import-untyped]
 from scorch import STensor  # type: ignore[import-untyped]
-from scorch.compiler import compile_options  # type: ignore[import-untyped]
-from scorch.compiler.compile_options import (  # type: ignore[import-untyped]
+from scorch._core.compiler import compile_options  # type: ignore[import-untyped]
+from scorch._core.compiler.compile_options import (  # type: ignore[import-untyped]
     CompileOptions,
     CompilerWrapperPolicy,
     DarwinToolchainOptions,
     KernelBuildOptions,
 )
-from scorch.compiler.diagnostics import (  # type: ignore[import-untyped]
+from scorch._core.compiler.diagnostics import (  # type: ignore[import-untyped]
     CompileOptionsError,
 )
 

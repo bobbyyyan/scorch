@@ -92,11 +92,11 @@ sparse COO inputs are promoted to CSR).
 `use_cache` (bool, default `True`)
 : When `True`, allow the prebuilt kernels, the adaptive tiling selector and the
   call plans a sparse operand keeps for a repeated CSR x dense product
-  (`scorch.plan`). Set `False` to skip them, so the call gets the generated kernel.
+  (`scorch._core.plan`). Set `False` to skip them, so the call gets the generated kernel.
   It does not compile again: a kernel Scorch already keeps for the same call
   still serves it, with no scheduling or lowering. To force a loop order, pass
   `schedule`. `einsum` takes the same keyword (it skips the prebuilt SDDMM
-  kernel); `scorch.ops.spmv` accepts it and has nothing to skip.
+  kernel); `scorch._core.ops.spmv` accepts it and has nothing to skip.
 
 `time_dict` (dict)
 : If supplied, `time_dict["eval_time"]` is filled with the kernel execution wall
@@ -247,7 +247,7 @@ to an internal `spmv` function on a miss.
 There is no `scorch.spmv`. The `spmv` function exists in `ops.py` but is **not
 exported** — `scorch.spmv` would fall through to `getattr(torch, "spmv")` and
 raise `AttributeError`. Reach SpMV through `matmul(A, x)` with a 1-D `x`.
-Advanced users can call it directly as {func}`~scorch.ops.spmv`.
+Advanced users can call it directly as {func}`~scorch._core.ops.spmv`.
 :::
 
 ## SpMM — sparse matrix × dense matrix

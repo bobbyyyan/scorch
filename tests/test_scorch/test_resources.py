@@ -5,10 +5,10 @@ from pathlib import Path
 import pytest
 
 import scorch
-from scorch import utils
-from scorch.compiler import llir
+from scorch._core import utils
+from scorch._core.compiler import llir
 from scorch.exceptions import ScorchOSError, ScorchRuntimeError, defect_code
-from scorch.utils import jit_preamble_text, native_resource_text, packaged_header_text
+from scorch._core.utils import jit_preamble_text, native_resource_text, packaged_header_text
 
 EXPECTED_NATIVE_RESOURCES = {
     "header.h",
@@ -187,7 +187,7 @@ def test_every_packaged_header_a_type_names_is_shipped() -> None:
 
 def test_the_resource_scan_flags_a_name_the_package_does_not_ship() -> None:
     planted = (
-        "from scorch import utils\n"
+        "from scorch._core import utils\n"
         'native_resource_text("spmm-csr.cpp")\n'
         'utils.native_resource_text("header.h")\n'
         "native_resource_text(name)\n"

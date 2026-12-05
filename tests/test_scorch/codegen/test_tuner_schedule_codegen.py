@@ -5,15 +5,15 @@ import torch
 import pytest
 
 from scorch import STensor
-from scorch.compiler import llir  # type: ignore[import-untyped]
-from scorch.compiler.cin import ForAll, IndexVar, TensorVar
-from scorch.compiler.cin_lowerer import CINLowerer
-from scorch.compiler.codegen import LLIRLowerer
-from scorch.compiler.llir_traversal import (  # type: ignore[import-untyped]
+from scorch._core.compiler import llir  # type: ignore[import-untyped]
+from scorch._core.compiler.cin import ForAll, IndexVar, TensorVar
+from scorch._core.compiler.cin_lowerer import CINLowerer
+from scorch._core.compiler.codegen import LLIRLowerer
+from scorch._core.compiler.llir_traversal import (  # type: ignore[import-untyped]
     LLIRTraversalContext,
     LLIRWalker,
 )
-from scorch.compiler.scheduler import (
+from scorch._core.compiler.scheduler import (
     RelayoutSpec,
     Schedule,
     ScheduledCIN,
@@ -21,7 +21,7 @@ from scorch.compiler.scheduler import (
     TileSpec,
     schedule_force,
 )
-from scorch.ops import matmul
+from scorch._core.ops import matmul
 from tests.test_scorch.generated_kernel_support import without_push_pop_macro
 
 

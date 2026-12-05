@@ -34,12 +34,12 @@ import pytest
 import torch
 
 import scorch
-from scorch import tiling
-from scorch.prebuilt_kernels import (
+from scorch._core import tiling
+from scorch._core.prebuilt_kernels import (
     execute_prebuilt_binary_kernel,
     resolve_prebuilt_matmul,
 )
-from scorch.stensor import STensor
+from scorch._core.stensor import STensor
 
 ROWS, DEGREE, N, LLC = 800, 70, 64, 131072
 
@@ -698,7 +698,7 @@ def test_both_cache_queries_honour_the_same_override():
             # torch first: scorch_ops links libc10, and on Linux importing it
             # first fails with "libc10.so: cannot open shared object file".
             "import torch;"
-            "import scorch_ops, scorch.tiling as t;"
+            "import scorch_ops, scorch._core.tiling as t;"
             "print(scorch_ops.scorch_llc_bytes(), t.query_llc())",
         ],
         env=env,

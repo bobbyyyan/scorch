@@ -14,10 +14,10 @@ import pytest
 import torch
 
 import scorch
-import scorch.ops as ops
-import scorch.stensor as stensor_module
+import scorch._core.ops as ops
+import scorch._core.stensor as stensor_module
 from scorch import STensor
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     ForAll,
     IndexVar,
     Operation,
@@ -27,12 +27,12 @@ from scorch.compiler.cin import (
     Where,
     Workspace,
 )
-from scorch.compiler.cin_analysis import normalize_cin
-from scorch.compiler.cin_lowerer import CINLowerer
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.diagnostics import VerificationError
-from scorch.compiler.scheduler import Scheduler
-from scorch.format import LevelType
+from scorch._core.compiler.cin_analysis import normalize_cin
+from scorch._core.compiler.cin_lowerer import CINLowerer
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.diagnostics import VerificationError
+from scorch._core.compiler.scheduler import Scheduler
+from scorch._core.format import LevelType
 
 
 def _filled(shape, density, seed):

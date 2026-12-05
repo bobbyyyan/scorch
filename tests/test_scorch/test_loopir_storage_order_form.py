@@ -33,7 +33,7 @@ import pytest
 import torch
 
 from scorch import STensor
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -41,9 +41,9 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.cin_analysis import normalize_cin
-from scorch.compiler.loop_plan import out_of_order_modes, storage_order_form
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.cin_analysis import normalize_cin
+from scorch._core.compiler.loop_plan import out_of_order_modes, storage_order_form
+from scorch._core.compiler.loopir.pipeline import (
     compile_cin_via_loopir,
     execute_cin_via_loopir,
 )

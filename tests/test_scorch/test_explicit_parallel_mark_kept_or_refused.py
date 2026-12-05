@@ -31,8 +31,10 @@ from typing import Any, Callable, Dict, Tuple
 import pytest
 import torch
 
-from scorch import STensor, ops  # type: ignore[import-untyped]
-from scorch.compiler.cin import (  # type: ignore[import-untyped]
+from scorch import STensor  # type: ignore[import-untyped]
+
+from scorch._core import ops  # type: ignore[import-untyped]
+from scorch._core.compiler.cin import (  # type: ignore[import-untyped]
     ForAll,
     IndexVar,
     Operation,
@@ -41,19 +43,19 @@ from scorch.compiler.cin import (  # type: ignore[import-untyped]
     Where,
     Workspace,
 )
-from scorch.compiler.compile_options import (  # type: ignore[import-untyped]
+from scorch._core.compiler.compile_options import (  # type: ignore[import-untyped]
     CompileOptions,
 )
-from scorch.compiler.diagnostics import (  # type: ignore[import-untyped]
+from scorch._core.compiler.diagnostics import (  # type: ignore[import-untyped]
     InvalidSchedule,
     UnsupportedFeature,
 )
-from scorch.compiler.scheduler import (  # type: ignore[import-untyped]
+from scorch._core.compiler.scheduler import (  # type: ignore[import-untyped]
     Schedule,
     Scheduler,
 )
 from scorch.exceptions import defect_code  # type: ignore[import-untyped]
-from scorch.ops import matmul  # type: ignore[import-untyped]
+from scorch._core.ops import matmul  # type: ignore[import-untyped]
 from tests.test_scorch.test_helpers import lower_and_print
 
 REFUSAL = "parallel_mark_dropped"
@@ -341,7 +343,7 @@ def test_a_statement_without_marks_records_none() -> None:
     """The check costs nothing on a statement that marks no loop: it records no
     marked ForAll, so it has nothing to count."""
 
-    from scorch.compiler.cin_lowerer import CINLowerer  # type: ignore[import-untyped]
+    from scorch._core.compiler.cin_lowerer import CINLowerer  # type: ignore[import-untyped]
 
     i, j, k = IndexVar("i"), IndexVar("j"), IndexVar("k")
     c, a, b = _matmul_vars(SMALL, "dd", "dd")

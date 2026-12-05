@@ -115,7 +115,7 @@ def main():
     args = ap.parse_args()
 
     import scorch
-    from scorch.stensor import STensor
+    from scorch._core.stensor import STensor
 
     # The wksp_ds route calls matmul_wksp, which THIS branch removed in a37371c
     # ("remove legacy workspace matmul") because production matmul/einsum scheduling
@@ -126,10 +126,10 @@ def main():
     matmul_wksp = None
     if args.route == "wksp_ds":
         try:
-            from scorch.ops import matmul_wksp  # type: ignore[no-redef]
+            from scorch._core.ops import matmul_wksp  # type: ignore[no-redef]
         except ImportError:
             print("REFUSE unsupported_route_entry_point_removed: "
-                  "scorch.ops.matmul_wksp does not exist on this tree (removed in "
+                  "scorch._core.ops.matmul_wksp does not exist on this tree (removed in "
                   "a37371c); the workspace question is measured through the "
                   "production API by the section 67 harness instead")
             return 3

@@ -45,14 +45,14 @@ import pytest
 import torch
 
 import scorch
-import scorch.stensor as stensor_module
-import scorch.utils
-from scorch import ops
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.scheduler import Schedule, schedule_force
+import scorch._core.stensor as stensor_module
+import scorch._core.utils
+from scorch._core import ops
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.scheduler import Schedule, schedule_force
 from scorch.exceptions import defect_code
-from scorch.format import parse_format
-from scorch.stensor import STensor
+from scorch._core.format import parse_format
+from scorch._core.stensor import STensor
 from tests.test_scorch.kernel_cache_support import empty_kernel_caches
 
 
@@ -77,7 +77,7 @@ def no_build(monkeypatch: pytest.MonkeyPatch, fresh_kernel_caches: None) -> None
     def refuse(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError("an all-dense einsum asked for a generated kernel")
 
-    for module in (ops, stensor_module, scorch.utils):
+    for module in (ops, stensor_module, scorch._core.utils):
         monkeypatch.setattr(module, "_prepare_jit_build", refuse)
 
 

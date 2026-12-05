@@ -15,7 +15,7 @@ from pathlib import Path
 import scorch
 
 SRC_ROOT = Path(scorch.__file__).resolve().parent.parent
-SPIKE_DIR = SRC_ROOT / "scorch" / "compiler" / "loopir_spike"
+SPIKE_DIR = SRC_ROOT / "scorch" / "_core" / "compiler" / "loopir_spike"
 SPIKE_MODULES = (
     "__init__",
     "csr",
@@ -87,18 +87,18 @@ def test_spike_import_closure_is_torch_free_and_pipeline_free():
         src = {str(SRC_ROOT)!r}
         for name, path in (
             ("scorch", src + "/scorch"),
-            ("scorch.compiler", src + "/scorch/compiler"),
+            ("scorch._core.compiler", src + "/scorch/_core/compiler"),
         ):
             synthetic = types.ModuleType(name)
             synthetic.__path__ = [path]
             sys.modules[name] = synthetic
 
-        import scorch.compiler.loopir_spike.csr
-        import scorch.compiler.loopir_spike.interp
-        import scorch.compiler.loopir_spike.levels
-        import scorch.compiler.loopir_spike.nodes
-        import scorch.compiler.loopir_spike.programs
-        import scorch.compiler.loopir_spike.verifier
+        import scorch._core.compiler.loopir_spike.csr
+        import scorch._core.compiler.loopir_spike.interp
+        import scorch._core.compiler.loopir_spike.levels
+        import scorch._core.compiler.loopir_spike.nodes
+        import scorch._core.compiler.loopir_spike.programs
+        import scorch._core.compiler.loopir_spike.verifier
 
         banned = sorted(
             name for name in sys.modules if name.split(".")[0] == "torch"
@@ -107,15 +107,15 @@ def test_spike_import_closure_is_torch_free_and_pipeline_free():
 
         allowed = {{
             "scorch",
-            "scorch.compiler",
-            "scorch.compiler.identity",
-            "scorch.compiler.loopir_spike",
-            "scorch.compiler.loopir_spike.csr",
-            "scorch.compiler.loopir_spike.interp",
-            "scorch.compiler.loopir_spike.levels",
-            "scorch.compiler.loopir_spike.nodes",
-            "scorch.compiler.loopir_spike.programs",
-            "scorch.compiler.loopir_spike.verifier",
+            "scorch._core.compiler",
+            "scorch._core.compiler.identity",
+            "scorch._core.compiler.loopir_spike",
+            "scorch._core.compiler.loopir_spike.csr",
+            "scorch._core.compiler.loopir_spike.interp",
+            "scorch._core.compiler.loopir_spike.levels",
+            "scorch._core.compiler.loopir_spike.nodes",
+            "scorch._core.compiler.loopir_spike.programs",
+            "scorch._core.compiler.loopir_spike.verifier",
         }}
         loaded = {{
             name for name in sys.modules if name.split(".")[0] == "scorch"
@@ -139,7 +139,7 @@ def test_importing_scorch_does_not_load_the_spike():
         import sys
 
         import scorch
-        import scorch.compiler
+        import scorch._core.compiler
 
         spiked = sorted(
             name for name in sys.modules if "loopir_spike" in name

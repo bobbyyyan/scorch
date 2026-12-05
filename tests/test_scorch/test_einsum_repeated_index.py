@@ -26,10 +26,10 @@ import pytest
 import torch
 
 import scorch
-from scorch import ops, stensor, utils
-from scorch.compiler.compile_options import CompileOptions
+from scorch._core import ops, stensor, utils
+from scorch._core.compiler.compile_options import CompileOptions
 from scorch.exceptions import CompileSpecError, EinsumRepeatedIndexError
-from scorch.layout import TensorSpec
+from scorch._core.layout import TensorSpec
 from tests.test_scorch.level_array_support import assert_matches, reference, stored
 
 # (expression, operand shapes, operand formats, result format, operand, index): the

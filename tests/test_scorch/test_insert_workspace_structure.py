@@ -18,8 +18,8 @@ from typing import Dict, Iterator, List, Tuple
 
 import pytest
 
-import scorch.compiler.scheduler as scheduler_module
-from scorch.compiler.cin import (
+import scorch._core.compiler.scheduler as scheduler_module
+from scorch._core.compiler.cin import (
     CIN,
     BinaryOp,
     ForAll,
@@ -35,15 +35,15 @@ from scorch.compiler.cin import (
     WorkspaceAccess,
     copy_statement,
 )
-from scorch.compiler.cin_analysis import normalize_cin, verify_cin_structure
-from scorch.compiler.cin_lowerer import CINLowerer
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.diagnostics import UnsupportedFeature, VerificationError
-from scorch.compiler.legacy_cin_adapter import (
+from scorch._core.compiler.cin_analysis import normalize_cin, verify_cin_structure
+from scorch._core.compiler.cin_lowerer import CINLowerer
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.diagnostics import UnsupportedFeature, VerificationError
+from scorch._core.compiler.legacy_cin_adapter import (
     _canonicalize_legacy_entities,
     legacy_cin_working_copy,
 )
-from scorch.compiler.scheduler import Schedule, Scheduler, TileSpec
+from scorch._core.compiler.scheduler import Schedule, Scheduler, TileSpec
 from scorch.exceptions import defect_code
 
 ARMS = (False, True)

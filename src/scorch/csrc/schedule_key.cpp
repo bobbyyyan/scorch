@@ -1,4 +1,4 @@
-// The memo key of a schedule's stored state (scorch.compiler.scheduler, "_schedule_state_key"),
+// The memo key of a schedule's stored state (scorch._core.compiler.scheduler, "_schedule_state_key"),
 // in a translation unit of its own: it needs only the CPython API, not torch.
 //
 // Why this is C. Schedule.cache_key validates the schedule's stored state on every read, and a

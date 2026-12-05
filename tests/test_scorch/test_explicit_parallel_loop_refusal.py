@@ -36,8 +36,10 @@ from typing import Any, Dict, Optional, Tuple
 import pytest
 import torch
 
-from scorch import STensor, ops  # type: ignore[import-untyped]
-from scorch.compiler.cin import (  # type: ignore[import-untyped]
+from scorch import STensor  # type: ignore[import-untyped]
+
+from scorch._core import ops  # type: ignore[import-untyped]
+from scorch._core.compiler.cin import (  # type: ignore[import-untyped]
     ForAll,
     IndexVar,
     Operation,
@@ -46,20 +48,20 @@ from scorch.compiler.cin import (  # type: ignore[import-untyped]
     Where,
     Workspace,
 )
-from scorch.compiler.cin_lowerer import CINLowerer  # type: ignore[import-untyped]
-from scorch.compiler.compile_options import (  # type: ignore[import-untyped]
+from scorch._core.compiler.cin_lowerer import CINLowerer  # type: ignore[import-untyped]
+from scorch._core.compiler.compile_options import (  # type: ignore[import-untyped]
     CompileOptions,
 )
-from scorch.compiler.diagnostics import (  # type: ignore[import-untyped]
+from scorch._core.compiler.diagnostics import (  # type: ignore[import-untyped]
     InvalidSchedule,
 )
-from scorch.compiler.scheduler import (  # type: ignore[import-untyped]
+from scorch._core.compiler.scheduler import (  # type: ignore[import-untyped]
     Schedule,
     Scheduler,
     TileSpec,
 )
 from scorch.exceptions import defect_code  # type: ignore[import-untyped]
-from scorch.ops import matmul  # type: ignore[import-untyped]
+from scorch._core.ops import matmul  # type: ignore[import-untyped]
 from tests.test_scorch.test_helpers import lower_and_print
 
 REFUSAL = "parallel_reduction"

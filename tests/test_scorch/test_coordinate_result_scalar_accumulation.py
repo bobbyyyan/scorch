@@ -29,9 +29,9 @@ import pytest
 import torch
 
 import scorch
-from scorch.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
-from scorch.compiler.diagnostics import UnsupportedFeature
-from scorch.compiler.loopir.pipeline import legacy_generated_cpp
+from scorch._core.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
+from scorch._core.compiler.diagnostics import UnsupportedFeature
+from scorch._core.compiler.loopir.pipeline import legacy_generated_cpp
 from tests.test_scorch.level_array_support import (
     assert_matches,
     emitted_einsum_cpp,

@@ -2,8 +2,8 @@
 
 import pytest
 
-from scorch.compiler.identity import new_index_id, new_symbol_id
-from scorch.compiler.loopir_spike.nodes import (
+from scorch._core.compiler.identity import new_index_id, new_symbol_id
+from scorch._core.compiler.loopir_spike.nodes import (
     REDUCE_IDENTITIES,
     Accumulate,
     AccumValue,
@@ -42,7 +42,7 @@ from scorch.compiler.loopir_spike.nodes import (
     new_loop_node_id,
     new_position_id,
 )
-from scorch.compiler.loopir_spike.programs import (
+from scorch._core.compiler.loopir_spike.programs import (
     build_csc_spmv_program,
     build_csf_row_contraction_program,
     build_csr_intersection_multiply_program,
@@ -52,7 +52,7 @@ from scorch.compiler.loopir_spike.programs import (
     build_mixed_dense_leaf_contraction_program,
     build_sparse_dense_spmv_program,
 )
-from scorch.compiler.loopir_spike.verifier import (
+from scorch._core.compiler.loopir_spike.verifier import (
     MAX_NESTING_DEPTH,
     LoopIRVerificationError,
     verify_program,

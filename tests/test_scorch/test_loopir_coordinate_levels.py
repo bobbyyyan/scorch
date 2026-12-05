@@ -33,8 +33,8 @@ import pytest
 import torch
 
 from scorch import STensor
-from scorch.compiler import llir
-from scorch.compiler.cin import (
+from scorch._core.compiler import llir
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -42,20 +42,20 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.cin_analysis import normalize_cin
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.loopir import lower_llir
-from scorch.compiler.loopir.build import LoopIRBuilder
-from scorch.compiler.loopir.lower_cin import lower_normalized_cin_to_loopir
-from scorch.compiler.loopir.lower_llir import LoopIRTargetError
-from scorch.compiler.loopir.nodes import LevelKind, MergeMode, ScalarType
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.cin_analysis import normalize_cin
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.loopir import lower_llir
+from scorch._core.compiler.loopir.build import LoopIRBuilder
+from scorch._core.compiler.loopir.lower_cin import lower_normalized_cin_to_loopir
+from scorch._core.compiler.loopir.lower_llir import LoopIRTargetError
+from scorch._core.compiler.loopir.nodes import LevelKind, MergeMode, ScalarType
+from scorch._core.compiler.loopir.pipeline import (
     compile_cin_via_loopir,
     execute_cin_via_loopir,
     legacy_generated_cpp,
 )
-from scorch.compiler.loopir.verifier import LoopIRVerificationError, verify_program
-from scorch.compiler.scheduler import Schedule
+from scorch._core.compiler.loopir.verifier import LoopIRVerificationError, verify_program
+from scorch._core.compiler.scheduler import Schedule
 
 from tests.test_scorch.test_loopir_operand_conversions import (
     DTYPE,
@@ -1173,7 +1173,7 @@ def test_the_execution_entry_wraps_a_result_in_every_level_kind_it_can_have():
     verifier admits and this table lacks would be wrapped as another kind.
     """
 
-    from scorch.compiler.loopir import pipeline, verifier
+    from scorch._core.compiler.loopir import pipeline, verifier
 
     assert set(pipeline._RESULT_LEVEL_LETTERS) == set(verifier._EXECUTABLE_LEVEL_KINDS)
     assert pipeline._RESULT_LEVEL_LETTERS[LevelKind.COORDINATE] == "o"

@@ -7,7 +7,7 @@ candidate the production probe would consider — {v2, tile-j@Jc-sweep, tile-ijk
 
     (cheap structural features)  ->  measured median time / GFLOP/s  (the label)
 
-The learned level (SCORCH_AUTOTUNE=learned, src/scorch/tiling.py) trains a cost model
+The learned level (SCORCH_AUTOTUNE=learned, src/scorch/_core/tiling.py) trains a cost model
 on these rows to PREDICT each candidate's time in O(1) and argmin — matching the
 balanced/max probe's QUALITY at analytic COST. So the labels here MUST be the SHIPPED
 kernels (scorch_ops.spmm_csr_float_{v2,tilej,tileijk}) invoked exactly as ops.py /
@@ -56,7 +56,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import scorch  # noqa: E402  (loads scorch_ops)
 import scorch_ops as _ops  # noqa: E402
-from scorch import tiling as T  # noqa: E402  (reuse the production selector helpers)
+from scorch._core import tiling as T  # noqa: E402  (reuse the production selector helpers)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)

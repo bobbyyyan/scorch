@@ -35,9 +35,9 @@ import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "src"))
 import scorch_ops as SO  # noqa: E402
-from scorch import ops as scorch_ops  # noqa: E402
-from scorch.prebuilt_kernels import resolve_prebuilt_matmul  # noqa: E402
-from scorch.stensor import STensor  # noqa: E402
+from scorch._core import ops as scorch_ops  # noqa: E402
+from scorch._core.prebuilt_kernels import resolve_prebuilt_matmul  # noqa: E402
+from scorch._core.stensor import STensor  # noqa: E402
 
 
 def production_hints(csr):

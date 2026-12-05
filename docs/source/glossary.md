@@ -59,7 +59,7 @@ format notation
 
 level type
 : The layout of a single tensor mode — one of {term}`dense`, {term}`compressed`,
-  {term}`coordinate`, or {term}`singleton` (`LevelType` in `scorch.format`). A
+  {term}`coordinate`, or {term}`singleton` (`scorch.LevelType`). A
   {class}`~scorch.TensorFormat` is an ordered list of level types, one per mode, and
   is the central abstraction the compiler keys code generation off.
 
@@ -177,7 +177,7 @@ SpMM
 SpMV
 : Sparse Matrix-Vector multiply — $y_i = \sum_j A_{ij} x_j$ with `A` sparse and `x`
   dense. Reached through {func}`~scorch.matmul` with a 1-D right operand (the internal
-  {func}`~scorch.ops.spmv` is not exported directly). See
+  {func}`~scorch._core.ops.spmv` is not exported directly). See
   {doc}`the SpMV tutorial </tutorials/spmv>`.
 :::
 

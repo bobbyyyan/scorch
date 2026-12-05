@@ -86,7 +86,7 @@ later import loads the compiled module directly. The build is keyed on everythin
 that changes what the compiler produces: the C++ sources, the compile flags,
 PyTorch's version and location, the Python build, the compiler, the CPU, and the
 environment variables setuptools and the compiler read (`CC`, `CXX`, `CFLAGS`,
-`LDFLAGS`, `CPATH` and the others in `scorch._native.BUILD_ENVIRONMENT`). A
+`LDFLAGS`, `CPATH` and the others in `scorch._core._native.BUILD_ENVIRONMENT`). A
 change to any of them gets a build of its own, so upgrading PyTorch or sharing a
 home directory between machines with different CPUs never loads a module
 compiled for something else.

@@ -5,10 +5,10 @@ on:
     branches: [main]
     paths:
       - "src/scorch/csrc/**"
-      - "src/scorch/compiler/**"
-      - "src/scorch/utils.py"
-      - "src/scorch/_native.py"
-      - "src/scorch/_native_build.py"
+      - "src/scorch/_core/compiler/**"
+      - "src/scorch/_core/utils.py"
+      - "src/scorch/_core/_native.py"
+      - "src/scorch/_core/_native_build.py"
       - "pyproject.toml"
       - "tests/sanitizers/**"
       - ".github/workflows/sanitizers.yml"
@@ -16,10 +16,10 @@ on:
     branches: [main]
     paths:
       - "src/scorch/csrc/**"
-      - "src/scorch/compiler/**"
-      - "src/scorch/utils.py"
-      - "src/scorch/_native.py"
-      - "src/scorch/_native_build.py"
+      - "src/scorch/_core/compiler/**"
+      - "src/scorch/_core/utils.py"
+      - "src/scorch/_core/_native.py"
+      - "src/scorch/_core/_native_build.py"
       - "pyproject.toml"
       - "tests/sanitizers/**"
       - ".github/workflows/sanitizers.yml"

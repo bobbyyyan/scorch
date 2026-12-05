@@ -69,34 +69,34 @@ class EmptiedByCall(NamedTuple):
 #: Each cache, with what a hit skips.
 KERNEL_CACHES: Tuple[Union[OneDict, EmptiedByCall], ...] = (
     # A hit skips scheduling, lowering, the LLIR passes, codegen and the build.
-    OneDict("scorch.ops", "_einsum_dispatch_cache"),
+    OneDict("scorch._core.ops", "_einsum_dispatch_cache"),
     # Keyed by the scheduled CIN: a hit skips lowering onwards.
-    OneDict("scorch.ops", "_kernel_cache"),
+    OneDict("scorch._core.ops", "_kernel_cache"),
     # The result levels each kept kernel checks the total of, read from its source when
     # it is built, under _kernel_cache's key.
-    OneDict("scorch.ops", "_kernel_level_totals"),
+    OneDict("scorch._core.ops", "_kernel_level_totals"),
     # The conversions, spmv, ``+`` and lower_and_exec_cin: a hit skips everything from
     # the CIN on.
-    OneDict("scorch.stensor", "_GENERATED_KERNELS"),
+    OneDict("scorch._core.stensor", "_GENERATED_KERNELS"),
     # The result bound of each addition and conversion key: a hit skips computing it.
-    OneDict("scorch.stensor", "_RESULT_BOUNDS"),
+    OneDict("scorch._core.stensor", "_RESULT_BOUNDS"),
     # The prebuilt kernel matmul resolved for each pair of formats and dtypes: a hit skips
     # the resolution.
-    OneDict("scorch.prebuilt_kernels", "_resolve_matmul_cache"),
+    OneDict("scorch._core.prebuilt_kernels", "_resolve_matmul_cache"),
     # The cache key of each schedule state validated so far: a hit skips the validation.
-    OneDict("scorch.compiler.scheduler", "_SCHEDULE_KEY_MEMO"),
+    OneDict("scorch._core.compiler.scheduler", "_SCHEDULE_KEY_MEMO"),
     # The tiling selector's verdict for each shape, autotune level and baseline: a hit
     # skips the choice and its probe.
-    OneDict("scorch.tiling", "_decision"),
+    OneDict("scorch._core.tiling", "_decision"),
     # The "max" autotune level's verdicts, kept in a file across processes: a hit skips
     # the probe.
-    OneDict("scorch.tiling", "_persist_cache", read_flag="_cache_loaded"),
+    OneDict("scorch._core.tiling", "_persist_cache", read_flag="_cache_loaded"),
     # The "learned" autotune level's model, read from its file once per process: a kept
     # model makes the choices of a later test that names another file, or none.
-    EmptiedByCall("scorch.tiling", "_reset_learned_model_cache"),
+    EmptiedByCall("scorch._core.tiling", "_reset_learned_model_cache"),
     # The resolved build options, the parsed environment snapshots and their keys: a hit
     # skips resolving the options or parsing the environment.
-    EmptiedByCall("scorch.compiler.compile_options", "clear_build_snapshot_cache"),
+    EmptiedByCall("scorch._core.compiler.compile_options", "clear_build_snapshot_cache"),
 )
 
 #: Whether empty_kernel_caches ran in the current test, so that finish_test runs the

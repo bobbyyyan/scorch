@@ -1,6 +1,6 @@
 """A requested output format whose rank is not the result's, refused at the front door (patch 0072).
 
-``scorch.matmul``'s vector branch and ``scorch.ops.spmv`` took ``format=`` / ``output_format=``
+``scorch.matmul``'s vector branch and ``scorch._core.ops.spmv`` took ``format=`` / ``output_format=``
 without checking it against the rank-1 result.  The CIN they built from a rank-2 request then
 failed the compiler's verifier at a stage boundary (``invalid_cin_field``), a code that names
 an internal invariant rather than the caller's mistake; before the merge (864745d) the same
@@ -13,7 +13,7 @@ any CIN exists.
    ``requires_grad`` and keyword (``format``, ``output_format``) with a rank-2 request is
    refused with the code and builds nothing; the same call without the keyword computes
    ``A @ v`` (float64 reference).
-2. ``scorch.ops.spmv`` with an output format of rank 0, 2 and 3.
+2. ``scorch._core.ops.spmv`` with an output format of rank 0, 2 and 3.
 3. A population of output-format mistakes through ``matmul``, ``spmv`` and ``einsum``: each is
    refused with the code of its cause (rank, unknown level letter, wrong type), builds nothing,
    and no exception in its chain is the compiler's ``VerificationError``.
@@ -27,10 +27,10 @@ import pytest
 import torch
 
 import scorch
-from scorch import ops
-from scorch.compiler.diagnostics import VerificationError
+from scorch._core import ops
+from scorch._core.compiler.diagnostics import VerificationError
 from scorch.exceptions import defect_code
-from scorch.stensor import STensor
+from scorch._core.stensor import STensor
 
 RANK = "einsum_output_format_rank_mismatch"
 ROWS, COLS, WIDTH = 7, 5, 3

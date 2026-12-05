@@ -22,7 +22,7 @@ include_directories(venv/lib/python3.9/site-packages/torch/include/torch/csrc/ap
 
 
 # Legacy IDE-indexing target only. scorch_ops is compiled the first time Scorch is
-# imported, by src/scorch/_native.py.
+# imported, by src/scorch/_core/_native.py.
 add_custom_target(
         scorch_sources
         SOURCES

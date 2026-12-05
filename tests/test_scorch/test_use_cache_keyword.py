@@ -1,6 +1,6 @@
 """``use_cache`` means one thing at every product entry that takes it.
 
-``matmul``, ``einsum`` and ``scorch.ops.spmv`` accept ``use_cache``.  ``False`` skips
+``matmul``, ``einsum`` and ``scorch._core.ops.spmv`` accept ``use_cache``.  ``False`` skips
 the entry's prebuilt kernels, so the call gets the generated kernel; it does not
 run the compiler again, since a kernel the caches already keep for the call still
 serves it.  ``matmul`` has prebuilt SpMV, SpMM and SpGEMM kernels, ``einsum`` has
@@ -16,7 +16,7 @@ import pytest
 import torch
 
 import scorch
-import scorch.ops as ops
+import scorch._core.ops as ops
 from scorch import STensor
 
 

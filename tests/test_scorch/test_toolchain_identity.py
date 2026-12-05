@@ -5,7 +5,7 @@ enters every kept kernel's options key.  It used to hold the raw ``PATH``, so a 
 that put its own directory first, or an environment activation, built every kernel
 again with the same compiler (about 102G instructions a kernel on an
 Intel Xeon E5-2640 v4).  It now holds ``build.toolchain_identity``
-(``scorch/compiler/toolchain_identity.py``): the wrapper, the driver by the name it is
+(``scorch/_core/compiler/toolchain_identity.py``): the wrapper, the driver by the name it is
 invoked as, every program ``-###`` shows the driver running for a compile and a link,
 with its arguments, collect2's linker on gcc, and the build child's closed environment
 without ``PATH``.  These tests pin:
@@ -42,13 +42,13 @@ from typing import Dict, List, Optional
 
 import pytest
 
-import scorch.utils as utils  # type: ignore[import-untyped]
-from scorch.compiler import compile_options  # type: ignore[import-untyped]
-from scorch.compiler import toolchain_identity  # type: ignore[import-untyped]
-from scorch.compiler.compile_options import (  # type: ignore[import-untyped]
+import scorch._core.utils as utils  # type: ignore[import-untyped]
+from scorch._core.compiler import compile_options  # type: ignore[import-untyped]
+from scorch._core.compiler import toolchain_identity  # type: ignore[import-untyped]
+from scorch._core.compiler.compile_options import (  # type: ignore[import-untyped]
     CompileOptions,
 )
-from scorch.compiler.diagnostics import (  # type: ignore[import-untyped]
+from scorch._core.compiler.diagnostics import (  # type: ignore[import-untyped]
     CompileOptionsError,
 )
 from scorch.exceptions import ScorchRuntimeError  # type: ignore[import-untyped]
@@ -223,7 +223,7 @@ _CHILD = """
 import os, sys
 import torch
 import scorch
-import scorch.utils as utils
+import scorch._core.utils as utils
 from scorch import STensor
 
 built = []
@@ -350,7 +350,7 @@ def _ask_in_a_new_process(cwd: Optional[Path] = None) -> List[str]:
 
     script = textwrap.dedent("""
         import json, os
-        from scorch.compiler import compile_options, toolchain_identity
+        from scorch._core.compiler import compile_options, toolchain_identity
         asked = []
         probe = toolchain_identity._probe
         def counted(**arguments):

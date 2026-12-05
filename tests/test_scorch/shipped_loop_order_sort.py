@@ -1,6 +1,6 @@
 """The einsum loop-order sort as it shipped up to patch 0039, kept as a reference.
 
-``topo_sort_characters`` and ``resolve_cycles`` below are ``scorch/utils.py`` as it stood
+``topo_sort_characters`` and ``resolve_cycles`` below are ``scorch/_core/utils.py`` as it stood
 before that patch, line for line, with one addition marked in ``resolve_cycles``.  The
 shipped loop did not return on every graph: on some it comes back to a graph it has
 already had, and then repeats the same passes for ever.  Its next pass is a function of
@@ -9,7 +9,7 @@ records that pair before each pass and raises ``NeverReturns`` on one seen befor
 can then tell the three shipped outcomes apart without waiting: a loop order, the bare
 ``ValueError`` of ``max()`` on an empty list, and no return.
 
-``test_einsum_loop_order_sort.py`` uses it to show that the sort in ``scorch/utils.py``
+``test_einsum_loop_order_sort.py`` uses it to show that the sort in ``scorch/_core/utils.py``
 returns the same order wherever this one returns one.  Nothing else should import it.
 """
 

@@ -1,7 +1,7 @@
 import torch
 
 from scorch import STensor
-from scorch.storage import TensorIndex
+from scorch._core.storage import TensorIndex
 
 
 def test_2d_ss_oo():

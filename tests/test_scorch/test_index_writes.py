@@ -20,7 +20,7 @@ import torch
 
 import scorch
 import scorch_ops
-from scorch import plan as plan_mod
+from scorch._core import plan as plan_mod
 
 NEW_COLS = [2, 1, 0]
 WARM_CALLS = 3

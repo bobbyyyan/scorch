@@ -37,14 +37,14 @@ import pytest
 import torch
 
 import scorch
-from scorch import ops
+from scorch._core import ops
 from scorch.exceptions import (
     IndexExtentMismatchError,
     ScorchAssertionError,
     TensorTypeError,
     defect_code,
 )
-from scorch.stensor import STensor
+from scorch._core.stensor import STensor
 
 ROWS, COLS, WIDTH = 9, 7, 5
 SPARSE_KINDS = ["stensor_ds", "stensor_oo", "torch_csr64", "torch_csr32"]

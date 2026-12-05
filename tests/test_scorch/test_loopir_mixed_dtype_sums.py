@@ -32,7 +32,7 @@ import pytest
 import torch
 
 import scorch
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -40,23 +40,23 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.cin_analysis import normalize_cin
-from scorch.compiler.loopir.lower_cin import (
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.cin_analysis import normalize_cin
+from scorch._core.compiler.loopir.lower_cin import (
     LoopIRLoweringError,
     lower_normalized_cin_to_loopir,
 )
-from scorch.compiler.loopir.nodes import (
+from scorch._core.compiler.loopir.nodes import (
     CursorValue,
     FloatConst,
     ScalarType,
     promoted_scalar_type,
 )
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.loopir.pipeline import (
     compile_cin_via_loopir,
     execute_cin_via_loopir,
 )
-from scorch.compiler.loopir.verifier import LoopIRVerificationError, verify_program
+from scorch._core.compiler.loopir.verifier import LoopIRVerificationError, verify_program
 from scorch.exceptions import UnsupportedDtypePromotionError
 from tests.test_scorch import level_array_support
 from tests.test_scorch.test_high_rank_programs import _level_arrays, _storage_order
@@ -253,7 +253,7 @@ def test_mixed_dtype_sum_matches_torch(expr, fmts, result_fmt, dtypes, compiler,
                 compile_options=auto_options(arm, jit=True),
             )
         elif compiler == "shipped":
-            result = scorch.ops.lower_and_exec_cin(
+            result = scorch._core.ops.lower_and_exec_cin(
                 statement,
                 shape,
                 *operands,
@@ -275,7 +275,7 @@ def _run(compiler: str, statement, shape, operands, arm: bool):
             statement, shape, *operands, compile_options=auto_options(arm, jit=True)
         )
         return result
-    return scorch.ops.lower_and_exec_cin(
+    return scorch._core.ops.lower_and_exec_cin(
         statement,
         shape,
         *operands,
@@ -406,7 +406,7 @@ def test_int8_with_uint8_is_refused_with_its_code(entry):
                 statement, (4, 5), *operands, compile_options=auto_options(False)
             )
         elif entry == "shipped":
-            scorch.ops.lower_and_exec_cin(statement, (4, 5), *operands)
+            scorch._core.ops.lower_and_exec_cin(statement, (4, 5), *operands)
         else:
             operands[0] + operands[1]
     assert error.value.code == "unsupported_dtype_promotion"

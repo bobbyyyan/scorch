@@ -5,7 +5,7 @@ Includes different formats and algorithms for SpMV and SpMM operations.
 
 import pytest
 
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     IndexVar,
     TensorVar,
     ForAll,
@@ -15,9 +15,9 @@ from scorch.compiler.cin import (
     Operation,
     TileSizeVar,
 )
-from scorch.compiler.diagnostics import UnsupportedFeature
-from scorch.compiler.scheduler import Scheduler
-from scorch.utils import packaged_header_text
+from scorch._core.compiler.diagnostics import UnsupportedFeature
+from scorch._core.compiler.scheduler import Scheduler
+from scorch._core.utils import packaged_header_text
 
 from tests.test_scorch.test_helpers import (
     lower_and_print,

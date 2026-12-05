@@ -2,7 +2,7 @@
 
 ``scorch.einsum`` moves an operand to the storage order its kernel reads with
 ``STensor.change_mode_order``, which keeps the format letters by storage position and
-copies only nonzero values.  ``scorch.ops._einsum_operand_relayout`` decides per operand,
+copies only nonzero values.  ``scorch._core.ops._einsum_operand_relayout`` decides per operand,
 from metadata only, whether the operand is converted instead (one move, every level
 compressed, the kernel compiled for those letters) and whether every stored entry is
 copied.  Its docstring states the rule and why it holds.  These tests hold it to that:
@@ -45,8 +45,8 @@ import pytest
 import torch
 
 import scorch
-import scorch.ops as ops
-from scorch.format import conversion_format, stores_only_its_entries
+import scorch._core.ops as ops
+from scorch._core.format import conversion_format, stores_only_its_entries
 from tests.test_scorch.kernel_cache_support import empty_kernel_caches
 
 import test_high_rank_programs as H
@@ -401,7 +401,7 @@ def _outcome(program, relaid, decide, zeros=False):
     )
 
 
-# -- the two functions moved to scorch.format ---------------------------------------
+# -- the two functions moved to scorch._core.format ---------------------------------------
 
 
 def test_conversion_format_compresses_every_level_when_a_dense_level_lies_below():
@@ -416,9 +416,9 @@ def test_conversion_format_compresses_every_level_when_a_dense_level_lies_below(
 
 def test_the_loopir_operand_conversion_uses_the_same_two_functions():
     # The new compiler's operand conversion decides the converted layout with the same
-    # functions, imported from scorch.format; skipped on a tree without that module.
+    # functions, imported from scorch._core.format; skipped on a tree without that module.
     operand_conversion = pytest.importorskip(
-        "scorch.compiler.loopir.operand_conversion"
+        "scorch._core.compiler.loopir.operand_conversion"
     )
     assert operand_conversion.conversion_format is conversion_format
     assert operand_conversion.stores_only_its_entries is stores_only_its_entries
@@ -532,8 +532,8 @@ _TEXT_SCRIPT = r"""
 import json, sys
 sys.path.insert(0, sys.argv[1])
 import scorch
-import scorch.ops as ops
-from scorch.layout import TensorSpec
+import scorch._core.ops as ops
+from scorch._core.layout import TensorSpec
 import test_high_rank_programs as H
 import test_einsum_operand_relayout as R
 from kernel_cache_support import clear_kernel_caches

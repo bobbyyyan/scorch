@@ -5,8 +5,8 @@ import torch
 
 import scorch
 from scorch import STensor
-from scorch import ops as scorch_ops
-from scorch.trace import _symbolic_trace
+from scorch._core import ops as scorch_ops
+from scorch._core.trace import _symbolic_trace
 
 _RENAMED_MATMUL = scorch.matmul
 

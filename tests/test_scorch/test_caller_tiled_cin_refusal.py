@@ -25,8 +25,10 @@ from typing import Any, Dict, Tuple
 import pytest
 import torch
 
-from scorch import STensor, ops  # type: ignore[import-untyped]
-from scorch.compiler.cin import (  # type: ignore[import-untyped]
+from scorch import STensor  # type: ignore[import-untyped]
+
+from scorch._core import ops  # type: ignore[import-untyped]
+from scorch._core.compiler.cin import (  # type: ignore[import-untyped]
     ForAll,
     IndexVar,
     Operation,
@@ -36,14 +38,14 @@ from scorch.compiler.cin import (  # type: ignore[import-untyped]
     Where,
     Workspace,
 )
-from scorch.compiler.cin_analysis import normalize_cin  # type: ignore[import-untyped]
-from scorch.compiler.compile_options import (  # type: ignore[import-untyped]
+from scorch._core.compiler.cin_analysis import normalize_cin  # type: ignore[import-untyped]
+from scorch._core.compiler.compile_options import (  # type: ignore[import-untyped]
     CompileOptions,
 )
-from scorch.compiler.diagnostics import (  # type: ignore[import-untyped]
+from scorch._core.compiler.diagnostics import (  # type: ignore[import-untyped]
     UnsupportedFeature,
 )
-from scorch.compiler.scheduler import (  # type: ignore[import-untyped]
+from scorch._core.compiler.scheduler import (  # type: ignore[import-untyped]
     Schedule,
     Scheduler,
 )

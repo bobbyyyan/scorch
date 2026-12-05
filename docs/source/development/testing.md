@@ -201,7 +201,7 @@ representative case pins SpMM with a transposed (`mode_order=[1, 0]`) operand an
 checks it against `torch.matmul`:
 
 ```python
-from scorch.ops import lower_and_exec_cin
+from scorch._core.ops import lower_and_exec_cin
 
 result = lower_and_exec_cin(cin_stmt, (n, n), a, b)   # CSR B, transposed modes
 expected = torch.matmul(a_torch, b_torch)

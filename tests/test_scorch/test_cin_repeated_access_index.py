@@ -15,7 +15,7 @@ access with ``unsupported_repeated_access_index``, the new compiler's code for i
 refuses before lowering, before any kernel is built and before any kernel cache is
 consulted, so a kernel compiled by an earlier process cannot serve such a CIN either.
 ``scorch.einsum`` refuses the spelling earlier, in its own label check
-(``einsum_repeated_index``); ``scorch.ops.lower_and_exec_cin`` is the public entry that
+(``einsum_repeated_index``); ``scorch._core.ops.lower_and_exec_cin`` is the public entry that
 takes a caller's CIN.
 """
 
@@ -23,14 +23,14 @@ import pytest
 import torch
 import torch.utils.cpp_extension
 
-import scorch.ops as ops
-import scorch.utils as utils
-from scorch.compiler.cin import ForAll, IndexVar, TensorAssign, TensorVar
-from scorch.compiler.cin_analysis import normalize_cin
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.diagnostics import VerificationError
+import scorch._core.ops as ops
+import scorch._core.utils as utils
+from scorch._core.compiler.cin import ForAll, IndexVar, TensorAssign, TensorVar
+from scorch._core.compiler.cin_analysis import normalize_cin
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.diagnostics import VerificationError
 from scorch.exceptions import EinsumRepeatedIndexError, defect_code
-from scorch.stensor import STensor
+from scorch._core.stensor import STensor
 
 CODE = "unsupported_repeated_access_index"
 N = 5

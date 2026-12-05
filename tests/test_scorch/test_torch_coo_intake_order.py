@@ -35,11 +35,11 @@ import pytest
 import torch
 
 import scorch
-from scorch import stensor_grad
-from scorch import storage as storage_module
+from scorch._core import stensor_grad
+from scorch._core import storage as storage_module
 from scorch.exceptions import RepeatedCoordinateError, TensorIndexError
-from scorch.stensor import STensor
-from scorch.storage import TensorIndex
+from scorch._core.stensor import STensor
+from scorch._core.storage import TensorIndex
 from tests.test_scorch.level_array_support import logical_dense
 
 F64 = torch.float64

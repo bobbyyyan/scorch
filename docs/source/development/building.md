@@ -13,7 +13,7 @@ from not knowing which one you're rebuilding:
 1. **The prebuilt `scorch_ops` extension** — hand-optimized kernels in
    `src/scorch/csrc/` (`ops.cpp`, `spmm.h`, `kernels.h`, …), compiled by the first
    `import scorch` for each set of sources, PyTorch and machine, and kept in
-   `~/.cache/scorch/native/` (`src/scorch/_native.py`).
+   `~/.cache/scorch/native/` (`src/scorch/_core/_native.py`).
 2. **JIT-generated kernels** — the generic sparse path lowers each operation to a
    C++ source string and compiles it at runtime, caching the shared library under
    `TORCH_EXTENSIONS_DIR`. See {doc}`/compiler/codegen`.
@@ -55,15 +55,15 @@ its first import. Rerun it only when `pyproject.toml` changes.
 
 ## How `scorch_ops` is compiled
 
-`src/scorch/_native.py` names the extension's translation units (`SOURCES`) and
+`src/scorch/_core/_native.py` names the extension's translation units (`SOURCES`) and
 its flags (`EXTRA_COMPILE_ARGS`: `-DSCORCH_ABI_WATCH_OWNER=1 -O3 -march=native
 -ffast-math -funroll-loops`). When `scorch` is imported it computes the build's
 identity: a digest of every source and header in `src/scorch/csrc/`, those flags,
 PyTorch's version and location, the Python build, the compiler drivers (and, on
 macOS, the clang and SDK behind `/usr/bin/c++`), the CPU, and the build-relevant
-environment variables (`scorch._native.BUILD_ENVIRONMENT`).
+environment variables (`scorch._core._native.BUILD_ENVIRONMENT`).
 If `~/.cache/scorch/native/<name>-<digest>/` holds a module, it is loaded. If not,
-a child process runs `src/scorch/_native_build.py`, which is setuptools'
+a child process runs `src/scorch/_core/_native_build.py`, which is setuptools'
 `build_ext` with `ScorchBuildExtension` (torch's `BuildExtension` plus the
 PyTorch include/library paths and the platform-specific OpenMP flags), in a
 staging directory that is renamed into place when the compile succeeds. The child
@@ -151,7 +151,7 @@ manually with the commands above.
 
 Scorch's kernels are OpenMP-parallel, and the trickiest part of the build is
 linking OpenMP *without* introducing two conflicting OpenMP runtimes into the same
-process. `ScorchBuildExtension` (`src/scorch/_native_build.py`) handles this per
+process. `ScorchBuildExtension` (`src/scorch/_core/_native_build.py`) handles this per
 platform, preferring the copy that PyTorch itself already loaded:
 
 **macOS (Darwin).** Compiled with `-Xpreprocessor -fopenmp`; the header is the

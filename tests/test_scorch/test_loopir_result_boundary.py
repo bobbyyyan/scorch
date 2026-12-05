@@ -17,12 +17,12 @@ import types
 import pytest
 import torch
 
-import scorch.ops as ops
-from scorch import storage
-from scorch.compiler.cin import ForAll, IndexVar, TensorAssign, TensorVar
-from scorch.compiler.loopir.pipeline import execute_cin_via_loopir
+import scorch._core.ops as ops
+from scorch._core import storage
+from scorch._core.compiler.cin import ForAll, IndexVar, TensorAssign, TensorVar
+from scorch._core.compiler.loopir.pipeline import execute_cin_via_loopir
 from scorch.exceptions import TensorIndexError
-from scorch.stensor import STensor
+from scorch._core.stensor import STensor
 
 INDEX = torch.int32
 

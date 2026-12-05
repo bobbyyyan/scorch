@@ -32,32 +32,34 @@ from typing import Any, Callable, Dict, Tuple
 import pytest
 import torch
 
-from scorch import STensor, ops  # type: ignore[import-untyped]
-from scorch.compiler.cin import (  # type: ignore[import-untyped]
+from scorch import STensor  # type: ignore[import-untyped]
+
+from scorch._core import ops  # type: ignore[import-untyped]
+from scorch._core.compiler.cin import (  # type: ignore[import-untyped]
     ForAll,
     IndexVar,
     Operation,
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.cin_analysis import analyze_cin  # type: ignore[import-untyped]
-from scorch.compiler.cin_lowerer import CINLowerer  # type: ignore[import-untyped]
-from scorch.compiler.compile_options import (  # type: ignore[import-untyped]
+from scorch._core.compiler.cin_analysis import analyze_cin  # type: ignore[import-untyped]
+from scorch._core.compiler.cin_lowerer import CINLowerer  # type: ignore[import-untyped]
+from scorch._core.compiler.compile_options import (  # type: ignore[import-untyped]
     CompileOptions,
 )
-from scorch.compiler.diagnostics import (  # type: ignore[import-untyped]
+from scorch._core.compiler.diagnostics import (  # type: ignore[import-untyped]
     InvalidSchedule,
     UnsupportedFeature,
     VerificationError,
 )
-from scorch.compiler.loop_plan import (  # type: ignore[import-untyped]
+from scorch._core.compiler.loop_plan import (  # type: ignore[import-untyped]
     LoopPart,
     LoopRef,
     ScheduledCIN,
     verify_loop_plan,
     verify_scheduled_cin,
 )
-from scorch.compiler.loop_plan_legality import (  # type: ignore[import-untyped]
+from scorch._core.compiler.loop_plan_legality import (  # type: ignore[import-untyped]
     HEAP_PARALLEL_OWNERSHIP,
     HEAP_PARALLEL_PREFIX,
     HEAP_PARALLEL_TILE,
@@ -69,7 +71,7 @@ from scorch.compiler.loop_plan_legality import (  # type: ignore[import-untyped]
     LoopPlanDiagnostic,
     refuse_parallel_mark,
 )
-from scorch.compiler.scheduler import (  # type: ignore[import-untyped]
+from scorch._core.compiler.scheduler import (  # type: ignore[import-untyped]
     RelayoutSpec,
     Schedule,
     Scheduler,

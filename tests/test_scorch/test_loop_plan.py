@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     ForAll,
     IndexStmt,
     IndexVar,
@@ -15,16 +15,16 @@ from scorch.compiler.cin import (
     Where,
     Workspace,
 )
-from scorch.compiler.cin_analysis import analyze_cin, canonical_cin_dump, normalize_cin
-from scorch.compiler.cin_lowerer import CINLowerer
-from scorch.compiler.codegen import LLIRLowerer
-from scorch.compiler.diagnostics import (
+from scorch._core.compiler.cin_analysis import analyze_cin, canonical_cin_dump, normalize_cin
+from scorch._core.compiler.cin_lowerer import CINLowerer
+from scorch._core.compiler.codegen import LLIRLowerer
+from scorch._core.compiler.diagnostics import (
     InvalidSchedule,
     UnsupportedFeature,
     VerificationError,
 )
-from scorch.compiler.identity import IndexId, SymbolId
-from scorch.compiler.loop_plan import (
+from scorch._core.compiler.identity import IndexId, SymbolId
+from scorch._core.compiler.loop_plan import (
     AUTO_ORIGIN_POLICY_SCHEMA,
     MAX_AFFINE_TILE_WIDTH,
     AutoOriginPolicy,
@@ -42,9 +42,9 @@ from scorch.compiler.loop_plan import (
     verify_loop_plan,
     verify_scheduled_cin,
 )
-from scorch.compiler.legacy_cin_adapter import legacy_cin_working_copy
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.scheduler import (
+from scorch._core.compiler.legacy_cin_adapter import legacy_cin_working_copy
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.scheduler import (
     RelayoutSpec,
     Schedule,
     Scheduler,

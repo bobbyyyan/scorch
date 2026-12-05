@@ -37,10 +37,10 @@ from scorch.exceptions import (
     TensorStorageError,
     format_coordinate,
 )
-from scorch.format import LevelType
-from scorch import storage as storage_module
-from scorch.stensor import STensor
-from scorch.storage import (
+from scorch._core.format import LevelType
+from scorch._core import storage as storage_module
+from scorch._core.stensor import STensor
+from scorch._core.storage import (
     IndexModes,
     SparseStorage,
     _check_coordinate_bounds,

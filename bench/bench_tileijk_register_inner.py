@@ -33,7 +33,7 @@ import time
 import numpy as np
 import torch
 
-from scorch import tiling
+from scorch._core import tiling
 
 
 def synth(kind, rows, cols, deg, seed=0):

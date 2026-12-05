@@ -369,9 +369,9 @@ class UnsupportedScheduleError(ScorchError, NotImplementedError):
     spelling and entry point the schedule came through:
 
     - :class:`ScheduleWithoutSparseOperandError`, below;
-    - ``scorch.compiler.diagnostics.ScheduleNotThreadedThroughSpMVError``, kept there
+    - ``scorch._core.compiler.diagnostics.ScheduleNotThreadedThroughSpMVError``, kept there
       because it is a ``CompileOptionsError`` as well, which this module cannot import
-      (``scorch.compiler.diagnostics`` imports this one).
+      (``scorch._core.compiler.diagnostics`` imports this one).
 
     A ``NotImplementedError`` as well, which is what ``matmul``'s refusals raised before
     they had a code, so an ``except NotImplementedError`` clause still catches them.
@@ -551,7 +551,7 @@ class GeneratedKernelCacheError(ScorchError, RuntimeError):
     """A kept generated kernel is not the kernel its call builds.
 
     Raised only with ``SCORCH_CHECK_KERNEL_CACHE_HITS=1`` (or the cell
-    ``scorch.stensor._CHECK_GENERATED_KERNEL_HITS``), under which every hit of the
+    ``scorch._core.stensor._CHECK_GENERATED_KERNEL_HITS``), under which every hit of the
     conversion, addition, SpMV and direct CIN (``ops.lower_and_exec_cin``) kernel
     cache also builds its kernel the full way and compares the two kernels (name and
     shared-object path, and for a direct CIN call the result declaration and the

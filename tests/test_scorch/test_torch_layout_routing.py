@@ -26,7 +26,7 @@ import torch
 import scorch
 import scorch_ops
 from scorch.exceptions import ScorchError
-from scorch.stensor import TORCH_ADOPTED_LAYOUTS
+from scorch._core.stensor import TORCH_ADOPTED_LAYOUTS
 
 DTYPES = [torch.float32, torch.float64]
 ROWS, INNER, COLS = 6, 4, 6  # block layouts need sides divisible by BLOCK

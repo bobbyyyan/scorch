@@ -22,7 +22,7 @@ import torch
 import scorch
 import scorch_ops as ops
 from scorch import STensor
-from scorch.ops import einsum
+from scorch._core.ops import einsum
 
 
 def _build_sparse_dense(n: int, sparsity: float, seed: int):

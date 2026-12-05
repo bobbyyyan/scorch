@@ -23,10 +23,10 @@ import pytest
 import torch
 
 import scorch
-from scorch import ops, stensor_grad
+from scorch._core import ops, stensor_grad
 from scorch.exceptions import ScorchError
-from scorch.matmul_rules import matmul_expression, operand_shape
-from scorch.stensor import STensor
+from scorch._core.matmul_rules import matmul_expression, operand_shape
+from scorch._core.stensor import STensor
 
 F64 = torch.float64
 DTYPES = [torch.float32, torch.float64]

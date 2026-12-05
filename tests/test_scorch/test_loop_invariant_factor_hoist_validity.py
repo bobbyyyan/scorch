@@ -37,17 +37,17 @@ from typing import cast
 import pytest
 import torch
 
-from scorch.compiler.cin import BinaryOp as CINBinaryOp
-from scorch.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
-from scorch.compiler.cin_lowerer import CINLowerer
-from scorch.compiler.codegen import LLIRLowerer
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.cin import BinaryOp as CINBinaryOp
+from scorch._core.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
+from scorch._core.compiler.cin_lowerer import CINLowerer
+from scorch._core.compiler.codegen import LLIRLowerer
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.loopir.pipeline import (
     compile_cin_via_loopir,
     execute_cin_via_loopir,
 )
-from scorch.compiler.scheduler import Schedule, Scheduler, regblock_force
-from scorch.stensor import STensor
+from scorch._core.compiler.scheduler import Schedule, Scheduler, regblock_force
+from scorch._core.stensor import STensor
 from tests.test_scorch.generated_kernel_support import without_push_pop_macro
 from tests.test_scorch.openmp_shared_writes import shared_scalar_writes
 

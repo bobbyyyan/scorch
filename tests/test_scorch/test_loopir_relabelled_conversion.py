@@ -40,17 +40,17 @@ import pytest
 import torch
 
 from scorch import STensor
-from scorch.compiler.cin import TensorVar
-from scorch.compiler.compilation_context import CompilationContext
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.loop_plan import OperandConversion
-from scorch.compiler.loopir.levels import LevelTensorStorage
-from scorch.compiler.loopir.lower_llir import (
+from scorch._core.compiler.cin import TensorVar
+from scorch._core.compiler.compilation_context import CompilationContext
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.loop_plan import OperandConversion
+from scorch._core.compiler.loopir.levels import LevelTensorStorage
+from scorch._core.compiler.loopir.lower_llir import (
     UNSUPPORTED_RELABELLED_ASSEMBLY,
     LoopIRTargetError,
     lower_loopir_to_llir,
 )
-from scorch.compiler.loopir.nodes import (
+from scorch._core.compiler.loopir.nodes import (
     AppendEntry,
     AssemblyStrategy,
     Block,
@@ -60,7 +60,7 @@ from scorch.compiler.loopir.nodes import (
     LoopIRNodeId,
     SparseFor,
 )
-from scorch.compiler.loopir.operand_conversion import (
+from scorch._core.compiler.loopir.operand_conversion import (
     conversion_format,
     conversion_generated_source,
     conversion_program,
@@ -68,8 +68,8 @@ from scorch.compiler.loopir.operand_conversion import (
     converted_shape,
     relabelled_copy_program,
 )
-from scorch.compiler.loopir.oracle import run_program
-from scorch.compiler.loopir.verifier import LoopIRVerificationError, verify_program
+from scorch._core.compiler.loopir.oracle import run_program
+from scorch._core.compiler.loopir.verifier import LoopIRVerificationError, verify_program
 
 SHAPES = {2: (6, 5), 3: (5, 4, 3), 4: (4, 3, 3, 2)}
 COUNTING_SORT = "Count the entries of each segment of the compressed level"
@@ -287,11 +287,11 @@ def run_conversion(
     operand of ``SHAPES[len(fmt)]`` unless ``shape`` names another, by the
     default forms unless ``forms`` names others)."""
 
-    from scorch.ops import (
+    from scorch._core.ops import (
         _load_validated_prepared_kernel,
         _prepare_generated_kernel_build,
     )
-    from scorch.stensor import _wrap_generated_result
+    from scorch._core.stensor import _wrap_generated_result
 
     shape = SHAPES[len(fmt)] if shape is None else shape
     target = conversion_format(fmt) if target is None else target
@@ -759,8 +759,8 @@ def test_a_layout_the_target_refuses_takes_the_workspace_copy(monkeypatch):
     """A refusal with ``unsupported_relabelled_assembly`` falls back to the
     sparse-workspace copy; any other target refusal propagates."""
 
-    from scorch.compiler.loopir import operand_conversion
-    from scorch.compiler.loopir.lower_llir import LoopIRTargetDefect
+    from scorch._core.compiler.loopir import operand_conversion
+    from scorch._core.compiler.loopir.lower_llir import LoopIRTargetDefect
 
     lower = operand_conversion.lower_loopir_to_llir
     seen = []

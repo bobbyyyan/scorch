@@ -30,20 +30,20 @@ from typing import List, Sequence, Tuple
 import pytest
 import torch
 
-from scorch.compiler.cin import ForAll, IndexVar, TensorAssign, TensorVar
-from scorch.compiler.cin_analysis import normalize_cin
-from scorch.compiler.compilation_context import CompilationContext
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.loopir.build import LoopIRBuilder
-from scorch.compiler.loopir.lower_cin import lower_normalized_cin_to_loopir
-from scorch.compiler.loopir.lower_llir import lower_loopir_to_llir
-from scorch.compiler.loopir.nodes import AppendEntry, LevelKind, ReduceOp
-from scorch.compiler.loopir.pipeline import execute_cin_via_loopir
-from scorch.compiler.loopir.printer import print_program
-from scorch.compiler.loopir.schedule_passes import _decompose_chain, _wrap_loops
-from scorch.compiler.loopir.verifier import verify_program
-from scorch.compiler.scheduler import Schedule
-from scorch.ops import (
+from scorch._core.compiler.cin import ForAll, IndexVar, TensorAssign, TensorVar
+from scorch._core.compiler.cin_analysis import normalize_cin
+from scorch._core.compiler.compilation_context import CompilationContext
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.loopir.build import LoopIRBuilder
+from scorch._core.compiler.loopir.lower_cin import lower_normalized_cin_to_loopir
+from scorch._core.compiler.loopir.lower_llir import lower_loopir_to_llir
+from scorch._core.compiler.loopir.nodes import AppendEntry, LevelKind, ReduceOp
+from scorch._core.compiler.loopir.pipeline import execute_cin_via_loopir
+from scorch._core.compiler.loopir.printer import print_program
+from scorch._core.compiler.loopir.schedule_passes import _decompose_chain, _wrap_loops
+from scorch._core.compiler.loopir.verifier import verify_program
+from scorch._core.compiler.scheduler import Schedule
+from scorch._core.ops import (
     _load_validated_prepared_kernel,
     _lower_generated_llir,
     _prepare_generated_kernel_build,

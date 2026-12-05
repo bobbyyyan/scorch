@@ -41,7 +41,7 @@ import pytest
 import torch
 
 from scorch import STensor
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -49,30 +49,30 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.compilation_context import CompilationContext
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.diagnostics import (
+from scorch._core.compiler.compilation_context import CompilationContext
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.diagnostics import (
     InvalidSchedule,
     UnsupportedFeature,
     VerificationError,
 )
-from scorch.compiler.loop_plan import (
+from scorch._core.compiler.loop_plan import (
     LoopPlan,
     OperandConversion,
     converted_cin,
     verify_loop_plan,
 )
-from scorch.compiler.loopir.lower_cin import LoopIRLoweringError
-from scorch.compiler.loopir.lower_llir import LoopIRTargetError
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.loopir.lower_cin import LoopIRLoweringError
+from scorch._core.compiler.loopir.lower_llir import LoopIRTargetError
+from scorch._core.compiler.loopir.pipeline import (
     compile_cin_via_loopir,
     execute_cin_via_loopir,
 )
-from scorch.compiler.loopir.plan_identity import canonical_plan_dump
-from scorch.compiler.loopir.schedule_passes import SchedulePassError
-from scorch.compiler.scheduler import Schedule, Scheduler
-from scorch.compiler.cin_analysis import normalize_cin
-from scorch.compiler.codegen import GeneratedSource
+from scorch._core.compiler.loopir.plan_identity import canonical_plan_dump
+from scorch._core.compiler.loopir.schedule_passes import SchedulePassError
+from scorch._core.compiler.scheduler import Schedule, Scheduler
+from scorch._core.compiler.cin_analysis import normalize_cin
+from scorch._core.compiler.codegen import GeneratedSource
 
 REFUSALS = (
     LoopIRLoweringError,
@@ -428,7 +428,7 @@ def test_conversion_source_is_the_text_of_the_generated_source():
     text; ``conversion_generated_source`` gives the same text with the packaged
     header lines the build reads."""
 
-    from scorch.compiler.loopir.operand_conversion import (
+    from scorch._core.compiler.loopir.operand_conversion import (
         conversion_generated_source,
         conversion_source,
     )
@@ -551,12 +551,12 @@ def result_cells(result: STensor, fmt: str, logical_shape) -> torch.Tensor:
 def run_emitted(kernel, result_shape, tensors, arm):
     """Run the emitted kernel itself on ``tensors``, as the execution entry does."""
 
-    from scorch.compiler.loopir.nodes import LevelKind
-    from scorch.ops import (
+    from scorch._core.compiler.loopir.nodes import LevelKind
+    from scorch._core.ops import (
         _load_validated_prepared_kernel,
         _prepare_generated_kernel_build,
     )
-    from scorch.stensor import _wrap_generated_result
+    from scorch._core.stensor import _wrap_generated_result
 
     compile_options = options(arm)
     prepared = _prepare_generated_kernel_build(
@@ -905,10 +905,10 @@ def test_an_operand_stored_in_an_undeclared_order_must_be_one_the_plan_converts(
     tell, and the kernel would read its levels in the wrong order.
     """
 
-    from scorch.compiler.loopir.pipeline import (
+    from scorch._core.compiler.loopir.pipeline import (
         _require_converted_or_stored_as_declared,
     )
-    from scorch.ops import _snapshot_runtime_tensors
+    from scorch._core.ops import _snapshot_runtime_tensors
 
     operands = (("A", "ss", "ij"),)
     kernel, _, cin = plan_of(operands, "ji", "ss", 0)
@@ -939,7 +939,7 @@ def test_a_conversion_of_a_level_kind_the_copy_does_not_read_is_refused():
     the refusal survives ``python -O``.
     """
 
-    from scorch.compiler.loopir.pipeline import _conversion_letters
+    from scorch._core.compiler.loopir.pipeline import _conversion_letters
 
     assert _conversion_letters(TensorVar("A", fmt="ds", dtype=DTYPE)) == "ds"
     with pytest.raises(LoopIRLoweringError) as refused:
@@ -954,11 +954,11 @@ def test_a_conversion_kernel_keeps_every_stored_entry():
     cells (zeros included) in the new order.
     """
 
-    from scorch.ops import (
+    from scorch._core.ops import (
         _load_validated_prepared_kernel,
         _prepare_generated_kernel_build,
     )
-    from scorch.compiler.loopir.operand_conversion import (
+    from scorch._core.compiler.loopir.operand_conversion import (
         conversion_format,
         conversion_generated_source,
         converted_shape,
@@ -992,7 +992,7 @@ def test_a_conversion_kernel_keeps_every_stored_entry():
     )
     new_shape = converted_shape(shape, conversion)
     assert new_shape == (2, 3, 4, 5)
-    from scorch.stensor import _wrap_generated_result
+    from scorch._core.stensor import _wrap_generated_result
 
     converted = _wrap_generated_result(
         new_shape,

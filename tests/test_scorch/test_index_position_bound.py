@@ -31,9 +31,9 @@ from tests.test_scorch.native_test_extension import load_native_test_extension
 import scorch
 import scorch_ops
 from scorch import STensor
-from scorch.compiler.cin import TensorVar
-from scorch.compiler.codegen import LLIRLowerer
-from scorch.compiler.torch_cpp_abi import (
+from scorch._core.compiler.cin import TensorVar
+from scorch._core.compiler.codegen import LLIRLowerer
+from scorch._core.compiler.torch_cpp_abi import (
     KernelTensorABI,
     TorchCppKernelABI,
     _refuse_unaddressable_dense_prefix,
@@ -45,8 +45,8 @@ from scorch.exceptions import (
     TensorValidationError,
     raise_if_native_coded,
 )
-from scorch.format import MAX_INDEX_POSITION, LevelType, dense_prefix_unaddressable
-from scorch.stensor import _refuse_oversized_result_arrays
+from scorch._core.format import MAX_INDEX_POSITION, LevelType, dense_prefix_unaddressable
+from scorch._core.stensor import _refuse_oversized_result_arrays
 from tests.test_scorch.level_array_support import emitted_einsum_cpp
 from tests.test_scorch.peak_rss import assert_peak_rise_below
 
@@ -278,7 +278,7 @@ def test_both_compilers_build_the_abi_with_the_result_layout():
     """The shipped lowering's snapshot and the new compiler's go through one class, so one
     test of the class's field covers both construction sites' emitted interface table;
     this pins that the shipped snapshot reads the layout of the result it is given."""
-    from scorch.compiler.cin_lowerer import _torch_cpp_kernel_abi
+    from scorch._core.compiler.cin_lowerer import _torch_cpp_kernel_abi
 
     for letters, kinds in (
         ("ds", (0, 1)),

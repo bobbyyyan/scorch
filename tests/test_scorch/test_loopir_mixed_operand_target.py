@@ -21,7 +21,7 @@ as comparands whose exact-storage equivalence is locked in
 import pytest
 import torch
 
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -29,31 +29,31 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.compilation_context import (
+from scorch._core.compiler.compilation_context import (
     CompilationContext,
     CompilerStageId,
 )
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.identity import SymbolId
-from scorch.compiler.loopir.build import LoopIRBuilder
-from scorch.compiler.loopir.levels import LevelTensorStorage
-from scorch.compiler.loopir.lower_cin import LoopIRLoweringError
-from scorch.compiler.loopir.lower_llir import (
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.identity import SymbolId
+from scorch._core.compiler.loopir.build import LoopIRBuilder
+from scorch._core.compiler.loopir.levels import LevelTensorStorage
+from scorch._core.compiler.loopir.lower_cin import LoopIRLoweringError
+from scorch._core.compiler.loopir.lower_llir import (
     LoopIRTargetError,
     lower_loopir_to_llir,
 )
-from scorch.compiler.loopir.nodes import LevelKind, ScalarType
-from scorch.compiler.loopir.oracle import run_program
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.loopir.nodes import LevelKind, ScalarType
+from scorch._core.compiler.loopir.oracle import run_program
+from scorch._core.compiler.loopir.pipeline import (
     compare_generated_sources,
     compile_cin_via_loopir,
     execute_cin_via_loopir,
     legacy_generated_cpp,
 )
-from scorch.compiler.loopir.printer import canonical_program_dump
-from scorch.compiler.loopir.schedule_passes import erase_schedule
-from scorch.stensor import STensor
-from scorch.storage import TensorIndex
+from scorch._core.compiler.loopir.printer import canonical_program_dump
+from scorch._core.compiler.loopir.schedule_passes import erase_schedule
+from scorch._core.stensor import STensor
+from scorch._core.storage import TensorIndex
 from tests.test_scorch.test_loopir_sparse_workspace_target import auto_options
 
 _KIND = {
@@ -629,7 +629,7 @@ def test_hand_built_program_lowers_and_matches_pipeline_source():
         compile_options=options,
         compilation_context=context,
     )
-    from scorch.ops import _lower_generated_llir
+    from scorch._core.ops import _lower_generated_llir
 
     cpp_source = _lower_generated_llir(function, options, context)
     kernel = compile_cin_via_loopir(
@@ -644,7 +644,7 @@ def test_hand_built_program_lowers_and_matches_pipeline_source():
 def test_forged_spine_coordinate_fails_closed_at_the_verifier():
     """A spine coordinate from the wrong dimension never reaches the target."""
 
-    from scorch.compiler.loopir.verifier import LoopIRVerificationError
+    from scorch._core.compiler.loopir.verifier import LoopIRVerificationError
 
     def forge(builder, sym_a, position, index_i, index_j):
         return builder.dense_position(
@@ -670,7 +670,7 @@ def test_input_shape_mapping_cannot_mutate_position_load_after_verification(
 ):
     """Caller mapping callbacks run before the target trusts the program."""
 
-    from scorch.compiler.loopir.verifier import LoopIRVerificationError
+    from scorch._core.compiler.loopir.verifier import LoopIRVerificationError
 
     program, sym_a, _ = build_mixed_copy_program()
     load = program.body.statements[0].body.statements[0].body.statements[0].value
@@ -701,7 +701,7 @@ def test_input_shape_mapping_cannot_mutate_position_load_after_verification(
 def test_malformed_position_load_fails_before_input_shape_mapping_callbacks():
     """The initial verifier remains cheaper than a caller-controlled mapping."""
 
-    from scorch.compiler.loopir.verifier import LoopIRVerificationError
+    from scorch._core.compiler.loopir.verifier import LoopIRVerificationError
 
     program, sym_a, _ = build_mixed_copy_program()
     load = program.body.statements[0].body.statements[0].body.statements[0].value
@@ -882,7 +882,7 @@ def test_hierarchical_descent_lowers_at_the_target():
     legacy's for the same CIN (``test_loopir_hierarchical_compressed_operand``).
     """
 
-    from scorch.ops import _lower_generated_llir
+    from scorch._core.ops import _lower_generated_llir
 
     program, sym_a = build_hierarchical_mixed_program()
     options = CompileOptions.from_environment(environ={})

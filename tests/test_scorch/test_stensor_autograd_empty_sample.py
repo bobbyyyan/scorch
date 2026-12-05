@@ -25,9 +25,9 @@ import torch
 import torch.autograd.forward_ad as fwAD
 
 import scorch
-from scorch import stensor_grad
+from scorch._core import stensor_grad
 from scorch.exceptions import ScorchError, defect_code
-from scorch.stensor import STensor
+from scorch._core.stensor import STensor
 
 F32, F64 = torch.float32, torch.float64
 AUTOGRAD_VALUES = stensor_grad.AUTOGRAD_VALUES

@@ -91,7 +91,7 @@ TDT = torch.float32
 NPDT = np.float32
 ITEMSIZE = 4.0
 import scorch  # noqa: E402
-from scorch import tiling  # noqa: E402
+from scorch._core import tiling  # noqa: E402
 
 FIELDS = [
     "key",

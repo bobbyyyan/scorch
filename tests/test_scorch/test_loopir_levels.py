@@ -13,7 +13,7 @@ import random
 
 import pytest
 
-from scorch.compiler.loopir.levels import (
+from scorch._core.compiler.loopir.levels import (
     CompressedLevel,
     CoordinateLevel,
     CsrFormatError,
@@ -27,7 +27,7 @@ from scorch.compiler.loopir.levels import (
     MAX_LEVEL_STORAGE_RANK,
     from_csr,
 )
-from scorch.compiler.loopir.nodes import LevelKind
+from scorch._core.compiler.loopir.nodes import LevelKind
 
 
 def csr_fixture() -> CsrMatrix:

@@ -3,7 +3,7 @@
 A kernel bounds an index's loop by one argument's extent and reads or writes the others by
 it.  Each argument used to be checked against its own shape only, so ``scorch.matmul(A, v)``
 with ``len(v) != A.shape[1]`` read ``v`` past its end (``matmul`` and ``spmv`` now refuse that
-at their front door, patch 0074), and through ``scorch.ops.lower_and_exec_cin`` a result one
+at their front door, patch 0074), and through ``scorch._core.ops.lower_and_exec_cin`` a result one
 row short was written past its end.  Now the kernel ABI records which argument dimensions
 each index variable is bound to (``index_extent_bindings``); the ABI refuses known extents
 that disagree before a kernel is built, and a kernel whose extents are not all compiled in, as
@@ -25,13 +25,13 @@ from typing import List
 import pytest
 import torch
 
-from scorch.compiler.torch_cpp_abi import (  # type: ignore[import-untyped]
+from scorch._core.compiler.torch_cpp_abi import (  # type: ignore[import-untyped]
     KernelTensorABI,
     TorchCppKernelABI,
     index_extent_bindings,
 )
 from scorch.exceptions import IndexExtentMismatchError, defect_code
-from scorch.format import LevelType
+from scorch._core.format import LevelType
 
 CODE = "einsum_index_extent_mismatch"
 REFUSED = f"IndexExtentMismatchError {CODE}"
@@ -225,7 +225,7 @@ def test_a_vector_of_the_wrong_length_is_refused_on_every_format(delta) -> None:
             print(name, "|", outcome(lambda: scorch.matmul(operand, v, **kwargs)))
         operand = STensor.from_torch(a, "A").to_sparse("ss")
         x = STensor.from_torch(v, "x")
-        print("spmv |", outcome(lambda: scorch.ops.spmv(operand, x, "d")))
+        print("spmv |", outcome(lambda: scorch._core.ops.spmv(operand, x, "d")))
         """)
     assert len(lines) == 6
     for line in lines:
@@ -242,14 +242,14 @@ def test_a_kept_kernel_refuses_a_mismatch_at_its_entry() -> None:
     lines = _child("""
         import re
 
-        from scorch import ops
-        from scorch.compiler.cin import (
+        from scorch._core import ops
+        from scorch._core.compiler.cin import (
             BinaryOp, ForAll, IndexVar, Operation, TensorAssign, TensorVar)
-        from scorch.compiler.cin_lowerer import CINLowerer
-        from scorch.compiler.codegen import LLIRLowerer
-        from scorch.compiler.compilation_context import CompilationContext
-        from scorch.compiler.compile_options import CompileOptions
-        from scorch.compiler.scheduler import Scheduler
+        from scorch._core.compiler.cin_lowerer import CINLowerer
+        from scorch._core.compiler.codegen import LLIRLowerer
+        from scorch._core.compiler.compilation_context import CompilationContext
+        from scorch._core.compiler.compile_options import CompileOptions
+        from scorch._core.compiler.scheduler import Scheduler
 
         f64 = torch.float64
         i, j = IndexVar("i"), IndexVar("j")
@@ -311,9 +311,9 @@ def test_a_kept_kernel_refuses_a_mismatch_at_its_entry() -> None:
 
 def test_direct_entries_refuse_every_disagreeing_extent() -> None:
     lines = _child("""
-        from scorch.compiler.cin import (
+        from scorch._core.compiler.cin import (
             BinaryOp, ForAll, IndexVar, Operation, TensorAssign, TensorVar)
-        from scorch.ops import lower_and_exec_cin
+        from scorch._core.ops import lower_and_exec_cin
 
         f64 = torch.float64
         i, j = IndexVar("i"), IndexVar("j")
@@ -371,7 +371,7 @@ def test_direct_entries_refuse_every_disagreeing_extent() -> None:
 
 def test_a_post_op_tensor_must_hold_the_result() -> None:
     lines = _child("""
-        from scorch.compiler.cin import PostOp, PostOps
+        from scorch._core.compiler.cin import PostOp, PostOps
 
         a = sparse(6, 5)
         b = torch.rand(5, 3, dtype=torch.float64)
@@ -422,7 +422,7 @@ def test_agreeing_shapes_compute_what_torch_does() -> None:
 def test_the_known_extent_check_does_not_run_on_a_kept_kernel() -> None:
     # In a child: a kernel another test kept would make the first call a hit too.
     lines = _child("""
-        from scorch.compiler.torch_cpp_abi import TorchCppKernelABI
+        from scorch._core.compiler.torch_cpp_abi import TorchCppKernelABI
 
         calls = []
         original = TorchCppKernelABI._refuse_disagreeing_extents

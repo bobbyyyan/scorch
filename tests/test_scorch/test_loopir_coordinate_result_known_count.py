@@ -47,7 +47,7 @@ import pytest
 import torch
 
 import scorch
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -55,24 +55,24 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.codegen import KERNEL_INTERFACE_HEADING
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.loopir.levels import LevelTensorStorage
-from scorch.compiler.loopir.lower_cin import LoopIRLoweringError
-from scorch.compiler.loopir.lower_llir import LoopIRTargetError, assembly_choices
-from scorch.compiler.loopir.nodes import LevelKind, LoopProgram
-from scorch.compiler.loopir.oracle import run_program
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.codegen import KERNEL_INTERFACE_HEADING
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.loopir.levels import LevelTensorStorage
+from scorch._core.compiler.loopir.lower_cin import LoopIRLoweringError
+from scorch._core.compiler.loopir.lower_llir import LoopIRTargetError, assembly_choices
+from scorch._core.compiler.loopir.nodes import LevelKind, LoopProgram
+from scorch._core.compiler.loopir.oracle import run_program
+from scorch._core.compiler.loopir.pipeline import (
     compile_cin_via_loopir,
     execute_cin_via_loopir,
     legacy_generated_cpp,
 )
-from scorch.compiler.loopir.plan_identity import canonical_plan_dump
-from scorch.compiler.loopir.printer import canonical_program_dump
-from scorch.compiler.loopir.schedule_passes import erase_schedule
-from scorch.compiler.loopir.verifier import LoopIRVerificationError, verify_program
-from scorch.compiler.diagnostics import InvalidSchedule, UnsupportedFeature
-from scorch.compiler.loop_plan import (
+from scorch._core.compiler.loopir.plan_identity import canonical_plan_dump
+from scorch._core.compiler.loopir.printer import canonical_program_dump
+from scorch._core.compiler.loopir.schedule_passes import erase_schedule
+from scorch._core.compiler.loopir.verifier import LoopIRVerificationError, verify_program
+from scorch._core.compiler.diagnostics import InvalidSchedule, UnsupportedFeature
+from scorch._core.compiler.loop_plan import (
     LoopPlacement,
     LoopRef,
     LoopTile,
@@ -80,13 +80,13 @@ from scorch.compiler.loop_plan import (
     _analyze_loop_plan_cin,
     verify_loop_plan,
 )
-from scorch.compiler.loop_plan_legality import (
+from scorch._core.compiler.loop_plan_legality import (
     _apply_affine_placements,
     _build_facts,
     _verify_assembly,
     _verify_entries_of,
 )
-from scorch.compiler.scheduler import Schedule, Scheduler
+from scorch._core.compiler.scheduler import Schedule, Scheduler
 from tests.test_scorch.generated_kernel_support import without_push_pop_macro
 from tests.test_scorch.test_loopir_coordinate_levels import (
     coordinate_entries,
@@ -580,7 +580,7 @@ def test_the_front_end_refuses_a_plan_its_program_does_not_bear_out():
     the front end checks it again on the facts it lowers, so a plan that
     reaches it naming another input is refused there with the same code."""
 
-    from scorch.compiler.loopir.lower_cin import lower_normalized_cin_to_loopir
+    from scorch._core.compiler.loopir.lower_cin import lower_normalized_cin_to_loopir
 
     operands, result_indices, result_format = DRIVEN[0]
     scheduled = Scheduler.apply_schedule(

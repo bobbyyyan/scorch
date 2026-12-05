@@ -1,7 +1,7 @@
 """A warm conversion, addition or SpMV call runs its kept kernel and lowers nothing.
 
 ``STensor.to_dense``, ``to_sparse``, ``change_mode_order``, ``__add__`` and ``ops.spmv``
-keep their generated kernels in ``scorch.stensor._GENERATED_KERNELS``, keyed by every
+keep their generated kernels in ``scorch._core.stensor._GENERATED_KERNELS``, keyed by every
 input their lowering reads plus the call's options key, under ``einsum``'s store and hit
 rules.  Before, each warm call built its CIN, lowered it, emitted and hashed the C++ and
 prepared a build request: about 12,000 Python calls and 12-14 ms for a 1024 x 1024
@@ -38,16 +38,16 @@ import pytest
 import torch
 
 import scorch
-import scorch.ops as ops  # type: ignore[import-untyped]
-import scorch.stensor as stensor_module  # type: ignore[import-untyped]
+import scorch._core.ops as ops  # type: ignore[import-untyped]
+import scorch._core.stensor as stensor_module  # type: ignore[import-untyped]
 from scorch import STensor  # type: ignore[import-untyped]
-from scorch.compiler.cin_analysis import (  # type: ignore[import-untyped]
+from scorch._core.compiler.cin_analysis import (  # type: ignore[import-untyped]
     full_cin_verification,
 )
-from scorch.compiler.compile_options import (  # type: ignore[import-untyped]
+from scorch._core.compiler.compile_options import (  # type: ignore[import-untyped]
     CompileOptions,
 )
-from scorch.compiler.scheduler import (  # type: ignore[import-untyped]
+from scorch._core.compiler.scheduler import (  # type: ignore[import-untyped]
     Schedule,
     regblock_force,
     schedule_force,
@@ -55,7 +55,7 @@ from scorch.compiler.scheduler import (  # type: ignore[import-untyped]
 from scorch.exceptions import (  # type: ignore[import-untyped]
     GeneratedKernelCacheError,
 )
-from scorch.format import LevelType, parse_format  # type: ignore[import-untyped]
+from scorch._core.format import LevelType, parse_format  # type: ignore[import-untyped]
 
 F64, F32, I32, I64 = torch.float64, torch.float32, torch.int32, torch.int64
 

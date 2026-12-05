@@ -28,15 +28,15 @@ from dataclasses import replace
 import pytest
 import torch
 
-from scorch.compiler.cin import BinaryOp as CINBinaryOp
-from scorch.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.cin import BinaryOp as CINBinaryOp
+from scorch._core.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.loopir.pipeline import (
     compile_cin_via_loopir,
     execute_cin_via_loopir,
 )
-from scorch.compiler.scheduler import Schedule
-from scorch.stensor import STensor
+from scorch._core.compiler.scheduler import Schedule
+from scorch._core.stensor import STensor
 
 ROWS, COLUMNS = 7, 9
 FLOAT64_RELATIVE_TOLERANCE = 1e-12

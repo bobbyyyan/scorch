@@ -1,4 +1,4 @@
-"""scorch_ops is compiled on the machine that imports Scorch (``scorch/_native.py``).
+"""scorch_ops is compiled on the machine that imports Scorch (``scorch/_core/_native.py``).
 
 The first ``import scorch`` compiles the extension from the package's C++ sources into a
 cache directory named after everything that changes what the compiler produces, and
@@ -29,7 +29,7 @@ import torch
 
 import scorch
 import scorch_ops
-from scorch import _native
+from scorch._core import _native
 from scorch.exceptions import ScorchImportError, defect_code
 
 CSRC = Path(_native.native_source_directory())
@@ -147,7 +147,7 @@ def test_either_import_order_binds_the_same_module(first: str, tmp_path: Path) -
         import sys
         import {first}
         import scorch, scorch_ops
-        assert sys.modules["scorch_ops"] is scorch_ops is scorch._native.load()
+        assert sys.modules["scorch_ops"] is scorch_ops is scorch._core._native.load()
         print(scorch_ops.__file__)
         """)
     completed = subprocess.run(
@@ -203,13 +203,13 @@ def test_a_reloaded_loader_takes_over_its_own_build(tmp_path: Path) -> None:
     program = textwrap.dedent("""
         import importlib, sys
         import scorch, scorch_ops
-        from scorch import _native
+        from scorch._core import _native
         importlib.reload(_native)
         assert _native._module is sys.modules["scorch_ops"] is scorch_ops
         for name in [n for n in sys.modules if n == "scorch" or n.startswith("scorch.")]:
             del sys.modules[name]
         import scorch
-        assert scorch._native._module is sys.modules["scorch_ops"] is scorch_ops
+        assert scorch._core._native._module is sys.modules["scorch_ops"] is scorch_ops
         print("taken over")
         """)
     completed = subprocess.run(
@@ -540,7 +540,7 @@ def test_the_build_imports_the_pytorch_scorch_was_imported_with(
     program = textwrap.dedent(f"""
         import os, sys
         sys.path.insert(0, {str(PACKAGE_ROOT)!r})
-        from scorch import _native
+        from scorch._core import _native
         extension = _native.NativeExtension({name!r}, ("probe.cpp",), ("-DPROBE_ANSWER=5",))
         files = _native.native_files(extension, {str(tmp_path / "sources")!r})
         identity = _native.build_identity(files, extension)
@@ -597,7 +597,7 @@ def test_processes_that_wait_for_the_lock_compile_once(tmp_path: Path) -> None:
     directory.parent.mkdir(parents=True)
     program = textwrap.dedent(f"""
         import json, sys
-        from scorch import _native
+        from scorch._core import _native
         extension = _native.NativeExtension({name!r}, ("probe.cpp",),
                                             ("-DPROBE_ANSWER=42",))
         files = _native.native_files(extension, {str(tmp_path / "sources")!r})

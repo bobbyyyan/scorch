@@ -38,12 +38,12 @@ import pytest
 import torch
 
 import scorch
-from scorch.compiler import llir
-from scorch.compiler.compressed_where_openmp_pass import (
+from scorch._core.compiler import llir
+from scorch._core.compiler.compressed_where_openmp_pass import (
     _spgemm_flop_work_estimate,
     _stored_count_read,
 )
-from scorch.compiler.llir_traversal import LLIRTraversalContext
+from scorch._core.compiler.llir_traversal import LLIRTraversalContext
 from tests.test_scorch import test_high_rank_programs as high_rank
 from tests.test_scorch.generated_kernel_support import without_push_pop_macro
 from tests.test_scorch.level_array_support import (

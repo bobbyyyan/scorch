@@ -22,7 +22,7 @@ from typing import Any
 
 import torch
 
-import scorch.ops as ops  # type: ignore[import-untyped]
+import scorch._core.ops as ops  # type: ignore[import-untyped]
 from scorch import STensor  # type: ignore[import-untyped]
 
 

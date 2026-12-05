@@ -26,7 +26,7 @@ from typing import Mapping, Optional, Sequence, Tuple
 
 import torch
 
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.loopir.pipeline import (
     compile_cin_via_loopir,
     execute_cin_via_loopir,
 )

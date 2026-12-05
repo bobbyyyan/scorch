@@ -4,17 +4,17 @@ from typing import cast
 
 import pytest
 
-from scorch.compiler import llir  # type: ignore[import-untyped]
-from scorch.compiler.codegen import LLIRLowerer  # type: ignore[import-untyped]
-from scorch.compiler.diagnostics import (  # type: ignore[import-untyped]
+from scorch._core.compiler import llir  # type: ignore[import-untyped]
+from scorch._core.compiler.codegen import LLIRLowerer  # type: ignore[import-untyped]
+from scorch._core.compiler.diagnostics import (  # type: ignore[import-untyped]
     CompilerInvariantError,
 )
-from scorch.compiler.llir_traversal import (  # type: ignore[import-untyped]
+from scorch._core.compiler.llir_traversal import (  # type: ignore[import-untyped]
     LLIRRewriter,
     LLIRTraversalContext,
     LLIRWalker,
 )
-from scorch.compiler.parallel_marking_pass import (  # type: ignore[import-untyped]
+from scorch._core.compiler.parallel_marking_pass import (  # type: ignore[import-untyped]
     EMPTY_PARALLEL_WORKSPACE_CLUSTER,
     POOL_COO_WORKSPACE_1D,
     ParallelWorkspaceCluster,

@@ -23,7 +23,7 @@ from dataclasses import replace
 import pytest
 import torch
 
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -31,27 +31,27 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.compilation_context import CompilationContext
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.loopir.build import LoopIRBuilder
-from scorch.compiler.loopir.levels import LevelTensorStorage
-from scorch.compiler.loopir.lower_cin import LoopIRLoweringError
-from scorch.compiler.loopir.lower_llir import (
+from scorch._core.compiler.compilation_context import CompilationContext
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.loopir.build import LoopIRBuilder
+from scorch._core.compiler.loopir.levels import LevelTensorStorage
+from scorch._core.compiler.loopir.lower_cin import LoopIRLoweringError
+from scorch._core.compiler.loopir.lower_llir import (
     LoopIRTargetError,
     lower_loopir_to_llir,
 )
-from scorch.compiler.loopir.nodes import AssemblyStrategy, LevelKind, ScalarType
-from scorch.compiler.loopir.oracle import run_program
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.loopir.nodes import AssemblyStrategy, LevelKind, ScalarType
+from scorch._core.compiler.loopir.oracle import run_program
+from scorch._core.compiler.loopir.pipeline import (
     compare_generated_sources,
     compile_cin_via_loopir,
     execute_cin_via_loopir,
 )
-from scorch.compiler.loopir.printer import canonical_program_dump
-from scorch.compiler.loopir.schedule_passes import erase_schedule
-from scorch.compiler.loopir.verifier import LoopIRVerificationError
-from scorch.stensor import STensor
-from scorch.storage import TensorIndex
+from scorch._core.compiler.loopir.printer import canonical_program_dump
+from scorch._core.compiler.loopir.schedule_passes import erase_schedule
+from scorch._core.compiler.loopir.verifier import LoopIRVerificationError
+from scorch._core.stensor import STensor
+from scorch._core.storage import TensorIndex
 from tests.test_scorch.test_loopir_multi_compressed_target import (
     validated_storage_pieces,
 )
@@ -616,7 +616,7 @@ def test_stream_family_enters_dynamic_pass_with_only_checked_mutations(
     appends and ``scorch_vector_set`` closes.
     """
 
-    import scorch.compiler.llir_pass_manager as pass_manager
+    import scorch._core.compiler.llir_pass_manager as pass_manager
 
     from tests.test_scorch.test_loopir_multi_compressed_target import (
         _b3_output_mutation_census,
@@ -653,7 +653,7 @@ def test_stream_family_enters_dynamic_pass_with_only_checked_mutations(
 def test_stream_family_dynamic_pass_is_byte_neutral(monkeypatch):
     """Omitting the generic rewrite leaves byte-exact safe source."""
 
-    import scorch.compiler.llir_pass_manager as pass_manager
+    import scorch._core.compiler.llir_pass_manager as pass_manager
 
     baseline = compile_cin_via_loopir(
         build_stream_cin("dss", ("dss",)),
@@ -737,7 +737,7 @@ def test_hand_built_program_lowers_and_matches_pipeline_source():
         compile_options=options,
         compilation_context=context,
     )
-    from scorch.ops import _lower_generated_llir
+    from scorch._core.ops import _lower_generated_llir
 
     cpp_source = _lower_generated_llir(function, options, context)
     kernel = compile_cin_via_loopir(

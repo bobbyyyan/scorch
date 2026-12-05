@@ -18,7 +18,7 @@ import torch
 import torch.nn.functional as F
 
 import scorch
-from scorch.stensor import STensor
+from scorch._core.stensor import STensor
 
 REL = {torch.float32: 1e-5, torch.float64: 1e-12}
 DTYPES = [torch.float32, torch.float64]

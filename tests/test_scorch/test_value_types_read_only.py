@@ -22,8 +22,8 @@ import pytest
 import torch
 
 from scorch.exceptions import TensorFormatError, TensorLayoutError
-import scorch.format as format_module
-from scorch.format import (
+import scorch._core.format as format_module
+from scorch._core.format import (
     LevelFormat,
     LevelType,
     TensorFormat,
@@ -31,7 +31,7 @@ from scorch.format import (
     owned_format,
     parse_format,
 )
-from scorch.layout import TensorLayout, TensorMetadata, owned_layout
+from scorch._core.layout import TensorLayout, TensorMetadata, owned_layout
 
 
 def _values():

@@ -88,7 +88,7 @@ torch::Tensor tilej(std::vector<int> rs, torch::Tensor Ap, torch::Tensor Ac,
 
 def build():
     from torch.utils.cpp_extension import load_inline
-    from scorch.utils import get_extra_cflags, get_extra_ldflags
+    from scorch._core.utils import get_extra_cflags, get_extra_ldflags
     cf = get_extra_cflags(["-O3", "-march=native", "-ffast-math", "-funroll-loops"])
     print(f"compiling tile-j prototype... ({platform.system()})", flush=True)
     return load_inline(name="tilej_proto", cpp_sources=[CPP], functions=["tilej"],

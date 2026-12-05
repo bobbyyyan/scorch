@@ -16,7 +16,7 @@ import torch
 import scorch
 import scorch_ops
 from scorch import STensor
-from scorch import plan as plan_mod
+from scorch._core import plan as plan_mod
 
 BOUND = "exceeds the current native int32 allocation bound"
 

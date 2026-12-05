@@ -1,4 +1,4 @@
-"""The name of a merged coordinate (``scorch.compiler.merged_coordinate``).
+"""The name of a merged coordinate (``scorch._core.compiler.merged_coordinate``).
 
 A loop that merges sparse operands on an index declares each operand's current
 coordinate as ``<index>_<tensor>``.  einsum takes the 52 ASCII letters as index letters
@@ -40,9 +40,9 @@ import pytest
 import torch
 
 import scorch
-from scorch import ops, utils
-from scorch.compiler import iterator
-from scorch.compiler.cin import (
+from scorch._core import ops, utils
+from scorch._core.compiler import iterator
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -50,16 +50,16 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.loopir import lower_llir
-from scorch.compiler.loopir.lower_llir import LoopIRTargetError
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.loopir import lower_llir
+from scorch._core.compiler.loopir.lower_llir import LoopIRTargetError
+from scorch._core.compiler.loopir.pipeline import (
     compile_cin_via_loopir,
     execute_cin_via_loopir,
 )
-from scorch.compiler.merged_coordinate import merged_coordinate_name
-from scorch.compiler.scheduler import Schedule
-from scorch.layout import TensorSpec
+from scorch._core.compiler.merged_coordinate import merged_coordinate_name
+from scorch._core.compiler.scheduler import Schedule
+from scorch._core.layout import TensorSpec
 from tests.test_scorch.generated_kernel_support import without_push_pop_macro
 from tests.test_scorch.kernel_cache_support import empty_kernel_caches
 from tests.test_scorch.level_array_support import assert_matches, reference, stored

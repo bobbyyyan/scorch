@@ -8,7 +8,7 @@ keeps every index), so these programs reach the shipped lowering only through
 
 import torch
 
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp,
     ForAll,
     IndexVar,
@@ -16,9 +16,9 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.loopir.pipeline import legacy_generated_cpp
-from scorch.ops import lower_and_exec_cin
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.loopir.pipeline import legacy_generated_cpp
+from scorch._core.ops import lower_and_exec_cin
 from tests.test_scorch.level_array_support import assert_matches, stored
 
 SMALL = {"i": 5, "j": 4, "k": 6}

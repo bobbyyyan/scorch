@@ -1,5 +1,5 @@
-// Stored state for Scorch's value types (scorch.format.LevelFormat and TensorFormat,
-// scorch.layout.TensorLayout and TensorMetadata), in a translation unit of its own: it needs
+// Stored state for Scorch's value types (scorch._core.format.LevelFormat and TensorFormat,
+// scorch._core.layout.TensorLayout and TensorMetadata), in a translation unit of its own: it needs
 // only the CPython API, not torch.
 //
 // Why this is C. Those four classes are frozen dataclasses, and a frozen dataclass is frozen

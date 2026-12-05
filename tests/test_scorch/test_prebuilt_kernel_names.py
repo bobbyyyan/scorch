@@ -25,7 +25,7 @@ import torch
 
 import scorch_ops
 from scorch.exceptions import IndexCapacityError, defect_code, raise_if_native_coded
-from scorch.stensor import STensor
+from scorch._core.stensor import STensor
 
 ROWS, COLS, WIDTH = 6, 4, 3
 DTYPES = {"f32": torch.float32, "f64": torch.float64, "i32": torch.int32, "i64": torch.int64}

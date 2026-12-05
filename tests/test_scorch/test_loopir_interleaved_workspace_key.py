@@ -24,18 +24,18 @@ from itertools import product
 import pytest
 import torch
 
-from scorch.compiler.loopir.lower_cin import LoopIRLoweringError
-from scorch.compiler.loopir.lower_llir import LoopIRTargetError
-from scorch.compiler.loopir.nodes import (
+from scorch._core.compiler.loopir.lower_cin import LoopIRLoweringError
+from scorch._core.compiler.loopir.lower_llir import LoopIRTargetError
+from scorch._core.compiler.loopir.nodes import (
     Block,
     SparseWorkspaceInsert,
     SparseWorkspaceRegion,
 )
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.loopir.pipeline import (
     compile_cin_via_loopir,
     execute_cin_via_loopir,
 )
-from scorch.stensor import STensor
+from scorch._core.stensor import STensor
 from tests.test_scorch.test_loopir_dense_domain_sparse_result import (
     _assert_no_empty_segments,
     _expected_structure,

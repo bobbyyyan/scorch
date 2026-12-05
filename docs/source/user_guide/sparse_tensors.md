@@ -291,7 +291,7 @@ bare word `Tensor`. Use the validated accessors below instead.
 
 ```python
 import torch, scorch
-from scorch.format import LevelType
+from scorch import LevelType
 
 A = scorch.from_csr(torch.tensor([[0., 2., 0.],
                                   [1., 0., 3.]]).to_sparse_csr(), "A")

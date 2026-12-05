@@ -19,10 +19,10 @@ import torch
 import scorch
 import scorch_ops
 from scorch import STensor
-from scorch import ops
+from scorch._core import ops
 from scorch.exceptions import ScorchError
 
-_AUTOGRAD_PY = os.path.join("scorch", "autograd.py")
+_AUTOGRAD_PY = os.path.join("scorch", "_core", "autograd.py")
 
 
 def _autograd_calls(call):

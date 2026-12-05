@@ -41,7 +41,7 @@ import pytest
 import torch
 
 import scorch
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -49,17 +49,17 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.loopir.levels import LevelTensorStorage
-from scorch.compiler.loopir.lower_cin import LoopIRLoweringError
-from scorch.compiler.loopir.lower_llir import LoopIRTargetError
-from scorch.compiler.loopir.nodes import LevelKind
-from scorch.compiler.loopir.oracle import run_program
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.loopir.levels import LevelTensorStorage
+from scorch._core.compiler.loopir.lower_cin import LoopIRLoweringError
+from scorch._core.compiler.loopir.lower_llir import LoopIRTargetError
+from scorch._core.compiler.loopir.nodes import LevelKind
+from scorch._core.compiler.loopir.oracle import run_program
+from scorch._core.compiler.loopir.pipeline import (
     compile_cin_via_loopir,
     execute_cin_via_loopir,
 )
-from scorch.stensor import STensor
+from scorch._core.stensor import STensor
 from tests.test_scorch import level_array_support
 from tests.test_scorch.generated_kernel_support import without_push_pop_macro
 from tests.test_scorch.test_high_rank_programs import (
@@ -674,7 +674,7 @@ def _sparse_outcome(cell, arm: bool, compiler: str):
                         compile_options=auto_options(arm, jit=True),
                     )
                 else:
-                    result = scorch.ops.lower_and_exec_cin(
+                    result = scorch._core.ops.lower_and_exec_cin(
                         statement,
                         shape,
                         *operands,

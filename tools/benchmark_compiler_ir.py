@@ -35,13 +35,13 @@ from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Seque
 import torch
 
 import scorch  # type: ignore[import-untyped]
-from scorch import ops
-from scorch.compiler.compilation_context import (  # type: ignore[import-untyped]
+from scorch._core import ops
+from scorch._core.compiler.compilation_context import (  # type: ignore[import-untyped]
     CompilationContext,
 )
-from scorch.layout import TensorSpec  # type: ignore[import-untyped]
-from scorch.stensor import STensor  # type: ignore[import-untyped]
-from scorch.utils import _PreparedJITBuild  # type: ignore[import-untyped]
+from scorch._core.layout import TensorSpec  # type: ignore[import-untyped]
+from scorch._core.stensor import STensor  # type: ignore[import-untyped]
+from scorch._core.utils import _PreparedJITBuild  # type: ignore[import-untyped]
 
 SCHEMA_VERSION = 1
 LATENCY_CORPUS_VERSION = "phase0-v1"
@@ -265,7 +265,7 @@ def _intercept_native_builds(
     *,
     stop_before_build: bool,
 ) -> Iterator[None]:
-    stensor_module = importlib.import_module("scorch.stensor")
+    stensor_module = importlib.import_module("scorch._core.stensor")
     original_ops_prepare = ops._prepare_jit_build
     original_stensor_prepare = getattr(stensor_module, "_prepare_jit_build")
     original_ops_load = ops._load_validated_prepared_kernel

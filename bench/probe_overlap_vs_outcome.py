@@ -29,7 +29,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import phase0_attrib as P  # noqa: E402
 import scorch  # noqa: E402
-from scorch import tiling  # noqa: E402
+from scorch._core import tiling  # noqa: E402
 
 
 def adjacent_overlap(csr, nsamp=512, seed=0):

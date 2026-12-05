@@ -28,7 +28,7 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import scorch  # noqa: E402
-import scorch.tiling as T  # noqa: E402
+import scorch._core.tiling as T  # noqa: E402
 from collect_autotune_data import (  # noqa: E402  (reuse builders + timing)
     m_scatter, m_powerlaw, m_band, m_gcn, m_suitesparse, timed, _stensors, _extract)
 

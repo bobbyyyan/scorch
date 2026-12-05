@@ -18,10 +18,10 @@ import pytest
 import torch
 
 import scorch
-import scorch.autograd as scorch_autograd
+import scorch._core.autograd as scorch_autograd
 from scorch import STensor
-from scorch import plan as plan_mod
-from scorch.plan import plans_of, refused_of
+from scorch._core import plan as plan_mod
+from scorch._core.plan import plans_of, refused_of
 
 
 def random_csr(rows, cols, density, dtype=torch.float32, seed=0):

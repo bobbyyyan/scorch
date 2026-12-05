@@ -615,7 +615,7 @@ void bind_experimental_spmm_variants(py::module_& m) {
         py::arg("nthreads_override") = -1, py::arg("atparallel") = false);
   // Column-panel ("tile-j") SpMM for the high-degree operand-over-LLC thrash
   // regime (reddit/products-class). Reached only when the adaptive tiling selector
-  // (scorch.tiling / ops.matmul) fires; v2 serves every other shape. Jc = panel
+  // (scorch._core.tiling / ops.matmul) fires; v2 serves every other shape. Jc = panel
   // width in contraction columns (~C/(4N)); Jc<=0 degenerates to full-width.
   m.def("spmm_csr_float_tilej",
         [](std::vector<int64_t> result_shape, std::vector<int64_t> A_shape,
@@ -872,9 +872,9 @@ void bind_sddmm_variants(py::module_& m) {
 
 }  // namespace
 
-// sealed_values.cpp: the stored state of scorch.format's and scorch.layout's value types.
+// sealed_values.cpp: the stored state of scorch._core.format's and scorch._core.layout's value types.
 int register_sealed_values(PyObject* module);
-// schedule_key.cpp: the memo key of a schedule's stored state (scorch.compiler.scheduler).
+// schedule_key.cpp: the memo key of a schedule's stored state (scorch._core.compiler.scheduler).
 int register_schedule_key(PyObject* module);
 // generated_kernel.cpp: loading and calling generated kernel libraries (kernel_abi.h).
 void bind_generated_kernels(py::module_& m);
@@ -1353,7 +1353,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("grain") = SCORCH_ABI_VALIDATE_GRAIN);
 
     // A resolved CSR x dense product (see plan.h). Built once per (operand,
-    // free dimension) by scorch.plan and then invoked directly, so a repeated
+    // free dimension) by scorch._core.plan and then invoked directly, so a repeated
     // matmul is one Python->C++ hop instead of a full re-resolution. `run`
     // returns None rather than raising when the call is outside what the plan
     // was built for; the caller falls back to the ordinary dispatch.
@@ -1390,7 +1390,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def_property_readonly("free_dim", &scorch_native::TransposedProductPlan::free_dim)
       .def_property_readonly("buffer", &scorch_native::TransposedProductPlan::buffer);
     // The kernels the gradient of a sparse x dense product needs beyond the SpMM itself
-    // (sparse_grad.h, used by scorch/autograd.py). They trust index arrays the caller has
+    // (sparse_grad.h, used by scorch/_core/autograd.py). They trust index arrays the caller has
     // screened, and gather_values a permutation csr_transpose produced.
     m.def("csr_transpose", &scorch_native::csr_transpose,
           "The CSR transpose of an m x n CSR structure: (positions, coordinates, perm), where "

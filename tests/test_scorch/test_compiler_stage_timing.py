@@ -19,20 +19,20 @@ import pytest
 import torch
 
 import scorch  # type: ignore[import-untyped]
-import scorch.compiler.cin_analysis as cin_analysis  # type: ignore[import-untyped]
-import scorch.compiler.cin_lowerer as cin_lowerer_module  # type: ignore[import-untyped]
-import scorch.compiler.compilation_context as context_module  # type: ignore[import-untyped]
-import scorch.compiler.llir_pass_manager as llir_pass_manager  # type: ignore[import-untyped]
-import scorch.compiler.schedule_lowerer as schedule_lowerer  # type: ignore[import-untyped]
-import scorch.compiler.scheduler as scheduler_module  # type: ignore[import-untyped]
-import scorch.ops as ops  # type: ignore[import-untyped]
-import scorch.stensor as stensor_module  # type: ignore[import-untyped]
-import scorch.utils as utils  # type: ignore[import-untyped]
-from scorch.compiler import llir  # type: ignore[import-untyped]
-from scorch.compiler import (  # type: ignore[import-untyped]
+import scorch._core.compiler.cin_analysis as cin_analysis  # type: ignore[import-untyped]
+import scorch._core.compiler.cin_lowerer as cin_lowerer_module  # type: ignore[import-untyped]
+import scorch._core.compiler.compilation_context as context_module  # type: ignore[import-untyped]
+import scorch._core.compiler.llir_pass_manager as llir_pass_manager  # type: ignore[import-untyped]
+import scorch._core.compiler.schedule_lowerer as schedule_lowerer  # type: ignore[import-untyped]
+import scorch._core.compiler.scheduler as scheduler_module  # type: ignore[import-untyped]
+import scorch._core.ops as ops  # type: ignore[import-untyped]
+import scorch._core.stensor as stensor_module  # type: ignore[import-untyped]
+import scorch._core.utils as utils  # type: ignore[import-untyped]
+from scorch._core.compiler import llir  # type: ignore[import-untyped]
+from scorch._core.compiler import (  # type: ignore[import-untyped]
     compressed_where_openmp_pass as compressed_where_module,
 )
-from scorch.compiler.cin import (  # type: ignore[import-untyped]
+from scorch._core.compiler.cin import (  # type: ignore[import-untyped]
     ForAll,
     IndexStmt,
     IndexVar,
@@ -41,14 +41,14 @@ from scorch.compiler.cin import (  # type: ignore[import-untyped]
     TensorVar,
     Where,
 )
-from scorch.compiler.cin_analysis import (  # type: ignore[import-untyped]
+from scorch._core.compiler.cin_analysis import (  # type: ignore[import-untyped]
     canonical_cin_dump,
     normalize_cin,
 )
-from scorch.compiler.cin_lowerer import CINLowerer  # type: ignore[import-untyped]
-from scorch.compiler.codegen import LLIRLowerer  # type: ignore[import-untyped]
-from scorch.compiler.iterator import ModeIterator  # type: ignore[import-untyped]
-from scorch.compiler.compilation_context import (  # type: ignore[import-untyped]
+from scorch._core.compiler.cin_lowerer import CINLowerer  # type: ignore[import-untyped]
+from scorch._core.compiler.codegen import LLIRLowerer  # type: ignore[import-untyped]
+from scorch._core.compiler.iterator import ModeIterator  # type: ignore[import-untyped]
+from scorch._core.compiler.compilation_context import (  # type: ignore[import-untyped]
     CANONICAL_COMPILER_STAGES,
     CompilationContext,
     CompilationContextError,
@@ -56,43 +56,43 @@ from scorch.compiler.compilation_context import (  # type: ignore[import-untyped
     CompilerStageRunRecord,
     CompilerStageToken,
 )
-from scorch.compiler.compile_options import (  # type: ignore[import-untyped]
+from scorch._core.compiler.compile_options import (  # type: ignore[import-untyped]
     CompileOptions,
     canonical_cache_digest,
 )
-from scorch.compiler.diagnostics import (  # type: ignore[import-untyped]
+from scorch._core.compiler.diagnostics import (  # type: ignore[import-untyped]
     InvalidSchedule,
     VerificationError,
 )
-from scorch.compiler.loop_plan import (  # type: ignore[import-untyped]
+from scorch._core.compiler.loop_plan import (  # type: ignore[import-untyped]
     LoopRef,
     ScheduledCIN,
     verify_scheduled_cin,
 )
-from scorch.compiler.llir_pass_manager import (  # type: ignore[import-untyped]
+from scorch._core.compiler.llir_pass_manager import (  # type: ignore[import-untyped]
     DEBUG_LLIR_PASS_OPTIONS,
     LLIRPassOptions,
     PRODUCTION_LLIR_PASS_OPTIONS,
 )
-from scorch.compiler.llir_traversal import (  # type: ignore[import-untyped]
+from scorch._core.compiler.llir_traversal import (  # type: ignore[import-untyped]
     LLIRTraversalContext,
     LLIRTraversalError,
     LLIRValue,
     LLIRWalker,
 )
-from scorch.compiler.torch_cpp_abi import (  # type: ignore[import-untyped]
+from scorch._core.compiler.torch_cpp_abi import (  # type: ignore[import-untyped]
     ResultTensorAssembler,
     TorchCppKernelABI,
 )
-from scorch.compiler.scheduler import (  # type: ignore[import-untyped]
+from scorch._core.compiler.scheduler import (  # type: ignore[import-untyped]
     RelayoutSpec,
     Schedule,
     Scheduler,
     TileSpec,
 )
-from scorch.format import parse_format  # type: ignore[import-untyped]
-from scorch.layout import TensorSpec  # type: ignore[import-untyped]
-from scorch.stensor import STensor  # type: ignore[import-untyped]
+from scorch._core.format import parse_format  # type: ignore[import-untyped]
+from scorch._core.layout import TensorSpec  # type: ignore[import-untyped]
+from scorch._core.stensor import STensor  # type: ignore[import-untyped]
 from tests.test_scorch.kernel_cache_support import empty_kernel_caches
 
 _FULL_STAGE_SEQUENCE = [stage.value for stage in CANONICAL_COMPILER_STAGES]

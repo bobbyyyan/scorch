@@ -15,15 +15,14 @@ for the full explanation and the familiar-format reference table.
 ## Level types
 
 ```{eval-rst}
-.. autoclass:: scorch.format.LevelType
+.. autoclass:: scorch.LevelType
    :members:
    :undoc-members:
 
-.. autoclass:: scorch.format.LevelFormat
+.. autoclass:: scorch.LevelFormat
    :members: get_level_type
 ```
 
 ```{note}
-`LevelType` and `LevelFormat` live in the `scorch.format` module.
-`TensorFormat` is also re-exported at the top level as `scorch.TensorFormat`.
+`TensorFormat`, `LevelType` and `LevelFormat` are all exported from `scorch`.
 ```

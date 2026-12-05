@@ -1,5 +1,5 @@
 """Tests for the `learned` autotune level (Phase 2): the offline-trained cost model
-runtime predictor in src/scorch/tiling.py.
+runtime predictor in src/scorch/_core/tiling.py.
 
 Covers: the dependency-free numpy tree walker == sklearn.predict (train/serve parity);
 canonical featurize determinism; model-absent -> analytic fallback (the level is always
@@ -16,7 +16,7 @@ import pytest
 import torch
 
 import scorch
-import scorch.tiling as T
+import scorch._core.tiling as T
 from scorch import STensor
 
 

@@ -13,15 +13,15 @@ import sys
 
 import pytest
 
-from scorch.compiler.identity import new_index_id, new_symbol_id
-from scorch.compiler.loopir.build import LoopIRBuilder
-from scorch.compiler.loopir.nodes import BinaryOp, ReduceOp, ScalarType
-from scorch.compiler.loopir.printer import (
+from scorch._core.compiler.identity import new_index_id, new_symbol_id
+from scorch._core.compiler.loopir.build import LoopIRBuilder
+from scorch._core.compiler.loopir.nodes import BinaryOp, ReduceOp, ScalarType
+from scorch._core.compiler.loopir.printer import (
     CANONICAL_SCHEMA,
     canonical_program_dump,
     print_program,
 )
-from scorch.compiler.loopir.verifier import (
+from scorch._core.compiler.loopir.verifier import (
     LoopIRVerificationError,
     MAX_LOOPIR_TILE_WIDTH,
 )
@@ -197,7 +197,7 @@ def test_both_surfaces_fail_closed_on_invalid_programs():
 
 # -- Phase-5 sparse subset ----------------------------------------------------
 
-from scorch.compiler.loopir.nodes import MergeMode  # noqa: E402
+from scorch._core.compiler.loopir.nodes import MergeMode  # noqa: E402
 
 from tests.test_scorch.test_loopir_verifier import (  # noqa: E402
     build_csr_spmv,
@@ -412,7 +412,7 @@ def test_workspace_canonical_dump_is_stable_across_global_id_histories():
 
 
 def test_workspace_canonical_dump_renumbers_raw_schedule_id_histories():
-    from scorch.compiler.loopir.nodes import TileId, WorkspaceId
+    from scorch._core.compiler.loopir.nodes import TileId, WorkspaceId
 
     first = build_stack_matmul()
     second = build_stack_matmul()
@@ -503,7 +503,7 @@ def test_panel_canonical_dump_is_stable_across_global_id_histories():
 
 
 def test_panel_canonical_dump_renumbers_raw_schedule_id_histories():
-    from scorch.compiler.loopir.nodes import TileId
+    from scorch._core.compiler.loopir.nodes import TileId
 
     from tests.test_scorch.test_loopir_verifier import build_panel_spmm
 
@@ -554,7 +554,7 @@ def test_panel_max_semantic_width_is_total_at_the_minimum_digit_limit():
 
 
 def test_relayout_printer_renders_the_region_structure():
-    from scorch.compiler.loopir.nodes import RelayoutScope
+    from scorch._core.compiler.loopir.nodes import RelayoutScope
 
     from tests.test_scorch.test_loopir_verifier import build_relayout_spmm
 
@@ -581,7 +581,7 @@ def test_relayout_canonical_dump_is_stable_across_global_id_histories():
 
 
 def test_relayout_canonical_dump_renumbers_raw_schedule_id_histories():
-    from scorch.compiler.loopir.nodes import RelayoutId
+    from scorch._core.compiler.loopir.nodes import RelayoutId
 
     from tests.test_scorch.test_loopir_verifier import build_relayout_spmm
 
@@ -597,7 +597,7 @@ def test_relayout_canonical_dump_renumbers_raw_schedule_id_histories():
 
 
 def test_relayout_canonical_dump_serializes_the_region_semantics():
-    from scorch.compiler.loopir.nodes import RelayoutScope
+    from scorch._core.compiler.loopir.nodes import RelayoutScope
 
     from tests.test_scorch.test_loopir_verifier import build_relayout_spmm
 
@@ -648,7 +648,7 @@ def test_result_tile_canonical_dump_is_stable_across_global_id_histories():
 
 
 def test_result_tile_canonical_dump_renumbers_raw_schedule_id_histories():
-    from scorch.compiler.loopir.nodes import ResultTileId
+    from scorch._core.compiler.loopir.nodes import ResultTileId
 
     from tests.test_scorch.test_loopir_verifier import build_heap_spmm
 
@@ -686,7 +686,7 @@ def test_result_tile_canonical_dump_serializes_the_region_semantics():
 def test_canonical_dump_owns_the_parallel_selection():
     """The selection is semantic program state with a deterministic dump."""
 
-    from scorch.compiler.loopir.nodes import ParallelPart
+    from scorch._core.compiler.loopir.nodes import ParallelPart
 
     from tests.test_scorch.test_loopir_verifier import (
         attach_selection,
@@ -758,7 +758,7 @@ def test_printer_renders_the_parallel_selection():
 
 
 def test_printer_names_a_source_free_parallel_policy_row_only():
-    from scorch.compiler.loopir.verifier import verify_program
+    from scorch._core.compiler.loopir.verifier import verify_program
 
     from tests.test_scorch.test_loopir_verifier import (
         attach_selection,

@@ -24,7 +24,7 @@ Reach SpMV through {func}`~scorch.matmul` with a **2-D sparse left operand** and
 sparse matrix–vector kernel automatically.
 
 :::{note}
-Scorch does have an internal `spmv` function ({func}`~scorch.ops.spmv`), but it is
+Scorch does have an internal `spmv` function ({func}`~scorch._core.ops.spmv`), but it is
 **not** part of the public API — it is not exported from the `scorch` namespace.
 Always go through {func}`~scorch.matmul`; giving it a 1-D right operand is what
 selects the SpMV path. This mirrors PyTorch, where `torch.matmul` also folds the

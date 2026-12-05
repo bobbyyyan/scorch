@@ -14,11 +14,11 @@ from typing import List
 import pytest
 import torch
 
-from scorch.compiler import llir
-from scorch.compiler.loopir import lower_llir
-from scorch.compiler.loopir.llir_scope import reads_out_of_scope
-from scorch.compiler.loopir.lower_llir import LoopIRTargetError
-from scorch.compiler.loopir.pipeline import compile_cin_via_loopir
+from scorch._core.compiler import llir
+from scorch._core.compiler.loopir import lower_llir
+from scorch._core.compiler.loopir.llir_scope import reads_out_of_scope
+from scorch._core.compiler.loopir.lower_llir import LoopIRTargetError
+from scorch._core.compiler.loopir.pipeline import compile_cin_via_loopir
 from tests.test_scorch.test_loopir_dense_union import SPARSE_EXTENTS, _statement
 from tests.test_scorch.test_loopir_sparse_workspace_target import auto_options
 

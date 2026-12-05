@@ -17,24 +17,24 @@ from typing import Any, cast
 
 import pytest
 
-import scorch.compiler.llir as llir  # type: ignore[import-untyped]
-import scorch.ops as ops  # type: ignore[import-untyped]
-import scorch.utils as utils  # type: ignore[import-untyped]
-from scorch.compiler.cin import (  # type: ignore[import-untyped]
+import scorch._core.compiler.llir as llir  # type: ignore[import-untyped]
+import scorch._core.ops as ops  # type: ignore[import-untyped]
+import scorch._core.utils as utils  # type: ignore[import-untyped]
+from scorch._core.compiler.cin import (  # type: ignore[import-untyped]
     ForAll,
     IndexVar,
     Operation,
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.cin_analysis import (  # type: ignore[import-untyped]
+from scorch._core.compiler.cin_analysis import (  # type: ignore[import-untyped]
     canonical_cin_dump,
     full_cin_verification,
     normalize_cin,
 )
-from scorch.compiler.cin_lowerer import CINLowerer  # type: ignore[import-untyped]
-from scorch.compiler.codegen import LLIRLowerer  # type: ignore[import-untyped]
-from scorch.compiler.compile_options import (  # type: ignore[import-untyped]
+from scorch._core.compiler.cin_lowerer import CINLowerer  # type: ignore[import-untyped]
+from scorch._core.compiler.codegen import LLIRLowerer  # type: ignore[import-untyped]
+from scorch._core.compiler.compile_options import (  # type: ignore[import-untyped]
     ABIPolicy,
     CompilerABICheckPolicy,
     CompilerWrapperPolicy,
@@ -53,16 +53,16 @@ from scorch.compiler.compile_options import (  # type: ignore[import-untyped]
     TargetOS,
     VerificationPolicy,
 )
-from scorch.compiler.toolchain_identity import (  # type: ignore[import-untyped]
+from scorch._core.compiler.toolchain_identity import (  # type: ignore[import-untyped]
     PROBED,
 )
-from scorch.compiler.diagnostics import (  # type: ignore[import-untyped]
+from scorch._core.compiler.diagnostics import (  # type: ignore[import-untyped]
     CompileOptionsDiagnostic,
     CompileOptionsError,
     ScheduleNotThreadedThroughSpMVError,
     VerificationError,
 )
-from scorch.compiler.llir_pass_manager import (  # type: ignore[import-untyped]
+from scorch._core.compiler.llir_pass_manager import (  # type: ignore[import-untyped]
     CURRENT_LLIR_PASS_DESCRIPTORS,
     DEBUG_LLIR_PASS_OPTIONS,
     DENSE_POINTER_HOIST_PASS,
@@ -75,15 +75,15 @@ from scorch.compiler.llir_pass_manager import (  # type: ignore[import-untyped]
     LLIRStatementListArtifact,
     PRODUCTION_LLIR_PASS_OPTIONS,
 )
-from scorch.compiler.scheduler import (  # type: ignore[import-untyped]
+from scorch._core.compiler.scheduler import (  # type: ignore[import-untyped]
     Schedule,
     Scheduler,
     TileSpec,
     regblock_force,
     schedule_force,
 )
-from scorch.layout import TensorSpec  # type: ignore[import-untyped]
-from scorch.utils import (  # type: ignore[import-untyped]
+from scorch._core.layout import TensorSpec  # type: ignore[import-untyped]
+from scorch._core.utils import (  # type: ignore[import-untyped]
     _kernel_name,
     get_extra_cflags,
     get_extra_ldflags,
@@ -443,7 +443,7 @@ def _a_developer_dir_this_process_does_not_build_with() -> str:
     directory that exists, so every isdir check passes, but whose headers would not
     match the libc++ the kernels are compiled against.
     """
-    from scorch.compiler import compile_options as _compile_options_module
+    from scorch._core.compiler import compile_options as _compile_options_module
 
     xcode = "/Applications/Xcode.app/Contents/Developer"
     command_line_tools = "/Library/Developer/CommandLineTools"
@@ -1634,7 +1634,7 @@ def test_a_kept_static_runtime_trial_is_read_without_running_a_program(
     driver and links again once one changes. A verdict made because the driver found no
     archive is not kept."""
 
-    from scorch.compiler import compile_options as module
+    from scorch._core.compiler import compile_options as module
 
     monkeypatch.setenv("TORCH_EXTENSIONS_DIR", str(tmp_path / "extensions"))
     # A new process's state: no verdict in memory and no explicit refresh

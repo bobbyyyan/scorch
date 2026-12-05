@@ -12,9 +12,9 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 
-from scorch import ops
-from scorch.layout import TensorSpec
-from scorch.stensor import STensor
+from scorch._core import ops
+from scorch._core.layout import TensorSpec
+from scorch._core.stensor import STensor
 from tests.test_scorch.kernel_cache_support import empty_kernel_caches
 
 

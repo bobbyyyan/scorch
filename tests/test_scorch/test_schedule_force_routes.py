@@ -36,16 +36,16 @@ import torch
 
 import scorch
 import scorch_ops
-from scorch import autograd as scorch_autograd
-from scorch import ops
-from scorch import plan as plan_mod
-from scorch.compiler.diagnostics import ScheduleNotThreadedThroughSpMVError
-from scorch.compiler.scheduler import (
+from scorch._core import autograd as scorch_autograd
+from scorch._core import ops
+from scorch._core import plan as plan_mod
+from scorch._core.compiler.diagnostics import ScheduleNotThreadedThroughSpMVError
+from scorch._core.compiler.scheduler import (
     FORCE_SEEN_CELL,
     call_without_forced_schedule,
     get_forced_schedule,
 )
-from scorch.plan import plans_of, transposed_plans_of
+from scorch._core.plan import plans_of, transposed_plans_of
 
 warnings.filterwarnings("ignore", message=".*Sparse.*")
 
@@ -528,7 +528,7 @@ def test_after_a_block_a_call_outside_every_block_is_served_by_its_plan(generate
 
 _FRESH_PROCESS = """
 import scorch, scorch_ops
-from scorch.compiler import scheduler
+from scorch._core.compiler import scheduler
 
 def flags():
     return scheduler.FORCE_SEEN_CELL[0], scorch_ops.planned_matmul_schedule_force_seen()
@@ -588,7 +588,7 @@ def test_a_fresh_process_sets_both_flags_at_its_first_block_before_the_variable(
 # times a vector refuses every schedule (test_matrix_vector_refuses_with_its_code).
 
 from scorch.exceptions import defect_code  # noqa: E402
-from scorch.stensor import STensor  # noqa: E402
+from scorch._core.stensor import STensor  # noqa: E402
 
 def _sparse(n, kind, transposed_storage, seed=0):
     rng = np.random.default_rng(seed)

@@ -32,9 +32,9 @@ import torch
 
 import scorch
 import scorch_ops as native_extension
-import scorch.utils as scorch_utils
+import scorch._core.utils as scorch_utils
 from scorch import STensor
-from scorch.prebuilt_kernels import resolve_prebuilt_matmul
+from scorch._core.prebuilt_kernels import resolve_prebuilt_matmul
 
 NativeFn = Callable[[], Any]
 

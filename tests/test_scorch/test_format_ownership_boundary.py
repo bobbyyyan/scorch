@@ -32,7 +32,7 @@ import pytest
 import torch
 
 import scorch
-from scorch.format import (
+from scorch._core.format import (
     LevelFormat,
     LevelType,
     TensorFormat,
@@ -49,9 +49,9 @@ from scorch.exceptions import (
     TensorLayoutError,
     TensorTypeError,
 )
-from scorch.layout import TensorLayout, TensorMetadata, TensorSpec
-from scorch.stensor import STensor
-from scorch.storage import SparseStorage, TensorIndex, TensorStorage
+from scorch._core.layout import TensorLayout, TensorMetadata, TensorSpec
+from scorch._core.stensor import STensor
+from scorch._core.storage import SparseStorage, TensorIndex, TensorStorage
 
 
 def csr(name="A", size=3):

@@ -23,10 +23,10 @@ import pytest
 import torch
 
 import scorch
-from scorch import ops, stensor, utils
-from scorch.compiler.scheduler import Schedule
+from scorch._core import ops, stensor, utils
+from scorch._core.compiler.scheduler import Schedule
 from scorch.exceptions import CompileSpecError, MatmulOperandRankError
-from scorch.matmul_rules import matmul_expression
+from scorch._core.matmul_rules import matmul_expression
 from tests.test_scorch.level_array_support import assert_matches, stored
 
 F64 = torch.float64

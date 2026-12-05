@@ -349,7 +349,7 @@ class TestSDDMM:
         """When no format is specified, SDDMM should auto-infer COO output
         to enable the scalar-accum codegen path (i,j,k loop order, no
         workspace, SIMD-vectorized reduction)."""
-        from scorch.format import LevelType
+        from scorch._core.format import LevelType
 
         torch.manual_seed(701)
         b_torch = make_sparse_2d(30, 50, 0.85, seed=701)

@@ -2,14 +2,14 @@ from typing import Dict, List, Sequence, Set, Tuple, Type, cast
 
 import pytest
 
-from scorch.compiler import llir
-from scorch.compiler.codegen import (  # type: ignore[import-untyped]
+from scorch._core.compiler import llir
+from scorch._core.compiler.codegen import (  # type: ignore[import-untyped]
     EMITTED_LLIR_NODE_TYPES,
     LLIRLowerer,
 )
-from scorch.compiler.diagnostics import CodegenError  # type: ignore[import-untyped]
-from scorch.compiler.identity import AccessId, IndexId, SymbolId  # type: ignore[import-untyped]
-from scorch.compiler.llir_traversal import (
+from scorch._core.compiler.diagnostics import CodegenError  # type: ignore[import-untyped]
+from scorch._core.compiler.identity import AccessId, IndexId, SymbolId  # type: ignore[import-untyped]
+from scorch._core.compiler.llir_traversal import (
     LLIRPath,
     LLIRRewriter,
     LLIRStatementValue,
@@ -19,7 +19,7 @@ from scorch.compiler.llir_traversal import (
     LLIRWalker,
     SUPPORTED_LLIR_NODE_TYPES,
 )
-from scorch.compiler.torch_cpp_abi import (  # type: ignore[import-untyped]
+from scorch._core.compiler.torch_cpp_abi import (  # type: ignore[import-untyped]
     result_array_data,
     result_array_empty,
 )
@@ -2951,7 +2951,7 @@ def test_fill_base_load_rewrite_is_deterministic_repeatable_and_owned() -> None:
 
 def test_known_nnz_coordinate_allocation_rewrite_is_deterministic_and_owned() -> None:
     # A coordinate level's result array and its pointer, as the result assembler
-    # emits them (scorch.compiler.torch_cpp_abi).
+    # emits them (scorch._core.compiler.torch_cpp_abi).
     original: List[llir.Stmt] = [
         llir.VarInit(
             var=llir.Var("Result0_crd_array", llir.DataType.SCORCH_ARRAY),

@@ -7,13 +7,13 @@ from typing import Any
 import pytest
 import torch
 
-import scorch.compiler.analysis_runner as analysis_runner_module  # type: ignore[import-untyped]
-import scorch.compiler.cin_analysis as cin_analysis_module  # type: ignore[import-untyped]
-from scorch.compiler.analysis_runner import (  # type: ignore[import-untyped]
+import scorch._core.compiler.analysis_runner as analysis_runner_module  # type: ignore[import-untyped]
+import scorch._core.compiler.cin_analysis as cin_analysis_module  # type: ignore[import-untyped]
+from scorch._core.compiler.analysis_runner import (  # type: ignore[import-untyped]
     AnalysisRunner,
     COMMON_ANALYSIS_RUNNER,
 )
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp,
     ForAll,
     IndexStmt,
@@ -29,7 +29,7 @@ from scorch.compiler.cin import (
     Workspace,
     WorkspaceAccess,
 )
-from scorch.compiler.cin_analysis import (
+from scorch._core.compiler.cin_analysis import (
     AccessKind,
     AccessLayoutInfo,
     AssignmentInfo,
@@ -42,13 +42,13 @@ from scorch.compiler.cin_analysis import (
     verify_cin,
     verify_cin_structure,
 )
-from scorch.compiler.cin_lowerer import CINLowerer
-from scorch.compiler.diagnostics import CompilerInvariantError, VerificationError
-from scorch.compiler.identity import AccessId, IndexId, NodeId, SymbolId
-from scorch.compiler.legacy_cin_adapter import legacy_cin_working_copy
-from scorch.compiler.scheduler import Schedule, Scheduler
+from scorch._core.compiler.cin_lowerer import CINLowerer
+from scorch._core.compiler.diagnostics import CompilerInvariantError, VerificationError
+from scorch._core.compiler.identity import AccessId, IndexId, NodeId, SymbolId
+from scorch._core.compiler.legacy_cin_adapter import legacy_cin_working_copy
+from scorch._core.compiler.scheduler import Schedule, Scheduler
 from scorch.exceptions import ScorchKeyError, ScorchTypeError, defect_code
-from scorch.format import LevelFormat, LevelType, TensorFormat
+from scorch._core.format import LevelFormat, LevelType, TensorFormat
 
 
 @dataclass(frozen=True)
@@ -1050,7 +1050,7 @@ def test_scheduled_workspace_cin_passes_the_strict_structure_check() -> None:
     nothing.
     """
 
-    from scorch.compiler.compile_options import CompileOptions
+    from scorch._core.compiler.compile_options import CompileOptions
 
     row, reduction, column = IndexVar("r"), IndexVar("q"), IndexVar("c")
     result = TensorVar("SparseProduct", fmt="ds")
@@ -1106,7 +1106,7 @@ def test_scheduled_workspace_cin_passes_the_strict_structure_check() -> None:
 def test_public_debug_lowerer_verifies_scheduled_workspace_cin() -> None:
     """A post-schedule semantic mutation is caught by the requested verifier."""
 
-    from scorch.compiler.compile_options import CompileOptions
+    from scorch._core.compiler.compile_options import CompileOptions
 
     row, reduction, column = IndexVar("r"), IndexVar("q"), IndexVar("c")
     result = TensorVar("SparseProduct", fmt="ds", shape=(4, 7))
@@ -1236,7 +1236,7 @@ def test_public_lowerer_rejects_malformed_legacy_index_metadata(
 def test_scheduled_workspace_cin_refuses_a_forged_cross_branch_identity() -> None:
     """Two index variables of a scheduled tree forged to share ids are refused."""
 
-    from scorch.compiler.compile_options import CompileOptions
+    from scorch._core.compiler.compile_options import CompileOptions
 
     row, reduction, column = IndexVar("r"), IndexVar("q"), IndexVar("c")
     result = TensorVar("SparseProduct", fmt="ds", shape=(4, 7))
@@ -1292,7 +1292,7 @@ def test_scheduled_workspace_cin_refuses_a_forged_cross_branch_identity() -> Non
 def test_scheduled_workspace_cin_refuses_a_shared_access() -> None:
     """An access object the consumer both writes and reads has two parents."""
 
-    from scorch.compiler.compile_options import CompileOptions
+    from scorch._core.compiler.compile_options import CompileOptions
 
     row, reduction, column = IndexVar("r"), IndexVar("q"), IndexVar("c")
     result = TensorVar("SparseProduct", fmt="ds", shape=(4, 7))
@@ -1351,7 +1351,7 @@ def test_public_lowerer_rejects_relationally_malformed_tile_metadata(
 ) -> None:
     """Legacy tile metadata is checked as one linked structural contract."""
 
-    from scorch.compiler.compile_options import CompileOptions
+    from scorch._core.compiler.compile_options import CompileOptions
 
     row, reduction, column = IndexVar("r"), IndexVar("q"), IndexVar("c")
     result = TensorVar("DenseProduct", fmt="dd", shape=(4, 7))
@@ -1500,7 +1500,7 @@ def test_public_legacy_lowerer_validates_consumed_schedule_metadata(
 def test_public_lowerer_rejects_missing_optional_tile_storage() -> None:
     """A stored optional tile reference must be present even when it is None."""
 
-    from scorch.compiler.compile_options import CompileOptions
+    from scorch._core.compiler.compile_options import CompileOptions
 
     row, reduction, column = IndexVar("r"), IndexVar("q"), IndexVar("c")
     result = TensorVar("DenseProduct", fmt="dd", shape=(4, 7))
@@ -1551,7 +1551,7 @@ def test_public_lowerer_rejects_missing_detached_tile_parent_storage(
     it whole or with a field missing.
     """
 
-    from scorch.compiler.compile_options import CompileOptions
+    from scorch._core.compiler.compile_options import CompileOptions
 
     row, reduction, column = IndexVar("r"), IndexVar("q"), IndexVar("c")
     result = TensorVar("R", fmt="dd", shape=(4, 7))
@@ -1674,7 +1674,7 @@ def test_release_mode_normalize_cin_fails_closed_on_forged_structure() -> None:
     AttributeError, RecursionError, or a hang.
     """
 
-    from scorch.compiler.compile_options import CompileOptions
+    from scorch._core.compiler.compile_options import CompileOptions
 
     release_options = CompileOptions.from_environment(environ={})
     assert release_options.verification.verify_cin is False
@@ -1715,7 +1715,7 @@ def test_release_mode_normalize_cin_fails_closed_on_forged_structure() -> None:
 def test_release_normalization_requires_every_node_id(location: str) -> None:
     """Every node normalized in release mode must carry its stored NodeId."""
 
-    from scorch.compiler.compile_options import CompileOptions
+    from scorch._core.compiler.compile_options import CompileOptions
 
     release_options = CompileOptions.from_environment(environ={})
     i = IndexVar("i")
@@ -1738,7 +1738,7 @@ def test_release_normalization_requires_every_node_id(location: str) -> None:
 def test_workspace_access_requires_one_authoritative_workspace() -> None:
     """The subclass-only wksp edge cannot disappear or diverge from tensor."""
 
-    from scorch.compiler.compile_options import CompileOptions
+    from scorch._core.compiler.compile_options import CompileOptions
 
     release_options = CompileOptions.from_environment(environ={})
 
@@ -2416,7 +2416,7 @@ def test_structural_preflight_never_executes_root_identity_descriptor() -> None:
 def test_public_cin_root_boundaries_never_execute_class_descriptors() -> None:
     """Root admission uses ``type`` rather than caller-defined ``__class__``."""
 
-    from scorch.compiler.loopir.lower_cin import lower_normalized_cin_to_loopir
+    from scorch._core.compiler.loopir.lower_cin import lower_normalized_cin_to_loopir
 
     reads = 0
 
@@ -2495,7 +2495,7 @@ def test_root_assignment_rhs_collection_excludes_the_result_access() -> None:
 
 
 def _release_compile_options():
-    from scorch.compiler.compile_options import CompileOptions
+    from scorch._core.compiler.compile_options import CompileOptions
 
     return CompileOptions.from_environment(
         environ={},
@@ -2723,7 +2723,7 @@ def test_regblock_workspace_schedule_lowers() -> None:
     """Automatic scheduling of SpGEMM on the regblock arm, whose workspace
     insertion copies the reduction subtree, lowers."""
 
-    from scorch.compiler.compile_options import CompileOptions
+    from scorch._core.compiler.compile_options import CompileOptions
 
     row, reduction, column = IndexVar("i"), IndexVar("k"), IndexVar("j")
     result = TensorVar("C", fmt="ds", shape=(4, 7))

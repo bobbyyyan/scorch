@@ -4,8 +4,8 @@ Used by ``test_every_refusal_has_a_code.py``.  Python's ``ast`` over the ``.py``
 package directory: nothing in the package is imported and nothing is compiled.
 
 Functions and classes.  Every module is parsed; every function, method, nested function
-and nested class gets a qualified name (``scorch.ops.einsum``,
-``scorch.stensor.STensor.__add__``, ``scorch.ops.f.<locals>.g``).  A name resolves in its
+and nested class gets a qualified name (``scorch._core.ops.einsum``,
+``scorch._core.stensor.STensor.__add__``, ``scorch._core.ops.f.<locals>.g``).  A name resolves in its
 function's scope chain (nested definitions, the function's own imports -- the lazy
 ``from ...ops import x`` form -- and, when the function assigns the name, a local
 variable, which resolves to nothing), then the module (definitions, imports, aliases such
@@ -127,7 +127,7 @@ kept apart from escapes that need a name-only edge.
 Entries.  The functions in ``scorch/__init__.py``'s ``__all__`` (aliases included),
 every method of ``STensor`` that is a dunder or does not start with ``_`` (operators,
 conversions, constructors, properties) but ``__repr__`` and ``__str__``, and
-``scorch.ops.spmv`` and ``scorch.sparse.spsolve``, which ``__all__`` does not list.  In
+``scorch._core.ops.spmv`` and ``scorch.sparse.spsolve``, which ``__all__`` does not list.  In
 scope: ``einsum``, ``matmul``, ``spmv``, ``spsolve``, ``from_torch`` / ``from_coo`` /
 ``from_csr`` / ``from_components`` and ``STensor``'s methods.
 
@@ -199,7 +199,7 @@ SCOPE_EXPORTED = {
 REQUIRED_ENTRIES = {
     "scorch.einsum",
     "scorch.matmul",
-    "scorch.ops.spmv",
+    "scorch._core.ops.spmv",
     "scorch.sparse.spsolve",
     "scorch.from_torch",
     "STensor.__add__",
@@ -2917,7 +2917,7 @@ def in_scope_entries(roots):
         label
         for _, label in roots
         if label.startswith("STensor.")
-        or label in ("scorch.ops.spmv", "scorch.sparse.spsolve")
+        or label in ("scorch._core.ops.spmv", "scorch.sparse.spsolve")
         or label.split(".", 1)[1] in SCOPE_EXPORTED
     }
 
@@ -2931,7 +2931,7 @@ def scorch_inventory(pkg_dir):
         "scorch",
         "STensor",
         [
-            ("scorch.ops.spmv", "scorch.ops.spmv"),
+            ("scorch._core.ops.spmv", "scorch._core.ops.spmv"),
             ("scorch.sparse.spsolve", "scorch.sparse.spsolve"),
         ],
     )

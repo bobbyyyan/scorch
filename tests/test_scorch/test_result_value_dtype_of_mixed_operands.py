@@ -29,10 +29,10 @@ import pytest
 import torch
 
 import scorch
-from scorch import ops, stensor
-from scorch import utils
+from scorch._core import ops, stensor
+from scorch._core import utils
 from scorch.exceptions import OperandDtypeMismatchError, TensorValidationError
-from scorch.layout import (
+from scorch._core.layout import (
     SUPPORTED_VALUE_DTYPES,
     common_value_dtype,
     require_same_value_dtype,

@@ -54,7 +54,7 @@ from dataclasses import replace
 import pytest
 import torch
 
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -62,17 +62,17 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.cin_analysis import normalize_cin
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.loopir.levels import LevelTensorStorage
-from scorch.compiler.loopir.lower_llir import _bound_prefix_assembly_chain
-from scorch.compiler.loopir.oracle import run_program
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.cin_analysis import normalize_cin
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.loopir.levels import LevelTensorStorage
+from scorch._core.compiler.loopir.lower_llir import _bound_prefix_assembly_chain
+from scorch._core.compiler.loopir.oracle import run_program
+from scorch._core.compiler.loopir.pipeline import (
     compile_cin_via_loopir,
     execute_cin_via_loopir,
 )
-from scorch.compiler.scheduler import Schedule, Scheduler
-from scorch.stensor import STensor
+from scorch._core.compiler.scheduler import Schedule, Scheduler
+from scorch._core.stensor import STensor
 
 EXTENT = {"i": 4, "j": 3, "k": 4, "l": 5, "m": 2}
 
@@ -312,7 +312,7 @@ def test_the_csr_receiver_cells_are_gated_at_the_target_not_at_cin():
     session measuring only the CIN rule does not under-count the reach again.
     """
 
-    from scorch.compiler.loopir.lower_cin import _classify_sparse_output_family
+    from scorch._core.compiler.loopir.lower_cin import _classify_sparse_output_family
 
     seen = []
     kernel = compiled(("sss", "ds", "ijk", "ik"), False)

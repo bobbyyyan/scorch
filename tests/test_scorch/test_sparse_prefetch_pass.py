@@ -7,18 +7,18 @@ from typing import Callable, List, NoReturn, Sequence, Set, Tuple, cast
 
 import pytest
 
-from scorch.compiler import llir
-import scorch.compiler.llir_pass_manager as pass_manager_module
-import scorch.compiler.schedule_lowerer as schedule_lowerer_module
-import scorch.compiler.sparse_prefetch_pass as sparse_prefetch_module
-from scorch.compiler import (  # type: ignore[import-untyped]
+from scorch._core.compiler import llir
+import scorch._core.compiler.llir_pass_manager as pass_manager_module
+import scorch._core.compiler.schedule_lowerer as schedule_lowerer_module
+import scorch._core.compiler.sparse_prefetch_pass as sparse_prefetch_module
+from scorch._core.compiler import (  # type: ignore[import-untyped]
     loop_invariant_factor_pass as factor_module,
 )
-from scorch.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
-from scorch.compiler.cin_lowerer import CINLowerer
-from scorch.compiler.codegen import LLIRLowerer
-from scorch.compiler.identity import AccessId, IndexId, SymbolId  # type: ignore[import-untyped]
-from scorch.compiler.llir_pass_manager import (
+from scorch._core.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
+from scorch._core.compiler.cin_lowerer import CINLowerer
+from scorch._core.compiler.codegen import LLIRLowerer
+from scorch._core.compiler.identity import AccessId, IndexId, SymbolId  # type: ignore[import-untyped]
+from scorch._core.compiler.llir_pass_manager import (
     DEBUG_LLIR_PASS_OPTIONS,
     LOOP_INVARIANT_FACTOR_HOIST_PASS,
     PRODUCTION_LLIR_PASS_OPTIONS,
@@ -41,21 +41,21 @@ from scorch.compiler.llir_pass_manager import (
     SingleIterationLoopEliminationPassSpec,
     SparsePrefetchPassSpec,
 )
-from scorch.compiler.llir_traversal import (
+from scorch._core.compiler.llir_traversal import (
     LLIRTraversalContext,
     LLIRTraversalDiagnostic,
     LLIRTraversalError,
     LLIRValue,
     LLIRWalker,
 )
-from scorch.compiler.scheduler import Schedule, Scheduler, regblock_force
-from scorch.compiler.sparse_prefetch_pass import (
+from scorch._core.compiler.scheduler import Schedule, Scheduler, regblock_force
+from scorch._core.compiler.sparse_prefetch_pass import (
     SPARSE_PREFETCH_CONTEXT,
     SPARSE_PREFETCH_TRAVERSAL_CONTEXT,
     SparsePrefetchContext,
     insert_sparse_prefetch,
 )
-from scorch.compiler.torch_cpp_abi import (  # type: ignore[import-untyped]
+from scorch._core.compiler.torch_cpp_abi import (  # type: ignore[import-untyped]
     ResultTensorAssembler,
 )
 from tests.test_scorch.generated_kernel_support import without_push_pop_macro

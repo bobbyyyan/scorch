@@ -26,7 +26,8 @@ import torch
 
 import scorch
 import scorch_ops
-from scorch import STensor, ops, plan
+from scorch import STensor
+from scorch._core import ops, plan
 
 pytestmark = pytest.mark.skipif(
     not hasattr(scorch_ops, "install_planned_matmul"),
@@ -74,7 +75,7 @@ def _planned(st, b, calls=3):
 def test_matmul_is_the_native_callable_and_still_ops_matmul():
     assert scorch.matmul is ops.matmul
     assert type(ops.matmul).__name__ == "builtin_function_or_method"
-    assert ops.matmul.__module__ == "scorch.ops" and ops.matmul.__name__ == "matmul"
+    assert ops.matmul.__module__ == "scorch._core.ops" and ops.matmul.__name__ == "matmul"
     assert pickle.loads(pickle.dumps(ops.matmul)) is ops.matmul
     assert list(inspect.signature(ops.matmul).parameters) == ["a", "b", "kwargs"]
     assert (

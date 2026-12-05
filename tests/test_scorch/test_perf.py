@@ -3,7 +3,7 @@ import time
 import torch
 
 from scorch import STensor, matmul, einsum
-from scorch.compiler.scheduler import Schedule, TileSpec
+from scorch._core.compiler.scheduler import Schedule, TileSpec
 
 
 def test_spmm_dd_ds_dd_tiled_time():

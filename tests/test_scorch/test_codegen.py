@@ -3,10 +3,10 @@ from typing import Any, Optional, Tuple, Union, cast, get_type_hints
 
 import pytest
 
-from scorch.compiler import llir
-from scorch.compiler.codegen import LLIRLowerer
-from scorch.compiler.diagnostics import CodegenError
-from scorch.compiler.identity import AccessId, IndexId, SymbolId  # type: ignore[import-untyped]
+from scorch._core.compiler import llir
+from scorch._core.compiler.codegen import LLIRLowerer
+from scorch._core.compiler.diagnostics import CodegenError
+from scorch._core.compiler.identity import AccessId, IndexId, SymbolId  # type: ignore[import-untyped]
 
 
 def _var(name: str) -> llir.Var:
@@ -3549,7 +3549,7 @@ _POOL = llir.DataType.STD_VECTOR_COO_WORKSPACE_OWNER_1D_FLOAT64
 
 
 def _pool_text() -> str:
-    from scorch.utils import packaged_header_text
+    from scorch._core.utils import packaged_header_text
 
     return packaged_header_text("workspace_pool.h").rstrip("\n") + "\n\n"
 

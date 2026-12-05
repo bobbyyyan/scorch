@@ -24,17 +24,17 @@ from dataclasses import replace
 import pytest
 import torch
 
-import scorch.ops as ops
-from scorch.ops import matmul
-from scorch.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
-from scorch.compiler.cin_lowerer import CINLowerer
-from scorch.compiler.codegen import LLIRLowerer
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.loopir.pipeline import (
+import scorch._core.ops as ops
+from scorch._core.ops import matmul
+from scorch._core.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
+from scorch._core.compiler.cin_lowerer import CINLowerer
+from scorch._core.compiler.codegen import LLIRLowerer
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.loopir.pipeline import (
     compare_generated_sources,
     compile_cin_via_loopir,
 )
-from scorch.compiler.scheduler import (
+from scorch._core.compiler.scheduler import (
     Schedule,
     Scheduler,
     regblock_force,
@@ -180,7 +180,7 @@ def _census_physical_shape(indices, mode_order):
 def _build_census_cin(fmt_result, result_indices, operands, nest, *, bind_shapes=False):
     """One qualifying-domain census CIN with optional bound physical shapes."""
 
-    from scorch.compiler.cin import BinaryOp as CINBinaryOp
+    from scorch._core.compiler.cin import BinaryOp as CINBinaryOp
 
     ivars = {name: IndexVar(name) for name in "ijkl"}
     result = TensorVar("C", fmt=fmt_result)
@@ -401,7 +401,7 @@ def test_transposed_dual_constituent_matches_production_alignment():
     hand-picked permutations.
     """
 
-    from scorch.compiler.scheduler import Scheduler
+    from scorch._core.compiler.scheduler import Scheduler
 
     # transposed_spmm follows the cost-selected branch; batched_transposed
     # follows the requested-schedule branch (an explicit public loop order),

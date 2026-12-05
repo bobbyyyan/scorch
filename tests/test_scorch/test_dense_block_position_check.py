@@ -36,9 +36,9 @@ import pytest
 import torch
 
 import scorch
-from scorch import ops
-from scorch.compiler import llir
-from scorch.compiler.cin import (
+from scorch._core import ops
+from scorch._core.compiler import llir
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexVar,
@@ -46,13 +46,13 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.codegen import LLIRLowerer
-from scorch.compiler.loopir import lower_llir
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.codegen import LLIRLowerer
+from scorch._core.compiler.loopir import lower_llir
+from scorch._core.compiler.loopir.pipeline import (
     compile_cin_via_loopir,
     execute_cin_via_loopir,
 )
-from scorch.compiler.torch_cpp_abi import (
+from scorch._core.compiler.torch_cpp_abi import (
     DENSE_BLOCK_CHECK,
     DenseBlockCheckError,
     TorchCppKernelABI,
@@ -62,9 +62,9 @@ from scorch.compiler.torch_cpp_abi import (
     levels_bounded_by_checks,
 )
 from scorch.exceptions import IndexCapacityError, raise_if_native_coded
-from scorch.format import LevelType
-from scorch.layout import TensorSpec
-from scorch.stensor import STensor
+from scorch._core.format import LevelType
+from scorch._core.layout import TensorSpec
+from scorch._core.stensor import STensor
 from tests.test_scorch.native_test_extension import load_native_test_extension
 from tests.test_scorch.test_dense_below_compressed_result import CELLS, EXTENT, _cell_id
 from tests.test_scorch.test_index_position_bound import (

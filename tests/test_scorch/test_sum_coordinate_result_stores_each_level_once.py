@@ -30,8 +30,8 @@ import re
 import pytest
 import torch
 
-from scorch.ops import lower_and_exec_cin
-from scorch.stensor import STensor
+from scorch._core.ops import lower_and_exec_cin
+from scorch._core.stensor import STensor
 from tests.test_scorch import sum_cin_support
 from tests.test_scorch.level_array_support import (
     assert_matches,

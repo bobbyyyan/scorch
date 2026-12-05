@@ -10,7 +10,7 @@ covers any enclosing reduction loop and names each one.
 
 import pytest
 
-from scorch.compiler.diagnostics import UnsupportedFeature
+from scorch._core.compiler.diagnostics import UnsupportedFeature
 from tests.test_scorch.sum_cin_support import (
     SPARSE_REDUCTIONS,
     emitted,

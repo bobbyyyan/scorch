@@ -14,12 +14,12 @@ conditional-parent discipline the compiled assembly families use.
 import pytest
 import torch
 
-import scorch.stensor as stensor_module  # type: ignore[import-untyped]
-from scorch.compiler.compilation_context import CompilationContext
-from scorch.compiler.compile_options import CompileOptions
+import scorch._core.stensor as stensor_module  # type: ignore[import-untyped]
+from scorch._core.compiler.compilation_context import CompilationContext
+from scorch._core.compiler.compile_options import CompileOptions
 from scorch.exceptions import TensorStorageError
-from scorch.format import LevelFormat, LevelType, TensorFormat
-from scorch.stensor import STensor
+from scorch._core.format import LevelFormat, LevelType, TensorFormat
+from scorch._core.stensor import STensor
 from tests.test_scorch.test_loopir_mixed_operand_target import (
     sparse_dsd,
     sparse_sd,
@@ -273,7 +273,7 @@ def test_converted_inputs_execute_through_the_compiled_mixed_route():
     from tests.test_scorch.test_loopir_sparse_workspace_target import (
         auto_options,
     )
-    from scorch.compiler.loopir.pipeline import execute_cin_via_loopir
+    from scorch._core.compiler.loopir.pipeline import execute_cin_via_loopir
 
     torch.manual_seed(11)
     dense = (torch.rand(4, 5) < 0.4) * torch.randn(4, 5)
@@ -306,7 +306,7 @@ _DIRECT_COMPRESSED_LEAF = ["dds", "sds", "ddss", "dsds", "sdds", "sdss", "ssds"]
 def _dense_reference_from_storage(stensor, fmt, shape):
     """Decode stored blocks back to a dense tensor, from the layout alone."""
 
-    from scorch.format import LevelType, parse_format
+    from scorch._core.format import LevelType, parse_format
 
     kinds = parse_format(fmt).get_level_types()
     rank = len(kinds)
@@ -349,8 +349,8 @@ def _dense_reference_from_storage(stensor, fmt, shape):
 def test_filter_kernel_layouts_are_not_rerouted(fmt):
     """``d?s+`` layouts keep the per-entry kernel path byte-for-byte."""
 
-    from scorch.format import parse_format
-    from scorch.stensor import _is_directly_materialized_format
+    from scorch._core.format import parse_format
+    from scorch._core.stensor import _is_directly_materialized_format
 
     assert not _is_directly_materialized_format(parse_format(fmt))
 
@@ -359,8 +359,8 @@ def test_filter_kernel_layouts_are_not_rerouted(fmt):
 def test_all_dense_layouts_are_not_rerouted(fmt):
     """An all-dense request carries no compressed structure to assemble."""
 
-    from scorch.format import parse_format
-    from scorch.stensor import _is_directly_materialized_format
+    from scorch._core.format import parse_format
+    from scorch._core.stensor import _is_directly_materialized_format
 
     assert not _is_directly_materialized_format(parse_format(fmt))
 
@@ -369,8 +369,8 @@ def test_all_dense_layouts_are_not_rerouted(fmt):
     "fmt", ["sd", "sdd", "dsd", "ssd", "dssd", *_DIRECT_COMPRESSED_LEAF]
 )
 def test_directly_materialized_family_is_routed(fmt):
-    from scorch.format import parse_format
-    from scorch.stensor import _is_directly_materialized_format
+    from scorch._core.format import parse_format
+    from scorch._core.stensor import _is_directly_materialized_format
 
     assert _is_directly_materialized_format(parse_format(fmt))
 

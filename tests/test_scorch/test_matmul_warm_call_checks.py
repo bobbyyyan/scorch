@@ -18,9 +18,9 @@ import pytest
 import torch
 
 import scorch
-from scorch import ops
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.scheduler import Schedule, schedule_force
+from scorch._core import ops
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.scheduler import Schedule, schedule_force
 from scorch.exceptions import OperandDtypeMismatchError
 from tests.test_scorch.level_array_support import stored
 

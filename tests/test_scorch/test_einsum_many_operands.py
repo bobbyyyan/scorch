@@ -35,12 +35,12 @@ import pytest
 import torch
 
 import scorch
-from scorch import ops
-from scorch.compiler.cin_lowerer import CINLowerer
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.merged_coordinate import merged_coordinate_name
-from scorch.layout import TensorSpec
-from scorch.ops import _einsum_tensor_names
+from scorch._core import ops
+from scorch._core.compiler.cin_lowerer import CINLowerer
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.merged_coordinate import merged_coordinate_name
+from scorch._core.layout import TensorSpec
+from scorch._core.ops import _einsum_tensor_names
 from tests.test_scorch.kernel_cache_support import empty_kernel_caches
 from tests.test_scorch.level_array_support import (
     assert_matches,

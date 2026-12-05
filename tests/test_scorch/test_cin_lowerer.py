@@ -4,8 +4,8 @@ from typing import Iterable, cast
 import pytest
 import torch
 
-from scorch.compiler import llir  # type: ignore[import-untyped]
-from scorch.compiler.cin import (
+from scorch._core.compiler import llir  # type: ignore[import-untyped]
+from scorch._core.compiler.cin import (
     CIN,
     ForAll,
     IndexStmt,
@@ -18,31 +18,31 @@ from scorch.compiler.cin import (
     Where,
     Workspace,
 )
-from scorch.compiler.cin_lowerer import CINLowerer, _torch_cpp_kernel_abi
-from scorch.compiler.codegen import (  # type: ignore[import-untyped]
+from scorch._core.compiler.cin_lowerer import CINLowerer, _torch_cpp_kernel_abi
+from scorch._core.compiler.codegen import (  # type: ignore[import-untyped]
     KERNEL_INTERFACE_HEADING,
     LLIRLowerer,
 )
-from scorch.compiler.diagnostics import (
+from scorch._core.compiler.diagnostics import (
     CodegenError,
     CompilerInvariantError,
     UnsupportedFeature,
     VerificationError,
 )
-from scorch.compiler.iterator import (  # type: ignore[import-untyped]
+from scorch._core.compiler.iterator import (  # type: ignore[import-untyped]
     ModeIterator,
     collect_mode_position_arrays,
     match_mode_position_access,
     match_mode_position_begin,
     match_mode_position_bounds,
 )
-from scorch.compiler.llir_traversal import (
+from scorch._core.compiler.llir_traversal import (
     LLIRRewriter,
     LLIRTraversalContext,
     LLIRTraversalError,
     LLIRWalker,
 )
-from scorch.compiler.parallel_marking_pass import (  # type: ignore[import-untyped]
+from scorch._core.compiler.parallel_marking_pass import (  # type: ignore[import-untyped]
     ParallelWorkspacePoolSpec,
     apply_parallel_policy,
     atomic_work_stealing_prelude,
@@ -51,11 +51,11 @@ from scorch.compiler.parallel_marking_pass import (  # type: ignore[import-untyp
     has_sparse_inner_loop,
     typed_thread_policy_factory,
 )
-from scorch.compiler.scheduler import (  # type: ignore[import-untyped]
+from scorch._core.compiler.scheduler import (  # type: ignore[import-untyped]
     Scheduler,
     regblock_force,
 )
-from scorch.compiler.torch_cpp_abi import (  # type: ignore[import-untyped]
+from scorch._core.compiler.torch_cpp_abi import (  # type: ignore[import-untyped]
     KernelTensorABI,
     ResultTensorAssembler,
     TorchCppKernelABI,
@@ -66,7 +66,7 @@ from scorch.compiler.torch_cpp_abi import (  # type: ignore[import-untyped]
     result_array_empty,
     result_array_from_vector,
 )
-from scorch.format import LevelType  # type: ignore[import-untyped]
+from scorch._core.format import LevelType  # type: ignore[import-untyped]
 from tests.test_scorch.generated_kernel_support import without_push_pop_macro
 from tests.test_scorch.result_array_support import (
     assert_helper_call,
@@ -552,7 +552,7 @@ def test_result_tensor_assembler_owns_one_frozen_abi_snapshot() -> None:
         reserve_hint_var="_reserve_hint",
     )
 
-    assert ResultTensorAssembler.__module__ == "scorch.compiler.torch_cpp_abi"
+    assert ResultTensorAssembler.__module__ == "scorch._core.compiler.torch_cpp_abi"
     assert assembler == equal
     assert hash(assembler) == hash(equal)
     assert assembler is not equal
@@ -6707,7 +6707,7 @@ def test_public_lowerer_rejects_outermost_recursive_entry() -> None:
     """Caller-supplied ``recurse=True`` previously skipped the raw-entry
     structural boundary entirely and leaked raw AttributeError."""
 
-    from scorch.compiler.compile_options import CompileOptions
+    from scorch._core.compiler.compile_options import CompileOptions
 
     options = CompileOptions.from_environment(
         environ={},
@@ -6731,8 +6731,8 @@ def test_public_lowerer_rejects_outermost_expression_roots() -> None:
     """A raw expression root has no statement boundary; a cyclic graph
     previously recursed to RecursionError through lower_IndexExpr."""
 
-    from scorch.compiler.cin import BinaryOp
-    from scorch.compiler.compile_options import CompileOptions
+    from scorch._core.compiler.cin import BinaryOp
+    from scorch._core.compiler.compile_options import CompileOptions
 
     options = CompileOptions.from_environment(
         environ={},
@@ -6755,7 +6755,7 @@ def test_stale_lowerer_reuse_takes_the_validated_boundary() -> None:
     """A second outermost call on a used lowerer must not ride the internal
     recursion bypass onto a malformed graph."""
 
-    from scorch.compiler.compile_options import CompileOptions
+    from scorch._core.compiler.compile_options import CompileOptions
 
     options = CompileOptions.from_environment(
         environ={},
@@ -6789,8 +6789,8 @@ def test_stale_lowerer_reuse_takes_the_validated_boundary() -> None:
 
 @pytest.mark.parametrize("timed", (False, True))
 def test_valid_lowerer_reuse_fails_closed_instead_of_returning_a_subtree(timed):
-    from scorch.compiler.compilation_context import CompilationContext
-    from scorch.compiler.compile_options import CompileOptions
+    from scorch._core.compiler.compilation_context import CompilationContext
+    from scorch._core.compiler.compile_options import CompileOptions
 
     options = CompileOptions.from_environment(
         environ={},
@@ -6826,7 +6826,7 @@ def test_permuted_dense_level_types_map_through_storage_order() -> None:
     """index-var level metadata must use mode_order position lookup, not the
     stored order as a logical-to-physical map (they differ at rank three)."""
 
-    from scorch.compiler.compile_options import CompileOptions
+    from scorch._core.compiler.compile_options import CompileOptions
 
     options = CompileOptions.from_environment(
         environ={},

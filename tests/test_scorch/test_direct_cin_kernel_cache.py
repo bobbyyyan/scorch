@@ -1,4 +1,4 @@
-"""A warm ``scorch.ops.lower_and_exec_cin`` call runs its kept kernel and lowers nothing.
+"""A warm ``scorch._core.ops.lower_and_exec_cin`` call runs its kept kernel and lowers nothing.
 
 The developer entry used to normalize, bind, lower, run the LLIR passes, emit, hash
 and prepare a build on every call, and only then find the module in the build cache:
@@ -6,7 +6,7 @@ and prepare a build on every call, and only then find the module in the build ca
 product before this change, against 5,697 in an earlier version, which did the same work
 with a lighter pipeline (6,270 us against 1,812 us on an AMD EPYC 9334).  It now keeps
 its kernel in the generated-kernel cache the conversions and ``spmv`` use
-(``scorch.stensor._GENERATED_KERNELS``), under a key read from the caller's statement on
+(``scorch._core.stensor._GENERATED_KERNELS``), under a key read from the caller's statement on
 every call (``cin_lowering_key``, after ``verify_cin_structure``), the result shape,
 each operand's layout and dtypes, and the options key.  These tests pin:
 
@@ -51,11 +51,11 @@ from typing import Any, Callable, List, Optional, Sequence, Tuple
 import pytest
 import torch
 
-import scorch.ops as ops  # type: ignore[import-untyped]
-import scorch.stensor as stensor_module  # type: ignore[import-untyped]
+import scorch._core.ops as ops  # type: ignore[import-untyped]
+import scorch._core.stensor as stensor_module  # type: ignore[import-untyped]
 from scorch import STensor  # type: ignore[import-untyped]
-from scorch.compiler import compile_options  # type: ignore[import-untyped]
-from scorch.compiler.cin import (  # type: ignore[import-untyped]
+from scorch._core.compiler import compile_options  # type: ignore[import-untyped]
+from scorch._core.compiler.cin import (  # type: ignore[import-untyped]
     ForAll,
     IndexVar,
     Operation,
@@ -64,20 +64,20 @@ from scorch.compiler.cin import (  # type: ignore[import-untyped]
     Where,
     Workspace,
 )
-from scorch.compiler.cin_analysis import (  # type: ignore[import-untyped]
+from scorch._core.compiler.cin_analysis import (  # type: ignore[import-untyped]
     cin_lowering_key,
     full_cin_verification,
 )
-from scorch.compiler.compilation_context import (  # type: ignore[import-untyped]
+from scorch._core.compiler.compilation_context import (  # type: ignore[import-untyped]
     CompilationContext,
 )
-from scorch.compiler.compile_options import (  # type: ignore[import-untyped]
+from scorch._core.compiler.compile_options import (  # type: ignore[import-untyped]
     CompileOptions,
 )
-from scorch.compiler.diagnostics import (  # type: ignore[import-untyped]
+from scorch._core.compiler.diagnostics import (  # type: ignore[import-untyped]
     CompileOptionsError,
 )
-from scorch.compiler.scheduler import (  # type: ignore[import-untyped]
+from scorch._core.compiler.scheduler import (  # type: ignore[import-untyped]
     Schedule,
     schedule_force,
 )
@@ -958,10 +958,10 @@ def test_a_hit_refuses_what_a_cold_call_refuses(
 _EXTENT_CHILD = """
 import torch
 
-import scorch.ops as ops
-import scorch.stensor as stensor_module
+import scorch._core.ops as ops
+import scorch._core.stensor as stensor_module
 from scorch import STensor
-from scorch.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
+from scorch._core.compiler.cin import ForAll, IndexVar, Operation, TensorAssign, TensorVar
 from scorch.exceptions import defect_code
 
 F64 = torch.float64
@@ -1363,7 +1363,7 @@ def test_the_key_costs_less_than_the_normalization_it_mirrors() -> None:
         profile.disable()
         return sum(value[1] for value in pstats.Stats(profile).stats.values())
 
-    from scorch.compiler.cin_analysis import normalize_cin
+    from scorch._core.compiler.cin_analysis import normalize_cin
 
     options = CompileOptions.from_environment()
     assert calls(lambda: cin_lowering_key(statement)) < calls(

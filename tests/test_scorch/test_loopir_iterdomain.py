@@ -11,7 +11,7 @@ import copy
 import pytest
 import torch
 
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp,
     ForAll,
     IndexVar,
@@ -19,8 +19,8 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.loop_plan import LoopPlan, verify_loop_plan
-from scorch.compiler.loopir.iterdomain import (
+from scorch._core.compiler.loop_plan import LoopPlan, verify_loop_plan
+from scorch._core.compiler.loopir.iterdomain import (
     DomainKind,
     IterationDomainError,
     analyze_iteration_domains,

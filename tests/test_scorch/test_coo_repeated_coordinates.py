@@ -32,9 +32,9 @@ import torch
 
 import scorch
 import scorch_ops
-from scorch import ops
-from scorch import storage as storage_module
-from scorch.compiler.cin import (
+from scorch._core import ops
+from scorch._core import storage as storage_module
+from scorch._core.compiler.cin import (
     BinaryOp,
     ForAll,
     IndexVar,
@@ -42,17 +42,17 @@ from scorch.compiler.cin import (
     TensorAssign,
     TensorVar,
 )
-from scorch.compiler.loopir.pipeline import execute_cin_via_loopir
+from scorch._core.compiler.loopir.pipeline import execute_cin_via_loopir
 from scorch.exceptions import (
     COALESCE_ADVICE,
     RepeatedCoordinateError,
     TensorIndexError,
     raise_if_native_coded,
 )
-from scorch.prebuilt_kernels import execute_prebuilt_binary_kernel
-from scorch.stensor import STensor
-from scorch.storage import TensorIndex
-from scorch.utils import native_resource_text
+from scorch._core.prebuilt_kernels import execute_prebuilt_binary_kernel
+from scorch._core.stensor import STensor
+from scorch._core.storage import TensorIndex
+from scorch._core.utils import native_resource_text
 from tests.test_scorch.level_array_support import logical_dense
 
 F64 = torch.float64

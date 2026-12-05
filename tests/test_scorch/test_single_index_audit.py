@@ -20,14 +20,14 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-import scorch.stensor as stensor_module
-import scorch.storage as storage_module
+import scorch._core.stensor as stensor_module
+import scorch._core.storage as storage_module
 from scorch import STensor
 from scorch.exceptions import TensorIndexError, TensorStorageError, TensorTypeError
-from scorch.layout import TensorLayout
-from scorch.stensor import _wrap_generated_result
-from scorch.storage import SparseStorage, TensorIndex, _index_components
-from scorch.utils import parse_format
+from scorch._core.layout import TensorLayout
+from scorch._core.stensor import _wrap_generated_result
+from scorch._core.storage import SparseStorage, TensorIndex, _index_components
+from scorch._core.utils import parse_format
 
 
 def ints(values, dtype=torch.int64):

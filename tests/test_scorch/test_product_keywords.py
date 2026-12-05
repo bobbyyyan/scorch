@@ -42,12 +42,12 @@ import pytest
 import torch
 
 import scorch
-from scorch import ops
-from scorch import plan as plan_mod
+from scorch._core import ops
+from scorch._core import plan as plan_mod
 from scorch.exceptions import KeywordArgumentError, ScorchError, defect_code
-from scorch.plan import plans_of
-from scorch.stensor import STensor
-from scorch.utils import parse_format
+from scorch._core.plan import plans_of
+from scorch._core.stensor import STensor
+from scorch._core.utils import parse_format
 
 UNKNOWN = "unknown_keyword_argument"
 CONFLICT = "format_keywords_conflict"
@@ -778,7 +778,7 @@ def test_out_may_overlap_an_operand_on_a_sparse_route():
 
 
 def _no_schedule_options():
-    from scorch.compiler.compile_options import CompileOptions
+    from scorch._core.compiler.compile_options import CompileOptions
 
     options = CompileOptions.from_environment()
     assert options.requested_schedule is None
@@ -786,7 +786,7 @@ def _no_schedule_options():
 
 
 def _no_schedule_context():
-    from scorch.compiler.compilation_context import CompilationContext
+    from scorch._core.compiler.compilation_context import CompilationContext
 
     options = _no_schedule_options()
     return {

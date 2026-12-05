@@ -8,7 +8,7 @@ constraints.
 
 Every candidate loop order runs through the path a user's call takes: ``spmm`` and
 ``spgemm`` through ``scorch.matmul``, the other templates through
-``scorch.ops.lower_and_exec_cin`` (the production kernel builder, loader and argument
+``scorch._core.ops.lower_and_exec_cin`` (the production kernel builder, loader and argument
 binding). Each runtime is the kernel's own (``time_dict["eval_time"]``). Every call's
 result, each warmup and each timed call, is checked against a float64 reference after
 the call returns, outside the kernel's timed interval, within the float32 rounding
@@ -153,7 +153,7 @@ if str(SRC_DIR) not in sys.path:
 
 from scorch import STensor
 import scorch
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     ForAll,
     IndexStmt,
     IndexVar,
@@ -162,10 +162,10 @@ from scorch.compiler.cin import (
     TensorVar,
     Where,
 )
-from scorch.compiler.scheduler import Scheduler, _CostModelConstants
+from scorch._core.compiler.scheduler import Scheduler, _CostModelConstants
 from scorch.exceptions import KernelBuildError, defect_code
-from scorch import ops as scorch_ops
-from scorch.ops import lower_and_exec_cin
+from scorch._core import ops as scorch_ops
+from scorch._core.ops import lower_and_exec_cin
 
 LOOP_VARS: Tuple[str, str, str] = ("i", "j", "k")
 LOOP_PERMUTATIONS: Tuple[Tuple[str, str, str], ...] = tuple(

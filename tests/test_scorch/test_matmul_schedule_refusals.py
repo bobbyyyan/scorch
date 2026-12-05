@@ -24,19 +24,19 @@ import pytest
 import torch
 
 import scorch
-from scorch import ops, stensor, utils
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.diagnostics import (
+from scorch._core import ops, stensor, utils
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.diagnostics import (
     CompileOptionsError,
     ScheduleNotThreadedThroughSpMVError,
 )
-from scorch.compiler.scheduler import Schedule, schedule_force
+from scorch._core.compiler.scheduler import Schedule, schedule_force
 from scorch.exceptions import (
     ScheduleWithoutSparseOperandError,
     ScorchError,
     UnsupportedScheduleError,
 )
-from scorch.stensor import STensor
+from scorch._core.stensor import STensor
 from tests.test_scorch.level_array_support import stored
 
 DENSE_TEXT = "Explicit compiler schedules currently require a sparse operand"

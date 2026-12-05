@@ -15,7 +15,7 @@ from dataclasses import replace
 import pytest
 import torch
 
-from scorch.compiler.cin import (
+from scorch._core.compiler.cin import (
     BinaryOp as CINBinaryOp,
     ForAll,
     IndexStmt,
@@ -27,24 +27,24 @@ from scorch.compiler.cin import (
     Where,
     Workspace,
 )
-from scorch.compiler.compilation_context import (
+from scorch._core.compiler.compilation_context import (
     CompilationContext,
     CompilationContextError,
     CompilerStageId,
 )
-from scorch.compiler.compile_options import CompileOptions
-from scorch.compiler.diagnostics import VerificationError
+from scorch._core.compiler.compile_options import CompileOptions
+from scorch._core.compiler.diagnostics import VerificationError
 from scorch.exceptions import CompileSpecError
-from scorch.compiler.loopir.oracle import run_program
-from scorch.compiler.loopir.pipeline import (
+from scorch._core.compiler.loopir.oracle import run_program
+from scorch._core.compiler.loopir.pipeline import (
     compare_generated_sources,
     compile_cin_via_loopir,
     execute_cin_via_loopir,
     execute_shadow,
     legacy_generated_cpp,
 )
-from scorch.format import TensorFormat
-from scorch.stensor import STensor
+from scorch._core.format import TensorFormat
+from scorch._core.stensor import STensor
 
 from tests.test_scorch.loopir_executed_programs import (
     assert_program_matches_pytorch,
@@ -169,7 +169,7 @@ def test_runtime_entries_reject_non_stensor_args_without_descriptor_access(
 ):
     """A hostile later operand is rejected before any operand property read."""
 
-    from scorch.ops import lower_and_exec_cin
+    from scorch._core.ops import lower_and_exec_cin
 
     reads = 0
 
@@ -196,7 +196,7 @@ def test_runtime_entries_reject_non_stensor_args_without_descriptor_access(
 def test_runtime_entries_wrap_forged_exact_stensor_state(entry_name):
     """Exact-class forgeries fail as public compile specifications."""
 
-    from scorch.ops import lower_and_exec_cin
+    from scorch._core.ops import lower_and_exec_cin
 
     forged = object.__new__(STensor)
     args = (
@@ -213,7 +213,7 @@ def test_runtime_entries_wrap_forged_exact_stensor_state(entry_name):
 def test_runtime_surplus_hostile_operand_is_not_inspected(entry_name):
     """Normalized CIN arity wins before any surplus operand inspection."""
 
-    from scorch.ops import lower_and_exec_cin
+    from scorch._core.ops import lower_and_exec_cin
 
     reads = 0
 
@@ -293,7 +293,7 @@ def _keep_direct_add_kernel(ops_module, options):
     served the kept kernel (``_bind_direct_cin_hit``).
     """
 
-    import scorch.stensor as stensor_module
+    import scorch._core.stensor as stensor_module
 
     ops_module.lower_and_exec_cin(
         build_elementwise(Operation.ADD),
@@ -318,7 +318,7 @@ def test_post_relayout_snapshot_failure_makes_context_terminal(
     (fresh_kernel_caches), so neither depends on what an earlier test kept.
     """
 
-    import scorch.ops as ops_module
+    import scorch._core.ops as ops_module
 
     options = CompileOptions.from_environment()
     if entry_name == "legacy_kept":
@@ -375,7 +375,7 @@ def test_direct_relayout_failure_makes_context_terminal(
     kernel caches start empty (fresh_kernel_caches), so neither depends on what an
     earlier test kept."""
 
-    import scorch.ops as ops_module
+    import scorch._core.ops as ops_module
 
     options = CompileOptions.from_environment()
     if kernel == "kept":
@@ -433,7 +433,7 @@ def test_runtime_rejects_forged_dense_storage_cardinality():
 def test_direct_result_rank_failure_precedes_metadata_and_lowering(monkeypatch):
     """Direct execution validates its one-result format contract in-stage."""
 
-    import scorch.ops as ops_module
+    import scorch._core.ops as ops_module
 
     options = CompileOptions.from_environment()
     context = CompilationContext(options)
@@ -475,7 +475,7 @@ def test_direct_result_rank_failure_precedes_metadata_and_lowering(monkeypatch):
 def test_direct_result_contract_ignores_workspace_results(monkeypatch):
     """One external result remains valid when a Where also writes a workspace."""
 
-    import scorch.ops as ops_module
+    import scorch._core.ops as ops_module
 
     class AcceptedWorkspaceResult(Exception):
         pass
@@ -525,7 +525,7 @@ def test_direct_runtime_late_format_mismatch_precedes_relayout_and_cin_mutation(
 ):
     """All operands validate before relayout or compiler-owned metadata writes."""
 
-    import scorch.ops as ops_module
+    import scorch._core.ops as ops_module
 
     i, j = IndexVar("i"), IndexVar("j")
     a = TensorVar("A", fmt="dd")
@@ -650,7 +650,7 @@ def test_matmul_float64_executes_and_matches_oracle():
 
 
 def _reduce_out_options(regblock_enabled):
-    from scorch.compiler.scheduler import Schedule
+    from scorch._core.compiler.scheduler import Schedule
 
     return replace(
         CompileOptions.from_environment().with_regblock_enabled(regblock_enabled),
@@ -671,7 +671,7 @@ def test_reduce_out_matmul_matches_legacy_bytes_and_execution(regblock_enabled):
     route and match the PyTorch reference.
     """
 
-    from scorch.ops import lower_and_exec_cin
+    from scorch._core.ops import lower_and_exec_cin
 
     torch.manual_seed(26)
     options = _reduce_out_options(regblock_enabled)
@@ -784,10 +784,10 @@ def test_a_rank_six_dense_reduce_out_matches_pytorch_on_both_compilers(
     kernels are executed here against float64 ``torch.einsum``.
     """
 
-    from scorch.compiler.loopir.pipeline import legacy_generated_cpp
-    from scorch.compiler.scheduler import Schedule, Scheduler
-    from scorch.ops import lower_and_exec_cin
-    from scorch.stensor import STensor
+    from scorch._core.compiler.loopir.pipeline import legacy_generated_cpp
+    from scorch._core.compiler.scheduler import Schedule, Scheduler
+    from scorch._core.ops import lower_and_exec_cin
+    from scorch._core.stensor import STensor
 
     def build() -> IndexStmt:
         a, b, c, d, e, f = (IndexVar(name) for name in "abcdef")
@@ -962,7 +962,7 @@ def test_former_sparse_workspace_seam_cells_match_pytorch(
     from tests.test_scorch.test_loopir_dense_below_compressed_target import (
         assert_statement_matches_pytorch,
     )
-    from scorch.compiler.scheduler import Schedule
+    from scorch._core.compiler.scheduler import Schedule
 
     if family == "mixed_level_dense_axis_reduction":
         i, j, k = IndexVar("i"), IndexVar("j"), IndexVar("k")
@@ -1043,7 +1043,7 @@ def test_doubly_compressed_sparse_workspace_compiles_through_the_target(
     ``test_loopir_sparse_workspace_target.py``.
     """
 
-    from scorch.compiler.scheduler import Schedule
+    from scorch._core.compiler.scheduler import Schedule
 
     cin = _build_boundary_cin(
         "ss",
@@ -1113,7 +1113,7 @@ def test_loopir_stage_timing_is_recorded():
 def test_partial_target_failure_preserves_pass_prefix_and_retires_context(
     monkeypatch,
 ):
-    from scorch.compiler.llir_pass_manager import LLIRPassManager
+    from scorch._core.compiler.llir_pass_manager import LLIRPassManager
 
     options = CompileOptions.from_environment()
     context = CompilationContext(options)
@@ -1149,7 +1149,7 @@ def test_partial_target_failure_preserves_pass_prefix_and_retires_context(
 
 
 def test_source_comparison_resolves_environment_options_once(monkeypatch):
-    from scorch.compiler.loopir.pipeline import compare_generated_sources
+    from scorch._core.compiler.loopir.pipeline import compare_generated_sources
 
     options = CompileOptions.from_environment()
     calls = 0
@@ -1177,8 +1177,8 @@ def test_source_comparison_resolves_environment_options_once(monkeypatch):
 def test_pipeline_preflights_caller_cin_once(monkeypatch, scheduled):
     """Private normalized roots reuse their proven structural boundary."""
 
-    import scorch.compiler.cin_analysis as cin_analysis_module
-    from scorch.compiler.scheduler import Schedule
+    import scorch._core.compiler.cin_analysis as cin_analysis_module
+    from scorch._core.compiler.scheduler import Schedule
 
     original = cin_analysis_module._preflight_cin_structure
     calls = 0
@@ -1231,7 +1231,7 @@ def test_source_comparison_ignores_nonsemantic_legacy_metadata():
 def test_pipeline_fails_closed_on_unsupported_unary_expression():
     """Unary CIN reaches the LoopIR boundary without visitor recursion."""
 
-    from scorch.compiler.loopir.lower_cin import LoopIRLoweringError
+    from scorch._core.compiler.loopir.lower_cin import LoopIRLoweringError
 
     i = IndexVar("i")
     operand = TensorVar("A", fmt="d")
@@ -1254,7 +1254,7 @@ def test_pipeline_fails_closed_on_unsupported_unary_expression():
 def test_pipeline_root_assignment_reaches_unsupported_statement_boundary():
     """A root result access is not misclassified as a runtime input."""
 
-    from scorch.compiler.loopir.lower_cin import LoopIRLoweringError
+    from scorch._core.compiler.loopir.lower_cin import LoopIRLoweringError
 
     scalar_format = TensorFormat()
     operand = TensorVar("A", fmt=scalar_format)
@@ -1306,7 +1306,7 @@ def test_direct_execution_preserves_safe_sequence_result_shapes(
 ):
     """The direct public helper accepts safe Sequence shapes before planning."""
 
-    import scorch.ops as ops_module
+    import scorch._core.ops as ops_module
 
     class AcceptedShape(Exception):
         pass
@@ -1341,7 +1341,7 @@ def test_direct_execution_preserves_safe_sequence_result_shapes(
 def test_direct_execution_rejects_unbounded_safe_sequence_rank(shape):
     """Safe built-ins still fail in bounded time above the ABI rank limit."""
 
-    from scorch.ops import lower_and_exec_cin
+    from scorch._core.ops import lower_and_exec_cin
 
     with pytest.raises(CompileSpecError, match="rank"):
         lower_and_exec_cin(
@@ -1355,7 +1355,7 @@ def test_direct_execution_rejects_unbounded_safe_sequence_rank(shape):
 def test_runtime_metadata_late_format_mismatch_is_atomic():
     """Compile-only format validation completes before any tensor metadata bind."""
 
-    from scorch.compiler.loopir.pipeline import _bind_runtime_metadata
+    from scorch._core.compiler.loopir.pipeline import _bind_runtime_metadata
 
     cin = build_elementwise(Operation.ADD)
     rhs = cin.get_rhs_tensor_vars()
@@ -1417,7 +1417,7 @@ def test_legacy_source_rejects_hostile_result_shape_without_iteration(
 ):
     """Legacy source generation reaches the shared exact-shape boundary."""
 
-    from scorch.compiler.scheduler import Schedule
+    from scorch._core.compiler.scheduler import Schedule
 
     reads = 0
 
@@ -1455,7 +1455,7 @@ def test_legacy_source_rejects_hostile_result_shape_without_iteration(
 def test_legacy_execution_rejects_unrepresentable_runtime_shape_before_codegen():
     """The production ABI never renders an out-of-range shape literal."""
 
-    from scorch.ops import lower_and_exec_cin
+    from scorch._core.ops import lower_and_exec_cin
 
     i = IndexVar("i")
     operand = TensorVar("A", fmt="d")
@@ -1473,7 +1473,7 @@ def test_legacy_execution_rejects_unrepresentable_runtime_shape_before_codegen()
 def test_legacy_execution_rejects_hostile_result_shape_without_iteration():
     """The direct legacy execution entry never pre-consumes forged shapes."""
 
-    from scorch.ops import lower_and_exec_cin
+    from scorch._core.ops import lower_and_exec_cin
 
     reads = 0
 
@@ -1498,7 +1498,7 @@ def test_legacy_execution_rejects_hostile_result_shape_without_iteration():
 
 
 def test_shadow_routes_one_exact_options_snapshot(monkeypatch):
-    import scorch.ops as ops_module
+    import scorch._core.ops as ops_module
 
     options = replace(CompileOptions.from_environment(), emit_comments=False)
     original = ops_module.lower_and_exec_cin
@@ -1522,7 +1522,7 @@ def test_shadow_routes_one_exact_options_snapshot(monkeypatch):
 
 
 def test_legacy_stage_sequence_never_contains_loopir_stages():
-    from scorch.compiler.loopir.pipeline import legacy_generated_cpp
+    from scorch._core.compiler.loopir.pipeline import legacy_generated_cpp
 
     options = CompileOptions.from_environment()
     cin = build_elementwise(Operation.ADD)
@@ -1540,7 +1540,7 @@ def test_legacy_stage_sequence_never_contains_loopir_stages():
         CompilerStageId.CIN_TO_LOOPIR_LOWERING,
         CompilerStageId.LOOPIR_TO_LLIR_LOWERING,
     }
-    import scorch.ops as ops_module
+    import scorch._core.ops as ops_module
 
     source = open(ops_module.__file__).read()
     for stage in loopir_stages:
@@ -1561,8 +1561,8 @@ def test_requested_schedules_route_through_the_strangler_entry():
     line more, and ``test_the_dense_matmul_requested_in_ijk_order_matches_pytorch``
     runs it."""
 
-    from scorch.compiler.diagnostics import InvalidSchedule
-    from scorch.compiler.scheduler import Schedule, schedule_force
+    from scorch._core.compiler.diagnostics import InvalidSchedule
+    from scorch._core.compiler.scheduler import Schedule, schedule_force
 
     options = CompileOptions.from_environment(
         requested_schedule=Schedule(loop_order=["i", "j"])
@@ -1658,7 +1658,7 @@ def test_the_dense_matmul_requested_in_ijk_order_matches_pytorch(arm):
 
 # -- Phase-5 sparse families: compiled execution differentials ----------------
 
-from scorch.compiler.loopir.levels import CsrMatrix  # noqa: E402
+from scorch._core.compiler.loopir.levels import CsrMatrix  # noqa: E402
 
 
 def sparse_stensor(tensor, name):
@@ -2058,7 +2058,7 @@ def test_panel_scheduled_stage_timing_is_recorded():
     """A panel schedule owns the full scheduled stage sequence, including
     the LoopIR schedule-application stage, and the managed pass records."""
 
-    from scorch.compiler.scheduler import Schedule, TileSpec
+    from scorch._core.compiler.scheduler import Schedule, TileSpec
 
     i, j, k = IndexVar("i"), IndexVar("j"), IndexVar("k")
     a = TensorVar("A", fmt="ds")
@@ -2261,7 +2261,7 @@ _LAYOUT_FAMILIES = {
 def test_permuted_dense_layout_byte_parity(family, regblock_enabled):
     """Every admitted permuted-layout cell is byte-identical to legacy."""
 
-    from scorch.compiler.scheduler import Schedule
+    from scorch._core.compiler.scheduler import Schedule
 
     result_spec, operand_specs, nest, op, dtype, overrides = _LAYOUT_FAMILIES[family]
     dims = dict(_LAYOUT_DIMS)
@@ -2340,7 +2340,7 @@ def test_permuted_layout_execution_and_oracle_agree():
     the transposed activation program.
     """
 
-    from scorch.compiler.scheduler import Schedule
+    from scorch._core.compiler.scheduler import Schedule
 
     torch.manual_seed(20260728)
     batch, rows, reduction, free = 3, 4, 6, 5

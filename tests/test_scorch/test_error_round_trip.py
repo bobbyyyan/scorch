@@ -33,8 +33,8 @@ from typing import Callable, Dict, List
 import pytest
 
 import scorch
-from scorch.compiler.loopir.verifier import LoopIRDefect, LoopIRVerificationError
-from scorch.compiler.diagnostics import (
+from scorch._core.compiler.loopir.verifier import LoopIRDefect, LoopIRVerificationError
+from scorch._core.compiler.diagnostics import (
     CodegenError,
     CompileOptionsDiagnostic,
     CompileOptionsError,
@@ -55,7 +55,7 @@ from scorch.exceptions import (
     ShapeCapacityKernelError,
     defect_code,
 )
-from scorch.format import TensorFormat
+from scorch._core.format import TensorFormat
 
 # The directory the scorch under test was imported from, for the other process.
 _SOURCE_ROOT = str(Path(scorch.__file__).resolve().parents[1])
