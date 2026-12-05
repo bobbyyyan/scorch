@@ -1,11 +1,11 @@
 """Every refusal Scorch raises names its defect with a code, read by ``defect_code``.
 
-dennis's inventory (sapling job 82999) found 1,002 raise sites that reach a public entry
-point with no code: built-in ``TypeError``, ``ValueError``, ``NotImplementedError`` and
+An inventory of raise sites found 1,002 that reach a public entry point with no
+code: built-in ``TypeError``, ``ValueError``, ``NotImplementedError`` and
 ``assert`` failures, and Scorch's own classes raised with only a message.  Each now
 passes ``code="..."``: one code per cause for a refusal a caller can meet (invalid input,
 an unsupported request, a failed build) and one per family of checks for an internal
-invariant (classification in /scratch/bobby/emb0038/classify on sapling).  A built-in
+invariant.  A built-in
 is raised as its Scorch variant, still that built-in, so an ``except`` clause written
 for it catches it as before.  ``test_every_refusal_has_a_code.py`` holds the line
 statically; this file checks the classes, the reader and a sample of public refusals.

@@ -21,10 +21,6 @@ Mechanism recap (derived + measured earlier):
 """
 from __future__ import annotations
 import os, sys, time, math, statistics, csv as csvmod, platform, subprocess
-# redwood-only HOME/MPLCONFIGDIR forcing (harmless if the dir is absent, e.g. M5)
-if os.path.isdir("/scratch/bobbyy"):
-    os.environ.setdefault("HOME", "/scratch/bobbyy")
-    os.environ.setdefault("MPLCONFIGDIR", "/scratch/bobbyy/.mplcache")
 import numpy as np, scipy.sparse, scipy.io, torch
 os.environ["PATH"] = os.path.dirname(sys.executable) + os.pathsep + os.environ.get("PATH", "")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -42,7 +38,7 @@ def _detect_llc():
         # Apple hides SLC; M5 Max SLC is large. Default 24MB (fit empirically in
         # Phase A); can override with SCORCH_LLC_BYTES.
         return 24 * 1024 * 1024
-    # Linux: read L3 from sysfs, else 36MB (redwood i9-14900K)
+    # Linux: read L3 from sysfs, else 36MB, the L3 of an Intel Core i9-14900K
     try:
         for idx in range(0, 8):
             base = f"/sys/devices/system/cpu/cpu0/cache/index{idx}"
@@ -63,8 +59,8 @@ C_LLC = _detect_llc()
 # physical core (matches the E-core-recruit BW-bound production launch).
 NT = int(os.environ.get("SCORCH_TILING_NT", "0")) or (
     os.cpu_count() if platform.system() == "Darwin" else 0)
-# SuiteSparse roots to probe (redwood scratch, then M5 caches)
-SS_ROOTS = ["/scratch/suitesparse",
+# SuiteSparse directories to probe: $SCORCH_SUITESPARSE, then the local caches.
+SS_ROOTS = [*filter(None, [os.environ.get("SCORCH_SUITESPARSE")]),
             os.path.expanduser("~/.cache/scorch/ss_full_envelope"),
             os.path.expanduser("~/.cache/scorch_suitesparse")]
 

@@ -78,8 +78,8 @@ def bench_ab(call, w=3, r=15):
 
 
 def load_ss(name):
-    # portable across machines: A.m_suitesparse probes /scratch/suitesparse and
-    # the M5 caches (~/.cache/scorch/ss_full_envelope, ~/.cache/scorch_suitesparse).
+    # portable across machines: A.m_suitesparse probes $SCORCH_SUITESPARSE and the
+    # local caches (~/.cache/scorch/ss_full_envelope, ~/.cache/scorch_suitesparse).
     return A.m_suitesparse(name)
 
 

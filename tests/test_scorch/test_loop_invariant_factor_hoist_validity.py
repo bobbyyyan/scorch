@@ -330,8 +330,8 @@ def test_three_factor_reduction_matches_float64_einsum(
 
 # -- not valid: a factor of the outer of two reduction loops -------------------
 #
-# From the independent review of a20fe61 (/Users/bobby/loopir-review, finding
-# 1).  The first test compiles nothing; the second compiles kernels.
+# Found by an independent code review.  The first test compiles nothing; the second
+# compiles kernels.
 
 
 def _dense_row_two_loop_reduction(dtype: torch.dtype) -> ForAll:

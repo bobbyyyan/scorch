@@ -3,8 +3,7 @@
 A sparse result can be assembled in more than one way, and which way is fastest
 depends on the operands' formats and density rather than on which compiler class
 happens to host the program.  Four strategies exist, each measured best in a
-region of its own
-(``~/.cache/scorch-codex/assembly-strategy/DESIGN.md`` collects the receipts):
+region of its own:
 
 ``single_pass_serial``
     One traversal appending into ``std::vector``.  Fastest at one thread and at

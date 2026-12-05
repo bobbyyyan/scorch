@@ -4,11 +4,9 @@ A program that reduces into a sparse result accumulates through a workspace
 keyed by coordinate, and more than one structure can hold that accumulation.
 Two exist here, and which one is faster depends on the density and on the
 receiver's compressed extent rather than on which compiler layer happens to
-declare it -- measured over 64 configurations in
-``~/.cache/scorch-codex/workspace-confound/`` and summarized in review section
-67.3: the swap alone moves the emitted kernel's runtime between 0.872x and
-1.574x, it changes SIGN with density, and it is outside its own same-binary A/A
-floor on 56 of those 64.
+declare it -- measured over 64 configurations: the swap alone moves the emitted
+kernel's runtime between 0.872x and 1.574x, it changes SIGN with density, and it
+is outside its own same-binary A/A noise floor on 56 of those 64.
 
 ``coordinate_list``
     The keys inserted are recorded as a list, and the drain reads them in sorted

@@ -181,9 +181,9 @@ def test_float32_row_scaled_reduction_matches_einsum_at_float32_precision(
 
 # -- an exact case: the factor keeps its low bits (compiles kernels) -----------
 #
-# From the independent review of a20fe61 (/Users/bobby/loopir-review, finding
-# 2).  The sum has two terms and one factor, every operation is exact in
-# float64, and the factor differs from 1 only below single precision.
+# Found by an independent code review.  The sum has two terms and one factor,
+# every operation is exact in float64, and the factor differs from 1 only below
+# single precision.
 
 
 def _row_scaled_sum(dtype: torch.dtype) -> ForAll:

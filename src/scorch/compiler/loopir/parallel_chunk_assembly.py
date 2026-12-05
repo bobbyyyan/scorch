@@ -6,11 +6,11 @@ that use it emit a SERIAL kernel where the legacy pipeline emits a parallel
 two-phase one -- and the legacy kernel wins by up to 2.8x on the shapes where
 its own ``scorch_nthreads`` gate opens.
 
-The measured decomposition (``~/.cache/scorch-codex/ttm-density-mechanism/``)
-says that gap is 100% parallelism and 0% allocation strategy: with legacy's two
-``#pragma omp parallel for`` lines deleted and nothing else changed, the typed
-single pass is 1.18-1.47x FASTER than legacy's serial two-pass, because legacy's
-counting pass costs it more than vector growth costs the single pass.  Adopting
+Measured part by part, that gap is 100% parallelism and 0% allocation strategy:
+with legacy's two ``#pragma omp parallel for`` lines deleted and nothing else
+changed, the typed single pass is 1.18-1.47x FASTER than legacy's serial
+two-pass, because legacy's counting pass costs it more than vector growth costs
+the single pass.  Adopting
 the two-phase strategy would therefore surrender a real advantage to buy
 parallelism.  This module buys the parallelism and keeps the advantage.
 

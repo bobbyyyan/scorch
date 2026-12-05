@@ -28,9 +28,6 @@ import statistics
 import sys
 import time
 
-if os.path.isdir("/scratch/bobbyy"):
-    os.environ.setdefault("HOME", "/scratch/bobbyy")
-    os.environ.setdefault("MPLCONFIGDIR", "/scratch/bobbyy/.mplcache")
 
 import numpy as np
 import scipy.sparse
@@ -77,7 +74,7 @@ class PerfCtl:
 # --------------------------------------------------------------------------- #
 # matrices
 # --------------------------------------------------------------------------- #
-MCACHE = os.environ.get("SCORCH_MCACHE", "/scratch/bobbyy/spmm-beat-mkl/mcache")
+MCACHE = os.environ.get("SCORCH_MCACHE", os.path.expanduser("~/.cache/scorch/mcache"))
 
 
 def load_matrix(spec):

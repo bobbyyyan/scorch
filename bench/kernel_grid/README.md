@@ -1,20 +1,17 @@
 # Runtime grid for kernels whose C++ changed
 
-Bobby's rule (2026-10-11 and 2026-10-12): a kernel whose emitted C++ changed ships when it is
-strictly correct and its measured runtime is neutral-or-better than the kernel it replaces,
-on a shape / density / dtype / format grid, on two hosts, judged against same-binary A/A
-noise. A kernel that was wrong before owes no timing, because there is no correct old kernel
-to compare against.
+The project's rule: a kernel whose emitted C++ changed ships when it is strictly correct and
+its measured runtime is neutral-or-better than the kernel it replaces, on a shape / density /
+dtype / format grid, on two hosts, judged against same-binary A/A noise. A kernel that was
+wrong before owes no timing, because there is no correct old kernel to compare against.
 
-The pairs (program, element type) that owe this grid for the merge of 2026-10-12 come from
-mlsys's lists in `~/.cache/scorch-codex/changed-shipped-7ac70f2-nc0740/` and
-`~/.cache/scorch-codex/cnonempty-nc0740/`. They are collected, with each program's
-expression and formats, into `~/.cache/scorch-codex/merge-grid/pairs.json` (306 pairs):
+The input is a `pairs.json` listing pairs (program, element type), each with the program's
+expression and formats. The grid was first run for 306 pairs:
 
-- 146 pairs whose shipped C++ changed from 7ac70f2 to the merge tree, where the 7ac70f2 kernel
-  was correct on every run (comparison "shipped change");
+- 146 pairs whose shipped C++ changed between two versions of the compiler, where the older
+  version's kernel was correct on every run (comparison "shipped change");
 - 159 pairs where the new compiler's C++ declares `C_nonempty` (comparison "new compiler",
-  against the merge tree's shipped kernel, and against 7ac70f2's beside it);
+  against the newer version's shipped kernel, and against the older version's beside it);
 - 1 pair in both lists (`SDDMM ss x dd x dd -> ds`, float64), timed with all three kernels in
   one interleaved run.
 
@@ -56,7 +53,7 @@ two input families: the operands as drawn, and the same operands with the first 
 slices along the first mode of every operand with a compressed level emptied (from extent 3),
 and the middle slice too from extent 5 (below that the middle is kept, or a six-index operand
 of extent 3 would store nothing).  A kernel is correct only when it is correct on both.  The empty-row family is the
-one timed, because real matrices have empty rows; it is the class of the 7ac70f2 defect in
+one timed, because real matrices have empty rows; it is the class of an earlier defect in
 `MM ss x dd -> ds` and `SDDMM ss x dd x dd -> ds`.  `analyze.py` names the failing family.
 
 ## Decision rule, fixed before any run
@@ -81,4 +78,4 @@ one timed, because real matrices have empty rows; it is the class of the 7ac70f2
   with a ratio between 1.6 and 2.4 in every cell. If it does not, the run measured nothing and
   no verdict in it stands.
 
-Both hosts: the M5 Max (ARM) and mkt1 (AMD EPYC 9334, x86).
+Both hosts: an Apple M5 Max (ARM) and a two-socket AMD EPYC 9334 (x86).

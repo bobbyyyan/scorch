@@ -100,10 +100,10 @@ from tests.test_scorch.test_loopir_operand_conversions import EXTENT, stored_cel
 Operand = Tuple[str, str, str]
 Case = Tuple[List[Operand], str, str]
 
-# The driving input is listed first.  The cause table's COO-result programs
-# (``~/.cache/scorch-codex/new-vs-shipped-runtime-2026-10-12/m5e_t``) and the
-# shapes around them: COO, compressed, CSR, row-compressed and dense drivers;
-# dense and sparse reduction operands, and two of them merged.
+# The driving input is listed first.  The COO-result programs whose runtime was
+# compared between the two compilers, and the shapes around them: COO, compressed,
+# CSR, row-compressed and dense drivers; dense and sparse reduction operands, and
+# two of them merged.
 DRIVEN: List[Case] = [
     ([("A", "oo", "ij"), ("B", "dd", "ik")], "ij", "oo"),
     ([("A", "oo", "ij"), ("B", "dd", "ik"), ("D", "dd", "jk")], "ij", "oo"),

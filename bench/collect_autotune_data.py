@@ -45,10 +45,6 @@ import random
 import csv as csvmod
 import platform
 
-# redwood-only HOME/MPLCONFIGDIR forcing (harmless if the dir is absent, e.g. M5)
-if os.path.isdir("/scratch/bobbyy"):
-    os.environ.setdefault("HOME", "/scratch/bobbyy")
-    os.environ.setdefault("MPLCONFIGDIR", "/scratch/bobbyy/.mplcache")
 
 import numpy as np
 import scipy.sparse
@@ -64,7 +60,8 @@ from scorch import tiling as T  # noqa: E402  (reuse the production selector hel
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
-SS_ROOTS = ["/scratch/suitesparse",
+# SuiteSparse directories to probe: $SCORCH_SUITESPARSE, then the local caches.
+SS_ROOTS = [*filter(None, [os.environ.get("SCORCH_SUITESPARSE")]),
             os.path.expanduser("~/.cache/scorch/ss_full_envelope"),
             os.path.expanduser("~/.cache/scorch_suitesparse")]
 

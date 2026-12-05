@@ -53,8 +53,8 @@ from scorch.prebuilt_kernels import (  # noqa: E402
 _ops = tiling._ops
 
 SS_DIRS = [
+    *filter(None, [os.environ.get("SCORCH_SUITESPARSE")]),
     os.path.expanduser("~/.cache/scorch/ss_full_envelope"),
-    os.path.expanduser("~/.cache/scorch/ss_redwood_panel"),
     os.path.expanduser("~/.cache/scorch_suitesparse"),
 ]
 

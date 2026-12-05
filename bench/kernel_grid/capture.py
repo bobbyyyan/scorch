@@ -52,10 +52,10 @@ Operand values are 0.5 + uniform(0, 1) in float64, then cast; the seed is derive
 pair's name and the cell, so every tree and every variant sees the same values.  In the
 ``empty_rows`` family, which is timed, every operand with a compressed level also has its
 first and last slices along its first mode empty (from extent 3), and the middle one too from
-extent 5, so every cell holds empty rows and no operand is emptied entirely (7ac70f2 sized a
+extent 5, so every cell holds empty rows and no operand is emptied entirely (an earlier version sized a
 CSR result's rows by a DCSR operand's stored rows; a fill of 0.55 alone almost never leaves a
 row empty).  Operands are
-built from level arrays made with PyTorch (``sparse_levels``, as in execute_frontier_v9.py), or
+built from level arrays made with PyTorch (``sparse_levels``), or
 by the library for coordinate layouts (``STensor.from_coo``), so no conversion kernel runs
 before the call under test unless the call itself chooses one.
 """
@@ -153,7 +153,7 @@ for _name in ("scorch.ops", "scorch.stensor"):
         _module._load_validated_prepared_kernel = _recording_load
 
 # The program einsum hands to its scheduler, deep-copied before the call rebinds operand
-# orders (the new compiler's input; as in mlsys's front-door census).
+# orders (the new compiler's input).
 from scorch.compiler.scheduler import Scheduler  # noqa: E402
 
 OPERAND_NAMES = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"

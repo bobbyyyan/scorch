@@ -41,7 +41,7 @@ It also records what the selector DECIDED at each level (route + tile params) an
 cheap structural features that decision was made from, so the numbers can be read
 next to the mechanism.
 
-Usage (redwood, isolated pinned tree):
+Usage (a tree of your choice on the path):
   PYTHONPATH=<tree>/src python bench/bench_spmm_vs_mkl.py \
       --group main --ns 32 128 512 --reps 15 --csv out.csv
 """
@@ -58,11 +58,6 @@ import statistics
 import sys
 import time
 
-# redwood-only HOME/MPLCONFIGDIR forcing (harmless elsewhere)
-if os.path.isdir("/scratch/bobbyy"):
-    os.environ.setdefault("HOME", "/scratch/bobbyy")
-    os.environ.setdefault("MPLCONFIGDIR", "/scratch/bobbyy/.mplcache")
-
 import numpy as np
 import scipy.io
 import scipy.sparse
@@ -76,8 +71,9 @@ from scorch import tiling  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 
+# SuiteSparse directories to probe: $SCORCH_SUITESPARSE, then the local caches.
 SS_ROOTS = [
-    "/scratch/suitesparse",
+    *filter(None, [os.environ.get("SCORCH_SUITESPARSE")]),
     os.path.expanduser("~/.cache/scorch/ss_full_envelope"),
     os.path.expanduser("~/.cache/scorch_suitesparse"),
 ]
@@ -85,7 +81,6 @@ SS_ROOTS = [
 # Where the GNN graph data lives. We only ever READ from these.
 DATA_ROOTS = [
     os.path.join(REPO, "data"),
-    "/scratch/bobbyy/scorch/data",
 ]
 
 

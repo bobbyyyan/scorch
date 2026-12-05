@@ -252,9 +252,11 @@ print(f"\nOpenMP vs TBB SpMM Benchmark (k={K}, warmup={WARMUP}, repeats={REPEATS
 print(f"{'Matrix':20s} {'NNZ':>12s} {'MKL':>8s} {'OMP':>8s} {'TBB-auto':>8s} {'TBB-simp':>8s} {'TBB-affi':>8s} {'TBB-fine':>8s}  {'Best':>10s}")
 print("-" * 110)
 
+# A SuiteSparse directory laid out as <name>/<name>.mtx.
+SUITESPARSE = os.environ.get("SCORCH_SUITESPARSE", "suitesparse")
 for name in MATRICES:
     try:
-        mat = scipy.io.mmread(f"/scratch/suitesparse/{name}/{name}.mtx")
+        mat = scipy.io.mmread(f"{SUITESPARSE}/{name}/{name}.mtx")
     except FileNotFoundError:
         continue
     csr = scipy.sparse.csr_matrix(mat, dtype=np.float32)

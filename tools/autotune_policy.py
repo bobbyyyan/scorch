@@ -1,12 +1,12 @@
 #!/usr/bin/env python
-"""Per-host autotune (ADVISORY) for scorch's OpenMP parallel policy (Phase 4b/4d).
+"""Per-host autotune (ADVISORY) for scorch's OpenMP parallel policy.
 
 Measures THIS build machine across a threads x chunk grid and REPORTS the policy
 constants that best fit its cores. It is **advisory-first**: by default it writes
 nothing and changes no build — you read the report and decide. Pass ``--adopt`` to
 opt in to writing ``src/scorch/csrc/scorch_policy_tuned.h`` (gitignored) and a clean build.
 When no tuned header is present (CI, cross-compile, plain ``pip install``, or you
-never ran ``--adopt``), the redwood-tuned defaults baked into
+never ran ``--adopt``), the defaults tuned on an Intel Core i9-14900K and baked into
 ``src/scorch/csrc/scorch_policy.h`` apply and everything still compiles — the tuned header is
 optional and always removable (delete it to revert).
 
@@ -27,16 +27,17 @@ faithfully predictable from a panel measured on one host:
 So ``--adopt`` by DEFAULT tunes ONLY the machine-intrinsic CHUNK-shape knobs
 (``SCORCH_CHUNKS_PER_THREAD`` / ``SCORCH_CHUNK_MIN`` / ``SCORCH_CHUNK_MAX``): they
 set the load-balance grain GIVEN a thread count, are CPU cache/core-intrinsic, and a
-panel measures them faithfully — they DID transfer in Phase 4b. The work GRAINS and
+panel measures them faithfully — they DID transfer in an earlier experiment. The
+work GRAINS and
 ``SCORCH_ROWS_PER_THREAD`` (rpt sets the thread cap nt=rows/rpt — a thread-COUNT
 knob) are FROZEN to their shipped, 1714-validated defaults.
 
 Tuning the grains / rpt is opt-in via ``--tune-grains`` and prints a loud warning:
 a panel — even a big real-SuiteSparse one — does NOT predict the full collection for
-a thread-count change. In Phase 4c a work-plateau FORM won a 47-matrix
-distribution-weighted redwood panel (gmean 3.68->4.10, 0 non-tiny regressions) yet
-LOST the full 1714 back-to-back sweep (gmean 8.03 vs 8.39, 139 non-tiny catastrophic
-losses) — because best_nt is not a function of flop; the discriminator is matrix
+a thread-count change. In one experiment a work-plateau FORM won a 47-matrix
+distribution-weighted panel on an Intel Core i9-14900K (gmean 3.68->4.10, 0 non-tiny
+regressions) yet LOST the full 1714 back-to-back sweep (gmean 8.03 vs 8.39, 139
+non-tiny catastrophic losses) — because best_nt is not a function of flop; the discriminator is matrix
 structure a small panel can't represent. Any grain / rpt change MUST be validated
 with a full-collection back-to-back A/B before shipping — a maintainer activity, not
 an install step. Even the chunk-knob adoption is only PANEL-validated (not
@@ -55,8 +56,8 @@ Flow
    its cache, and only a process with that variable set loads it.
 2. Sweep a panel across a threads x chunk grid, BACK-TO-BACK in one process
    (never cross-time; median of repeats), recording runtime per cell. This is the
-   methodology validated on redwood — cross-time comparisons on a shared box are
-   unreliable, so we only ever compare cells measured adjacently.
+   methodology validated on an Intel Core i9-14900K — cross-time comparisons on a
+   shared box are unreliable, so we only ever compare cells measured adjacently.
 3. Offline-fit the constants: grid-search against the measured grid (each
    candidate's predicted cell -> its measured runtime) and maximise the per-matrix
    geomean speedup. By DEFAULT only the machine-intrinsic chunk-shape knobs vary
@@ -76,8 +77,8 @@ Panel: real SuiteSparse vs synthetic
 Two data sources feed the sweep:
 
   * REAL SuiteSparse matrices (preferred) — pass ``--matrices PATH`` (a dir of
-    ``<name>/<name>.mtx``; also honors env ``SCORCH_SUITESPARSE`` and auto-detects
-    ``/scratch/suitesparse``), or ``--download N`` to fetch a stratified sample if
+    ``<name>/<name>.mtx``; also honors env ``SCORCH_SUITESPARSE``), or
+    ``--download N`` to fetch a stratified sample if
     you don't have the collection. A stratified panel (across nnz bands AND
     nnz/row, incl. the ultra-sparse 1-4 nnz/row tail) is what makes tuning the
     work GRAINS trustworthy — see the fidelity caveat below.
@@ -91,7 +92,7 @@ Usage
                                                           #   report, write NOTHING
     python tools/autotune_policy.py --adopt               # tune CHUNK knobs, write
                                                           #   tuned header + rebuild
-    python tools/autotune_policy.py --matrices /scratch/suitesparse   # real panel
+    python tools/autotune_policy.py --matrices ~/suitesparse  # real panel
     python tools/autotune_policy.py --download 40         # fetch ~40 real matrices
     python tools/autotune_policy.py --adopt --tune-grains  # ALSO tune grains/rows-per-
                                                           #   thread (warned; needs a
@@ -102,28 +103,28 @@ Usage
 ``--sweep-worker <out.json>`` is the internal per-host measurement subprocess
 (runs inside the instrumented build); you normally don't call it directly.
 
-CAVEAT — panel fidelity (validated on redwood 2026-07-03)
----------------------------------------------------------
+CAVEAT — panel fidelity (validated on an Intel Core i9-14900K)
+--------------------------------------------------------------
 The SYNTHETIC panel is uniform-random (no SuiteSparse dependency), a faithful proxy
 for the CHUNK / topology knobs but NOT for the work GRAINS: uniform data lacks the
 skewed ultra-sparse tail that the SuiteSparse-validated grains (spmspm 3000)
 protect, so a full synthetic fit tends to pick a smaller grain (more threads) that
-can regress real workloads. On redwood the full synthetic fit wanted grain 1000
-(+15%) but freezing the grains — tuning only chunk sizing, now the DEFAULT scope —
+can regress real workloads. On an Intel Core i9-14900K the full synthetic fit wanted
+grain 1000 (+15%) but freezing the grains — tuning only chunk sizing, now the DEFAULT scope —
 gave a defensible +6.5% without touching the grains. A REAL-matrix panel
 (`--matrices`/`--download`) is
 stronger evidence — it sees the skewed tail — but is still not a blank check for a
 grain change: a modest panel's unweighted geomean can be dominated by a few
 low-work/many-row outliers and pick a smaller grain that OVER-THREADS the mid-band
-into a hybrid CPU's E-core cliff. (Observed on redwood 2026-07-04: a 40-matrix real
-fit wanted spmspm grain 3000->500 for +8.8% panel geomean, yet per-matrix it
+into a hybrid CPU's E-core cliff. (Observed on an Intel Core i9-14900K: a 40-matrix
+real fit wanted spmspm grain 3000->500 for +8.8% panel geomean, yet per-matrix it
 regressed the mid-band up to 2.4x; ~all the win was the topology knobs, and grain
 3000 was actually best at the default topology.) So: prefer a real panel over
 synthetic; inspect the per-matrix breakdown (or use a larger, distribution-faithful
 `--panel-size`) before trusting a grain drop; keeping the grains frozen (the DEFAULT
 scope — `--tune-grains` opts out) remains the conservative choice. This whole caveat
 is why the tool is advisory-first and freezes grains + rows-per-thread by default —
-Phase 4c/B then proved a thread-count FORM that won a 47-matrix real panel still LOST
+A later experiment showed a thread-count FORM that won a 47-matrix real panel still LOST
 the full 1714, so grain / rows-per-thread changes now require a full-collection A/B
 (see the "Safe scope" section above).
 """
@@ -142,12 +143,12 @@ NATIVE_DIR = REPO / "src" / "scorch" / "csrc"
 POLICY_H = NATIVE_DIR / "scorch_policy.h"
 TUNED_H = NATIVE_DIR / "scorch_policy_tuned.h"
 
-# --- SuiteSparse real-matrix panel (Phase 4b "option 1") ----------------------
+# --- SuiteSparse real-matrix panel -------------------------------------------
 # The synthetic panel is a faithful proxy for the chunk/topology knobs but NOT
 # for the work grains (uniform-random data lacks SuiteSparse's skewed ultra-sparse
 # tail). A real-matrix panel — the collection, present locally or downloaded — lets
 # the fit tune the grains trustworthily. These bound the panel to the SAME envelope
-# as the validated 1714-matrix redwood sweep (bench_spmspm_all_after.py).
+# as the validated 1714-matrix sweep on an Intel Core i9-14900K.
 MAX_DIM = 100_000            # skip matrices whose larger dim reaches this
 MAX_NNZ = 10_000_000         # skip matrices whose (symmetric-expanded) nnz reaches this
 DEFAULT_PANEL_SIZE = 40      # target stratified real-matrix panel size (~30-60)
@@ -164,7 +165,8 @@ _ZPR_BAND_EDGES = (2.0, 4.0, 16.0, 64.0)          # -> 5 bands: <2 .. >64 nnz/ro
 # Matrix object (download); both carry name/rows/nnz/zpr so _stratify is shared.
 Cand = namedtuple("Cand", "name ref rows nnz zpr sym")
 
-# Shipped redwood-tuned defaults (must mirror src/scorch/csrc/scorch_policy.h). The fit is
+# Shipped defaults, tuned on an Intel Core i9-14900K (must mirror
+# src/scorch/csrc/scorch_policy.h). The fit is
 # always compared against these; they are also the fallback when tuning is off.
 DEFAULTS = {
     "SCORCH_GRAIN_SPMSPM": 3000,
@@ -177,9 +179,9 @@ DEFAULTS = {
 
 
 # ----------------------------------------------------- SuiteSparse real panel
-# Discovery + header pre-filter + stratified sampling, mirroring the validated
-# redwood driver (/scratch/bobbyy/spmspm_sweep/bench_spmspm_all_after.py). The
-# real panel is what makes a grain change trustworthy (vs the synthetic caveat).
+# Discovery + header pre-filter + stratified sampling, mirroring the driver of the
+# validated 1714-matrix sweep. The real panel is what makes a grain change
+# trustworthy (vs the synthetic caveat).
 
 _AUX_SUFFIXES = ("_b", "_x", "_rhs", "_coord", "_skew", "_ans")
 
@@ -192,7 +194,7 @@ def _is_primary_mtx(mtx):
 
 def _discover_mtx(root):
     """Primary .mtx files under ``root``. Canonical SuiteSparse layout is
-    ``<name>/<name>.mtx`` (the verified redwood layout: glob ``*/*.mtx`` with the
+    ``<name>/<name>.mtx`` (the verified layout: glob ``*/*.mtx`` with the
     file stem equal to its dir name, which auto-skips ``_b``/``_x`` aux files).
     Falls back to a flat dir of ``*.mtx`` and, last, a deep scan (downloader
     nesting) — always filtering out auxiliary files by suffix."""
@@ -568,7 +570,7 @@ _SLOW_SKIP_MS = 150.0
 _MATRIX_BUDGET_MS = 4000.0
 # Cap the worker's virtual address space (Linux only) so a pathological A@A^T whose
 # product explodes raises a catchable MemoryError instead of OOM-killing the whole
-# sweep — the same guard the validated redwood driver (bench_spmspm_all_after.py)
+# sweep — the same guard the driver of the validated 1714-matrix sweep
 # uses. The stratified panel's legitimate products are tiny (the large anchors run
 # in ~1-2ms), so a modest cap fast-fails an explosion without swapping a shared box,
 # while leaving huge headroom for every real panel matrix. Best-effort; skipped on
@@ -845,7 +847,8 @@ def fit(measurements, kernels, tune_grains=False, objective="minregret", reg_tol
 
       * ``"geomean"`` — maximize the per-matrix geomean speedup vs torch. This is the
         historical objective, and it is exactly what chases the panel-geomean MIRAGE:
-        on a small panel it happily picks an aggressive grain (redwood 1000, M5 12000)
+        on a small panel it happily picks an aggressive grain (1000 on an Intel Core
+        i9-14900K, 12000 on an Apple M5 Max)
         that then CATASTROPHICALLY regresses hundreds of matrices on the full
         collection (grain 500/1000 => 1012/490 catastrophic; validated 2026-07).
       * ``"minregret"`` (DEFAULT) — regression-averse: pick the constant-set that first
@@ -980,7 +983,7 @@ def write_tuned_header(tuned, meta):
         f"// tuned_geomean_speedup: {meta['tuned_score']:.3f}  "
         f"vs default: {meta['default_score']:.3f}  (+{meta['gain_pct']:.1f}%)",
         "// Delete this file to revert",
-        "// to the shipped redwood defaults in scorch_policy.h.",
+        "// to the shipped defaults in scorch_policy.h.",
         "#pragma once",
     ]
     for key, val in changed:
@@ -1023,8 +1026,8 @@ def build_scorch_ops(tune_hooks):
 # ---------------------------------------------------------------- panel resolve
 def _resolve_panel(args):
     """Resolve the real-matrix panel directory (and optionally download into it).
-    Resolution order: --matrices arg -> $SCORCH_SUITESPARSE -> /scratch/suitesparse
-    (if present) -> ~/.cache/scorch/suitesparse. Returns the dir to sweep, or None
+    Resolution order: --matrices arg -> $SCORCH_SUITESPARSE ->
+    ~/.cache/scorch/suitesparse. Returns the dir to sweep, or None
     to fall back (loudly) to the synthetic panel."""
     if args.matrices:
         path = Path(args.matrices).expanduser()
@@ -1032,8 +1035,6 @@ def _resolve_panel(args):
         env = os.environ.get("SCORCH_SUITESPARSE")
         if env:
             path = Path(env).expanduser()
-        elif Path("/scratch/suitesparse").is_dir():
-            path = Path("/scratch/suitesparse")
         else:
             path = Path(DEFAULT_MATRIX_CACHE).expanduser()
 
@@ -1080,7 +1081,7 @@ def main():
                     help="directory of SuiteSparse .mtx files (canonical layout "
                     "<name>/<name>.mtx). Use a REAL-matrix panel — faithful for the "
                     "work grains — instead of the synthetic one. Also honors env "
-                    "SCORCH_SUITESPARSE; auto-detects /scratch/suitesparse.")
+                    "SCORCH_SUITESPARSE.")
     ap.add_argument("--download", nargs="?", type=int, const=DEFAULT_DOWNLOAD_N,
                     default=None, metavar="N",
                     help="fetch a stratified ~N-matrix SuiteSparse sample (incl. the "
@@ -1098,7 +1099,7 @@ def main():
                     help="ALSO search the work grains + rows-per-thread (thread-COUNT "
                     "knobs), not just the chunk-shape knobs. These are SuiteSparse-"
                     "distribution-sensitive: a panel does NOT predict the full 1714 "
-                    "(Phase 4c/B) — validate any change with a full-collection back-to-"
+                    "— validate any change with a full-collection back-to-"
                     "back A/B before shipping. Prints a loud warning.")
     ap.add_argument("--objective", choices=["minregret", "geomean"], default="minregret",
                     help="fit objective. 'minregret' (default) is regression-averse: "
@@ -1121,7 +1122,7 @@ def main():
 
     # torch's JIT (a to_sparse conversion kernel is compiled while building panel
     # inputs) defaults its build dir under $HOME, which can be unwritable (e.g.
-    # redwood's AFS home). Pin it to a writable repo-local dir unless the caller set
+    # an AFS home directory). Pin it to a writable repo-local dir unless the caller set
     # one. Must happen before torch is imported (here, and inherited by the worker).
     os.environ.setdefault("TORCH_EXTENSIONS_DIR", str(REPO / "build" / "torch_ext"))
     Path(os.environ["TORCH_EXTENSIONS_DIR"]).mkdir(parents=True, exist_ok=True)
@@ -1148,7 +1149,7 @@ def main():
         print("[tune-grains] --tune-grains: ALSO searching the work grains + rows-per-thread.")
         print("[tune-grains] These are THREAD-COUNT knobs and SuiteSparse-distribution-")
         print("[tune-grains] sensitive. A panel — even a big real one — does NOT predict the")
-        print("[tune-grains] full 1714 collection for a thread-count change: in Phase 4c a")
+        print("[tune-grains] full 1714 collection for a thread-count change: once a")
         print("[tune-grains] work-plateau FORM won a 47-matrix dist-weighted panel yet LOST")
         print("[tune-grains] the full 1714 back-to-back (gmean 8.03 vs 8.39, 139 non-tiny")
         print("[tune-grains] catastrophic losses). VALIDATE any grain / rows-per-thread")
@@ -1260,7 +1261,7 @@ def main():
                   + ", ".join(f"{k} {d}->{t}" for k, d, t in threadcount_changes)
                   + ".")
             print("  A panel does NOT predict the full 1714 for a thread-count "
-                  "change (Phase 4c/B: a")
+                  "change (once a")
             print("  47-matrix panel win LOST the full 1714, 139 non-tiny "
                   "catastrophic losses). VALIDATE")
             print("  this with a FULL-collection back-to-back A/B before shipping "

@@ -18,8 +18,6 @@ Env: WT_M (rows, default 20000), WT_DEG (default 200),
 """
 from __future__ import annotations
 import os, sys, time, statistics, random
-if os.path.isdir("/scratch/bobbyy"):
-    os.environ.setdefault("HOME", "/scratch/bobbyy")
 import numpy as np, scipy.sparse, torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import scorch_ops as ops

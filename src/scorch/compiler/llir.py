@@ -2027,8 +2027,7 @@ class LambdaDef(Stmt):
     calling conventions without holding two copies of it. That is not a
     formatting preference: emitting the same nest twice was measured to slow the
     copy that runs by up to 34%, with the second copy never executed, because
-    the optimizer's per-function budgets are then spent on both
-    (``~/.cache/scorch-codex/ttm-parallel-singlepass/DUPLICATION.md``). A
+    the optimizer's per-function budgets are then spent on both. A
     parallel/serial gate whose two arms share a body therefore has to share it
     structurally.
 

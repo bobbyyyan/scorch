@@ -2,10 +2,9 @@
 
 The ordered-key family emits a SERIAL single-pass builder where the legacy
 pipeline emits a PARALLEL two-phase one.  A three-column source-level ablation
-(``~/.cache/scorch-codex/ttm-density-mechanism/ABLATION.md``) measured that the
-whole gap is parallelism: with legacy's two pragmas deleted the typed single
-pass is 1.18-1.47x FASTER, so adopting the two-phase strategy would buy
-parallelism by surrendering a real advantage.  The chunked strategy instead
+measured that the whole gap is parallelism: with legacy's two pragmas deleted the
+typed single pass is 1.18-1.47x FASTER, so adopting the two-phase strategy would
+buy parallelism by surrendering a real advantage.  The chunked strategy instead
 parallelizes the single pass over per-chunk output buffers concatenated in
 outer-loop order.
 

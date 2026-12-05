@@ -11,11 +11,10 @@ return an honest dense-row CSR ``STensor`` whose storage matches the
 production LoopIR oracle exactly (including explicit zeros) and the
 PyTorch dense reference within the repository tolerance.
 
-The sealed evidence comparand under
-``~/.cache/scorch-codex/phase6-b1b2-ebb243b/phase7-comparands/`` is the
-sized, sealed automatic capture this family is proven against; the tests
-that consume it verify its recorded SHA-256 before use and skip when the
-sealed evidence tree is absent (the in-repo legacy differential keeps
+``$SCORCH_LEGACY_CAPTURE_DIR``, when set, names a directory holding the C++
+the legacy compiler emitted for this family's sized automatic request when the
+family was first checked against it; the tests that read it verify its recorded
+SHA-256 before use and skip without it (the in-repo legacy differential keeps
 running everywhere).
 """
 
@@ -78,9 +77,16 @@ from tests.test_scorch.test_loopir_sparse_workspace_target import (
 
 _DS_KINDS = (LevelKind.DENSE, LevelKind.COMPRESSED)
 
-_SEALED_COMPARAND_DIR = Path(
-    "~/.cache/scorch-codex/phase6-b1b2-ebb243b/phase7-comparands"
-).expanduser()
+
+def _legacy_capture(name: str):
+    """The file ``name`` in ``$SCORCH_LEGACY_CAPTURE_DIR``, or None when the variable
+    is unset or the file is absent."""
+
+    directory = os.environ.get("SCORCH_LEGACY_CAPTURE_DIR")
+    path = Path(directory) / name if directory else None
+    return path if path is not None and path.is_file() else None
+
+
 _SEALED_SPGEMM_SHA256 = (
     "fa1026bec895f9fcebf212babea4fa2fa02e610372e6ff8a494e80e303a4791c"
 )
@@ -420,8 +426,8 @@ def test_generated_source_matches_sealed_comparand_hash():
     """The exact sized request reproduces the sealed automatic capture, with 0038's
     result check (``_with_current_result_check``)."""
 
-    comparand_path = _SEALED_COMPARAND_DIR / "spgemm_ds_ds_ds_armBASE.cpp"
-    if comparand_path.exists():
+    comparand_path = _legacy_capture("spgemm_ds_ds_ds_armBASE.cpp")
+    if comparand_path is not None:
         sealed = comparand_path.read_bytes()
         assert hashlib.sha256(sealed).hexdigest() == _SEALED_SPGEMM_SHA256
         current = _with_current_result_check(sealed.decode("utf-8"))
@@ -623,9 +629,9 @@ def test_compiled_execution_matches_every_reference(regblock_enabled, dtype):
 def test_sealed_comparand_executes_identically():
     """The sealed sized automatic comparand is a sound execution oracle."""
 
-    comparand_path = _SEALED_COMPARAND_DIR / "spgemm_ds_ds_ds_armBASE.cpp"
-    if not comparand_path.exists():
-        pytest.skip("sealed Phase-7 comparand evidence tree is absent")
+    comparand_path = _legacy_capture("spgemm_ds_ds_ds_armBASE.cpp")
+    if comparand_path is None:
+        pytest.skip("SCORCH_LEGACY_CAPTURE_DIR holds no legacy capture")
     sealed = comparand_path.read_bytes()
     digest = hashlib.sha256(sealed).hexdigest()
     assert digest == _SEALED_SPGEMM_SHA256, "sealed comparand digest changed"
@@ -1692,8 +1698,8 @@ def test_rowscope_shipped_kernel_no_longer_matches_the_sealed_defect():
     assert hashlib.sha256(legacy_cpp.encode("utf-8")).hexdigest() != (
         _SEALED_ROWSCOPE_SHA256
     )
-    comparand_path = _SEALED_COMPARAND_DIR / "rowscope_ss_ss_ds_armBASE.cpp"
-    if comparand_path.exists():
+    comparand_path = _legacy_capture("rowscope_ss_ss_ds_armBASE.cpp")
+    if comparand_path is not None:
         sealed = comparand_path.read_text()
         assert sealed != legacy_cpp
         # What the defect looked like, read off the sealed text itself.
@@ -1714,7 +1720,7 @@ def test_rowscope_shipped_kernel_no_longer_matches_the_sealed_defect():
         compile_options=auto_options(False),
     )
     assert "for (; C1_pos_index < C0_size; C1_pos_index++)" in typed.cpp_source
-    if comparand_path.exists():
+    if comparand_path is not None:
         assert typed.cpp_source != comparand_path.read_text()
 
     torch.manual_seed(20260805)

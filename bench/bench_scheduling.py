@@ -211,8 +211,10 @@ print(header)
 print("-" * len(header))
 
 import warnings; warnings.filterwarnings('ignore')
+# A SuiteSparse directory laid out as <name>/<name>.mtx.
+SUITESPARSE = os.environ.get("SCORCH_SUITESPARSE", "suitesparse")
 for mname in MATRICES:
-    try: mat = scipy.io.mmread(f"/scratch/suitesparse/{mname}/{mname}.mtx")
+    try: mat = scipy.io.mmread(f"{SUITESPARSE}/{mname}/{mname}.mtx")
     except: continue
     csr = scipy.sparse.csr_matrix(mat, dtype=np.float32)
     Ap = torch.from_numpy(csr.indptr.astype(np.int32))

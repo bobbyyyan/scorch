@@ -58,8 +58,8 @@ present, so a sweep this long can be interrupted, resumed, and extended with mor
 values without redoing work.
 
 usage:
-  python bench/spmm_corpus.py --suitesparse /scratch/suitesparse --out ss.csv
-  python bench/bench_spmm_sweep.py --manifest ss.csv --cache /scratch/bobbyy/csrcache \
+  python bench/spmm_corpus.py --suitesparse <SuiteSparse directory> --out ss.csv
+  python bench/bench_spmm_sweep.py --manifest ss.csv --cache <cache directory> \
       --csv sweep.csv --ks 1,2,4,8,16,32,64,128,256,512
 """
 
@@ -494,11 +494,11 @@ def main():
                 # nonzero, times k=512, so a 46 MB output built from one
                 # multiply-add -- the time is first-touch page faulting, and whether
                 # a call faults fresh pages or gets a recycled buffer from torch's
-                # caching allocator is bimodal. Measured on mkt1 before this warmup
-                # existed: the same code timed twice read 1.21 ms and 9.52 ms. Three
-                # warm calls per arm put the allocator in the state every later call
-                # will see, which removes the bimodality rather than averaging over
-                # it.
+                # caching allocator is bimodal. Measured on a two-socket AMD EPYC
+                # 9334 before this warmup existed: the same code timed twice read
+                # 1.21 ms and 9.52 ms. Three warm calls per arm put the allocator in
+                # the state every later call will see, which removes the bimodality
+                # rather than averaging over it.
                 for fn in arms.values():
                     for _ in range(a.warmup):
                         fn()
@@ -536,8 +536,8 @@ def main():
                         fn = arms[n]
                         # Settle THIS arm before timing it. Arms are interleaved, so
                         # whatever ran previously may have left this arm's OpenMP team
-                        # parked and the next call then pays a wake-up. On mkt1 -- 64
-                        # threads across two sockets -- that produced a cell measured
+                        # parked and the next call then pays a wake-up. On a two-socket
+                        # AMD EPYC 9334 at 64 threads that produced a cell measured
                         # at 11.961 ms which re-measures at 0.132 ms when settled: a
                         # 90x error the A/A control could not see, because it hit both
                         # draws of the same arm equally. One untimed call suffices,

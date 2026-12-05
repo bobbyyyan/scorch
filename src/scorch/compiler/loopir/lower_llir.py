@@ -11275,9 +11275,8 @@ class _OrderedKeySparseWorkspaceLowering(_OrderedKeyRegionEmission):
         """All four, with the two-pass pair legal on the programs it is correct on.
 
         Five obstacles stood between this family and the two-pass strategies, and
-        they were measured in order rather than reasoned about
-        (``~/.cache/scorch-codex/two-pass-position/DESIGN.md`` has the receipts).
-        Two are closed in the shared layers:
+        they were measured in order rather than reasoned about.  Two are closed in
+        the shared layers:
 
         1. the count array is sized by the outer loop's trip count and indexed by
            its variable, which for a loop over a STORED level is a position

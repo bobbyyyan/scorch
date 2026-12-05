@@ -4,9 +4,8 @@ Which way a sparse result is assembled -- one traversal or two, distributed
 across workers or not -- was decided by which lowering class hosted the program:
 one virtual returning a constant, overridden by exactly one family for exactly
 one receiver rank.  The measurements say the right choice varies with the
-operands' formats and density
-(``~/.cache/scorch-codex/assembly-strategy/DESIGN.md`` collects them), so it is a
-scheduling decision and this file locks the properties that make it one.
+operands' formats and density, so it is a scheduling decision and this file locks
+the properties that make it one.
 
 Five properties, each a thing that would otherwise be a claim.
 
