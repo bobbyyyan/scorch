@@ -51,7 +51,7 @@ Usage
 -----
     python bench/readme_benchmarks.py select
     python bench/readme_benchmarks.py kernels --matrix-dir ~/suitesparse --out results/m5
-    python bench/readme_benchmarks.py report results/m5 results/mkt1 --out docs/assets/perf
+    python bench/readme_benchmarks.py report results/m5 results/x86 --out docs/assets/perf
 
 Matrix files are read as ``<dir>/<group>/<name>/<name>.mtx`` (the layout of a
 SuiteSparse tarball), ``<dir>/<group>/<name>.npz`` or ``<dir>/<name>/<name>.npz``

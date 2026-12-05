@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import shutil
 import statistics
 import subprocess
 import tarfile
@@ -31,11 +30,11 @@ from scorch import STensor
 # Constants
 # ---------------------------------------------------------------------------
 
-_NODE_NAME = os.uname().nodename
-_ON_REDWOOD = "redwood" in _NODE_NAME
-
-SUITESPARSE_SHARED_DIR = Path("/scratch/suitesparse")
-CACHE_DIR = SUITESPARSE_SHARED_DIR if _ON_REDWOOD else Path.home() / ".cache" / "scorch_suitesparse"
+# Where SuiteSparse matrices are read and downloaded: $SCORCH_SUITESPARSE, else
+# ~/.cache/scorch_suitesparse.
+CACHE_DIR = Path(
+    os.environ.get("SCORCH_SUITESPARSE", Path.home() / ".cache" / "scorch_suitesparse")
+)
 
 COLORS: Dict[str, str] = {
     "Scorch": "#fc764a",
@@ -133,13 +132,12 @@ SUITESPARSE_URL = "https://suitesparse-collection-website.herokuapp.com/MM"
 
 
 def _resolve_matrix_path(name: str) -> Path:
-    """Return the expected .mtx path inside CACHE_DIR.
-
-    On redwood the layout is ``{name}/{name}.mtx``.
-    On other machines the flat cache layout ``{name}.mtx`` is used.
+    """Return the .mtx path inside CACHE_DIR: ``{name}/{name}.mtx``, the layout of a
+    SuiteSparse download, when that file exists, else the flat ``{name}.mtx``.
     """
-    if _ON_REDWOOD:
-        return CACHE_DIR / name / f"{name}.mtx"
+    nested = CACHE_DIR / name / f"{name}.mtx"
+    if nested.exists():
+        return nested
     return CACHE_DIR / f"{name}.mtx"
 
 
@@ -169,10 +167,6 @@ def download_matrix(ssid: int, group: str, name: str) -> scipy.sparse.csr_matrix
     extracted = CACHE_DIR / name / f"{name}.mtx"
     if extracted.exists():
         mat = scipy.io.mmread(str(extracted))
-        # On non-redwood machines, also copy to the flat cache for faster lookup
-        if not _ON_REDWOOD:
-            flat = CACHE_DIR / f"{name}.mtx"
-            shutil.copy2(str(extracted), str(flat))
     elif (CACHE_DIR / f"{name}.mtx").exists():
         mat = scipy.io.mmread(str(CACHE_DIR / f"{name}.mtx"))
     else:

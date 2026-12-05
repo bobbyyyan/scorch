@@ -6,7 +6,7 @@ hierarchy, pick the optimal schedule from {none, tile-i, tile-ik, tile-j,
 tile-ijk(relaid)}.  Validated against the brute-force ORACLE measured by
 bench_tiling_autotuner.py on TWO machines:
 
-  * redwood  i9-14900K 24T  (x86, private 2MB L2 / shared 36MB L3):
+  * Intel Core i9-14900K 24T  (x86, private 2MB L2 / shared 36MB L3):
         STATIC geomean 0.977 of oracle (18/25) ; PROBE geomean 1.000 (25/25).
   * M5 Max  18T (6P+12E)    (ARM, shared 16MB P-cluster L2 / large SLC):
         STATIC geomean 0.833 (6/20)            ; PROBE geomean 0.999 (20/20).
@@ -50,7 +50,7 @@ MB = 1024 * 1024
 # binding cache.  The probe path is insensitive to their exact value (it only
 # needs the candidate SET to contain the winner).
 CONSTS = {
-    "redwood": dict(L2c=2 * MB, L3=36 * MB, ik_ok=True),
+    "i9-14900k": dict(L2c=2 * MB, L3=36 * MB, ik_ok=True),
     "m5":      dict(L2c=12 * MB, L3=16 * MB, ik_ok=False),  # tile-ik dead on M5
 }
 LOC_BANDED = 0.15          # W*/J below this => well-ordered / banded (structural)
@@ -129,8 +129,8 @@ def validate(gt, consts, verbose=True):
     return _gm(sr), sh, _gm(pr), ph, len(gt)
 
 
-# ---- redwood ground truth (best GFLOP/s per schedule), 25 cells ----------
-GT_REDWOOD = [
+# ---- i9-14900K ground truth (best GFLOP/s per schedule), 25 cells -------
+GT_I9_14900K = [
     ("band", 40000, 40000, 1319728, 33, 64,    {"none":393,"tile-i":586,"tile-ik":445,"tile-ijk":300}),
     ("band", 40000, 40000, 1319728, 33, 256,   {"none":231,"tile-i":252,"tile-ik":285,"tile-j":224,"tile-ijk":212}),
     ("band", 40000, 40000, 1319728, 33, 1024,  {"none":254,"tile-i":253,"tile-ik":250,"tile-j":192,"tile-ijk":219}),
@@ -163,8 +163,8 @@ def main():
     import os, sys
     here = os.path.dirname(os.path.abspath(__file__))
     print("=" * 78)
-    print("REDWOOD (x86, L2c=2MB L3=36MB):")
-    sgm, sh, pgm, ph, n = validate(GT_REDWOOD, CONSTS["redwood"])
+    print("Intel Core i9-14900K (x86, L2c=2MB L3=36MB):")
+    sgm, sh, pgm, ph, n = validate(GT_I9_14900K, CONSTS["i9-14900k"])
     print(f"\n  STATIC geomean {sgm:.3f} ({sh}/{n})  |  PROBE geomean {pgm:.3f} ({ph}/{n})")
 
     # M5: parse the local oracle log if present

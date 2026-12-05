@@ -66,11 +66,10 @@ import scipy.io, scipy.sparse
 import scorch_ops as ops
 from scorch import STensor
 
-def load(name, cache_dir, on_redwood):
+def load(name, cache_dir):
     from pathlib import Path
-    if on_redwood:
-        p = Path(cache_dir) / name / f"{name}.mtx"
-    else:
+    p = Path(cache_dir) / name / f"{name}.mtx"
+    if not p.exists():
         p = Path(cache_dir) / f"{name}.mtx"
     mat = scipy.io.mmread(str(p))
     return scipy.sparse.csr_matrix(mat, dtype=np.float32)
@@ -109,10 +108,9 @@ def run(params):
     warmup   = params["warmup"]
     repeats  = params["repeats"]
     cache_dir = params["cache_dir"]
-    on_redwood = params["on_redwood"]
 
     torch.manual_seed(42)
-    csr = load(name, cache_dir, on_redwood)
+    csr = load(name, cache_dir)
     n_rows, n_cols = csr.shape
     nnz = csr.nnz
 
@@ -243,8 +241,6 @@ def main() -> None:
         except FileNotFoundError:
             print(f"  Skipping {name} — not found locally")
 
-    from _utils import _ON_REDWOOD
-
     all_rows = []
 
     print(
@@ -262,7 +258,6 @@ def main() -> None:
             "warmup": args.warmup,
             "repeats": args.repeats,
             "cache_dir": str(CACHE_DIR),
-            "on_redwood": _ON_REDWOOD,
         }
         result = _run_single(params, timeout=args.timeout)
         if result is None:

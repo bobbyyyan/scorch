@@ -32,8 +32,8 @@ Everything it prints is a count or a quantile over a stated subset; there is no
 single headline number, because "is scorch slower than MKL" does not have one.
 
 usage:
-  python bench/analyze_spmm_sweep.py sweep_redwood.csv --host redwood
-  python bench/analyze_spmm_sweep.py rw.csv mkt.csv --candidates cand.csv
+  python bench/analyze_spmm_sweep.py sweep_x86.csv --host x86
+  python bench/analyze_spmm_sweep.py host_a.csv host_b.csv --candidates cand.csv
 """
 
 import argparse
