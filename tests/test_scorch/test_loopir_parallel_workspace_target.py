@@ -69,6 +69,7 @@ from scorch.compiler.loopir.schedule_passes import (
     verify_scheduled_loopir,
 )
 from scorch.stensor import STensor
+from tests.test_scorch.generated_kernel_support import without_push_pop_macro
 from tests.test_scorch.test_loopir_sparse_workspace_target import (
     _first_tensor_access_metadata,
     auto_options,
@@ -435,7 +436,9 @@ def test_generated_source_matches_sealed_comparand_hash():
             (((4, 6), torch.float32), ((6, 5), torch.float32)),
             compile_options=auto_options(regblock_enabled),
         )
-        digest = hashlib.sha256(kernel.cpp_source.encode("utf-8")).hexdigest()
+        # The capture has no lines that keep macros from the kernel's names.
+        code = without_push_pop_macro(kernel.cpp_source)
+        digest = hashlib.sha256(code.encode("utf-8")).hexdigest()
         assert digest == _CURRENT_SPGEMM_SHA256, (
             f"regblock={regblock_enabled} source digest {digest} diverges "
             "from the sealed comparand"

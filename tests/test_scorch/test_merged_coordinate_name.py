@@ -60,6 +60,7 @@ from scorch.compiler.loopir.pipeline import (
 from scorch.compiler.merged_coordinate import merged_coordinate_name
 from scorch.compiler.scheduler import Schedule
 from scorch.layout import TensorSpec
+from tests.test_scorch.generated_kernel_support import without_push_pop_macro
 from tests.test_scorch.kernel_cache_support import empty_kernel_caches
 from tests.test_scorch.level_array_support import assert_matches, reference, stored
 
@@ -234,11 +235,14 @@ def test_a_kernel_spells_a_merged_coordinate_through_the_one_function(
     for name in names:
         for spelling in (f"{index}_{name}", f"{index}_{name}_coord"):
             assert re.search(rf"\b{spelling}\b", marked) is None, spelling
-    # and the function is all that changed
+    # and the function is all that changed: the kernel's code is the same, and the
+    # lines that keep macros from its names name the same names (in the order of their
+    # spellings, which the marker changes)
     restored = MARKER.sub(
         lambda match: merged_coordinate_name(match.group(1), match.group(2)), marked
     )
-    assert restored == plain
+    assert without_push_pop_macro(restored) == without_push_pop_macro(plain)
+    assert sorted(restored.splitlines()) == sorted(plain.splitlines())
     assert spelled <= set(re.findall(r"\b\w+\b", plain))
 
 

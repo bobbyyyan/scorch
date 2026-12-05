@@ -67,6 +67,7 @@ from scorch.compiler.torch_cpp_abi import (  # type: ignore[import-untyped]
     result_array_from_vector,
 )
 from scorch.format import LevelType  # type: ignore[import-untyped]
+from tests.test_scorch.generated_kernel_support import without_push_pop_macro
 from tests.test_scorch.result_array_support import (
     assert_helper_call,
     assert_kernel_call,
@@ -1003,7 +1004,7 @@ def test_kernel_abi_arguments_validation_and_function_are_fresh_and_byte_exact()
     assert first_function.interface is not second_function.interface
     body.append(llir.BlankLine())
     assert len(first_function.body) == len(second_function.body) == 2
-    emitted = LLIRLowerer().lower_llir(first_function)
+    emitted = without_push_pop_macro(LLIRLowerer().lower_llir(first_function))
     assert emitted.startswith(
         "SCORCH_KERNEL_BODY void evaluate(const ScorchKernelCall* scorch_call) {\n"
         "  // body\n"
@@ -1122,7 +1123,7 @@ def test_kernel_abi_interface_is_structured_frozen_and_byte_exact() -> None:
     ]
     function = abi.assemble_function([llir.Return()])
     emitted = LLIRLowerer().lower_llir(function)
-    assert emitted.split("\n")[3:] == [*expected_lines, ""]
+    assert without_push_pop_macro(emitted).split("\n")[3:] == [*expected_lines, ""]
 
     # A rewrite keeps the table, which holds only immutable values.
     rewritten = LLIRRewriter(
@@ -1191,8 +1192,10 @@ def test_kernel_abi_interface_preserves_unicode_identifiers() -> None:
         extra_tensor_dtype=torch.float32,
         function_name="évaluate",
     )
-    function_cpp = LLIRLowerer().lower_llir(
-        abi.assemble_function([*abi.emit_entry_bindings(), llir.Return()])
+    function_cpp = without_push_pop_macro(
+        LLIRLowerer().lower_llir(
+            abi.assemble_function([*abi.emit_entry_bindings(), llir.Return()])
+        )
     )
     # The C++ identifiers keep the names; the table's strings hold their UTF-8 bytes as
     # octal escapes, as the entry checks' string arguments did.

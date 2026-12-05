@@ -58,6 +58,7 @@ from scorch.compiler.sparse_prefetch_pass import (
 from scorch.compiler.torch_cpp_abi import (  # type: ignore[import-untyped]
     ResultTensorAssembler,
 )
+from tests.test_scorch.generated_kernel_support import without_push_pop_macro
 from tests.test_scorch.openmp_shared_writes import shared_scalar_writes
 
 
@@ -1452,8 +1453,17 @@ def test_production_routes_the_detached_list_at_the_original_optimization_seam(
     # 4009 with the kernel-runtime helpers and the result array type named from the
     # global namespace (::scorch_result_shape, ::scorch_array) and scorch_native::span
     # for std::span (C++17); with those spellings reverted the text is the 3955 above.
-    assert len(cpp) == 4009
+    # 8759 with each name the kernel library declares undefined as a macro for
+    # its length and restored after it (#pragma push_macro, #undef, #pragma
+    # pop_macro) and its declarator on a line of its own; without those lines the
+    # text is the 4009 above, byte for byte.
+    assert len(cpp) == 8759
     assert hashlib.sha256(cpp.encode()).hexdigest() == (
+        "179e53842e63b02687f7bd3ac6ee393ea0f7052cfac15042f4086c602a370c42"
+    )
+    code = without_push_pop_macro(cpp)
+    assert len(code) == 4009
+    assert hashlib.sha256(code.encode()).hexdigest() == (
         "bfa55ef20a6169ab1fe590ff156dd67291ba5db568d4ea0f40bf6f9acee8b784"
     )
     assert "int pA1_end = A1_pos[pA0 + 1];" in cpp
@@ -1612,8 +1622,17 @@ def test_production_all_coo_sddmm_activates_single_iteration_and_factor_hoist() 
     # 4976 with the kernel-runtime helpers and the result array type named from the
     # global namespace (::scorch_result_shape, ::scorch_array) and scorch_native::span
     # for std::span (C++17); with those spellings reverted the text is the 4898 above.
-    assert len(cpp) == 4976
+    # 10979 with each name the kernel library declares undefined as a macro for
+    # its length and restored after it (#pragma push_macro, #undef, #pragma
+    # pop_macro) and its declarator on a line of its own; without those lines the
+    # text is the 4976 above, byte for byte.
+    assert len(cpp) == 10979
     assert hashlib.sha256(cpp.encode()).hexdigest() == (
+        "02d4d5756f893a53280865aa47507fb14956c196b4f5f6552b0a640874758933"
+    )
+    code = without_push_pop_macro(cpp)
+    assert len(code) == 4976
+    assert hashlib.sha256(code.encode()).hexdigest() == (
         "a1ea5534c4a7ea6c742684a64bcb4da2d8fa9fde83005e5062ae68eb992b3cd3"
     )
     assert shared_scalar_writes(cpp) == []

@@ -87,6 +87,7 @@ from scorch.compiler.loop_plan_legality import (
     _verify_entries_of,
 )
 from scorch.compiler.scheduler import Schedule, Scheduler
+from tests.test_scorch.generated_kernel_support import without_push_pop_macro
 from tests.test_scorch.test_loopir_coordinate_levels import (
     coordinate_entries,
     label,
@@ -390,7 +391,8 @@ def test_a_named_driver_sizes_the_result_and_writes_by_position(case, arm):
     assert ".emplace_back(" not in source
     assert "_nonempty" not in source
     # Its body, from its signature to the interface table, holds no growable buffer.
-    body = source.split("void evaluate(const ScorchKernelCall* scorch_call) {", 1)[1]
+    code = without_push_pop_macro(source)
+    body = code.split("void evaluate(const ScorchKernelCall* scorch_call) {", 1)[1]
     body = body.split(KERNEL_INTERFACE_HEADING, 1)
     assert len(body) == 2
     assert "std::vector<" not in body[0]

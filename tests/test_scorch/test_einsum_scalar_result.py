@@ -57,6 +57,7 @@ from scorch.exceptions import CompileSpecError, EinsumScalarResultError
 from scorch.format import TensorFormat
 from scorch.layout import TensorSpec
 from scorch.stensor import STensor
+from tests.test_scorch.generated_kernel_support import without_push_pop_macro
 from tests.test_scorch.level_array_support import (
     assert_matches,
     emitted_einsum_cpp,
@@ -628,6 +629,6 @@ def test_programs_with_accumulators_still_lower(
 
     assert (
         "SCORCH_KERNEL_BODY void evaluate(const ScorchKernelCall* scorch_call) {"
-        in (source)
+        in without_push_pop_macro(source)
     )
     assert marker in source

@@ -48,6 +48,7 @@ from scorch.compiler.loopir.pipeline import (
 )
 from scorch.compiler.scheduler import Schedule, Scheduler, regblock_force
 from scorch.stensor import STensor
+from tests.test_scorch.generated_kernel_support import without_push_pop_macro
 from tests.test_scorch.openmp_shared_writes import shared_scalar_writes
 
 FLOAT64_RELATIVE_TOLERANCE = 1e-12
@@ -127,7 +128,7 @@ def test_float32_sddmm_kernel_keeps_its_hoisted_loop_byte_for_byte(
         cpp = LLIRLowerer().lower_llir(lowered)
 
     assert cpp.count(hoisted_loop) == 1
-    assert cpp.count("_inv_") == 2
+    assert without_push_pop_macro(cpp).count("_inv_") == 2
     # The coordinate-mask kernel runs its loop over the mask in parallel.  Before patch
     # 0047 it wrote the result at a shared counter (pSampled1++) inside that loop, a
     # data race; it now writes at the mask entry's own position (pMask0).  No kernel
@@ -198,7 +199,7 @@ def test_reduction_zeroed_directly_before_its_loop_still_hoists(
         flags=re.MULTILINE,
     )
     assert hoisted is not None
-    assert cpp.count("_inv_") == 2
+    assert without_push_pop_macro(cpp).count("_inv_") == 2
     assert not re.search(r"C_reduction \+= .*B_val", cpp)
 
 

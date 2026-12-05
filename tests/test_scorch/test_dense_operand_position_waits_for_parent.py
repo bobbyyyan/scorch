@@ -52,6 +52,7 @@ from scorch.compiler.cin import ForAll, IndexVar, TensorAssign, TensorVar
 from scorch.compiler.cin_lowerer import CINLowerer
 from scorch.compiler.codegen import LLIRLowerer
 from scorch.compiler.iter_lattice import _declarable_now, _parents_first
+from tests.test_scorch.generated_kernel_support import without_push_pop_macro
 from tests.test_scorch.level_array_support import emitted_einsum_cpp
 
 INT = llir.DataType.INT
@@ -184,13 +185,14 @@ def copy_nest(storage: str, loops: str) -> ForAll:
 
 
 def read_before_declared(source: str, tensor: str) -> List[str]:
-    """The statements that read a position of ``tensor`` no enclosing block declares."""
+    """The statements that read a position of ``tensor`` no enclosing block declares
+    (the lines that keep macros from the kernel's names name each position too)."""
 
     name = re.compile(rf"\bp{tensor}\d+\b")
     declaration = re.compile(rf"\s*{POSITION_TYPE} (p{tensor}\d+) = (.*);")
     scopes: List[set] = [set()]
     unresolved = []
-    for line in source.splitlines():
+    for line in without_push_pop_macro(source).splitlines():
         code = line.split("//")[0]
         declared = declaration.match(code)
         for read in name.findall(declared.group(2) if declared else code):

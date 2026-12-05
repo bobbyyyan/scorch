@@ -34,6 +34,7 @@ from scorch.compiler.scheduler import Scheduler
 from scorch.compiler.torch_cpp_abi import (  # type: ignore[import-untyped]
     ResultTensorAssembler,
 )
+from tests.test_scorch.generated_kernel_support import without_push_pop_macro
 from tests.test_scorch.result_array_support import (
     assert_result_array_owner,
     assert_result_array_pointer,
@@ -4099,8 +4100,17 @@ def test_production_ds_generated_cpp_locks_typed_offset_family(
     # 8345 with the kernel-runtime helpers and the result array type named from the
     # global namespace (::scorch_result_shape, ::scorch_array) and scorch_native::span
     # for std::span (C++17); with those spellings reverted the text is the 8275 above.
-    assert len(cpp) == 8345
+    # 15360 with each name the kernel library declares undefined as a macro for
+    # its length and restored after it (#pragma push_macro, #undef, #pragma
+    # pop_macro) and its declarator on a line of its own; without those lines the
+    # text is the 8345 above, byte for byte.
+    assert len(cpp) == 15360
     assert hashlib.sha256(cpp.encode()).hexdigest() == (
+        "c16ffc6922a85ceb60ded7e38feb2112f673f049c68c4b50c424a3fc627f83d2"
+    )
+    code = without_push_pop_macro(cpp)
+    assert len(code) == 8345
+    assert hashlib.sha256(code.encode()).hexdigest() == (
         "b138c75325c38c2b084ca56c112572ea821aadad17795717b31b69d216b0ac04"
     )
     assert cpp.count("wksp.insert_unchecked(") == 2
@@ -4249,8 +4259,17 @@ def test_production_dss_generated_cpp_locks_typed_offset_family() -> None:
     # 11105 with the kernel-runtime helpers and the result array type named from the
     # global namespace (::scorch_result_shape, ::scorch_array) and scorch_native::span
     # for std::span (C++17); with those spellings reverted the text is the 11011 above.
-    assert len(cpp) == 11105
+    # 19603 with each name the kernel library declares undefined as a macro for
+    # its length and restored after it (#pragma push_macro, #undef, #pragma
+    # pop_macro) and its declarator on a line of its own; without those lines the
+    # text is the 11105 above, byte for byte.
+    assert len(cpp) == 19603
     assert hashlib.sha256(cpp.encode()).hexdigest() == (
+        "0a16f367427fe13f6e19582fa3a9a1b6331dbf8a2efc55d8161582381a4c0803"
+    )
+    code = without_push_pop_macro(cpp)
+    assert len(code) == 11105
+    assert hashlib.sha256(code.encode()).hexdigest() == (
         "1af9ea3dc203875f35791b2e8369cb74af4178437c3b1c03f88edaf6280883bc"
     )
     assert cpp.count("wksp.insert(") == 2
@@ -4318,8 +4337,17 @@ def test_production_ds_float64_locks_typed_value_source() -> None:
     # 7693 with the kernel-runtime helpers and the result array type named from the
     # global namespace (::scorch_result_shape, ::scorch_array) and scorch_native::span
     # for std::span (C++17); with those spellings reverted the text is the 7623 above.
-    assert len(cpp) == 7693
+    # 14225 with each name the kernel library declares undefined as a macro for
+    # its length and restored after it (#pragma push_macro, #undef, #pragma
+    # pop_macro) and its declarator on a line of its own; without those lines the
+    # text is the 7693 above, byte for byte.
+    assert len(cpp) == 14225
     assert hashlib.sha256(cpp.encode()).hexdigest() == (
+        "28ddab5e516b9dea16cae9d37a87f316a93e4a8a8b4df1ae94fcaf1ea0f8a851"
+    )
+    code = without_push_pop_macro(cpp)
+    assert len(code) == 7693
+    assert hashlib.sha256(code.encode()).hexdigest() == (
         "67b3df448c829dc9bbdbb2844627dc1d62dd1ed282339074b6ea775644cc6f8f"
     )
 

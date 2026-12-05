@@ -49,6 +49,27 @@ def interface_initializer(**fields: str) -> str:
     return "{" + ", ".join(fields.get(name, "0") for name in order[: last + 1]) + "}"
 
 
+# What codegen writes around the names a kernel library declares (codegen._macro_guarded,
+# codegen._with_fixed_declarator): each name undefined as a macro and restored after it.
+_PUSHED_AND_UNDEFINED = re.compile(r'^#pragma push_macro\("(\w+)"\)\n#undef \1\n', re.M)
+_POPPED = re.compile(r'^#pragma pop_macro\("\w+"\)\n', re.M)
+_POPPED_AT_END = re.compile(r'(?:\n#pragma pop_macro\("\w+"\))+\Z')
+_SPLIT_DECLARATOR = re.compile(r'\)\n(?:#pragma pop_macro\("\w+"\)\n)+[ \t]*\{\n')
+
+
+def without_push_pop_macro(source: str) -> str:
+    """``source``, C++ text codegen wrote, without the ``#pragma push_macro`` /
+    ``#undef`` / ``#pragma pop_macro`` lines that keep a macro from replacing the names
+    a kernel library declares, and with the function's declarator back on the line of
+    its opening brace: the kernel's code, for a test that reads what the kernel does
+    rather than how its names are kept from macros."""
+
+    text = _SPLIT_DECLARATOR.sub(") {\n", source)
+    text = _PUSHED_AND_UNDEFINED.sub("", text)
+    text = _POPPED_AT_END.sub("", text)
+    return _POPPED.sub("", text)
+
+
 def build_generated_kernel(
     cpp_code: Union[str, GeneratedSource], name: str = "kernel"
 ) -> Any:

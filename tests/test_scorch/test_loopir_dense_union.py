@@ -61,6 +61,7 @@ from scorch.compiler.loopir.pipeline import (
 )
 from scorch.stensor import STensor
 from tests.test_scorch import level_array_support
+from tests.test_scorch.generated_kernel_support import without_push_pop_macro
 from tests.test_scorch.test_high_rank_programs import (
     _NEW_REFUSALS,
     _SHIPPED_REFUSALS,
@@ -723,12 +724,14 @@ def _positions_read_out_of_scope(source: str) -> List[str]:
     The generated C++ holds one statement per line and declares a position
     (``pA2``: operand ``A``, level 2) with ``int``, in a statement or a
     ``for`` header.  A name read in a block that neither declares it nor is
-    nested in one that does is a kernel that does not compile.
+    nested in one that does is a kernel that does not compile.  Lines are counted in
+    the kernel's code without the lines that keep macros from its names, which name
+    each position too.
     """
 
     scopes: List[set] = [set()]
     found = []
-    for number, line in enumerate(source.splitlines(), 1):
+    for number, line in enumerate(without_push_pop_macro(source).splitlines(), 1):
         code = line.split("//")[0].strip()
         while code.startswith("}"):
             scopes.pop()

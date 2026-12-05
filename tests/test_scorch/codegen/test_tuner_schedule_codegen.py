@@ -22,6 +22,7 @@ from scorch.compiler.scheduler import (
     schedule_force,
 )
 from scorch.ops import matmul
+from tests.test_scorch.generated_kernel_support import without_push_pop_macro
 
 
 def _free_k_schedule(tile_width: int = 4) -> Schedule:
@@ -301,8 +302,17 @@ def test_tuner_free_k_stack_workspace_is_structured_owned_and_byte_exact() -> No
     # global namespace (::scorch_input_shape, ::scorch_array) and the C++17 span
     # (scorch_native::span); with those spellings reverted the text is the 4510 one
     # (sha256 35a2cdcd...).
-    assert len(first_cpp) == 4564
+    # 9565 with each name the kernel library declares undefined as a macro for
+    # its length and restored after it (#pragma push_macro, #undef, #pragma
+    # pop_macro) and its declarator on a line of its own; without those lines the
+    # text is the 4564 above, byte for byte.
+    assert len(first_cpp) == 9565
     assert hashlib.sha256(first_cpp.encode()).hexdigest() == (
+        "cfcc726613be19b36e85627b32a9ecb61c1d965fd134f368207b3b001bb816a0"
+    )
+    code = without_push_pop_macro(first_cpp)
+    assert len(code) == 4564
+    assert hashlib.sha256(code.encode()).hexdigest() == (
         "71268fb98359475e675ff884176cca2e3278baf6f8b0bdaf37693f18942ddbf9"
     )
 

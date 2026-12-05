@@ -45,6 +45,7 @@ from scorch.compiler.compressed_where_openmp_pass import (
 )
 from scorch.compiler.llir_traversal import LLIRTraversalContext
 from tests.test_scorch import test_high_rank_programs as high_rank
+from tests.test_scorch.generated_kernel_support import without_push_pop_macro
 from tests.test_scorch.level_array_support import (
     assert_matches,
     emitted_einsum_cpp,
@@ -451,8 +452,10 @@ def _team_use(count: str, team: Optional[str]) -> str:
 def _counted_pool_uses(cpp: str) -> List[Tuple[str, str, Optional[str]]]:
     """``(workspace, use, count)`` for every token of a workspace pool of either family,
     ``count`` being the name of the count a region's team was checked against, or
-    None.  See _pool_uses."""
+    None.  See _pool_uses.  Read in the kernel's code without the lines that keep
+    macros from its names, which name each pool too."""
 
+    cpp = without_push_pop_macro(cpp)
     pools = {workspace for _, workspace, _ in POOL_COUNT.findall(cpp)}
     # Dense owners by their own names: name lookup tells one renamed apart from the
     # owner it would have hidden.
@@ -535,6 +538,7 @@ def _assert_teams_within_pool(cpp: str) -> int:
     a region checked against that count by its name.  Returns the number of counted
     pools."""
 
+    cpp = without_push_pop_macro(cpp)
     pools = POOL_COUNT.findall(cpp)
     uses = _counted_pool_uses(cpp)
     listed = [(workspace, use) for workspace, use, _ in uses]

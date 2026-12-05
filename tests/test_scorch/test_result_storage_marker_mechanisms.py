@@ -443,6 +443,15 @@ _MECHANISMS: Tuple[Mechanism, ...] = (
         "goes through the base class",
     ),
     Mechanism(
+        "compiler/codegen.py::_RenamedCalls",
+        KIND_REWRITER,
+        HANDLES,
+        "overrides rewrite_function_call, an expression, and "
+        "rewrite_function_call_stmt, which rebuilds the call under its new name "
+        "with result_storage= from the base class's rewrite of it; every other "
+        "statement goes through the base class",
+    ),
+    Mechanism(
         "compiler/schedule_lowerer.py::_TensorAccessRewriter",
         KIND_REWRITER,
         HANDLES,
