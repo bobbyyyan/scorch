@@ -1,36 +1,25 @@
 # Key concepts
 
-Scorch is a sparse-tensor compiler that wears a PyTorch-shaped glove. You build
-sparse operands, call familiar operations like {func}`~scorch.matmul` and
-{func}`~scorch.einsum`, and get dense `torch.Tensor` results back — while
-underneath, Scorch generates and compiles a specialized C++ kernel tailored to
-your exact sparsity layout.
+Scorch generates a C++ kernel for each sparse tensor operation and each
+combination of operand storage formats. Three ideas cover most of its use:
 
-You only need three ideas to use it well:
-
-1. **An {class}`~scorch.STensor` is a torch tensor plus a *format*.**
-2. **The format notation names the physical layout** — one letter per mode
-   (`d`/`s`/`o`), so CSR is `"ds"` and COO is `"oo"`.
-3. **Execution is compile-once:** the first call for a given format combination
-   JIT-compiles a kernel and caches the `.so`; every later call runs at full
-   speed.
-
-The rest of this page unpacks each idea with a tiny example and a pointer to its
-deep-dive page.
+1. An {class}`~scorch.STensor` is a tensor stored in a format.
+2. A format gives one level type per mode, written as one letter per mode
+   (`d`, `s`, `o`), so CSR is `"ds"` and COO is `"oo"`.
+3. The first call for a new operation, format combination and dtype compiles a
+   kernel, which is cached in memory and on disk.
 
 ---
 
-## 1. An STensor is a tensor + a format
+## STensor
 
-A dense `torch.Tensor` stores every element. A sparse tensor stores only the
-nonzeros — but *how* it stores them (which index arrays, in which order) is a
-choice. Scorch makes that choice explicit and first-class: an
-{class}`~scorch.STensor` is a thin logical handle that pairs your nonzero
-**values** with a **format** describing where they live.
-
-You almost never construct one by hand. The factory functions
-{func}`~scorch.from_torch`, {func}`~scorch.from_coo`, and `scorch.from_csr`
-build an STensor from an ordinary torch tensor:
+A sparse tensor stores only some of its entries, and the format says which arrays
+hold their coordinates. An {class}`~scorch.STensor` holds the stored values, the
+coordinate arrays and a {class}`~scorch.TensorFormat`. Build one from a PyTorch
+tensor with {func}`~scorch.from_torch`, which keeps the input's layout: a dense
+tensor becomes `"dd"`, a CSR tensor `"ds"`, a COO tensor `"oo"`.
+`scorch.from_csr` wraps a PyTorch CSR tensor, and {func}`~scorch.from_coo` takes a
+PyTorch COO tensor or index and value arrays.
 
 ```python
 import torch
@@ -39,173 +28,147 @@ import scorch
 dense = torch.tensor([[0., 2., 0.],
                       [1., 0., 3.]])
 
-A = scorch.from_torch(dense.to_sparse_csr(), "A")  # CSR STensor
+A = scorch.from_torch(dense.to_sparse_csr(), "A")   # a CSR STensor
 
-print(str(A.format))   # "d,s"   -> dense rows, compressed columns (CSR)
-print(A.shape)         # (2, 3)
-print(A.dim())         # 2       (note: .dim() is a method, not a .ndim property)
-print(A.values)        # the nonzero values, 1-D
+print(A.format)    # d,s
+print(A.shape)     # (2, 3)
+print(A.dim())     # 2
+print(A.values)    # tensor([2., 1., 3.])
 
-# Exit back to a plain dense torch.Tensor at any time:
-assert torch.equal(A.to_torch(), dense)
+assert torch.equal(A.to_torch(in_place=False), dense)
 ```
 
-The values are the numeric payload; the format is the structure wrapped around
-them. Change the format and you change the physical layout without touching the
-math — that is what {func}`~scorch.matmul` and the compiler read to decide how to
-iterate.
+`to_torch()` returns a dense `torch.Tensor`. By default it also converts the
+`STensor` itself to a dense format; `in_place=False` keeps the format.
 
 :::{note}
-Matmul is a **top-level function**, not an operator. `scorch.matmul(A, B)` is
-correct; `A @ B` on two STensors is not supported (STensor defines no
-`__matmul__`). Likewise there is no public `.nnz` or `.ndim` — use `.dim()` and
-inspect `.shape`, `.format`, and `.values`.
+`STensor` defines no `@` operator; call {func}`~scorch.matmul`. It has no `.ndim`
+or `.nnz`: use `.dim()`, and `.values.numel()` for the number of stored values.
+`.shape` is the shape in storage order, which differs from the logical shape
+(`.logical_shape`) when the mode order is not the identity.
 :::
 
-See {doc}`/user_guide/sparse_tensors` for the full data model — factories,
-conversions (`to_torch` / `to_dense` / `to_sparse`), and the storage internals.
+See {doc}`/user_guide/sparse_tensors` for constructors, conversions and the
+storage arrays.
 
 ---
 
-## 2. The format notation names the layout
+## Formats
 
-Scorch describes every tensor's physical layout as **one level type per mode**,
-reading left-to-right from the outermost dimension inward. There are three level
-types you will use in practice:
+A format gives one level type per tensor mode, outermost first. A dense level
+stores nothing but its size. A compressed level stores, for each position of the
+level above it, the range of its children (`pos`) and their coordinates (`crd`). A
+coordinate level stores one coordinate per stored entry.
 
-| Letter | Level type    | Meaning                                              |
-|:------:|:--------------|:-----------------------------------------------------|
-| `d`    | dense         | store the whole extent; iterate every index          |
-| `s`    | compressed    | store only nonzeros as a CSR-style pos/crd pair      |
-| `o`    | coordinate    | store only nonzeros as a flat COO coordinate list    |
+| Letter | Level type | Stores |
+|:------:|:-----------|:-------|
+| `d` | dense | only the size of the mode |
+| `s` or `c` | compressed | `pos` and `crd` arrays |
+| `o` | coordinate | one coordinate per stored entry |
 
-(`c` is an accepted synonym for `s`; a fourth type, `singleton`, exists in the
-type system but is not yet lowered — do not rely on it.)
+A fourth level type, `singleton`, is parsed but reserved: generated kernels support
+dense, compressed and coordinate levels. It has no one-letter name.
 
-Compose those letters, one per dimension, and you get the familiar matrix
-formats:
+| String | Level types | Common name |
+|:------:|:------------|:------------|
+| `"dd"` | dense, dense | dense matrix |
+| `"ds"` | dense, compressed | CSR |
+| `"ss"` | compressed, compressed | DCSR (doubly compressed) |
+| `"oo"` | coordinate, coordinate | COO |
 
-| Format string | Familiar name | Layout                                    |
-|:-------------:|:--------------|:------------------------------------------|
-| `"dd"`        | dense matrix  | fully dense, row-major                     |
-| `"ds"`        | **CSR**       | dense rows + compressed columns            |
-| `"oo"`        | **COO**       | coordinate row + coordinate column         |
-| `"ss"`        | DCSR          | both modes compressed                      |
-
-You pass these strings to `to_sparse` or as an output `format=`:
+Pass a format to `to_sparse`, or to `einsum` and `matmul` as `format=`. A format
+can be a string with one letter per mode, a comma-separated string, a list of level
+names or a `TensorFormat`. Printing a format gives the comma-separated form:
 
 ```python
-import torch, scorch
+from scorch import TensorFormat
 
-A = scorch.from_torch(torch.eye(4), "A").to_sparse("ds")  # densify -> CSR
-print(str(A.format))                                       # "d,s"
+print(TensorFormat("ds"), TensorFormat("d,s"), TensorFormat(["dense", "compressed"]))
+# d,s d,s d,s
+
+B = scorch.from_torch(torch.eye(4), "B").to_sparse("ss")    # DCSR
+print(B.format)                                             # s,s
 ```
 
-:::{warning}
-A **bare string is split one character per mode** — `"ds"` becomes
-`["d", "s"]`. That is exactly what you want for the single-letter alphabet, but
-it means multi-character aliases only work in **list** form:
-`TensorFormat(["dense", "compressed"])`, not `TensorFormat("dense")`. Also note
-`str(fmt)` inserts commas (`"d,s"`), so the printed form differs from the input
-form (`"ds"`).
-:::
-
-The format is not cosmetic: the compiler generates a different loop nest for a
-dense level (iterate the full extent by arithmetic) than for a compressed or
-coordinate level (walk only stored nonzeros via the pos/crd arrays). See
-{doc}`/user_guide/format_system` for every level type, the alias table, and the
-gotchas.
+`A.change_mode_order([1, 0])` stores a CSR matrix by columns instead, which is CSC;
+it changes `A` in place. The format decides the loops of the generated kernel: a
+dense level is a counted loop over the mode's size, and a compressed or coordinate
+level is a loop over the stored coordinates. See {doc}`/user_guide/format_system`
+for every level type and constructor.
 
 ---
 
-## 3. Execution is compile-once
+## Compilation and caching
 
-The first time you call an operation on a new **format combination**, Scorch
-runs the whole compiler pipeline — index notation, lowering, C++ codegen, and a
-JIT compile with `-O3 -march=native -ffast-math -funroll-loops -fopenmp`. That
-first call pays a one-time compile cost (a few seconds). The resulting shared
-library is cached both **in-process** and **on disk**, so every subsequent call
-— even in a fresh process — loads the cached `.so` and runs at full speed.
+The first call for a new combination of operation, formats and dtype compiles a
+kernel: the operation is written in concrete index notation, scheduled,
+lowered with iteration lattices to C++ with OpenMP, and compiled with
+`-O3 -march=native -ffast-math -funroll-loops`. The shared library is cached in
+memory and on disk under `TORCH_EXTENSIONS_DIR`, so a later call with the same
+combination, including one in a new process, loads it without compiling. The
+kernel holds no operand extents, so a call at another shape loads it as well,
+after scheduling and code generation run again (a few tens of milliseconds on an
+Apple M5 Max). Shapes still steer some of the compiler's choices, such as the
+scheduler's cost estimates and how a conversion sizes its position arrays, and a
+shape that changes one of them gives a different kernel.
 
 ```python
-import torch, scorch
+M = torch.where(torch.rand(1024, 1024) < 0.01, torch.rand(1024, 1024), 0.0)
+X = torch.rand(1024, 64)
 
-A_dense = (torch.rand(256, 256) * (torch.rand(256, 256) < 0.1)).float()
-x = torch.rand(256, 128)
+S = scorch.from_torch(M, "S").to_sparse("ss")        # compiles a conversion kernel
+Y = scorch.einsum("ij,jk->ik", S, X, format="dd")    # compiles the product kernel
+Y = scorch.einsum("ij,jk->ik", S, X, format="dd")    # runs the cached kernel
 
-A = scorch.from_torch(A_dense, "A").to_sparse("ds")  # CSR STensor
-
-Y = scorch.matmul(A, x)   # 1st call: compiles + caches the kernel
-Y = scorch.matmul(A, x)   # 2nd call: reuses the cached .so, full speed
-
-assert torch.allclose(Y, A_dense @ x, atol=1e-3, rtol=1e-3)
+assert torch.allclose(Y.to_torch(), M @ X, atol=1e-3, rtol=1e-3)
 ```
 
-A compiled kernel is keyed by its generated source, which depends on the operand
-and output **formats** and dtypes and holds no shape or value, so a warmed kernel
-is reused across matrices of the same format. A new shape still reruns scheduling
-and code generation (a few tens of milliseconds on an Apple M5 Max, with no C++
-compile), and a few choices the compiler makes from shapes, such as how a
-conversion sizes its index arrays above a million cells, give a different kernel.
-If you want to pay the compile cost up front (e.g. before timing), warm the
-common SpMM/SpGEMM combinations once with
-{func}`~scorch.precompile_kernels`.
+Tests and examples compare each result with a PyTorch reference using
+`torch.allclose(..., atol=1e-3, rtol=1e-3)`.
 
-:::{tip}
-Because the cache is keyed on formats, mixing formats needlessly (some operands
-CSR, some COO) can trigger extra compiles. Pick a format per role and stick with
-it across a workload.
-:::
-
-Correctness convention: Scorch verifies against a PyTorch reference with
-`torch.allclose(..., atol=1e-3, rtol=1e-3)`. Every example on this site follows
-that pattern — paste one and check it yourself.
-
-See {doc}`/compiler/pipeline` for the full journey from a call to a compiled
-kernel.
+See {doc}`/compiler/pipeline` for each stage of the compiler.
 
 ---
 
 ## How a call is dispatched
 
-When you call {func}`~scorch.matmul` (or {func}`~scorch.einsum`), Scorch tries
-three tiers in order and stops at the first that applies:
+{func}`~scorch.matmul` tries three paths in order and takes the first that applies:
 
 ```{mermaid}
 flowchart TD
     call["matmul(a, b)"] --> dense{both operands<br/>dense?}
-    dense -- yes --> torch["delegate to torch.matmul"]
-    dense -- no --> prebuilt{prebuilt C++ kernel<br/>for these formats?}
-    prebuilt -- yes --> hand["hand-written scorch_ops kernel<br/>(e.g. CSR × dense SpMM)"]
-    prebuilt -- no --> jit["generic JIT compiler<br/>(CIN -> LLIR -> C++ -> .so)"]
+    dense -- yes --> torch["torch.matmul"]
+    dense -- no --> prebuilt{hand-written kernel<br/>for these formats and dtype?}
+    prebuilt -- yes --> hand["scorch_ops kernel<br/>(e.g. CSR × dense SpMM)"]
+    prebuilt -- no --> jit["compiler<br/>(generated, compiled and cached C++)"]
 ```
 
-1. **Both-dense → PyTorch.** If both operands are dense, the call delegates
-   straight to `torch.matmul` — Scorch never gets in the way of the dense path.
-2. **Prebuilt hand-written kernel.** For the hot sparse shapes (CSR × dense SpMM,
-   CSR × CSR SpGEMM, COO paths, CSR × vector SpMV), Scorch dispatches to a
-   hand-optimized C++ kernel in the native `scorch_ops` extension.
-3. **Generic compiler.** Everything else — arbitrary einsum strings, less common
-   format combinations, higher-rank contractions — flows through the JIT
-   compiler pipeline described above.
+1. **Both operands dense.** The product goes to `torch.matmul`.
+2. **Hand-written kernel.** CSR × dense, CSR × vector, CSR × CSR, COO × dense and
+   COO × COO products, at the dtypes the `scorch_ops` extension has kernels for,
+   run that kernel.
+3. **Compiler.** Every other product goes to the compiler.
 
-This is why Scorch stays fast on the common cases without limiting you to them:
-the tuned prebuilt kernels handle the workhorse shapes, and the compiler is the
-general fallback for anything they don't cover.
+{func}`~scorch.einsum` sends a call whose operands and result are all dense to
+`torch.einsum`. It runs a hand-written kernel for one SDDMM case
+(`"ij,ik,jk->ij"` with a float32 COO mask and dense factors) and compiles
+everything else.
 
-:::{admonition} A note on tuning
+:::{admonition} Autotuning
 :class: tip
-The CSR × dense SpMM path also has an **autotune** knob — a compiler-style
-`-O` ladder (`off` / `analytic` / `balanced` / `max` / `learned`) that picks a
-tiling strategy for large, cache-thrashing graph workloads and is a no-op
-everywhere else. Most users never touch it. See {doc}`/user_guide/autotuning`.
+For CSR × dense SpMM, the autotune level sets how a tiling is selected: `off`,
+`analytic` (the default), `balanced`, `max` or `learned`. A tiled kernel is
+considered only when the dense operand is larger than the last-level cache and the
+sparse operand has enough nonzeros per column on average. See
+{doc}`/user_guide/autotuning`.
 :::
 
 ---
 
 ## Next steps
 
-- {doc}`/getting_started/quickstart` — a five-minute end-to-end walkthrough.
-- {doc}`/user_guide/sparse_tensors` — the STensor data model in depth.
-- {doc}`/user_guide/format_system` — every level type and format string.
-- {doc}`/compiler/pipeline` — how a call becomes a compiled kernel.
+- {doc}`/getting_started/quickstart`: sparse products on PyTorch tensors and on
+  Scorch tensors.
+- {doc}`/user_guide/sparse_tensors`: the `STensor` type in detail.
+- {doc}`/user_guide/format_system`: every level type and format string.
+- {doc}`/compiler/pipeline`: how a call becomes a compiled kernel.

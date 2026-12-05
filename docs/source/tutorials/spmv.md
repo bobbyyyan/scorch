@@ -1,40 +1,26 @@
 # SpMV: sparse matrix × dense vector
 
-Sparse matrix–vector product — `y = A @ x` — is the workhorse of sparse linear
-algebra: iterative solvers, graph propagation, and PageRank-style power iteration
-all spend most of their time here. This page shows how to compute it in Scorch,
-verify it against a dense PyTorch reference, and points you to the full
-SuiteSparse benchmark.
+SpMV multiplies a sparse matrix by a dense vector. Iterative solvers such as
+conjugate gradient, and PageRank's power iteration, compute one SpMV per
+iteration. This page computes SpMV with Scorch, checks it against PyTorch and
+describes the SuiteSparse benchmark in `examples/kernels/`.
 
-## The math
+## Definition
 
 Given a sparse matrix $A \in \mathbb{R}^{M \times N}$ and a dense vector
-$x \in \mathbb{R}^{N}$, SpMV produces a dense vector $y \in \mathbb{R}^{M}$:
+$x \in \mathbb{R}^{N}$, SpMV computes the dense vector $y \in \mathbb{R}^{M}$:
 
 $$ y_i = \sum_{j} A_{ij}\, x_j $$
 
-Because $A$ is sparse, the inner sum only touches the stored (nonzero) entries of
-row $i$ — that is the whole point. If $A$ has `nnz` nonzeros, SpMV costs
-$O(\text{nnz})$ work rather than the $O(MN)$ of a dense matrix–vector product.
+Only the stored entries of $A$ contribute to the sum. A CSR SpMV does
+$\mathrm{nnz}(A)$ multiply-adds and visits each of the $M$ rows once, where a dense
+matrix-vector product does $MN$ multiply-adds.
 
-## How to call it
+## Call `matmul` with a vector
 
-Reach SpMV through {func}`~scorch.matmul` with a **2-D sparse left operand** and a
-**1-D dense right operand**. Scorch inspects the operand ranks and dispatches the
-sparse matrix–vector kernel automatically.
-
-:::{note}
-Scorch does have an internal `spmv` function ({func}`~scorch._core.ops.spmv`), but it is
-**not** part of the public API — it is not exported from the `scorch` namespace.
-Always go through {func}`~scorch.matmul`; giving it a 1-D right operand is what
-selects the SpMV path. This mirrors PyTorch, where `torch.matmul` also folds the
-matrix–vector case into one entry point.
-:::
-
-## A runnable example
-
-Build a small torch CSR matrix and a dense vector, run
-`scorch.matmul(A, x)`, and check the result against a dense `torch.matmul`:
+{func}`~scorch.matmul` computes SpMV when its first operand is a 2-D sparse matrix
+and its second is a 1-D dense tensor, the same rank rule `torch.matmul` follows.
+The result is a dense `torch.Tensor`.
 
 ```python
 import torch
@@ -42,90 +28,88 @@ import scorch
 
 torch.manual_seed(0)
 
-# A small sparse matrix [4 x 5], stored as torch CSR.
 dense_A = torch.tensor([
     [0., 2., 0., 0., 1.],
     [0., 0., 0., 3., 0.],
     [4., 0., 0., 0., 0.],
     [0., 0., 5., 0., 6.],
 ])
-A = dense_A.to_sparse_csr()            # torch sparse CSR
-x = torch.rand(5, dtype=torch.float32) # dense length-N vector
+A = dense_A.to_sparse_csr()            # PyTorch CSR tensor, 4 x 5, 6 nonzeros
+x = torch.rand(5)
 
-y_scorch = scorch.matmul(A, x)         # SpMV: sparse A @ dense x
-y_ref = torch.matmul(dense_A, x)       # dense reference
+y = scorch.matmul(A, x)                # SpMV
+print(type(y).__name__, y.shape)       # Tensor torch.Size([4])
 
-# scorch.matmul may return an STensor; bring it back to a torch tensor.
-if hasattr(y_scorch, "to_torch"):
-    y_scorch = y_scorch.to_dense().to_torch()
-
-assert torch.allclose(y_scorch, y_ref, atol=1e-3, rtol=1e-3)
-print("SpMV OK:", y_scorch)
+assert torch.allclose(y, dense_A @ x, atol=1e-3, rtol=1e-3)
 ```
 
-The `assert torch.allclose(..., atol=1e-3, rtol=1e-3)` follows Scorch's
-correctness convention: every operation is validated against a PyTorch reference at
-`atol = rtol = 1e-3`. Use the same tolerance when you write your own checks.
+For a CSR matrix with `float32`, `float64`, `int32` or `int64` values, this call
+runs the hand-written CSR × vector kernel in the `scorch_ops` extension and
+compiles nothing. The check uses `atol = rtol = 1e-3`, the tolerance Scorch's own
+tests use against their PyTorch references.
 
-:::{tip}
-The `if hasattr(y_scorch, "to_torch")` guard keeps the snippet robust: depending on
-the input formats, {func}`~scorch.matmul` may hand back either a plain
-`torch.Tensor` or an {class}`~scorch.STensor`. Calling `.to_dense().to_torch()` on
-an STensor materializes it as a dense torch tensor you can compare and print.
-:::
+`scorch._core.ops.spmv` exists but is not exported from the `scorch` namespace. Call
+`matmul`.
 
 ## Input formats
 
-The example above starts from a torch CSR tensor (`dense_A.to_sparse_csr()`), which
-Scorch accepts directly. You can equally build the operand as an
-{class}`~scorch.STensor` first — for instance with {func}`~scorch.from_torch` and a
-format string (`"ds"` is CSR: dense rows, compressed columns), or from COO with
-{func}`~scorch.from_coo`. See {doc}`/user_guide/format_system` for the full format
-notation and {doc}`/user_guide/sparse_tensors` for the STensor constructors.
-
-## The full benchmark
-
-The distilled snippet above is the teaching version. The complete example,
-`examples/kernels/spmv.py`, is a benchmark harness: it iterates over the
-[SuiteSparse Matrix Collection](https://sparse.tamu.edu/) (downloaded via `ssgetpy`
-into `~/.ssgetpy`), loads each matrix as CSR, times `torch.matmul(A, x)` against
-`scorch.matmul(A, x)`, and plots runtime versus nonzero count.
-
-To run it you will need the extra benchmark dependencies (`ssgetpy`, `scipy`,
-`pandas`, `matplotlib`, `seaborn`, `tqdm`) and a local copy of the SuiteSparse
-matrices — the example README ships a `download_all_ss.py` helper for that. Both
-the harness and the snippet share one converter for turning a SciPy matrix into a
-torch sparse tensor:
+An {class}`~scorch.STensor` works the same way. {func}`~scorch.from_torch` wraps a
+tensor, and `to_sparse` converts it to a format: `"ds"` is CSR (dense rows,
+compressed columns) and `"oo"` is COO.
 
 ```python
-import numpy as np
-import torch
+A_csr = scorch.from_torch(dense_A, "A").to_sparse("ds")
+print(A_csr.format)                    # d,s
+assert torch.allclose(scorch.matmul(A_csr, x), y, atol=1e-3, rtol=1e-3)
 
-def scipy_sparse_to_torch_sparse(matrix, format='csr'):
-    if format == 'coo':
-        matrix = matrix.tocoo()
-        indices = np.vstack((matrix.row, matrix.col))
-        i = torch.LongTensor(indices)
-        v = torch.FloatTensor(matrix.data)
-        return torch.sparse_coo_tensor(i, v, torch.Size(matrix.shape))
-    elif format == 'csr':
-        matrix = matrix.tocsr()
-        crow_indices = torch.LongTensor(matrix.indptr)
-        col_indices = torch.LongTensor(matrix.indices)
-        values = torch.FloatTensor(matrix.data)
-        return torch.sparse_csr_tensor(crow_indices, col_indices, values,
-                                       torch.Size(matrix.shape))
-    raise ValueError("Unsupported format: only 'coo' and 'csr' are supported")
+A_coo = scorch.from_torch(dense_A, "A").to_sparse("oo")
+print(A_coo.format)                    # o,o
+assert torch.allclose(scorch.matmul(A_coo, x), y, atol=1e-3, rtol=1e-3)
 ```
 
-Across the SuiteSparse collection, Scorch's compiled kernels deliver
-**1.05–5.80× over PyTorch Sparse (CGO 2026)**.
+There is no hand-written SpMV kernel for COO, so the first COO call compiles one;
+later calls in this process, and in new processes, load it from the cache. See
+{doc}`/user_guide/format_system` for format strings and
+{doc}`/user_guide/sparse_tensors` for the other `STensor` constructors.
+
+## Benchmark on SuiteSparse
+
+`examples/kernels/spmv.py` times `torch.matmul(A, x)` and `scorch.matmul(A, x)`
+on matrices from the [SuiteSparse Matrix Collection](https://sparse.tamu.edu/),
+10 calls each. It writes `spmv_benchmark_results.csv` and saves a plot of runtime
+against the number of nonzeros to `figures/spmv_benchmark_plot.pdf`; create the
+`figures/` directory first.
+
+The script reads each matrix from `~/.ssgetpy/MM/<group>/<name>/<name>.mtx`.
+`examples/kernels/download_all_ss.py` downloads the matrices there with `ssgetpy`.
+The scripts need `ssgetpy` and `tqdm`, which `setup.sh` does not install, and
+`pandas`, `matplotlib` and `seaborn`, which it installs only in the Conda
+environment.
+
+Each kernel script converts a SciPy matrix to a PyTorch sparse tensor with this
+function (CSR branch shown):
+
+```python
+import scipy.sparse
+
+def scipy_sparse_to_torch_sparse(matrix):
+    matrix = matrix.tocsr()
+    crow_indices = torch.LongTensor(matrix.indptr)
+    col_indices = torch.LongTensor(matrix.indices)
+    values = torch.FloatTensor(matrix.data)
+    return torch.sparse_csr_tensor(crow_indices, col_indices, values,
+                                   torch.Size(matrix.shape))
+
+M = scipy.sparse.random(1000, 800, density=0.01, format="csr", random_state=0)
+A_ss = scipy_sparse_to_torch_sparse(M)
+x_ss = torch.rand(800)
+assert torch.allclose(scorch.matmul(A_ss, x_ss), A_ss.to_dense() @ x_ss,
+                      atol=1e-3, rtol=1e-3)
+```
 
 ## Next steps
 
-- {doc}`/tutorials/spmm` — the same pattern with a dense **matrix** on the right
-  (`y = A @ B`), Scorch's flagship kernel.
-- {doc}`/user_guide/operations` — the full menu of sparse operations and the
-  `format=` / `output_format=` kwargs that control output layout.
-- {doc}`/tutorials/sddmm` and {doc}`/tutorials/spgemm` — sampled dense-dense
-  products and sparse × sparse multiplication.
+- {doc}`/tutorials/spmm`: the same product with a dense matrix on the right.
+- {doc}`/user_guide/operations`: `matmul`, `einsum` and the `format=` keyword.
+- {doc}`/tutorials/sddmm` and {doc}`/tutorials/spgemm`: sampled dense-dense
+  products and sparse × sparse products.

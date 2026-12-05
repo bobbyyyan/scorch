@@ -1,230 +1,211 @@
 # Sparse-attention transformer
 
-Dense self-attention costs $O(S^2)$ in both compute and memory: every query
-attends to every key. For long sequences that quadratic term dominates. This
-tutorial builds the attention core of a **BigBird-style** sparse transformer —
-each query attends only to a structured subset of keys (block-local and
-sliding-window neighbours) — and runs the whole score → softmax → value pipeline
-over that sparse pattern with Scorch.
+Dense self-attention over a sequence of length $S$ computes and stores an
+$S \times S$ score matrix per head. Sparse attention keeps the scores of a chosen
+set of query-key pairs, the attention mask, and runs the softmax and the
+weighted sum of values over those pairs only. BigBird (Zaheer et al., NeurIPS
+2020) is one such scheme. This tutorial builds the attention core of the model in
+`examples/sparse_transformer/`, which computes the weighted sum of values with
+Scorch's `einsum("bhij,bhjd->bhid", probs, value)`: `probs` is a sparse
+`[B, H, S, S]` tensor of attention weights, `value` a dense `[B, H, S, D]`
+tensor, and the result a dense `[B, H, S, D]` tensor. The page uses the same
+`import scorch as torch` import as the example, under which `torch.einsum` and
+`torch.matmul` are Scorch's.
 
-The teaching payload is one line:
+## Masked attention
 
-```python
-context = torch.einsum("bhij,bhjd->bhid", probs, value).to_torch()
-```
-
-a **batched 4-D sparse × dense contraction** — sparse attention weights `probs`
-(`[B, H, S, S]`, most entries structurally absent) times dense values `value`
-(`[B, H, S, D]`), producing the dense context `[B, H, S, D]`. Everything before
-it builds the sparse `probs`; everything after reshapes the result back to a
-sequence of token embeddings.
-
-Like the other application tutorials, this page uses the drop-in shim idiom
-`import scorch as torch`: every `torch.*` call is a Scorch call, and anything
-Scorch doesn't override (`torch.sparse.softmax`, `torch.sparse_coo_tensor`,
-`torch.rand`, …) falls through to real PyTorch. That fall-through is exactly what
-lets a BigBird attention block mix Scorch's sparse einsum with stock PyTorch ops.
-
-## The idea: mask, softmax, contract
-
-Standard scaled-dot-product attention is
+Scaled dot-product attention is
 
 $$\text{Attention}(Q, K, V) = \operatorname{softmax}\!\left(\frac{QK^\top}{\sqrt{d}}\right) V.$$
 
-The BigBird variant keeps the same math but zeroes out most of the $S \times S$
-score matrix *before* the softmax, so both the softmax and the value contraction
-touch only the allowed positions. The pipeline is four steps:
+With a mask, the softmax of each query row runs over the keys inside the mask only,
+which gives the same values as a dense softmax with $-\infty$ at the positions
+outside the mask. The example computes it in four steps:
 
-1. **Scores.** Compute `QKᵀ / √d` — a dense `[B, H, S, S]` tensor (this part is
-   still dense; BigBird's savings come from what happens next).
-2. **Mask to COO.** Keep only the allowed `(b, h, i, j)` positions — block-local
-   and sliding-window neighbours — and pack their scores into a sparse
-   `torch.sparse_coo_tensor`.
+1. **Scores.** Compute $QK^\top / \sqrt{d}$ as a dense `[B, H, S, S]` tensor.
+2. **Mask to COO.** Keep the scores at the `(b, h, i, j)` positions inside the mask in
+   a PyTorch COO tensor (`torch.sparse_coo_tensor`).
 3. **Sparse softmax.** `torch.sparse.softmax(..., dim=-1)` normalizes each query
-   row over just its attended keys. This is numerically identical to a dense
-   softmax with `-inf` filled into the disallowed positions.
-4. **Contract with V.** `scorch.einsum("bhij,bhjd->bhid", probs, value)` sums the
-   attended values, weighted by the sparse probabilities.
+   row over its stored entries.
+4. **Weighted sum of values.** `torch.einsum("bhij,bhjd->bhid", probs, value)`
+   multiplies the sparse weights by the dense values on Scorch.
 
-:::{note}
-Scorch's {func}`~scorch.einsum` **requires an explicit `->` output spec** — it
-does not infer the output subscripts. Write the full
-`"bhij,bhjd->bhid"`, never the implicit `"bhij,bhjd"` form.
-:::
+## The attention core
 
-## The attention core (runnable)
-
-This is the distilled `BigBirdSparseAttention.forward` — no dataset, no model
-weights, no `torchtext`, so it runs in isolation. It uses a sliding-window mask
-(each token attends to itself and its immediate neighbours, `|i − j| ≤ 1`) and
-verifies the sparse result against a dense masked-attention reference.
+This code follows `BigBirdSparseAttention.forward` in the example, with a
+sliding-window mask in which each token attends to itself and its two neighbors
+($|i - j| \le 1$). It needs no dataset and no `torchtext`, and it checks the
+result against dense masked attention.
 
 ```python
 import scorch as torch
 
 torch.manual_seed(0)
-B, H, S, D = 1, 2, 6, 4            # batch, heads, seq len, head dim
+B, H, S, D = 1, 2, 6, 4            # batch, heads, sequence length, head size
 
 q = torch.rand(B, H, S, D)
 k = torch.rand(B, H, S, D)
 v = torch.rand(B, H, S, D)
 
-scale = D**0.5 + 1e-6
-scores = torch.matmul(q, k.transpose(-1, -2)) / scale     # dense [B, H, S, S]
+scale = 1.0 / (D**0.5 + 1e-6)
+scores = torch.matmul(q, k.transpose(-1, -2)) * scale     # dense [B, H, S, S]
 
-# --- BigBird sparsity pattern: allow only |i - j| <= 1 (sliding window) ---
+# Mask: keep (b, h, i, j) with |i - j| <= 1
 idx = [(b, h, i, j)
        for b in range(B) for h in range(H)
        for i in range(S) for j in range(max(0, i - 1), min(S, i + 2))]
 indices = torch.tensor(idx, dtype=torch.long).t()         # [4, nnz]
 
-# gather the kept scores by flattening the (b, h, i, j) coordinate
+# Read the kept scores through the flattened (b, h, i, j) offset
 flat = (indices[0] * H * S * S + indices[1] * S * S
         + indices[2] * S + indices[3])
 values = scores.reshape(-1)[flat]
 
-# --- sparse score matrix -> sparse softmax -> sparse x dense contraction ---
 sparse_scores = torch.sparse_coo_tensor(indices, values, scores.size())
-probs = torch.sparse.softmax(sparse_scores, dim=-1)       # falls through to torch
-context = torch.einsum("bhij,bhjd->bhid", probs, v).to_torch()   # Scorch einsum
+probs = torch.sparse.softmax(sparse_scores, dim=-1)              # PyTorch's sparse softmax
+context = torch.einsum("bhij,bhjd->bhid", probs, v).to_torch()   # Scorch
 
-print("sparse attention context:", context.shape)         # [1, 2, 6, 4]
+print(context.shape)                                      # torch.Size([1, 2, 6, 4])
 
-# --- dense masked-attention reference: -inf fill outside the window ---
+# Dense reference: -inf outside the mask
 allow = (torch.arange(S)[:, None] - torch.arange(S)[None, :]).abs() <= 1
 masked = scores.masked_fill(~allow, float("-inf"))
 ref = torch.matmul(torch.softmax(masked, dim=-1), v)
 
 assert torch.allclose(context, ref, atol=1e-3, rtol=1e-3)
-print("sparse attention matches dense masked reference")
 ```
 
-A few things worth pointing at:
+- **`.to_torch()`.** {func}`~scorch.einsum` returns an {class}`~scorch.STensor`,
+  here in the dense format `d,d,d,d`. `.to_torch()` converts it to a
+  `torch.Tensor` for the PyTorch layers that follow.
+- **The first call compiles.** No hand-written kernel matches this 4-D product,
+  so the first call compiles one; later calls load it from the cache.
+- **PyTorch's sparse functions.** Under `import scorch as torch`, `torch.sparse`
+  is Scorch's `scorch.sparse` module, which defines only `spsolve` and returns
+  PyTorch's own object for every other name. `torch.sparse.softmax` and
+  `torch.sparse_coo_tensor` are PyTorch's.
+- **The mask is data.** A different mask changes how `idx` is built; the softmax
+  and `einsum` lines stay the same.
 
-- **`.to_torch()` is required.** {func}`~scorch.einsum` returns an
-  {class}`~scorch.STensor`; the `.to_torch()` brings it back to a dense
-  `torch.Tensor` so the subsequent `.view(...)` / `.transpose(...)` /
-  projection layers (which are plain PyTorch) work on a normal tensor.
-- **The mask is data, not a code path.** Swapping the sliding window for
-  BigBird's full block-local + random-block + global pattern is purely a change
-  to how `idx` is built — the softmax and einsum lines are unchanged.
-- **`torch.sparse.softmax` and `torch.sparse_coo_tensor` fall through** to real
-  PyTorch. Only the value contraction is a Scorch kernel here; that is the shim
-  doing its job.
-
-In the full model this core lives inside a multi-head attention module, and the
-context is reshaped back to `[batch, seq, embed_dim]` before the output
-projection:
-
-```python
-context = context.contiguous().view(batch_size, seq_length, self.embed_dim)
-```
-
-The rest of the transformer block — output projection, residual add, layer norm,
-the feed-forward network — is ordinary PyTorch and needs no Scorch-specific code.
+The example builds its mask with `block_size=16` and `num_sliding_blocks=2`: it
+keeps $(i, j)$ when $|i - j| \le 2$ and both $i$ and $j$ are multiples of 16, so
+each kept pair is a diagonal entry $(16m, 16m)$. `num_random_blocks` is stored
+but not used. In the rest of the transformer block, dropout, the residual
+connections, layer normalization and the feed-forward layers
+(`Linear → GELU → Linear`) are PyTorch code.
 
 :::{tip}
-The score step (`QKᵀ` sampled only at the mask positions) is a **Sampled
-Dense-Dense Matrix Multiplication (SDDMM)**. The runnable core above computes the
-full dense `scores` and then gathers, which is fine for teaching; to compute
-*only* the masked scores, see the {doc}`SDDMM tutorial </tutorials/sddmm>`.
+The score step, $QK^\top$ evaluated only at the positions inside the mask, is an
+SDDMM.
+The code above computes the full dense `scores` and then reads the kept entries;
+the {doc}`SDDMM tutorial </tutorials/sddmm>` computes only the entries at the
+nonzeros of a mask.
 :::
 
-## Making it fast
+## Fused kernels
 
-The COO-mask + `torch.sparse.softmax` + `einsum` pipeline above is the clearest
-way to *understand* sparse attention, but it materializes several intermediates:
-a dense score matrix, an nnz-sized COO value array, and a separate softmax pass
-that scatters over rows. Scorch ships two **CSR-native fused successors** that
-collapse those passes. Both are exported at the top level and both have exact
-pure-torch fallbacks, so they are safe to call unconditionally.
+The steps above build several intermediates: the dense score matrix, a COO value
+array and the softmax output. Scorch has two functions that work on a CSR mask
+shared by all heads and do more of the work in one kernel.
 
-### Lever 1 — fused row softmax
-
-{func}`~scorch.sparse_softmax_csr` replaces the scatter softmax with a single
-sequential walk over each CSR row's contiguous value span:
+{func}`~scorch.sparse_softmax_csr` computes `softmax(scale * values)` within
+each CSR row span `[crow[i], crow[i+1])`, in parallel over rows. You pass the
+unscaled scores and the scale:
 
 ```python
-# crow_indices: CSR row pointers of the mask; values: the nnz attention scores
-probs_values = scorch.sparse_softmax_csr(crow_indices, values, scale)
+import scorch
+
+allow_csr = allow.float().to_sparse_csr()                 # the same mask, as CSR
+crow, col = allow_csr.crow_indices(), allow_csr.col_indices()
+
+raw = torch.matmul(q, k.transpose(-1, -2))[0, 0]          # batch 0, head 0, unscaled
+w = scorch.sparse_softmax_csr(crow, raw[allow], scale)    # one weight per mask entry
+assert torch.allclose(w, probs.to_dense()[0, 0][allow], atol=1e-3, rtol=1e-3)
 ```
 
-It computes `softmax(scale * values)` per row span `[crow[i], crow[i+1])` — max,
-exp-and-sum, normalize — with no scatter and no nnz-sized intermediates,
-parallel over rows on PyTorch's warm intra-op thread pool. The `scale` (your
-`1/√d`) is folded in, so you pass the raw dot-product scores.
+`raw[allow]` lists the scores inside the mask row by row, in increasing column
+order within a row, which is the order of the CSR value array.
 
-### Lever 2 — fully fused sparse attention
+{func}`~scorch.sparse_attention` computes the whole chain (the scores at the mask
+positions, the row softmax and the weighted sum of values) in one parallel pass
+over query rows, for all heads:
 
-{func}`~scorch.sparse_attention` fuses the whole chain — SDDMM, row softmax, and
-the weighted-value sum — into **one parallel pass over query rows**, batched
-across heads:
+$$\text{out}[i, h] = \sum_{j} \operatorname{softmax}_j\!\big(\text{scale} \cdot Q[i,h] \cdot K[j,h]\big)\, V[j,h],$$
+
+where $j$ runs over the stored columns of row $i$ of the mask. `Q`, `K` and `V`
+are dense `[S, H, D]` tensors for one sequence, and the result is a dense
+`[S, H, D]` tensor:
 
 ```python
-# Q, K, V: dense [S, H, D] float32; the CSR mask (crow/col) is passed once.
-context = scorch.sparse_attention(crow_indices, col_indices, Q, K, V, scale)
+Q, K, V = (t[0].transpose(0, 1).contiguous() for t in (q, k, v))   # [S, H, D]
+
+out = scorch.sparse_attention(crow, col, Q, K, V, scale)
+print(out.shape)                                          # torch.Size([6, 2, 4])
+assert torch.allclose(out.transpose(0, 1), context[0], atol=1e-3, rtol=1e-3)
 ```
 
-For each query row `i` and head `h` it computes
-
-$$\text{out}[i, h] = \sum_{j} \operatorname{softmax}_j\!\big(\text{scale} \cdot Q[i,h]\!\cdot\!K[j,h]\big)\, V[j,h]$$
-
-over that row's attended columns `j` (the CSR mask's structural nonzeros) —
-exactly the masked-attention math the dense path expresses with `-inf` fills.
-The inline SDDMM, a two-pass in-register row softmax, and the value accumulation
-happen without a per-head kernel dispatch, without nnz-sized intermediates, and
-without a CSR round-trip. It returns a dense `[S, H, D]` context.
-
-:::{note}
-`sparse_attention` takes `Q`/`K`/`V` as **`[S, H, D]`** (sequence-major, as
-produced by `q_proj(x).view(S, H, D)`) and a single shared CSR mask, not the
-`[B, H, S, S]` probability tensor the pedagogical einsum consumes. It is the
-one-call replacement for the entire *scores → mask → softmax → contract*
-sequence, per batch element.
-:::
-
-Both kernels are float32 CSR paths that fall back to a bit-compatible torch
-reference when the native extension is unavailable or the inputs are not float32,
-so switching to them never changes results — only speed. Across the sparse
-operations Scorch targets, the shipped figure is **1.05–5.80× over PyTorch
-Sparse (CGO 2026)**. See {doc}`/user_guide/neural_network_ops` for the full
-sparse-attention API and how it composes with the fused sparse-Linear layers.
+Both functions run a hand-written kernel for `float32` inputs. For other dtypes,
+or a build without the kernel, they compute the same values with PyTorch
+operations; the two results agree up to floating-point rounding. See
+{doc}`/user_guide/neural_network_ops` for their parameters.
 
 ## Running the full example
 
-The example model in `examples/sparse_transformer/` is a two-layer BigBird
-classifier trained on text. Inference loads pretrained weights and reports
-accuracy and timing against the PyTorch reference:
+`examples/sparse_transformer/` holds two versions of a two-layer text classifier:
+`torch_sparse_transformer.py` (PyTorch) and `scorch_sparse_transformer.py`
+(Scorch). In test mode the PyTorch version computes the context with
+`torch.sparse.mm` for each batch element and head; the Scorch version uses the
+`einsum` above. Train with the PyTorch script, then test both with the saved
+weights:
 
 ```bash
-# train the reference model, then run Scorch inference
-python torch_sparse_transformer.py  --mode train --dataset imdb
-python scorch_sparse_transformer.py --mode test  --dataset imdb
+cd examples/sparse_transformer
+mkdir -p model
+python torch_sparse_transformer.py --mode train --dataset imdb
+python scorch_sparse_transformer.py --mode test --dataset imdb \
+    --model_path model/bigbird_model_sparse_imdb.pt.1_epochs
+python torch_sparse_transformer.py --mode test --dataset imdb \
+    --model_path model/bigbird_model_sparse_imdb.pt.1_epochs
 ```
 
-Model configuration (from the example's `main`): `embed_dim=128`, `num_heads=4`,
-`num_layers=2`, `block_size=16`, `num_random_blocks=2`, `num_sliding_blocks=2`,
-`intermediate_size=256`. Datasets: `imdb` (2 classes), `ag_news` (4 classes),
-`yahoo_answers` (10 classes; expects `data/yahoo_answers_csv/{train,test}.csv`).
-Flags: `--batch_size` (default 64), `--epochs` (default 1), `--lr` (default
-0.001), `--model_path`.
+Training saves the weights after each epoch to `<model_path>.<epoch>_epochs`,
+with `model_path` defaulting to `model/bigbird_model_sparse_<dataset>.pt`, and
+does not create the `model/` directory. Testing loads `--model_path` as given, so
+pass the file the training run wrote. A test run prints the average loss, the
+accuracy and the inference time.
+
+- **Flags:** `--dataset` (`imdb`), `--mode` (`test`), `--batch_size` (64),
+  `--epochs` (1), `--lr` (0.001), `--model_path`. The PyTorch script also takes
+  `--gpu`.
+- **Model:** `embed_dim=128`, `num_heads=4`, `num_layers=2`, `block_size=16`,
+  `num_random_blocks=2`, `num_sliding_blocks=2`, `intermediate_size=256`.
+- **Datasets:** `imdb` (2 classes) and `ag_news` (4 classes) come from
+  `torchtext`. `yahoo_answers` (10 classes) reads
+  `data/yahoo_answers_csv/train.csv` and `data/yahoo_answers_csv/test.csv`, which
+  you provide.
+- **Device:** `scorch_sparse_transformer.py` moves the model to CUDA when
+  `torch.cuda.is_available()`. Scorch's kernels run on the CPU, so on a machine
+  with an NVIDIA GPU set `CUDA_VISIBLE_DEVICES=""`.
 
 :::{warning}
-The full example depends on **`torchtext`** (`IMDB`, `AG_NEWS`, `get_tokenizer`,
-`build_vocab_from_iterator`), which is **deprecated and hard to install on recent
-PyTorch** — the dataset imports may fail outright on a modern environment. If you
-want to run it end to end, pin a compatible `torch` + `torchtext` pair, or swap
-in your own tokenizer and vocabulary. The **attention core snippet above has no
-`torchtext` dependency** and is the portable piece to learn from; the sparse
-kernels it exercises are identical to the ones the full model uses.
+Both scripts import `torchtext` (`IMDB`, `AG_NEWS`, `get_tokenizer`,
+`build_vocab_from_iterator`), which `setup.sh` does not install. The last
+`torchtext` release on PyPI is 0.18.0, from April 2024, and it may not load with
+the PyTorch version in your environment. In that case, pin a PyTorch and
+`torchtext` pair that load together, or replace the dataset loading with your own
+tokenizer and vocabulary. The attention core above does not use `torchtext`.
 :::
+
+The CGO 2026 paper reports 1.05–5.80× speedups over PyTorch Sparse on end-to-end
+graph neural network, sparse autoencoder and sparse transformer workloads,
+measured on an Intel Core i9-14900K and an Apple M1 Ultra with the paper's version
+of Scorch.
 
 ## See also
 
-- {doc}`/user_guide/neural_network_ops` — the fused
-  {func}`~scorch.sparse_attention` / {func}`~scorch.sparse_softmax_csr` API and
-  the sparse-Linear layers, in full.
-- {doc}`/tutorials/sddmm` — the sampled dense-dense product that computes masked
-  attention scores at only the allowed positions.
-- {doc}`/user_guide/operations` — {func}`~scorch.einsum`, its explicit-`->`
-  requirement, and the other sparse contraction paths.
+- {doc}`/user_guide/neural_network_ops`: {func}`~scorch.sparse_attention`,
+  {func}`~scorch.sparse_softmax_csr` and the sparse linear layers.
+- {doc}`/tutorials/sddmm`: attention scores computed only at the nonzeros of a
+  mask.
+- {doc}`/user_guide/operations`: {func}`~scorch.einsum` and its explicit `->`
+  output.

@@ -1,21 +1,24 @@
 # Compiler internals
 
-Scorch's defining idea is that a sparse kernel is *generated*, not hand-written.
-This section is a tour of the compiler for contributors and curious users: how an
-index-notation expression becomes a JIT-compiled C++ kernel, one intermediate
-representation at a time.
+When `scorch.matmul` or `scorch.einsum` finds no hand-written kernel for a call,
+Scorch generates a C++ kernel for the call's expression, formats and dtypes,
+compiles it into a shared library, and caches the library. This section describes
+that compiler, one stage at a time, for readers who want to change it or understand
+the kernels it produces.
 
 ```{mermaid}
 flowchart LR
-    D[Dispatch<br/>ops.py] --> C[CIN<br/>index notation]
-    C --> L[CINLowerer<br/>iterators · scheduler]
-    L --> I[LLIR<br/>typed loops]
-    I --> G[Codegen<br/>C++ source]
-    G --> J[JIT compile<br/>cached .so]
-    J --> E[Execute<br/>→ STensor]
+    D[Dispatch<br/>ops.py] --> C[Concrete index notation<br/>cin.py]
+    C --> S[Scheduling<br/>scheduler.py]
+    S --> L[Lowering to LLIR<br/>cin_lowerer.py]
+    L --> G[C++ generation<br/>codegen.py]
+    G --> J[Build and load<br/>utils.py]
+    J --> E[Run<br/>scorch_ops]
 ```
 
-Read {doc}`pipeline` first for the end-to-end story, then drill into each stage.
+Start with {doc}`pipeline`, which follows one call through every stage. The other
+pages describe concrete index notation, scheduling and lowering, workspaces, and code
+generation with the kernel build.
 
 ```{toctree}
 :hidden:

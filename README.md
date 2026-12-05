@@ -145,7 +145,7 @@ import scorch
 dense = torch.where(torch.rand(4096, 4096) < 0.01, torch.rand(4096, 4096), 0.0)
 X = torch.rand(4096, 256)
 
-A = scorch.from_torch(dense, "A").to_sparse("ss")    # DCSR
+A = scorch.from_torch(dense, "A").to_sparse("ss")     # DCSR
 print(A.format)                                       # s,s
 
 Y = scorch.einsum("ij,jk->ik", A, X, format="dd")    # STensor with format d,d

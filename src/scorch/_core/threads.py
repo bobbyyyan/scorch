@@ -13,18 +13,35 @@ import scorch_ops as _native  # type: ignore[import-not-found]
 
 
 def set_num_threads(n: int) -> None:
-    """Set the intra-op thread count, for torch and for every team scorch launches.
+    """Set the thread count for PyTorch and for Scorch's kernels.
 
-    ``torch.set_num_threads(n)``, and a record that a count was set. scorch sees a call to
-    ``torch.set_num_threads`` that leaves torch's count different from its count at
-    ``import scorch``, but not one made before that import, nor one that sets that same count
-    again; after this call neither case exists. A count above the processors this process may
-    use gives that many processors in scorch's own teams.
+    Calls ``torch.set_num_threads(n)`` and records that a count was set. With no
+    count set, Scorch sizes each parallel region from its work, up to the number of
+    processors the process may run on. Once a count is set, no region Scorch sizes
+    runs more threads than the smaller of ``n`` and that number of processors.
+
+    Scorch also treats these as a count set: ``OMP_NUM_THREADS`` or
+    ``MKL_NUM_THREADS`` in the environment at ``import scorch``, and a call to
+    ``torch.set_num_threads`` after the import that changes PyTorch's count. It
+    cannot see a call to ``torch.set_num_threads`` made before the import, or one
+    that sets the count PyTorch had at the import. This function covers both cases.
 
     Parameters
     ----------
     n : int
         The thread count, as ``torch.set_num_threads`` takes it.
+
+    Returns
+    -------
+    None
+
+    Examples
+    --------
+    >>> import torch
+    >>> import scorch
+    >>> scorch.set_num_threads(2)
+    >>> torch.get_num_threads()
+    2
     """
     torch.set_num_threads(n)
     _native.thread_policy_record_setting()

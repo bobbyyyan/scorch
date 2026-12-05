@@ -1,22 +1,20 @@
 # Sparse tensors
 
-The {class}`~scorch.STensor` is Scorch's user-facing sparse tensor. It combines
-frozen metadata, a canonical logical-to-physical layout, and validated storage
-holding one flat array of values plus a compact description of where they live. This page covers how
-to build an STensor from ordinary PyTorch data, how to inspect it, how to change its
-layout, and how to hand results back to PyTorch.
+{class}`~scorch.STensor` is Scorch's tensor type. It holds a format, a flat array
+of stored values, and the index arrays of each level. Code written with
+`import scorch as torch` does not need it: `matmul` and `einsum` accept PyTorch's
+own sparse tensors. Build an `STensor` to store a tensor in a format other than CSR
+or COO, to read its arrays, or to work with the result of `einsum`.
 
-If you want the details of the layout notation itself (`"ds"` = CSR, `"oo"` = COO,
-level types, and their gotchas), read
-{doc}`the format system </user_guide/format_system>` alongside this page. For the
-operations that consume STensors — `matmul`, `einsum`, `spmv` — see
-{doc}`operations </user_guide/operations>`.
+This page covers building an `STensor`, converting it between formats, reading its
+contents, gradients, and returning to PyTorch. {doc}`The format system
+</user_guide/format_system>` explains the format strings (`"ds"` is CSR, `"oo"` is
+COO), and {doc}`operations </user_guide/operations>` covers `matmul` and `einsum`.
 
 :::{note}
-Scorch is a **CPU** sparse-tensor compiler. An STensor carries no autograd, and the
-device-movement methods (`.cuda()`, `.to()`) are placeholders that raise
-`NotImplementedError`. Layout, metadata, and storage containers are immutable value
-objects; compatibility layout-conversion methods replace those values atomically.
+`STensor` is CPU only: `to(device)` raises `NotImplementedError`. Values can be
+float32, float64, int32, int64, int8 or uint8; any other dtype raises
+`TensorValidationError` (code `dtype_unsupported`). Index arrays are int32 or int64.
 :::
 
 ## A quick tour
@@ -25,323 +23,310 @@ objects; compatibility layout-conversion methods replace those values atomically
 import torch
 import scorch
 
-# Start from an ordinary dense PyTorch matrix.
 dense = torch.tensor([[0., 2., 0.],
                       [1., 0., 3.]])
 
-# Compress it to CSR and hand it to Scorch.
-A = scorch.from_csr(dense.to_sparse_csr(), name="A")
+A = scorch.from_csr(dense.to_sparse_csr(), name="A")   # CSR
 
 print(A.shape)                      # (2, 3)
-print(str(A.format))                # d,s   (CSR: dense rows, compressed cols)
-print(A.values.tolist())            # [2.0, 1.0, 3.0]  -- the nonzeros, flat
+print(A.format)                     # d,s
+print(A.values.tolist())            # [2.0, 1.0, 3.0]
 
-# Materialize back to a dense torch.Tensor and check we round-tripped.
-back = A.to_torch()
+back = A.to_torch()                 # a dense torch.Tensor
 assert torch.equal(back, dense)
 ```
 
-The rest of this page unpacks each of those steps.
-
-:::{admonition} Import convention
-:class: tip
-Throughout the user guide we write `import torch` then `import scorch` so it is
-always clear which library a symbol comes from. The application tutorials
-({doc}`GCN </tutorials/gcn>`, {doc}`autoencoder </tutorials/sparse_autoencoder>`,
-{doc}`transformer </tutorials/sparse_transformer>`) instead use
-`import scorch as torch` — that drop-in idiom is the whole point there, and it is
-explained under [PyTorch interop and the shim](#pytorch-interop-and-the-shim)
-below.
-:::
+The examples on this page write `import torch` and `import scorch` so that the
+library of each name is clear. The application tutorials ({doc}`GCN
+</tutorials/gcn>`, {doc}`autoencoder </tutorials/sparse_autoencoder>`,
+{doc}`transformer </tutorials/sparse_transformer>`) use `import scorch as torch`,
+described in [PyTorch interop](#pytorch-interop-and-the-shim) below.
 
 ## Construction
 
-You almost never call `STensor(...)` directly. Instead use one of the validated
-factory functions, which are
-re-exported at module scope:
+Build an `STensor` with one of four functions. Each validates its input and raises a
+subclass of `scorch.ScorchError` on a malformed one.
 
-| Factory | Accepts | Resulting format |
+| Function | Accepts | Format of the result |
 |---|---|---|
-| {func}`~scorch.from_torch` | dense, `torch.sparse_coo`, or `torch.sparse_csr` | inferred from the input layout |
-| {func}`~scorch.from_coo` | a torch COO tensor **or** raw `indices`/`values`/`shape` | `"oo…"` (coordinate per mode) |
-| `scorch.from_csr` | a 2-D `torch.sparse_csr` tensor | `"ds"` (CSR) |
-| `scorch.from_components` | explicit shape/format/index/value components | caller-specified |
+| {func}`~scorch.from_torch` | a dense, COO, CSR or CSC `torch.Tensor` | follows the input's layout |
+| {func}`~scorch.from_coo` | a COO `torch.Tensor`, or `indices`, `values` and `shape` | all coordinate (`"oo"` for a matrix) |
+| `scorch.from_csr` | a 2-D CSR `torch.Tensor` | `"ds"` |
+| `scorch.from_components` | a shape, a format, the index arrays of each level, and the values | the format given |
 
-### `from_torch` — the workhorse
+### `from_torch`
 
-`from_torch(tensor, name=None, mode_order=None)` accepts any of PyTorch's three
-common layouts and picks the Scorch format automatically:
+`from_torch(tensor, name=None, mode_order=None)` reads the format from the
+tensor's layout: every mode dense for a dense tensor, every mode coordinate for a
+COO tensor, `"ds"` for a CSR tensor, and `"ds"` in mode order `[1, 0]` for a CSC
+tensor. A COO tensor is coalesced first. Block layouts (BSR, BSC) raise
+`TensorStorageError` (code `torch_layout_unsupported`).
 
 ```python
 import torch, scorch
 
-# Dense input -> every mode is DENSE ("dd" for a matrix).
 d = scorch.from_torch(torch.arange(12, dtype=torch.float32).reshape(3, 4), "D")
 assert str(d.format) == "d,d"
 
-# torch CSR input -> "ds" (canonical CSR).
 csr = torch.tensor([[0., 2., 0.], [1., 0., 3.]]).to_sparse_csr()
 c = scorch.from_torch(csr, "C")
 assert str(c.format) == "d,s"
 
-# torch COO input -> "oo" (coordinate per mode); coalesced first.
 i = torch.tensor([[0, 1, 1], [2, 0, 2]])
 v = torch.tensor([3., 4., 5.])
 o = scorch.from_torch(torch.sparse_coo_tensor(i, v, (2, 3)), "O")
 assert str(o.format) == "o,o"
 ```
 
-**`name`** defaults to `"tensor"` when omitted. It is a label used in generated
-kernel code and diagnostics — see [Inspection](#inspection) for why you may want to
-set it.
+`name` is a label stored with the tensor; it defaults to `"tensor"`.
 
-**`mode_order`** is an optional permutation applied to the input *before* storage
-(`tensor.permute(*mode_order)`); the inverse is recorded so that
-[`to_torch`](#conversion) hands you back the tensor in its original logical axis
-order. This is how Scorch represents a transposed or relaid-out operand without
-recomputing it — for example, storing a matrix column-major:
+`mode_order` is a permutation of the modes. The input is stored as
+`tensor.permute(*mode_order)`, and the permutation is recorded so that `to_torch`
+returns the tensor in its original order. This stores a matrix by columns:
 
 ```python
-import torch, scorch
-
 t = torch.arange(6, dtype=torch.float32).reshape(2, 3)
-m = scorch.from_torch(t, "M", mode_order=[1, 0])   # store transposed
-assert m.shape == (3, 2)                            # physical storage shape
-assert m.logical_shape == (2, 3)
-assert torch.equal(m.to_torch(), t)                 # to_torch inverts it back
+m = scorch.from_torch(t, "M", mode_order=[1, 0])
+assert m.shape == (3, 2)                # shape in storage order
+assert m.logical_shape == (2, 3)        # shape in the original order
+assert torch.equal(m.to_torch(), t)
 ```
 
-### `from_coo` — coordinate tensors (any rank)
+A CSR input accepts only the identity mode order (`TensorLayoutError`, code
+`csr_mode_order_unsupported`). To store a CSR matrix by columns, call
+`change_mode_order([1, 0])` on the `STensor` (see [Conversion](#conversion)).
 
-`from_coo` builds an all-`COORDINATE` STensor and, unlike `from_csr`, works for
-arbitrary rank. You can call it two ways — with a torch COO tensor, or with raw
-arrays:
+### `from_coo`
+
+`from_coo` builds an all-coordinate tensor of any order, from a PyTorch COO tensor or
+from raw arrays. Pass `name` as a keyword: the second positional parameter is
+`indices`.
 
 ```python
-import torch, scorch
-
 i = torch.tensor([[0, 1, 1], [2, 0, 2]])   # shape [ndim, nnz]
 v = torch.tensor([3., 4., 5.])             # shape [nnz]
 
-# (1) from a torch sparse-COO tensor (coalesced internally):
-coo = torch.sparse_coo_tensor(i, v, (2, 3))
-a = scorch.from_coo(coo, name="S")
-
-# (2) from raw indices / values / shape (no torch sparse tensor needed):
+a = scorch.from_coo(torch.sparse_coo_tensor(i, v, (2, 3)), name="S")
 b = scorch.from_coo(indices=i, values=v, shape=(2, 3), name="S")
 
 assert str(a.format) == "o,o"
 assert torch.equal(a.to_torch(), b.to_torch())
 ```
 
-### `from_csr` — 2-D CSR matrices
+A PyTorch COO tensor's repeated coordinates are summed, as PyTorch defines them. Raw
+arrays that repeat a coordinate raise `RepeatedCoordinateError` (code
+`coo_repeated_coordinate`). Raw arrays are sorted into int64 arrays of Scorch's own.
 
-`from_csr(csr_matrix, name=None)` is the specialized path for 2-D CSR. It validates
-the layout, device, rank, index structure, and values, and produces the `"ds"` format
-(`from_torch` on a CSR input does the same thing):
+### `from_csr`
+
+`from_csr(csr_matrix, name=None)` takes a 2-D CPU CSR tensor and gives the same
+result as `from_torch` on it:
 
 ```python
-import torch, scorch
-
 dense = torch.tensor([[0., 2., 0.], [1., 0., 3.]])
 W = scorch.from_csr(dense.to_sparse_csr(), "W")
 assert str(W.format) == "d,s"
 assert torch.equal(W.to_torch(), dense)
 ```
 
+### `from_components`
+
+`from_components(shape, format, mode_indices, values, *, name=None,
+mode_order=None, index_dtype=None, requires_grad=False)` builds a tensor from its
+arrays, given per level as on {doc}`the format system </user_guide/format_system>`
+page: `[]` for a dense level, `[pos, crd]` for a compressed level, `[crd]` for a
+coordinate level. It copies the arrays and checks every invariant of the format.
+
+```python
+D = scorch.from_components(
+    (2, 3), "ss",
+    [[torch.tensor([0, 2]), torch.tensor([0, 1])],          # rows: pos, crd
+     [torch.tensor([0, 1, 3]), torch.tensor([1, 0, 2])]],   # columns: pos, crd
+    torch.tensor([2., 1., 3.]), name="D")
+assert torch.equal(D.to_torch(), dense)
+```
+
 :::{note}
-Index arrays retain their validated int32 or int64 dtype, recorded in
-`tensor.layout.index_dtype`. Native kernels use int32 pointers: they read int32
-index arrays in place, and int64 ones through an int32 copy Scorch has
-range-checked and owns. Public accessors such as `x.index.mode_indices` return
-copies, and Scorch never writes into an index array it was given. The arrays
-themselves may be the caller's: see
+Index arrays keep their int32 or int64 dtype, which `A.index_dtype` reports. Native
+kernels read int32 arrays in place and int64 arrays through an int32 copy that
+Scorch range-checks and owns. `A.index.mode_indices` returns copies of the arrays,
+and Scorch never writes into an index array it was given. The arrays themselves can
+be the caller's: see
 [Index arrays must not change after construction](#index-arrays-must-not-change).
 :::
 
 (index-arrays-must-not-change)=
 ### Index arrays must not change after construction
 
-`from_torch`, `from_csr` and `from_coo` given a torch sparse tensor keep that
-tensor's own index arrays instead of copying them, exactly as PyTorch does:
-`torch.sparse_csr_tensor(crow, col, values)` keeps `crow` and `col`, and so does
-an STensor built from it. (`from_components`, and `from_coo` given raw arrays,
-copy them, and a torch COO tensor flagged coalesced whose coordinates are out of
-order, as `permute` can leave one, is sorted into arrays of Scorch's own.)
-Copying would cost two O(nnz) copies per conversion and defeat the per-array
-checks Scorch caches between calls.
+`from_torch`, `from_csr`, and `from_coo` given a PyTorch sparse tensor keep that
+tensor's index arrays instead of copying them, as PyTorch does:
+`torch.sparse_csr_tensor(crow, col, values)` keeps `crow` and `col`, and so does an
+`STensor` built from it. `from_components`, and `from_coo` given raw arrays, copy
+them. A PyTorch COO tensor flagged coalesced whose coordinates are out of order, as
+`permute` can leave one, is sorted into arrays of Scorch's own.
 
-So the index arrays must not change after construction, except through writes
+The index arrays must therefore not change after construction, except through writes
 Scorch can see. It sees every write that moves PyTorch's version counter
-(`tensor._version`): an in-place torch operation on the array, on a view of it,
-or through the accessors (`crow_indices()`, `col_indices()`, `indices()`) of the
-torch sparse tensor you built the STensor from, or passed to `scorch.matmul`.
-After such a write the next call re-checks the indices (an invalid index raises
-an error), and a call plan cached before the write is not used.
+(`tensor._version`): an in-place torch operation on the array, on a view of it, or
+through the accessors (`crow_indices()`, `col_indices()`, `indices()`) of the PyTorch
+sparse tensor you built the `STensor` from or passed to `scorch.matmul`. After such a
+write the next call checks the indices again (an invalid index raises an error), and
+a call plan cached before the write is not used.
 
 Scorch cannot see a write that moves no counter it holds:
 
 | Write | Why it is not seen |
 |---|---|
-| inside `torch.inference_mode()` | inference tensors have no version counter; re-checking there would put an O(nnz) scan back on every inference call |
+| inside `torch.inference_mode()` | inference tensors have no version counter; checking again there would add an O(nnz) scan to every inference call |
 | through `.data`, or a tensor made with `set_()` | the alias has a version counter of its own |
-| through a numpy array (`.numpy()`, `torch.from_numpy`) or a raw pointer | numpy and raw writes move no counter at all |
-| through the accessors of a *different* torch sparse tensor built on the same arrays | its counter is shared with no tensor Scorch holds |
+| through a NumPy array (`.numpy()`, `torch.from_numpy`) or a raw pointer | NumPy and raw writes move no counter |
+| through the accessors of a different PyTorch sparse tensor built on the same arrays | its counter is shared with no tensor Scorch holds |
 
-After such a write a result can be wrong. Kernels read int32 index arrays in
-place, so a bad int32 index written this way can make a kernel read memory out of
-bounds, as `torch.sparse.mm` can; int64 index arrays are read through Scorch's own
-checked copy, so the result is stale instead. To change a sparse structure, build
-a new tensor.
+After such a write a result can be wrong. Kernels read int32 index arrays in place,
+so an invalid int32 index written this way can make a kernel read memory out of
+bounds. Int64 index arrays are read through Scorch's
+checked copy, so the result is computed from the old indices instead. To change a
+sparse structure, build a new tensor.
 
 ## Conversion
 
-Three methods move an STensor between layouts or back into PyTorch. Keep the return
-types straight: `to_dense` and `to_sparse` return **STensors** (a layout change that
-stays inside Scorch), while `to_torch` returns a **dense `torch.Tensor`** (the exit
-door back to PyTorch).
+`to_dense` and `to_sparse` return `STensor`s. `to_torch` returns a dense
+`torch.Tensor`.
 
-### `to_torch` — back to a dense PyTorch tensor
+### `to_torch`
 
 ```python
-import torch, scorch
-
 A = scorch.from_csr(torch.tensor([[0., 2.], [1., 0.]]).to_sparse_csr(), "A")
-back = A.to_torch()                 # dense torch.Tensor, logical axis order
+back = A.to_torch(in_place=False)   # dense torch.Tensor, in the logical mode order
 assert isinstance(back, torch.Tensor)
+assert str(A.format) == "d,s"       # A is still CSR
 ```
 
-`to_torch` always densifies — there is no sparse-to-sparse export. It also undoes any
-`mode_order` permutation, so what you get back is in the original logical shape.
+`to_torch` always returns a dense tensor, in the original mode order when the tensor
+has a `mode_order`. To get a PyTorch sparse tensor back, call `to_sparse_csr()` or
+`to_sparse()` on the result.
 
 :::{warning}
-`to_torch(in_place=True)` is the **default**, and it may replace the STensor's
-internal storage with the densified version as a side effect. If you want to inspect
-`.values` / `.index` *after* materializing — or keep the STensor sparse for a later
-op — either inspect **before** calling `to_torch`, or pass `in_place=False`:
-
-```python
-d = A.to_torch(in_place=False)      # A stays sparse
-```
+`in_place=True` is the default, and it replaces the `STensor`'s storage with the
+dense copy: after `A.to_torch()`, `A.format` is all dense and `A.values` holds every
+entry. Read `.values` and `.index` before calling `to_torch()`, or pass
+`in_place=False`.
 :::
 
-### `to_dense` / `to_sparse` — layout changes within Scorch
+### `to_dense` and `to_sparse`
 
 ```python
-import torch, scorch
-
 s = scorch.from_csr(torch.tensor([[0., 5.], [0., 0.]]).to_sparse_csr(), "S")
 
-# to_dense -> a NEW all-dense STensor (in_place=False is the default).
-d = s.to_dense()
+d = s.to_dense()                    # a new all-dense STensor
 assert isinstance(d, scorch.STensor) and d.format.is_dense()
-assert str(s.format) == "d,s"       # original is untouched
+assert str(s.format) == "d,s"       # s is unchanged
 
-# to_sparse(fmt) -> MUTATES in place and returns self.
-r = s.to_sparse("ss")               # recompress to DCSR
+r = s.to_sparse("ss")               # converts s itself to DCSR and returns it
 assert r is s
 assert str(s.format) == "s,s"
 ```
 
-The `fmt` argument accepts a format string like `"ss"`, a list like
-`["compressed", "compressed"]`, or a {class}`~scorch.TensorFormat`. When omitted,
-`to_dense` targets all-dense and `to_sparse` targets an all-compressed form.
+`to_dense(fmt=None, in_place=False)` returns a new tensor unless `in_place=True`.
+`to_sparse(fmt=None)` has no `in_place` flag: it always converts the tensor itself
+and returns it. Without `fmt`, `to_sparse` makes every level compressed.
 
-:::{note}
-`to_sparse` **always mutates in place and returns `self`** (it has no `in_place`
-flag), whereas `to_dense` defaults to `in_place=False` and returns a fresh STensor.
-Both compile a small C++ kernel on first use, so the first call for a new
-format and dtype pays a one-time JIT cost that is then cached.
-:::
+Converting a matrix or higher-order tensor runs a generated C++ kernel. The first
+conversion of each combination of formats and dtype compiles one, which takes
+several seconds. The kernel holds no extents, so a later conversion between the
+same formats and dtype loads it from the in-memory or on-disk cache, at other
+shapes too, unless the shape changes how the conversion sizes its position arrays.
 
-### `change_mode_order` — transpose / relayout
+### `change_mode_order`
 
-`change_mode_order(mode_order)` permutes the logical axes of an existing tensor,
-mutating its storage and shape and returning `self`. As with `mode_order` on
-`from_torch`, `to_torch` inverts the permutation on the way out:
+`change_mode_order(mode_order)` stores the tensor in a new mode order, converting
+the tensor itself and returning it. It keeps the format string, so a CSR tensor
+given `[1, 0]` becomes CSC:
 
 ```python
-import torch, scorch
-
 t = torch.arange(6, dtype=torch.float32).reshape(2, 3)
 a = scorch.from_torch(t, "A")
-a.change_mode_order([1, 0])         # transpose
+a.change_mode_order([1, 0])
 assert a.shape == (3, 2)
-assert torch.equal(a.to_torch(), t) # to_torch undoes the relayout
+assert torch.equal(a.to_torch(), t) # to_torch returns the original order
 ```
 
 ## Inspection
 
-STensor deliberately does **not** print its contents — `repr`/`str` returns the
-bare word `Tensor`. Use the validated accessors below instead.
+`repr` and `str` of an `STensor` are the word `Tensor`. Read its contents through
+these members:
 
-| Accessor | Kind | Returns |
-|---|---|---|
-| `.shape` / `.physical_shape` | property | extents in physical storage order |
-| `.logical_shape` | property | extents in original logical mode order |
-| `.dim()` | method | number of modes (rank) |
-| `.dtype` / `.device` | property | validated value dtype and CPU device |
-| `.layout` / `.metadata` | property | frozen canonical value objects |
-| `.index_dtype` / `.mode_order` | property | index width and physical-to-logical permutation |
-| `.format` | property | the {class}`~scorch.TensorFormat` |
-| `.values` | property | the flat 1-D tensor of stored values |
-| `.index` | property | the sparsity structure (format + coordinate arrays) |
-| `.has_index` | property | whether an index is attached |
-| `.name` | property | non-empty tensor name (factory default `"tensor"`) |
+| Member | Returns |
+|---|---|
+| `.shape`, `.physical_shape` | the extents in storage order |
+| `.logical_shape` | the extents in the original mode order |
+| `.dim()` | the number of modes |
+| `.dtype`, `.device` | the value dtype and the device (always CPU) |
+| `.format` | the {class}`~scorch.TensorFormat` |
+| `.mode_order` | the original mode stored at each storage position |
+| `.index_dtype` | int32 or int64 |
+| `.values` | the 1-D tensor of stored values, in storage order |
+| `.index` | a `TensorIndex`: the format, `mode_indices` and mode order |
+| `.has_index` | whether the storage carries an index |
+| `.layout`, `.metadata` | immutable records of the above |
+| `.name` | the tensor's name |
+| `.requires_grad`, `.grad` | see [Gradients](#gradients) |
 
 ```python
-import torch, scorch
 from scorch import LevelType
 
 A = scorch.from_csr(torch.tensor([[0., 2., 0.],
                                   [1., 0., 3.]]).to_sparse_csr(), "A")
 
 print(A.shape)                       # (2, 3)
-print(A.dim())                       # 2      (a method — there is no .ndim)
+print(A.dim())                       # 2
 print(A.dtype)                       # torch.float32
-print(A.has_index)                   # True
+print(A.index_dtype)                 # torch.int64
 print(A.name)                        # A
-
-# Format: str() gives the comma-joined notation; get_level_types() the enums.
-print(str(A.format))                 # d,s
-print(A.format.get_level_types())    # [LevelType.DENSE, LevelType.COMPRESSED]
+print(A.format)                      # d,s
 assert A.format.get_level_types() == [LevelType.DENSE, LevelType.COMPRESSED]
 
-# The raw payload (inspect BEFORE any to_torch, which may densify in place).
 print(A.values.tolist())             # [2.0, 1.0, 3.0]
-print([[t.tolist() for t in lvl]     # per-mode index arrays:
-       for lvl in A.index.mode_indices])
-# -> [[], [[0, 1, 3], [1, 0, 2]]]    ([], [crow, col]) for CSR
+print([[t.tolist() for t in level] for level in A.index.mode_indices])
+# [[], [[0, 1, 3], [1, 0, 2]]]
 ```
 
-For a CSR tensor, `.index.mode_indices` is `[[], [crow, col]]`: the dense row mode
-stores no coordinates, and the compressed column mode stores a `pos`/row-pointer
-array plus a `crd`/column-index array. A COO tensor instead stores one coordinate
-list per mode — `[[row], [col], …]`. The exact meaning of these arrays per level
-type is covered in {doc}`the format system </user_guide/format_system>`.
+For CSR, `mode_indices` is `[[], [pos, crd]]`: the dense row level stores no arrays,
+and the compressed column level stores the row pointers (`pos`) and the column
+indices (`crd`). A COO tensor stores one `[crd]` per level. `A.index_dtype` is int64
+here because the arrays are PyTorch's.
 
-Runtime tensors are complete at construction. The factories default `.name` to
-`"tensor"`; incomplete direct construction raises `TensorValidationError`
-immediately. Compile-only work uses `TensorSpec`, which never pretends to carry
-runtime values or indices.
+`STensor` has no `nnz`, `ndim`, `T`, `size()`, `numel()` or indexing (`A[0]`).
+`A._nnz()` returns the number of stored values, and `copy()` and `clone()` return an
+independent copy.
 
-:::{note}
-STensor omits several PyTorch-style members you might reach for: there is no public
-`.nnz` (use the private `._nnz()`), no `.ndim` (use `.dim()`), and no `.T`,
-`.size()`, or `.numel()`. There is also no `__getitem__` — you cannot index or
-slice an STensor. `.device`, `.logical_shape`, `.physical_shape`, `.layout`, and
-`.index_dtype` come from validated metadata. Use `copy()` or `clone()` to duplicate
-one.
-:::
+## Gradients
 
-## Elementwise operators
-
-Elementwise **addition** is implemented: `A + B` JIT-compiles an add kernel. `B` is
-first reordered to match `A`'s mode order, and the result takes `A`'s format.
+An `STensor` takes part in autograd when its values require grad. `matmul` and
+`einsum` record their products, and `A.grad` is an `STensor` over `A`'s index arrays
+that holds the gradient of each stored value. A call whose derivative Scorch does not
+compute still runs, and raises a `NotImplementedError` subclass if `backward` asks
+for a gradient through it.
 
 ```python
-import torch, scorch
+A = scorch.from_csr(torch.tensor([[0., 2., 0.],
+                                  [1., 0., 3.]]).to_sparse_csr(), "A")
+A.requires_grad_()
+X = torch.rand(3, 4, requires_grad=True)
 
+scorch.matmul(A, X).sum().backward()
+print(A.grad.format)                 # d,s
+print(X.grad.shape)                  # torch.Size([3, 4])
+```
+
+`detach()`, `is_leaf` and `grad_fn` behave as they do on a `torch.Tensor`.
+
+## Elementwise addition
+
+`A + B` adds two `STensor`s of the same logical shape with a generated kernel. `B` is
+first converted to `A`'s mode order, and the result has `A`'s format.
+
+```python
 A = scorch.from_torch(torch.rand(4, 4), "A")
 B = scorch.from_torch(torch.rand(4, 4), "B")
 
@@ -352,78 +337,70 @@ assert torch.allclose(C.to_torch(),
 ```
 
 :::{warning}
-Elementwise **multiply** is not implemented — `A * B` raises `NotImplementedError`.
-There is also no broadcasting, and the output format is taken from the left operand
-rather than inferred. For contractions (matrix products, `einsum`), use the top-level
-ops, not operators — see below.
+`A * B` raises `NotImplementedError`; use `scorch.einsum("ij,ij->ij", A, B)` for an
+elementwise product. Addition does not broadcast: operands of different shapes raise
+`TensorLayoutError`, and the right operand must also be an `STensor`.
 :::
 
-## Matmul is a function, not an operator
+## Products are functions
 
-STensor has no `__matmul__`, so `A @ B` will **not** work. Matrix multiplication,
-`einsum`, and the other contractions are top-level functions in the `scorch`
-namespace:
+`STensor` defines no `@` operator. Call {func}`~scorch.matmul` or
+{func}`~scorch.einsum`:
 
 ```python
-import torch, scorch
-
 A = scorch.from_torch(torch.rand(64, 128).to_sparse_csr(), "A")
 B = scorch.from_torch(torch.rand(128, 32), "B")
 
-C = scorch.matmul(A, B)              # correct
-# C = A @ B                          # WRONG: STensor defines no @ operator
+C = scorch.matmul(A, B)              # a dense torch.Tensor
+# A @ B raises TypeError
 ```
 
-Depending on the operand formats and shapes, an op may return either an STensor or a
-dense `torch.Tensor`, and you can request a specific `output_format`. Those details —
-and the reference-checked SpMV/SpMM/SDDMM/SpGEMM examples — live in
-{doc}`operations </user_guide/operations>`. Across the SuiteSparse suite Scorch runs
-**1.05–5.80× faster than PyTorch Sparse (CGO 2026)**.
+`matmul` returns a dense result as a `torch.Tensor` and a sparse result as an
+`STensor`; `einsum` with a sparse operand returns an `STensor`. {doc}`Operations
+</user_guide/operations>` lists the return type of each call and checks each product
+against a PyTorch reference.
 
 (pytorch-interop-and-the-shim)=
-## PyTorch interop and the shim
+## PyTorch interop
 
-Scorch is designed to sit *next to* PyTorch, not replace it. Two mechanisms make the
-interop seamless.
-
-**1. The fall-through shim.** The `scorch` module defines a `__getattr__` that
-forwards any name it does not define straight to `torch`:
+The `scorch` module defines a module-level `__getattr__` that returns `torch`'s
+attribute for any name Scorch does not define:
 
 ```python
 def __getattr__(name):
     return getattr(torch, name)
 ```
 
-So `scorch.relu`, `scorch.nn`, `scorch.zeros`, `scorch.softmax`, and everything else
-Scorch does not override *are* the real PyTorch objects:
+So `scorch.relu`, `scorch.nn` and `scorch.zeros` are PyTorch's own objects:
 
 ```python
-import torch, scorch
-
 assert scorch.relu is torch.relu
 assert scorch.nn is torch.nn
 ```
 
-Scorch only shadows the handful of symbols it re-implements sparsely (its factories,
-{func}`~scorch.matmul`, {func}`~scorch.einsum`, the sparse-NN ops, and so on); every
-other attribute access lands on PyTorch.
+A name Scorch does define is Scorch's. Under `import scorch as torch` that makes
+`torch.matmul` and `torch.einsum` Scorch's, along with these names:
 
-**2. `import scorch as torch` as a drop-in.** Because of the shim, you can alias
-Scorch as `torch` and an existing model keeps working — dense ops go to PyTorch
-unchanged, and the ops Scorch specializes transparently take the sparse path. This is
-exactly what the application tutorials do:
+- `torch.set_num_threads` is `scorch.set_num_threads`, which sets the thread count
+  of PyTorch and of Scorch's kernels.
+- `torch.sparse` is `scorch.sparse`. It defines `spsolve` and returns `torch.sparse`'s
+  object for every other name, so `torch.sparse.mm` is PyTorch's.
+
+Every other name is PyTorch's, including `torch.compile`, `torch.utils` and
+`torch.autograd`. Scorch's `torch.fx`-based fusion decorator is `scorch.fuse`
+({doc}`/user_guide/scorch_fuse`), a name PyTorch does not have.
+
+Scorch's own constructors are available under the alias too:
 
 ```python
-import scorch as torch          # drop-in shim
+import scorch as torch
 
-x = torch.relu(torch.randn(8, 8))     # -> real torch.relu / torch.randn
-A = torch.from_csr(some_csr, "A")     # -> Scorch's sparse factory
-y = torch.matmul(A, x)                # -> Scorch's SpMM
+x = torch.relu(torch.randn(8, 8))                   # PyTorch's relu and randn
+A = torch.from_torch(torch.eye(8).to_sparse_csr())  # Scorch's from_torch: a CSR STensor
+y = torch.matmul(A, x)                              # Scorch's matmul: a dense torch.Tensor
 ```
 
-**3. Bringing results back.** When you are done in Scorch and want a plain dense
-`torch.Tensor` — to feed a `torch.nn` layer, compute a loss, or compare against a
-reference — call `.to_torch()` on any STensor result:
+To return a result to PyTorch, call `.to_torch()` on an `STensor`:
 
 ```python
 import torch, scorch
@@ -431,23 +408,21 @@ import torch, scorch
 A = scorch.from_torch(torch.rand(4, 4), "A")
 B = scorch.from_torch(torch.rand(4, 4), "B")
 
-C = A + B                          # STensor
-dense_C = C.to_torch()             # hand it back to PyTorch
-loss = dense_C.sum()               # ordinary torch from here on
+dense_C = (A + B).to_torch()        # a dense torch.Tensor
+loss = dense_C.sum()
 ```
 
 :::{tip}
-The correctness convention used throughout these docs (and Scorch's own test suite)
-is to verify a sparse result against a dense PyTorch reference with
-`torch.allclose(result, reference, atol=1e-3, rtol=1e-3)`. When in doubt about an
-operation, round-trip through `.to_torch()` and compare.
+Scorch's tests compare each result with a dense PyTorch reference using
+`torch.allclose(result, reference, atol=1e-3, rtol=1e-3)`. Do the same to check a
+sparse computation: convert with `.to_torch()` and compare.
 :::
 
 ## See also
 
-- {doc}`The format system </user_guide/format_system>` — level types, the format
-  notation, and how CSR/COO/DCSR map onto it.
-- {doc}`Operations </user_guide/operations>` — `matmul`, `einsum`, `spmv`, output
-  formats, and the reference-checked kernel examples.
-- {doc}`API · Tensors </api/tensors>` — the full {class}`~scorch.STensor` and
+- {doc}`The format system </user_guide/format_system>`: level types, format
+  strings, and the arrays of CSR, DCSR and COO.
+- {doc}`Operations </user_guide/operations>`: `matmul`, `einsum`, output formats
+  and return types.
+- {doc}`API · Tensors </api/tensors>`: the {class}`~scorch.STensor` and
   {class}`~scorch.TensorFormat` reference.

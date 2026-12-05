@@ -1,11 +1,14 @@
 # Operations
 
-Sparse tensor operations. `matmul` and `einsum` are the general entry points;
-the `sparse_*` functions are fused, prebuilt kernels for neural-network layers.
+`matmul` and `einsum` take operands in any supported combination of formats.
+They run a hand-written kernel when one matches the operands and a generated
+kernel otherwise. Under `import scorch as torch`, `torch.matmul` and
+`torch.einsum` are these two functions. The `sparse_*` functions are fused
+kernels for neural-network layers.
 
-See the {doc}`Operations user guide </user_guide/operations>` and
-{doc}`Neural-network ops </user_guide/neural_network_ops>` for narrative
-explanations and worked examples.
+The {doc}`operations guide </user_guide/operations>` and the
+{doc}`neural-network operations guide </user_guide/neural_network_ops>` have
+worked examples.
 
 ## Matrix multiplication
 
@@ -19,16 +22,16 @@ explanations and worked examples.
 .. autofunction:: scorch.einsum
 ```
 
-## Sparse matrix–vector product
+## Sparse matrix-vector product
 
 ```{eval-rst}
 .. autofunction:: scorch._core.ops.spmv
 ```
 
 ```{note}
-`spmv` is an internal operation and is not re-exported at the top level. Reach it
-through {func}`scorch.matmul` with a 2-D sparse left operand and a 1-D right
-operand — `scorch.matmul(A, x)`.
+`spmv` is not exported at the top level. `scorch.matmul(A, x)`, with a 2-D sparse
+`A` and a 1-D `x`, runs the hand-written CSR SpMV kernel when `A` is a CSR matrix
+of dtype float32, float64, int32 or int64, and calls `spmv` otherwise.
 ```
 
 ## Fused neural-network kernels
@@ -45,8 +48,14 @@ operand — `scorch.matmul(A, x)`.
 .. autofunction:: scorch.fast_transpose
 ```
 
-## Cache warm-up
+## Ahead-of-time compilation
 
 ```{eval-rst}
 .. autofunction:: scorch.precompile_kernels
+```
+
+## Thread count
+
+```{eval-rst}
+.. autofunction:: scorch.set_num_threads
 ```

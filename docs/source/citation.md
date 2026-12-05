@@ -1,12 +1,13 @@
 # Citing Scorch
 
-Scorch accompanies the paper presented at **CGO 2026** (the International
-Symposium on Code Generation and Optimization). If you use Scorch in academic
-work, please cite it.
+Scorch accompanies a paper at CGO 2026, the IEEE/ACM International Symposium on
+Code Generation and Optimization. If you use Scorch in your research, please cite
+it:
 
 > Bobby Yan, Alexander J. Root, Trevor Gale, David Broman, and Fredrik Kjolstad.
 > Fast Autoscheduling for Sparse ML Frameworks. In *2026 IEEE/ACM International
 > Symposium on Code Generation and Optimization (CGO)*, pages 28–43, 2026.
+>
 > [DOI](https://doi.org/10.1109/CGO68049.2026.11394842) ·
 > [PDF](https://fredrikbk.com/publications/scorch.pdf)
 
@@ -21,7 +22,7 @@ work, please cite it.
 }
 ```
 
-To cite the software implementation specifically:
+To cite the software:
 
 ```bibtex
 @software{scorch-software,
@@ -35,7 +36,8 @@ To cite the software implementation specifically:
 ```{admonition} Reported results
 :class: tip
 The paper reports 1.05–5.80× speedups over PyTorch Sparse on end-to-end graph
-neural network, sparse autoencoder and sparse transformer workloads. When quoting
-Scorch's performance, cite that range and the paper; per-machine benchmark numbers
-vary with hardware.
+neural network, sparse autoencoder and sparse transformer workloads, measured on an
+Intel Core i9-14900K and an Apple M1 Ultra with the paper's version of Scorch. When
+you quote Scorch's performance, cite this range and the paper; measurements on
+other machines and other versions differ.
 ```

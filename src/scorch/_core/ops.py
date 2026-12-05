@@ -1400,61 +1400,61 @@ def spmv(
     output_format: Optional[Union[TensorFormat, str, List[str]]] = None,
     **kwargs,
 ) -> STensor:
-    """Sparse matrix-vector product (internal; reached through ``matmul``).
+    """Sparse matrix-vector product with a generated kernel.
 
-    Computes ``y[i] = sum_j a[i, j] * b[j]`` by lowering a per-row ``Where`` with a
-    scalar accumulating ``Workspace`` through the CIN compiler (CIN -> LLIR -> C++),
-    JIT-compiling, and executing. This is the generic-path SpMV used when the
-    prebuilt ``prebuilt_spmv_csr_*`` kernel does not match.
+    Computes ``y[i] = sum_j a[i, j] * b[j]``. The product is written in concrete
+    index notation as a ``where`` statement that accumulates each row in a scalar
+    workspace, lowered to C++, compiled on the first call and cached.
 
-    This function is **not exported**: ``scorch.spmv`` is not defined (it would fall
-    through ``__getattr__`` to ``torch``, which has no ``spmv``). The user-facing
-    way to reach it is ``matmul(a, x)`` with a 2-D sparse ``a`` and a 1-D ``x`` —
-    ``matmul`` tries the prebuilt CSR-SpMV kernel first and falls back to this
-    function on a miss. Reachable directly as ``scorch._core.ops.spmv`` for advanced use.
+    :func:`matmul` calls this function for a matrix times a vector when no
+    hand-written kernel matches; a CSR matrix runs the hand-written CSR SpMV kernel
+    instead. ``spmv`` is not exported at the top level: call ``scorch.matmul(a, x)``,
+    or ``scorch._core.ops.spmv`` to run the generated kernel directly.
 
     Parameters
     ----------
     a : STensor
-        2-D sparse matrix operand of shape ``(m, n)``.
+        Sparse matrix of shape ``(m, n)``.
     b : STensor
-        1-D vector operand of shape ``(n,)``.
-    output_format : TensorFormat or str or list of str, optional
-        Requested output format. Defaults to ``"d"`` (a dense 1-D vector). Accepts
-        anything :func:`scorch.parse_format` understands.
-    **kwargs
-        ``format``: ``output_format`` by another name; the two given together must
-        name one format (``format_keywords_conflict``).  ``time_dict`` : dict,
-        optional -- if given, ``time_dict["eval_time"]`` is set to the kernel
-        wall-clock time in seconds, and ``time_dict["kernel_path"]`` to the path of
-        the generated kernel library that ran.  ``use_cache`` is accepted, as ``matmul`` takes it,
-        and has nothing to bypass here: this function has no prebuilt kernel
-        (``matmul`` tries the prebuilt CSR SpMV before it calls this), and a kernel
-        already kept for the same call serves it either way.  ``schedule`` is refused:
-        the SpMV path takes none yet.  Also ``_compile_options`` and
-        ``_compilation_context``.  Any other name raises ``KeywordArgumentError``
-        (``unknown_keyword_argument``).
+        Vector of shape ``(n,)``.
+    output_format : TensorFormat, str or list of str, optional
+        Format of the result. Defaults to ``"d"``, a dense vector.
+    format : str, list of str or TensorFormat, optional
+        Another name for ``output_format``; if both are given they must name the
+        same format.
+    time_dict : dict, optional
+        If given, ``time_dict["eval_time"]`` is set to the kernel's wall-clock time
+        in seconds and ``time_dict["kernel_path"]`` to the path of the generated
+        kernel library that ran.
+    use_cache : bool, optional
+        Accepted for symmetry with :func:`matmul`. It has no effect: this function
+        has no hand-written kernel to skip.
 
     Returns
     -------
     STensor
-        Result of shape ``(a.shape[0],)`` in ``output_format``.
+        Result of shape ``(m,)`` in ``output_format``.
+
+    Raises
+    ------
+    KeywordArgumentError
+        For a keyword ``spmv`` does not take. ``schedule`` is refused too: this
+        route takes no schedule.
 
     Notes
     -----
-    The kernel is kept in the generated-kernel cache that the conversions use
-    (``scorch._core.stensor._GENERATED_KERNELS``), keyed by both operands' layouts and
-    value dtypes, the result format and the options key, so a warm call lowers
-    nothing and makes no options snapshot.
+    The kernel is cached by both operands' layouts and dtypes and by the result
+    format, so a later call with the same formats compiles and lowers nothing.
 
     Examples
     --------
     >>> import torch
     >>> import scorch
-    >>> A = scorch.from_torch((torch.rand(128, 128) < 0.1).float(), "A").to_sparse("ds")
-    >>> x = torch.rand(128)
-    >>> y = scorch.matmul(A, x)   # 2-D x 1-D -> dense vector via prebuilt/spmv
-    >>> torch.allclose(y, A.to_torch() @ x, atol=1e-3, rtol=1e-3)
+    >>> A = scorch.from_torch((torch.rand(128, 128) < 0.1).float(), "A").to_sparse("ss")
+    >>> x = scorch.from_torch(torch.rand(128), "x")
+    >>> y = scorch._core.ops.spmv(A, x)                       # DCSR x dense, generated kernel
+    >>> expected = A.to_torch() @ x.to_torch()
+    >>> torch.allclose(y.to_torch(), expected, atol=1e-3, rtol=1e-3)
     True
     """
     # The product entries' keyword rule; format= is output_format= by another name here.
@@ -3076,101 +3076,102 @@ def matmul(
     b: Union[torch.Tensor, STensor],
     **kwargs: Any,
 ) -> Union[torch.Tensor, STensor]:
-    """Matrix multiplication for any mix of dense and sparse operands.
+    """Matrix product of two tensors, sparse or dense.
 
-    The tuned public entry point for two-operand products (SpMV, SpMM, SpGEMM, and
-    the dense-dense passthrough). Dispatch proceeds through three tiers, tried in
-    order:
+    Follows ``torch.matmul``'s rank rules: a matrix times a vector (SpMV), a sparse
+    matrix times a dense matrix (SpMM), two sparse matrices (SpGEMM), and a batched
+    product when an operand has rank three or more. Under ``import scorch as torch``,
+    ``torch.matmul`` is this function.
 
-    1. **Both-dense torch delegate.** If both operands are dense (dense
-       ``torch.Tensor`` x dense ``torch.Tensor``, or dense ``STensor`` x dense
-       ``STensor``), the product is handed to ``torch.matmul`` directly.
-    2. **Prebuilt hand-written C++ kernel.** ``resolve_prebuilt_matmul`` matches the
-       operand ranks/formats/dtype against the native ``scorch_ops`` extension
-       (CSR x dense -> dense, CSR x CSR -> CSR, COO x COO -> COO, COO x dense ->
-       dense, CSR x vector -> dense vector). On the drop-in ``spmm_csr_float_v2``
-       symbol it additionally applies the adaptive tiling selector
-       (``tiling.maybe_dispatch``, provably no-regression because v2 is always the
-       probe baseline) and the host-thread composition hints.
-    3. **Generic JIT compiler pipeline.** On a prebuilt miss the product is emitted
-       as the ``einsum`` of ``torch.matmul``'s rank rules, ``einsum("ij,jk->ik", a,
-       b, ...)`` for two matrices (2-D x 1-D goes to :func:`spmv`), and for an operand
-       of rank three or more the batched product, its batch modes broadcast as torch
-       broadcasts them (``matmul_rules``), compiling a C++ kernel through the CIN ->
-       LLIR -> codegen pipeline.
+    The first route that applies computes the product:
 
-    Sparse 2-D operands are normalized to canonical mode order ``[0, 1]`` before
-    dispatch so transposed / non-default layouts stay correct on the fast paths.
+    1. Two dense operands go to ``torch.matmul``.
+    2. A matrix-matrix or matrix-vector product whose operand formats and dtype match
+       a hand-written kernel in the ``scorch_ops`` extension runs that kernel (see
+       Notes).
+    3. Every other product runs a generated kernel: an SpMV (:func:`spmv`) for a
+       matrix times a vector, otherwise the :func:`einsum` that ``torch.matmul``'s
+       rules give (``"ij,jk->ik"`` for two matrices, with batch modes broadcast as
+       ``torch.matmul`` broadcasts them). The kernel is compiled on the first call and
+       cached.
+
+    A sparse matrix stored in a non-identity mode order, such as a CSC matrix, is
+    first converted to the identity order.
 
     Parameters
     ----------
     a, b : torch.Tensor or STensor
-        Operands. ``torch.Tensor`` inputs are auto-converted: dense-dense returns
-        immediately via ``torch.matmul``; two ``sparse_coo`` tensors are promoted
-        to CSR; any other sparse input triggers ``STensor.from_torch``.
-    **kwargs
-        The keywords below, on every route; any other name raises
-        ``KeywordArgumentError`` (``unknown_keyword_argument``).  A keyword given its
-        default value is the call without it.
-        format : str or list or TensorFormat, optional
-            Requested output format. When omitted for a compiled product the output
-            format is inferred (see :func:`einsum`). A format naming the dense layout
-            the product returns anyway (a sparse matrix times a dense operand) is the
-            call without it, so it keeps its gradient and its plan.
-        output_format : str or list or TensorFormat, optional
-            Alias for ``format``. Given together they must name one format
-            (``format_keywords_conflict``).
-        output_mode_order : sequence of int, optional
-            The result's storage order, a permutation of its modes. A dense result is
-            returned with its elements stored in that order; a sparse one is the
-            generated kernel's. The identity order is the call without it.
-        out : torch.Tensor, optional
-            Filled with a dense result by ``torch.matmul``'s rules for ``out=``
-            (resized as torch resizes it; refused in grad mode when an argument
-            requires grad, and for another dtype or a sparse result).
-        use_cache : bool, default True
-            When ``True``, allow the prebuilt kernels, the adaptive tiling selector
-            and the call plans a sparse operand keeps for a repeated CSR x dense
-            product (``scorch._core.plan``). ``False`` skips them, so the call gets the
-            generated kernel. It does not run the compiler again: a kernel the
-            einsum dispatch cache or the kernel caches already hold for the same
-            call still serves it, with no scheduling or lowering. To force a loop
-            order, pass ``schedule``.
-        schedule : Schedule, optional
-            Explicit JIT loop order and affine tiling decisions. Supplying one
-            forces the generic compiler path even when a prebuilt kernel matches.
-        time_dict : dict, optional
-            If given, ``time_dict["eval_time"]`` is set to the kernel wall-clock
-            time in seconds, and ``time_dict["kernel_path"]`` to the path of the
-            generated kernel library the product ran, or to None when it ran none
-            (a prebuilt kernel, or torch's product).
+        The operands. A sparse ``torch.Tensor`` (COO, CSR or CSC) is converted with
+        :func:`from_torch`; two 2-D COO tensors are converted to CSR first.
+    format : str, list of str or TensorFormat, optional
+        Format of the result. ``output_format`` is another name for it; if both are
+        given they must name the same format. When omitted, a hand-written kernel
+        produces its own result format and a generated kernel infers one as
+        :func:`einsum` does.
+    output_mode_order : sequence of int, optional
+        Storage order of the result's modes, a permutation of ``range(rank)``. A
+        non-identity order makes the product run a generated kernel.
+    out : torch.Tensor, optional
+        Dense tensor that receives the result, under ``torch.matmul``'s rules for
+        ``out=``. Refused for a sparse result, for another dtype, and in grad mode
+        when an operand requires grad.
+    use_cache : bool, default True
+        ``False`` skips the hand-written kernels, the tiling selector and the cached
+        call plans, so the product runs a generated kernel. A generated kernel
+        compiled earlier for the same call is still reused.
+    schedule : Schedule, optional
+        Loop order and tiling for the generated kernel. Giving one skips the
+        hand-written kernels.
+    time_dict : dict, optional
+        If given, ``time_dict["eval_time"]`` is set to the kernel's wall-clock time
+        in seconds and ``time_dict["kernel_path"]`` to the path of the generated
+        kernel library that ran, or to ``None`` when none ran (a hand-written kernel
+        or ``torch.matmul``).
 
     Returns
     -------
     torch.Tensor or STensor
-        A dense ``torch.Tensor`` when the result format is dense (the common SpMM
-        case, e.g. ``ds @ dd -> dd``, a matrix times a vector in any layout, and
-        every dense-dense product), otherwise an ``STensor`` (e.g. the SpGEMM
-        ``ds @ ds -> ds``). ``use_cache``, ``schedule`` and ``time_dict`` do not
+        A dense result is a ``torch.Tensor``. For two 2-D CSR or CSC
+        ``torch.Tensor`` operands, called without ``format`` or ``schedule``, a
+        sparse result is a CSR ``torch.Tensor``, as ``torch.matmul`` returns. Any
+        other sparse result is an ``STensor``. ``use_cache`` and ``time_dict`` do not
         change the result's type or format.
 
-    Other Parameters
-    ----------------
-    SCORCH_MATCH_HOST_THREADS : env, default "1"
-        Set to ``"0"`` to stop passing ``torch.get_num_threads()`` to the drop-in
-        ``spmm_csr_float_v2`` kernel (thread-team matching for GCN pipelines).
-    SCORCH_ATPARALLEL_PIPELINE : env, default "1"
-        Set to ``"0"`` to launch the SpMM on a private libgomp team instead of
-        torch's intra-op pool.
+    Raises
+    ------
+    KeywordArgumentError
+        For a keyword ``matmul`` does not take.
+    OperandDtypeMismatchError
+        If the operands have different dtypes. It is a ``RuntimeError``, the class
+        ``torch.matmul`` raises for the same call.
 
     See Also
     --------
-    einsum : The generic compiler front door matmul falls through to.
+    einsum : The generated-kernel route for products of any rank.
+    set_autotune : Controls the tiling selector for float32 CSR x dense products.
 
     Notes
     -----
-    Compiled kernels are memoized aggressively; a stale extensions build directory
-    can mask a codegen edit, so clear ``TORCH_EXTENSIONS_DIR`` to force a recompile.
+    Hand-written kernels, by operand formats:
+
+    - CSR x dense matrix gives a dense matrix: float32, float64, int32, int64.
+    - CSR x dense vector gives a dense vector: float32, float64, int32, int64.
+    - CSR x CSR gives CSR: float32, float64, int32, int64.
+    - COO x dense matrix gives a dense matrix: float32.
+    - COO x COO gives COO: float32.
+
+    For a float32 CSR x dense product the tiling selector may run a tiled variant of
+    the kernel (:func:`set_autotune`). When the same CSR operand is multiplied again,
+    without keywords, by a dense ``torch.Tensor`` of the same shape and dtype, the
+    call reuses the decisions of the first call (the kernel, the tiling and the
+    checked index arrays).
+
+    By default the CSR x dense kernel is given ``torch.get_num_threads()`` as its
+    thread count and runs on PyTorch's thread pool; a product with too few rows or
+    too little work uses fewer threads. The environment variable
+    ``SCORCH_MATCH_HOST_THREADS=0`` makes the kernel choose its thread count from the
+    work alone, and ``SCORCH_ATPARALLEL_PIPELINE=0`` runs it on an OpenMP team of
+    its own.
 
     Examples
     --------
@@ -3178,17 +3179,23 @@ def matmul(
     >>> import scorch
     >>> A_dense = (torch.rand(256, 256) * (torch.rand(256, 256) < 0.1)).float()
     >>> x = torch.rand(256, 128)
-    >>> A = scorch.from_torch(A_dense, "A").to_sparse("ds")   # CSR STensor
-    >>> Y = scorch.matmul(A, x)                                # -> dense torch.Tensor
+    >>> A = scorch.from_torch(A_dense, "A").to_sparse("ds")    # CSR STensor
+    >>> Y = scorch.matmul(A, x)                                # dense torch.Tensor
     >>> torch.allclose(Y, A_dense @ x, atol=1e-3, rtol=1e-3)
     True
 
-    Sparse x sparse (SpGEMM) producing a sparse ``STensor``:
+    Sparse x sparse (SpGEMM) with a CSR result:
 
     >>> B = scorch.from_torch(A_dense, "B").to_sparse("ds")
-    >>> C = scorch.matmul(A, B, format="ds")                   # -> STensor (CSR)
+    >>> C = scorch.matmul(A, B, format="ds")                   # STensor, format d,s
     >>> torch.allclose(C.to_torch(), A_dense @ A_dense, atol=1e-3, rtol=1e-3)
     True
+
+    Two PyTorch CSR tensors give a PyTorch CSR tensor:
+
+    >>> A_csr = A_dense.to_sparse_csr()
+    >>> scorch.matmul(A_csr, A_csr).layout
+    torch.sparse_csr
     """
 
     # A repeated CSR x dense product is served by a plan: the resolution, the
@@ -3673,45 +3680,41 @@ _EMPTY_MODE_INDICES = [[], []]
 
 
 def fast_transpose(x: torch.Tensor) -> torch.Tensor:
-    """Materialize the transpose of a 2D float32 tensor, fast.
+    """Contiguous transpose of a 2-D float32 tensor.
 
-    Returns a contiguous ``[C, R]`` tensor equal (bit-identical) to
-    ``x.T.contiguous()`` for a ``[R, C]`` input, using the prebuilt cache-blocked
-    ``scorch_transpose_2d_float`` (AVX2 8x8 / NEON 4x4 / scalar micro-tiles). This
-    exists because ``torch.Tensor.T.contiguous()`` is a naive element-scatter that
-    runs ~5x below memory bandwidth; once the fused ``sparse_linear`` epilogue is
-    folded away, that input transpose is 40-66% of the whole forward.
-
-    Falls back to ``x.T.contiguous()`` if the kernel is unavailable or the input
-    is not a 2D float32 tensor (exactness is preserved either way).
+    Returns a contiguous ``(C, R)`` tensor equal to ``x.T.contiguous()`` for an
+    ``(R, C)`` input. The kernel, ``scorch_transpose_2d_float``, copies in
+    cache-sized blocks with 8x8 AVX2 or 4x4 NEON register tiles where available.
+    :func:`sparse_linear` uses it to transpose its input.
 
     Parameters
     ----------
     x : torch.Tensor
-        2-D ``float32`` tensor ``[R, C]`` (fast path); any other rank/dtype takes
-        the exact ``x.T.contiguous()`` fallback.
+        The tensor to transpose. A tensor that is not 2-D float32 is returned as
+        ``x.T.contiguous()``.
 
     Returns
     -------
     torch.Tensor
-        Contiguous ``[C, R]`` tensor, bit-identical to ``x.T.contiguous()``.
+        Contiguous ``(C, R)`` tensor, equal to ``x.T.contiguous()`` element for
+        element.
 
     Notes
     -----
-    Uses ``torch.get_num_threads()`` when ``SCORCH_MATCH_HOST_THREADS`` is on, else
-    ``-1``. Backs the input transpose inside :func:`sparse_linear`.
-
-    A call through which a gradient is wanted (``x`` requires grad in grad mode, or has
-    a forward-mode tangent) is recorded as ``_FastTranspose``, whose derivative is the
-    same transpose, so ``sparse_linear``'s input gets its gradient.
+    The kernel uses ``torch.get_num_threads()`` threads unless the environment
+    variable ``SCORCH_MATCH_HOST_THREADS=0`` is set. When ``x`` requires grad in
+    grad mode, the call is recorded by autograd; the gradient is the same
+    transpose.
 
     Examples
     --------
     >>> import torch
     >>> import scorch
     >>> x = torch.rand(1024, 768)
-    >>> xt = scorch.fast_transpose(x)              # [768, 1024]
-    >>> torch.equal(xt, x.T.contiguous())          # bit-identical
+    >>> xt = scorch.fast_transpose(x)
+    >>> tuple(xt.shape)
+    (768, 1024)
+    >>> torch.equal(xt, x.T.contiguous())
     True
     """
     import scorch_ops as _native
@@ -3754,48 +3757,46 @@ def sparse_softmax_csr(
     values: torch.Tensor,
     scale: float = 1.0,
 ) -> torch.Tensor:
-    """Row-wise softmax over the nonzeros of a CSR value array, ``scale`` folded in.
+    """Softmax of each row of a CSR matrix, over its stored values.
 
-    Returns ``softmax(scale * values)`` computed per CSR row span
-    ``[crow[i], crow[i+1])``, matching a torch scatter softmax up to float
-    rounding. Backs the sparse-attention chain (SDDMM -> softmax -> SpMM): the
-    prebuilt ``scorch_sparse_softmax_csr_float`` walks each row's contiguous span
-    sequentially (max, exp+sum, normalize) with no scatter and no nnz-sized
-    intermediates, parallel over rows on torch's warm intra-op pool.
-
-    Falls back to a pure-torch segment softmax if the kernel is unavailable or the
-    values are not float32. The fallback accumulates in
-    ``torch.promote_types(values.dtype, torch.float32)``: float64 is computed in
-    float64, and float16/bfloat16 accumulate in float32 and are rounded once at the
-    end, as ``torch.softmax`` does on CPU.
+    Returns ``softmax(scale * values)`` computed separately over each row's span
+    ``values[crow_indices[i]:crow_indices[i + 1]]``. The kernel walks each row's span
+    in order (maximum, exponentials and sum, normalization), in parallel over rows
+    on PyTorch's thread pool.
 
     Parameters
     ----------
     crow_indices : torch.Tensor
-        CSR row-pointer tensor of length ``nrows + 1``.
+        CSR row offsets, of length ``nrows + 1``.
     values : torch.Tensor
-        CSR nonzero values; softmax is computed within each row's span. float32
-        takes the native kernel, other dtypes the fallback.
+        CSR stored values.
     scale : float, default 1.0
-        Multiplier folded into the logits before softmax (e.g. the attention
-        scaling ``1 / sqrt(d)``).
+        Factor applied to each value before the softmax, for example ``1 / sqrt(d)``
+        in attention.
 
     Returns
     -------
     torch.Tensor
-        Dense tensor the same length as ``values``, normalized per CSR row span.
-        It has the dtype of ``values`` when that is a floating-point dtype, and
-        float32 otherwise.
+        Tensor of the same length as ``values``; the entries of each row sum to 1. It
+        has the dtype of ``values`` when that is a floating-point dtype, and float32
+        otherwise.
+
+    Notes
+    -----
+    The kernel takes float32 values. Other dtypes, or a build without the kernel,
+    are computed with PyTorch scatter operations in
+    ``torch.promote_types(values.dtype, torch.float32)``: float64 in float64, and
+    float16 and bfloat16 in float32, rounded once at the end, as ``torch.softmax``
+    does on CPU.
 
     Examples
     --------
     >>> import torch
     >>> import scorch
-    >>> M = (torch.rand(8, 8) < 0.4).float()
-    >>> csr = M.to_sparse_csr()
-    >>> w = scorch.sparse_softmax_csr(csr.crow_indices(), csr.values().float())
-    >>> w.shape[0] == csr.values().numel()       # sums to 1 within each row span
-    True
+    >>> M = torch.tensor([[1., 0., 2.], [0., 0., 0.], [3., 4., 0.]]).to_sparse_csr()
+    >>> w = scorch.sparse_softmax_csr(M.crow_indices(), M.values())
+    >>> [round(v, 4) for v in w.tolist()]
+    [0.2689, 0.7311, 0.2689, 0.7311]
     """
     import scorch_ops as _native
 
@@ -3881,45 +3882,32 @@ def sparse_attention(
     V: torch.Tensor,
     scale: float = 1.0,
 ) -> torch.Tensor:
-    """Fused sparse (masked) multi-head attention over a shared CSR mask.
+    """Multi-head attention restricted to the nonzeros of a CSR mask.
 
-    Computes, for each query row ``i`` and head ``h``,
-    ``out[i,h] = sum_j softmax_j(scale * Q[i,h]·K[j,h]) * V[j,h]`` over the row's
-    attended columns ``j`` (the nonzeros of the CSR mask ``crow``/``col``) — i.e.
-    the same masked-attention math the dense path does with ``-inf`` fills, over
-    exactly the mask's structural nonzeros.
+    For each query row ``i`` and head ``h`` computes
+    ``out[i, h] = sum_j softmax_j(scale * Q[i, h] . K[j, h]) * V[j, h]``, where ``j``
+    ranges over the stored columns of row ``i`` of the mask. This equals dense masked
+    attention with ``-inf`` at every position outside the mask.
 
-    ``Q``/``K``/``V`` are dense ``[S, H, D]`` tensors (as produced by
-    ``q_proj(x).view(S, H, D)``); the CSR mask structure is passed once. Returns a
-    dense ``[S, H, D]`` tensor. The prebuilt ``scorch_sparse_attention_csr_float``
-    does the whole thing in ONE parallel pass over rows (inline SDDMM + two-pass
-    row softmax in registers + weighted-V accumulation), batched over heads — no
-    per-head kernel dispatch, no nnz-sized intermediates, no CSR round-trip. This
-    is "lever 2" for the sparse-attention bench: it removes the residual per-head
-    Python-dispatch/materialization overhead left after the CSR-native softmax
-    (``sparse_softmax_csr``, "lever 1").
-
-    Falls back to a pure-torch per-head reference if the kernel is unavailable or
-    the tensors are not float32 (result identical up to float rounding). The
-    fallback computes float64 in float64, and float16/bfloat16 in float32 with the
-    output rounded to their dtype once at the end.
+    One kernel computes the sampled products ``Q[i, h] . K[j, h]`` (an SDDMM), the
+    softmax of each row and the weighted sum of ``V`` for all heads in one parallel
+    pass over the rows. All heads share the mask.
 
     Parameters
     ----------
     crow_indices, col_indices : torch.Tensor
-        Shared CSR attention **mask** structure over the ``[S, S]`` query x key
-        grid (passed once, shared across heads).
+        The CSR structure of the ``(S, S)`` attention mask, shared by all heads.
     Q, K, V : torch.Tensor
-        Dense ``[S, H, D]`` tensors of one dtype (``S`` = sequence length,
-        ``H`` = heads, ``D`` = head dim). float32 takes the native kernel, other
-        dtypes the fallback.
+        Dense tensors of one dtype and shape ``(S, H, D)``: sequence length,
+        heads, head dimension.
     scale : float, default 1.0
-        Attention scale, e.g. ``1 / sqrt(D)``, folded into the logits.
+        Factor applied to each logit before the softmax, for example
+        ``1 / sqrt(D)``.
 
     Returns
     -------
     torch.Tensor
-        Dense ``[S, H, D]`` attention output, in the dtype of ``Q`` when that is a
+        Dense result of shape ``(S, H, D)``, in the dtype of ``Q`` when that is a
         floating-point dtype and float32 otherwise.
 
     Raises
@@ -3927,6 +3915,13 @@ def sparse_attention(
     TypeError
         If ``Q``, ``K`` and ``V`` do not all have the same dtype (as
         ``torch.nn.functional.scaled_dot_product_attention`` requires).
+
+    Notes
+    -----
+    The kernel takes float32 tensors. Other dtypes, or a build without the kernel,
+    are computed per head with PyTorch operations, with the same result up to
+    rounding: float64 in float64, and float16 and bfloat16 in float32 with the output
+    rounded to their dtype once at the end.
 
     Examples
     --------
@@ -3969,55 +3964,63 @@ def sparse_linear_fm(
     bias: Optional[torch.Tensor] = None,
     activation: Optional[str] = None,
 ) -> torch.Tensor:
-    """Fused feature-major sparse Linear layer.
+    """Sparse linear layer on activations stored as ``(features, batch)``.
 
-    Computes ``Y = act(weight @ x_fm + bias[:, None])`` in ONE prebuilt parallel
-    region (SpMM + per-output-channel bias + activation), returning a dense,
-    FEATURE-MAJOR result — so an autoencoder forward stays feature-major
-    throughout (transpose the input once in, transpose the output once out) with
-    NO per-layer transpose and NO separate torch bias/act epilogue.
+    Computes ``activation(weight @ x_fm + bias[:, None])`` in one parallel kernel
+    (SpMM, bias and activation) and returns a dense ``(out, batch)`` tensor. The
+    output of one call is a valid ``x_fm`` for the next, so a stack of layers needs
+    one transpose at the input and one at the output.
 
     Parameters
     ----------
     x_fm : torch.Tensor or STensor
-        Dense activation ``[in, batch]`` in FEATURE-MAJOR (row = input feature)
-        layout. The output of a previous ``sparse_linear_fm`` (already
-        ``[out, batch]``) feeds straight in.
+        Dense input of shape ``(in, batch)``: one row per input feature.
     weight : STensor or torch.Tensor
-        Sparse CSR weight ``[out, in]`` (as in ``F.linear``: ``y = x @ weight.T``).
-        A torch tensor -- dense or CSR -- is converted to a CSR STensor first,
-        exactly as :func:`sparse_linear` converts it; build the STensor once to
-        keep the conversion out of a per-layer call.
+        Weight of shape ``(out, in)``, as in ``torch.nn.functional.linear``. A
+        ``torch.Tensor`` (dense or CSR) is converted to a CSR ``STensor`` on every
+        call; build the ``STensor`` once to keep the conversion out of a loop.
     bias : torch.Tensor, optional
-        Dense ``[out]`` bias, added per output channel.
+        Dense bias of shape ``(out,)``, added to each output feature.
     activation : str, optional
-        ``None`` / ``"relu"`` / ``"sigmoid"``.
+        ``None``, ``"none"``, ``"identity"``, ``"relu"`` or ``"sigmoid"``.
 
     Returns
     -------
     torch.Tensor
-        Dense ``[out, batch]`` result (feature-major).
+        Dense result of shape ``(out, batch)``.
 
     Raises
     ------
     ValueError
-        If ``activation`` is not one of ``None`` / ``"none"`` / ``"identity"`` /
-        ``"relu"`` / ``"sigmoid"``.
-
-    Notes
-    -----
-    Routes to the prebuilt ``spmm_csr_linear_fused_float`` kernel (v2's fast
-    regtile/regblock inner loops + the fused epilogue), falling back to a dense
-    torch reference when the kernel is unavailable or the dtype is not float32.
-    Carries the same pipeline composition hints as the drop-in ``matmul`` SpMM
-    (``SCORCH_MATCH_HOST_THREADS`` / ``SCORCH_ATPARALLEL_PIPELINE``). This is a
-    DISTINCT entry point from :func:`matmul`, so the FEM/GCN SpMM path
-    (``scorch.matmul`` -> ``spmm_csr_float_v2`` / ``spmm_csr_bias_act``) never
-    reaches this kernel — the guardrail is the API boundary.
+        If ``activation`` is not one of the accepted values.
 
     See Also
     --------
-    sparse_linear : Natural-layout ``F.linear`` drop-in built on this kernel.
+    sparse_linear : The same layer with inputs and outputs in ``(batch, features)``
+        order.
+
+    Notes
+    -----
+    The fused kernel, ``spmm_csr_linear_fused_float``, takes float32 operands. Other
+    dtypes, or a build without the kernel, are computed with PyTorch operations.
+    :func:`matmul` never calls this kernel. When an operand requires grad, autograd
+    records the call for a CSR weight in row-major order; for any other weight,
+    asking for a gradient raises an error.
+
+    Examples
+    --------
+    >>> import torch
+    >>> import scorch
+    >>> W_dense = (torch.rand(256, 512) < 0.1).float()
+    >>> W = scorch.from_csr(W_dense.to_sparse_csr(), "W")
+    >>> b = torch.rand(256)
+    >>> x_fm = torch.rand(512, 64)                       # (in, batch)
+    >>> y_fm = scorch.sparse_linear_fm(x_fm, W, b, "relu")
+    >>> tuple(y_fm.shape)
+    (256, 64)
+    >>> expected = torch.relu(W_dense @ x_fm + b[:, None])
+    >>> torch.allclose(y_fm, expected, atol=1e-3, rtol=1e-3)
+    True
     """
     import scorch_ops as _native
 
@@ -4152,61 +4155,64 @@ def sparse_linear(
     bias: Optional[torch.Tensor] = None,
     activation: Optional[str] = None,
 ) -> torch.Tensor:
-    """Drop-in ``F.linear`` with a sparse weight, fused with bias + activation.
+    """Linear layer with a sparse weight, fused with its bias and activation.
 
-    Computes ``act(x @ weight.T + bias)`` for a NATURAL-layout activation
-    ``x`` ``[batch, in]``, returning ``[batch, out]`` — the exact signature of
-    ``torch.nn.functional.linear`` (plus an optional fused activation). This is
-    the transparent per-call entry point: replace ``act(F.linear(x, W, b))`` with
-    ``scorch.sparse_linear(x, W, b, "relu")`` and the SpMM + bias + activation run
-    in ONE prebuilt parallel region.
+    Computes ``activation(x @ weight.T + bias)`` for ``x`` of shape ``(batch, in)``
+    and returns a ``(batch, out)`` tensor, the same contract as
+    ``torch.nn.functional.linear`` plus an optional activation. The product, the bias
+    and the activation run in one parallel kernel.
 
-    ``weight`` may be a sparse CSR ``STensor`` ``[out, in]`` (preferred — build it
-    once and reuse) or a dense ``torch.Tensor`` ``[out, in]`` (converted to CSR per
-    call; pass a pre-built STensor in a hot loop to avoid the conversion).
-    ``activation`` -- ``None`` / ``"relu"`` / ``"sigmoid"``.
-
-    Internally transposes ``x`` into feature-major ``[in, batch]`` (via the fast
-    cache-blocked ``fast_transpose`` — NOT torch's cache-hostile
-    ``x.T.contiguous()``, which would dominate the fused forward), runs the fused
-    feature-major kernel (``sparse_linear_fm``), and returns the result's
-    transpose as a lazy view — the SAME transpose pattern
-    ``torch.sparse.mm(W, x.T).T`` MKL already pays, minus MKL's separate bias/act
-    epilogue. For a multi-layer chain, ``sparse_linear_fm`` (staying feature-major
-    end to end) avoids the intermediate transposes.
+    The function transposes ``x`` with :func:`fast_transpose`, calls
+    :func:`sparse_linear_fm`, and returns the transpose of its result as a view
+    (not contiguous). For a stack of layers, :func:`sparse_linear_fm` keeps the
+    activations in ``(features, batch)`` order and avoids the transposes between
+    layers.
 
     Parameters
     ----------
     x : torch.Tensor
-        Dense ``[batch, in]`` ``float32`` activation in natural layout.
+        Dense input of shape ``(batch, in)``.
     weight : STensor or torch.Tensor
-        Sparse CSR ``STensor`` ``[out, in]`` (**preferred** — build it once and
-        reuse), or a dense ``torch.Tensor`` ``[out, in]`` which is converted to CSR
-        *per call*; pass a pre-built STensor in a hot loop to avoid the conversion.
+        Weight of shape ``(out, in)``: a CSR ``STensor``, or a ``torch.Tensor``
+        (dense or CSR) that is converted to a CSR ``STensor`` on every call. Build
+        the ``STensor`` once to keep the conversion out of a loop.
     bias : torch.Tensor, optional
-        Dense ``[out]`` bias.
+        Dense bias of shape ``(out,)``.
     activation : str, optional
-        ``None`` / ``"relu"`` / ``"sigmoid"``.
+        ``None``, ``"none"``, ``"identity"``, ``"relu"`` or ``"sigmoid"``.
 
     Returns
     -------
     torch.Tensor
-        Dense ``[batch, out]`` result.
+        Dense result of shape ``(batch, out)``.
+
+    Raises
+    ------
+    ValueError
+        If ``activation`` is not one of the accepted values.
 
     See Also
     --------
-    sparse_linear_fm : Feature-major variant that avoids per-layer transposes.
-    fast_transpose : The cache-blocked transpose used on the input.
+    sparse_linear_fm : The same layer with inputs and outputs in ``(features, batch)``
+        order.
+    fast_transpose : The transpose used on the input.
+
+    Notes
+    -----
+    The fused kernel takes float32 operands. Other dtypes are computed with PyTorch
+    operations, with the same result up to rounding.
 
     Examples
     --------
     >>> import torch
     >>> import scorch
     >>> W_dense = (torch.rand(256, 512) < 0.1).float()
-    >>> W = scorch.from_csr(W_dense.to_sparse_csr(), "W")   # build CSR STensor once
+    >>> W = scorch.from_csr(W_dense.to_sparse_csr(), "W")   # build the CSR STensor once
     >>> b = torch.rand(256)
     >>> x = torch.rand(64, 512)
-    >>> y = scorch.sparse_linear(x, W, b, activation="relu")   # [64, 256]
+    >>> y = scorch.sparse_linear(x, W, b, activation="relu")
+    >>> tuple(y.shape)
+    (64, 256)
     >>> torch.allclose(y, torch.relu(x @ W_dense.T + b), atol=1e-3, rtol=1e-3)
     True
     """
@@ -4817,90 +4823,78 @@ def _einsum_owned(
     compilation: _DeferredCompilation,
     **kwargs: Any,
 ) -> Union[STensor, TensorSpec]:
-    """Compile and evaluate a numpy-style einsum over sparse/dense operands.
+    """Einstein summation over sparse and dense tensors.
 
-    The generic front door to the sparse-tensor compiler. Given an index-notation
-    expression it builds Compiler Index Notation (CIN), schedules and lowers it
-    through LLIR to a C++ kernel, JIT-compiles (memoized), and executes — covering
-    the binary contraction / elementwise / SDDMM patterns the library supports.
-    :func:`matmul` falls through to this for anything the prebuilt kernels miss.
+    Under ``import scorch as torch``, ``torch.einsum`` is this function. When every
+    operand is dense and no sparse output format or schedule is requested, the call
+    goes to ``torch.einsum``. Otherwise Scorch writes the expression in concrete
+    index notation, schedules and lowers it to C++, compiles the kernel on the first
+    call, caches it and runs it. SDDMM, ``"ij,ik,jk->ij"`` with a float32 COO first
+    operand and dense second and third operands, runs a hand-written kernel instead.
 
     Parameters
     ----------
     expression : str
-        A numpy-style einsum string that **must contain an explicit** ``"->"``
-        output, e.g. ``"ik,kj->ij"`` (matmul / SpMM / SpGEMM), ``"ij,ij->ij"``
-        (elementwise multiply), or ``"ij,ik,jk->ij"`` (SDDMM). One character per
-        index. An implicit-output form (no ``"->"``) is **not** supported and
-        raises ``CompileSpecError``. A term may be empty: an empty result term
-        sums over every index into a rank-0 result (``"ij->"``, ``"i,i->"``), and
-        an empty operand term names a rank-0 operand (``",i->i"``). An expression
-        with no index in any term (``"->"``) raises ``EinsumScalarResultError``.
-    *tensors : torch.Tensor, STensor, or TensorSpec
-        The operands, one per comma-separated input group. ``torch.Tensor`` inputs
-        are auto-converted with ``STensor.from_torch``. ``TensorSpec`` operands
-        are accepted only for compile-only calls.
+        The subscripts, one letter per index, with an explicit output after ``"->"``:
+        ``"ik,kj->ij"`` (SpMM or SpGEMM), ``"ij,ij->ij"`` (elementwise product),
+        ``"ij,ik,jk->ij"`` (SDDMM). An empty output term sums over every index into
+        a rank-0 result (``"ij->"``), and an empty input term names a rank-0 operand
+        (``",i->i"``). A call that runs a generated kernel and has no ``"->"`` raises
+        ``CompileSpecError``.
+    *tensors : torch.Tensor or STensor
+        One operand per input term. A ``torch.Tensor`` is converted with
+        :func:`from_torch`.
     compile_only : bool, default False
-        When ``True``, compile and cache the kernel without executing and return
-        an immutable output ``TensorSpec`` (used by :func:`precompile_kernels`).
-    **kwargs
-        format : str or list or TensorFormat, optional
-            Requested output format. If omitted, the output format is inferred
-            per-level (see Notes).
-        output_mode_order : list of int, optional
-            Permutation applied to the output modes.
-        schedule : Schedule, optional
-            Exact loop order and affine tiling plan for the JIT scheduler. The
-            complete plan participates in both compiler cache keys.
-        time_dict : dict, optional
-            If given, ``time_dict["eval_time"]`` is set to the kernel wall-clock
-            time in seconds, and ``time_dict["kernel_path"]`` to the path of the
-            generated kernel library that ran, or to None when the call ran none (a
-            prebuilt kernel, or torch's dense ``einsum``), so that calls timed one
-            after another can be told apart by the kernel each one ran.
-        _post_ops, _post_ops_tensors : advanced/internal
-            Fused post-op chain (bias/scale/activation) and its extra operand
-            tensors, used by ``scorch.fuse``. When ``_post_ops`` is set the fast
-            dispatch cache and the register-block dual-path are bypassed.
+        Compile and cache the kernel without running it, and return a ``TensorSpec``
+        that describes the result. Operands may then be ``TensorSpec`` objects, which
+        carry a format and a shape but no values. :func:`precompile_kernels` uses
+        this.
+    format : str, list of str or TensorFormat, optional
+        Format of the result. ``output_format`` is another name for it. When omitted,
+        the format is inferred (see Notes).
+    output_mode_order : list of int, optional
+        Storage order of the result's modes, a permutation of ``range(rank)``.
+    schedule : Schedule, optional
+        Loop order and tiling for the generated kernel, in place of the automatic
+        schedule.
+    use_cache : bool, default True
+        ``False`` skips the hand-written SDDMM kernel, so the call runs a generated
+        kernel. A kernel compiled earlier for the same call is still reused.
+    time_dict : dict, optional
+        If given, ``time_dict["eval_time"]`` is set to the kernel's wall-clock time
+        in seconds and ``time_dict["kernel_path"]`` to the path of the generated
+        kernel library that ran, or to ``None`` when none ran (the hand-written
+        kernel or ``torch.einsum``).
 
     Returns
     -------
-    STensor
-        The result (dense or sparse per the output format). Callers such as
-        :func:`matmul` convert a dense-format result back to a ``torch.Tensor``.
-        A rank-0 result is an ``STensor`` of shape ``()`` and format ``""``
-        holding one value.
+    torch.Tensor, STensor or TensorSpec
+        ``torch.einsum``'s result when every operand is a dense ``torch.Tensor`` and
+        none of ``format``, ``output_mode_order`` and ``schedule`` is given; a
+        ``TensorSpec`` with ``compile_only=True``. Otherwise an ``STensor`` in the
+        result format; a rank-0 result is an ``STensor`` of shape ``()`` and format
+        ``""``.
 
     Raises
     ------
     CompileSpecError
-        If the expression or requested output contract is malformed.
+        If the expression or the requested result is malformed, for example an
+        expression without ``"->"`` or a format whose rank differs from the
+        result's.
+
+    See Also
+    --------
+    matmul : Products with ``torch.matmul``'s rank rules.
 
     Notes
     -----
-    **Output-format inference** (when ``format=`` is omitted) is decided per level:
-    *sparse * anything = sparse; dense + anything = dense; otherwise compressed*,
-    with ties preferring compressed over coordinate. A sparse level may not precede
-    a dense level (a preceding sparse level is forced dense). As a special case,
-    an SDDMM pattern (sparse output with reduction vars plus an input mirroring the
-    output sparsity) yields an all-COO output to enable the scalar-accum codegen
-    path. An output that would still mix coordinate levels with dense or compressed
-    ones takes compressed levels in their place, since such a tensor cannot be lowered
-    (see ``_without_mixed_coordinate_levels``) — and there is a dedicated prebuilt fast path inside ``einsum`` for exactly
-    ``"ij,ik,jk->ij"`` with ``S`` (COO), ``A`` (dense), ``B`` (dense) float32.
-
-    For the qualifying pattern (dense output, sparse contraction, tileable free dim,
-    ``_post_ops is None``) ``einsum`` emits ONE kernel that branches at runtime on
-    the free-dim size: a register-block nest for small ``N`` and the byte-identical
-    baseline nest for large ``N``. Set ``SCORCH_REGBLOCK_DUAL=0`` to restore the
-    single baseline path (distinct from the scheduler's ``SCORCH_REGBLOCK``, default
-    off).
-
-    Historically fragile format / mode-order / loop-order combinations (transposed
-    operands, dense-STensor products, broadcast vectors) are covered by the green
-    regression tests in ``tests/test_scorch/test_known_compiler_gaps*.py`` — despite
-    the name, those are *supported* cases. Unsupported patterns surface as compiler
-    exceptions rather than documented errors.
+    When ``format`` is omitted, each mode of the result is compressed if its index
+    also indexes a compressed level of an operand, coordinate if it indexes a
+    coordinate level, and dense otherwise. A sparse level directly above a dense
+    level is then made dense. For an expression like SDDMM (a sparse result, a
+    reduction index, and a sparse operand whose indices are the result's indices)
+    every level of the result is coordinate. A result that would mix coordinate
+    levels with dense or compressed ones has its coordinate levels made compressed.
 
     Examples
     --------
@@ -4908,16 +4902,21 @@ def _einsum_owned(
     >>> import scorch
     >>> A = scorch.from_torch((torch.rand(64, 32) < 0.2).float(), "A").to_sparse("ds")
     >>> B = torch.rand(32, 48)
-    >>> C = scorch.einsum("ik,kj->ij", A, B, format="dd")   # STensor, dense format
+    >>> C = scorch.einsum("ik,kj->ij", A, B, format="dd")   # STensor, format d,d
     >>> torch.allclose(C.to_torch(), A.to_torch() @ B, atol=1e-3, rtol=1e-3)
     True
 
-    SDDMM (sampled ``A @ B.T`` on the nonzeros of a COO mask ``S``):
+    SDDMM, ``A @ B.T`` sampled at the nonzeros of a COO matrix ``S``:
 
-    >>> S = scorch.from_coo(torch.rand(50, 50).to_sparse_coo(), "S")
+    >>> S_dense = torch.where(torch.rand(50, 50) < 0.1, torch.rand(50, 50), 0.0)
+    >>> S = scorch.from_coo(S_dense.to_sparse_coo(), name="S")
     >>> Ad = torch.rand(50, 16)
     >>> Bd = torch.rand(50, 16)
-    >>> Sd = scorch.einsum("ij,ik,jk->ij", S, Ad, Bd)       # STensor (COO)
+    >>> R = scorch.einsum("ij,ik,jk->ij", S, Ad, Bd)          # inferred format o,o
+    >>> print(R.format)
+    o,o
+    >>> torch.allclose(R.to_torch(), S_dense * (Ad @ Bd.T), atol=1e-3, rtol=1e-3)
+    True
     """
     # e.g. expression might be e.g. "i,i->i" and "ij,ij->ij" for
     # elementwise multiplication or "ik,kj->ij" for matrix multiplication
@@ -7064,17 +7063,17 @@ def lower_and_exec_cin(
 
 
 def precompile_kernels():
-    """Warm the JIT cache by compiling the common SpMM / SpGEMM kernels.
+    """Compile the common SpMM and SpGEMM kernels ahead of time.
 
-    Calls :func:`einsum` with ``compile_only=True`` for the frequently used
-    contraction/format combinations so the first real product does not pay the
-    schedule + codegen + C++ compile cost:
+    Calls :func:`einsum` with ``compile_only=True`` for five combinations of
+    operand and result formats, so that the first product in each combination does
+    not wait for scheduling, code generation and the C++ compile:
 
-    - ``ds @ dd -> dd``  (CSR x dense -> dense)
-    - ``oo @ dd -> dd``  (COO x dense -> dense)
-    - ``oo @ ds -> dd``  (COO x CSR -> dense)
-    - ``ds @ ds -> dd``  (CSR x CSR -> dense)
-    - ``ds @ ds -> ds``  (CSR x CSR -> CSR / SpGEMM)
+    - ``"ds"`` x ``"dd"`` to ``"dd"`` (CSR x dense)
+    - ``"oo"`` x ``"dd"`` to ``"dd"`` (COO x dense)
+    - ``"oo"`` x ``"ds"`` to ``"dd"`` (COO x CSR, dense result)
+    - ``"ds"`` x ``"ds"`` to ``"dd"`` (CSR x CSR, dense result)
+    - ``"ds"`` x ``"ds"`` to ``"ds"`` (CSR x CSR, CSR result)
 
     The kernels are built for float32 values and int32 indices. No extent is
     compiled into a generated kernel, so a later product of these formats and
@@ -7082,9 +7081,9 @@ def precompile_kernels():
     unless its shape changes a choice the lowering makes from extents, which
     gives a different kernel.
 
-    Prints ``"Precompiled kernels."`` when done. The call at module import in
-    ``__init__.py`` is **commented out**, so this does not run automatically —
-    invoke ``scorch.precompile_kernels()`` explicitly to warm up.
+    The kernels go into the same in-memory and on-disk caches as kernels compiled on
+    first use. ``import scorch`` does not call this function. It prints
+    ``Precompiled kernels.`` when done.
 
     Returns
     -------

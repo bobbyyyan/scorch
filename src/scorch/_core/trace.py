@@ -607,124 +607,111 @@ def _rewrite_fused_subgraph(
 
 
 class fuse:
-    """Trace a function with torch.fx and fuse its contraction + elementwise chain.
+    """Fuse a sparse product with the elementwise operations that follow it.
 
-    ``@scorch.fuse`` is a *function-level* fusion decorator, distinct from
-    scorch's per-op sparse compiler. It uses ``torch.fx`` to symbolically trace
-    the decorated function, locates a single ``scorch.matmul`` contraction
-    followed by a linear chain of supported elementwise "post-ops" (bias add,
-    scale, activation), and replaces only that proven subgraph in a copy of the
-    complete FX graph. The complete graph always executes, so unsupported
-    suffixes, branches, reused values, and structured outputs are preserved. If
-    tracing or the fusion proof fails, the original function runs eagerly.
+    ``@scorch.fuse`` traces the decorated function with
+    ``torch.fx.symbolic_trace``. It looks for one ``scorch.matmul`` call followed by
+    a chain of elementwise operations on its result (bias add, scaling,
+    activation), and replaces that chain in a copy of the traced graph. The rest of
+    the graph runs unchanged. If tracing fails, or no chain is found, the original
+    function runs.
 
-    Usable bare (``@scorch.fuse``) or parameterized with a per-call autotune
-    level escape hatch (``@scorch.fuse(autotune="max")``); the traced function
-    then runs inside that autotune scope (thread-local, like ``with
-    scorch.autotune(level)``). The autotune level tunes the SpMM tiling selector
-    (see ``scorch.set_autotune``); it does not change the fused kernel's numerics.
+    The decorator works bare, ``@scorch.fuse``, or with an autotune level,
+    ``@scorch.fuse(autotune="max")``, which runs every call inside
+    ``scorch.autotune(level)`` (see :func:`set_autotune`).
 
     Parameters
     ----------
-    fn : Callable, optional
-        The function to wrap. Supplied positionally in the bare form
-        ``@scorch.fuse``. When ``None`` (the parameterized form
-        ``@scorch.fuse(autotune=...)``), the instance is left pending and
-        binds the function on the next call.
-    autotune : str, optional, keyword-only
-        Autotune level forwarded to ``scorch._core.tiling.autotune(...)`` as a
-        thread-local scope around every execution. Accepts the same level
-        strings as the autotune ladder (e.g. ``"off"``, ``"analytic"``,
-        ``"balanced"``, ``"max"``, ``"learned"``; see ``scorch.set_autotune``).
-        When ``None``, no autotune scope is entered. Numerics-neutral: it only
-        tunes the SpMM tiling selector, never the fused output values.
+    fn : callable, optional
+        The function to wrap. Passed positionally in the bare form.
+    autotune : str, optional
+        Autotune level for every call: ``"off"``, ``"analytic"``, ``"balanced"``,
+        ``"max"`` or ``"learned"``. ``None`` leaves the level unchanged. The level
+        selects among kernels; it does not change the result.
 
     Returns
     -------
     fuse
-        A callable instance that preserves the wrapped function's return value.
+        A callable that returns what ``fn`` returns.
 
     Raises
     ------
     TypeError
-        If the parameterized form ``@scorch.fuse(autotune=...)`` is applied
-        to something that is not a single callable.
+        If the form ``scorch.fuse(autotune=...)`` is applied to something other
+        than one callable.
 
     Notes
     -----
-    **What it can fuse.** Exactly one ``scorch.matmul(...)`` call (spelled as
-    ``scorch.matmul``, ``scorch._core.ops.matmul``, or an imported alias) followed by
-    a contiguous, single-consumer chain of these elementwise ops:
+    **What is fused.** One call of ``scorch.matmul`` (under that name,
+    ``scorch.matmul`` or an imported alias), followed by a chain in which each
+    operation takes the previous result as its only consumer:
 
-    - bias/scale written with the Python ``+`` / ``*`` operators (they trace to
-      ``operator.add`` / ``operator.mul`` — ``torch.add`` / ``torch.mul`` are
-      *not* recognized);
-    - activations ``torch.relu`` / ``torch.nn.functional.relu``,
-      ``torch.sigmoid``, ``torch.tanh``.
+    - ``+`` and ``*`` written as Python operators (``torch.add`` and ``torch.mul``
+      are not recognized);
+    - ``torch.relu``, ``torch.nn.functional.relu``, ``torch.sigmoid`` and
+      ``torch.tanh``.
 
-    Both matmul operands and the other operand of a fused ``+`` / ``*`` must be
-    direct function arguments (FX placeholders). The chain stops at fan-out,
-    computed operands, interleaved nodes, or unsupported operations. Those nodes
-    are not dropped: the rewritten full graph executes them normally. If no
-    non-empty chain is proven, the original function runs eagerly. Calls using
-    keyword arguments also use the eager path.
+    Both operands of the product, and the other operand of each ``+`` or ``*``, must
+    be arguments of the function. The chain ends at the first value with more than
+    one consumer, a computed operand, or an operation not listed; those nodes still
+    run. A call with keyword arguments runs the original function.
 
-    **Prebuilt vs eager-equivalent dispatch.** Two strictly guarded patterns hit
-    a hand-written C++ kernel: canonical CPU float32 CSR (``"d,s"``) LHS × dense
-    RHS with a vector bias add, optionally followed by ``relu``. Everything else
-    replays the exact ``ops.matmul`` and FX post-op targets inside the rewritten
-    graph; this correctness path does not emit a fused C++ kernel.
+    **Which kernel runs.** A CSR ``STensor`` (format ``"d,s"``, row-major) times a
+    dense matrix, followed by a bias vector added with ``+`` and optionally
+    ``relu``, all float32 on the CPU, runs a hand-written fused kernel. Any other
+    chain runs ``scorch.matmul`` and the traced operations one after another.
 
-    **Caching.** The base FX graph is traced once. Rewritten complete graphs (or
-    eager fallbacks) are memoized on each argument's ``(format, dtype)`` for an
-    ``STensor`` and ``(rank, dtype)`` for a dense tensor. Shapes are not part of
-    the key; native eligibility is rechecked on every execution.
+    **Caching.** The function is traced once. The rewritten graph is cached by the
+    format and dtype of each ``STensor`` argument and the rank and dtype of each
+    ``torch.Tensor`` argument; shapes are not part of the key.
 
-    As with ``torch.fx.symbolic_trace``, decorated functions should express
-    side-effect-free tensor computation. Python side effects performed while FX
-    traces the function are not graph nodes and therefore are not replayed.
+    As with ``torch.fx.symbolic_trace``, the function should be free of side
+    effects: Python side effects that run during tracing are not part of the graph
+    and do not run again.
 
     See Also
     --------
-    scorch.matmul : The contraction traced as an opaque leaf.
-    scorch.set_autotune : Defines the accepted ``autotune`` level strings.
+    scorch.matmul : The product in the chain.
+    scorch.set_autotune : The autotune levels.
 
     Examples
     --------
-    A GCN-style layer that hits the prebuilt CSR + bias + relu kernel:
+    A graph convolution layer that runs the fused CSR, bias and ``relu`` kernel:
 
     >>> import torch
     >>> import scorch
     >>> from scorch import STensor
-    >>> torch.manual_seed(42)
+    >>> _ = torch.manual_seed(42)
     >>> mask = torch.rand(64, 64) < 0.1
     >>> vals = torch.rand(64, 64) * mask.float()
-    >>> adj = STensor.from_csr(vals.to_sparse_csr(), "A")   # format "d,s" (CSR)
-    >>> x = torch.rand(64, 16)                              # dense torch.Tensor
+    >>> adj = STensor.from_csr(vals.to_sparse_csr(), "A")   # format d,s
+    >>> x = torch.rand(64, 16)
     >>> bias = torch.rand(16)
     >>> @scorch.fuse
     ... def gcn_layer(adj, x, bias):
-    ...     h = scorch.matmul(adj, x, format="dd")  # contraction (traced leaf)
-    ...     h = h + bias                            # operator.add -> fused "add"
-    ...     return torch.relu(h)                    # torch.relu   -> fused "relu"
-    >>> out = gcn_layer(adj, x, bias)               # torch.Tensor [64, 16]
+    ...     h = scorch.matmul(adj, x, format="dd")
+    ...     h = h + bias
+    ...     return torch.relu(h)
+    >>> out = gcn_layer(adj, x, bias)
     >>> expected = torch.relu(adj.to_torch(in_place=False) @ x + bias)
     >>> torch.allclose(out, expected, atol=1e-4)
     True
 
-    The parameterized form scopes SpMM autotuning around each call:
+    With an autotune level for every call:
 
     >>> @scorch.fuse(autotune="max")
     ... def fused(adj, x, bias):
     ...     h = scorch.matmul(adj, x, format="dd")
     ...     return torch.relu(h + bias)
+    >>> torch.allclose(fused(adj, x, bias), expected, atol=1e-4)
+    True
     """
 
     def __init__(
         self, fn: Optional[Callable] = None, *, autotune: Optional[str] = None
     ):
         self._autotune = autotune
-        # Parameterized form @compile(autotune=...) is called with no fn: defer
+        # Parameterized form @fuse(autotune=...) is called with no fn: defer
         # until the decorated function arrives via the first __call__.
         self._pending = fn is None
         self.fn = fn
@@ -734,7 +721,7 @@ class fuse:
         self._lock = threading.RLock()
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        # Parameterized-decorator form: @compile(autotune=...) returns this
+        # Parameterized-decorator form: @fuse(autotune=...) returns this
         # instance, which is then called with the function to wrap.
         if self._pending:
             if kwargs or len(args) != 1 or not callable(args[0]):

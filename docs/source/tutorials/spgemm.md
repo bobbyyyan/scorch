@@ -1,134 +1,108 @@
 # SpGEMM: sparse × sparse
 
-**SpGEMM** — sparse general matrix–matrix multiply, also called **SpMSpM** — is
-the product of two sparse matrices, `C = A @ B`, where *both* operands are sparse
-and the result is sparse too. It is the workhorse behind graph analytics
-(triangle counting, multi-hop reachability, graph coarsening) and any pipeline
-that composes sparse operators. This page walks through the canonical case
-`C = A @ Aᵀ` with {func}`~scorch.matmul`, verifies it against a dense reference,
-and explains how the output format is chosen.
+SpGEMM (sparse general matrix-matrix multiplication, also written SpMSpM)
+multiplies two sparse matrices. The result is sparse, and its sparsity pattern
+depends on the patterns of both operands. Graph algorithms such as triangle
+counting are built on it. This page computes $C = AA^{\top}$ with
+{func}`~scorch.matmul`, checks it against a dense reference, and shows how the
+operand types and the `format=` keyword decide the result's type and format.
 
-## The computation
+## Definition
 
-Given a sparse matrix $A \in \mathbb{R}^{M \times N}$, the Gram-style product
+For sparse matrices $A \in \mathbb{R}^{M \times K}$ and $B \in \mathbb{R}^{K \times N}$,
 
-$$ C = A A^{\top}, \qquad C_{ik} = \sum_{j} A_{ij}\, A_{kj} $$
+$$ C = AB, \qquad C_{ij} = \sum_{k} A_{ik}\, B_{kj}. $$
 
-is itself sparse: $C_{ik}$ is nonzero only when rows $i$ and $k$ of $A$ share a
-nonzero column. Because both inputs *and* the output are sparse, Scorch keeps the
-whole pipeline sparse — it never densifies $A$, and it emits $C$ in a compressed
-format rather than materializing an $M \times M$ dense buffer.
+$C_{ij}$ can be nonzero only if some $k$ has both $A_{ik} \neq 0$ and
+$B_{kj} \neq 0$. For $C = AA^{\top}$, $C_{ij} = \sum_k A_{ik} A_{jk}$ is nonzero
+only when rows $i$ and $j$ of $A$ share a nonzero column.
 
-Unlike SpMM (sparse × **dense**, which produces a dense result), the result of an
-SpGEMM has a data-dependent sparsity pattern that is only known after the
-multiply. Scorch computes that pattern and the values together.
+## Example
 
-## A runnable example
-
-The example below mirrors `examples/kernels/spmspm.py`: build a small sparse `A`
-in COO, form its transpose, multiply sparse × sparse, and check the result
-against a dense `torch.matmul` reference.
+The example follows `examples/kernels/spmspm.py`: a PyTorch COO matrix times its
+transpose, checked against a dense `torch.matmul`.
 
 ```python
 import torch
 import scorch
 
-torch.manual_seed(0)
-
-# Sparse A [3 x 3] in COO
 idx = torch.tensor([[0, 0, 1, 2, 2],
                     [0, 2, 1, 0, 2]])
 val = torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0])
-A = torch.sparse_coo_tensor(idx, val, (3, 3)).coalesce()
-A_T = A.transpose(0, 1)                       # torch sparse transpose
+A = torch.sparse_coo_tensor(idx, val, (3, 3)).coalesce()   # PyTorch COO tensor
+A_T = A.transpose(0, 1)
 
-C_scorch = scorch.matmul(A, A_T)              # SpGEMM: sparse x sparse
+C = scorch.matmul(A, A_T)                     # SpGEMM
+print(type(C).__name__, C.format)             # STensor d,s
 
-# Dense reference
 C_ref = torch.matmul(A.to_dense(), A_T.to_dense())
-
-C_dense = C_scorch.to_dense().to_torch()
-assert torch.allclose(C_dense, C_ref, atol=1e-3, rtol=1e-3)
-print("SpGEMM OK, output format:", C_scorch.format)
+assert torch.allclose(C.to_dense().to_torch(), C_ref, atol=1e-3, rtol=1e-3)
 ```
 
-The result comes back as an {class}`~scorch.STensor`. Use `.to_dense().to_torch()`
-to recover a plain dense `torch.Tensor` for comparison, or keep it sparse and feed
-it into the next sparse operation.
+When both operands are 2-D PyTorch COO tensors, `matmul` converts them to CSR and
+runs the hand-written CSR × CSR kernel in the `scorch_ops` extension. The result
+is an {class}`~scorch.STensor` in CSR format (`d,s`).
 
-:::{note}
-Scorch follows the project's correctness convention: verify sparse results against
-a PyTorch reference with `torch.allclose(..., atol=1e-3, rtol=1e-3)` rather than
-hardcoding expected values.
-:::
+`C.to_dense()` returns a dense `STensor`, and `to_torch()` turns that into a
+`torch.Tensor`. Calling `C.to_torch()` directly also works, but by default
+(`in_place=True`) it replaces `C`'s own storage with the dense one; pass
+`in_place=False` to keep `C` sparse.
 
-## COO inputs are promoted to CSR
+## Result type and format
 
-The example passes torch **COO** tensors straight into `scorch.matmul`. Internally
-Scorch does not run a coordinate × coordinate kernel — it promotes both operands to
-**CSR** (`"ds"`: dense rows, compressed columns) before dispatching the SpGEMM.
-This is why passing a coalesced COO matrix works transparently: the promotion is
-handled for you inside `ops.py`.
+The operand types decide what comes back:
 
-If you already hold a CSR tensor (for example from `torch.Tensor.to_sparse_csr()`
-or `from_csr`), you can pass it directly and skip the conversion.
+| Operands | Result |
+|---|---|
+| Two PyTorch CSR tensors | A PyTorch sparse CSR tensor |
+| Two PyTorch COO tensors | An `STensor` in CSR format (`d,s`) |
+| Two CSR `STensor`s | An `STensor` in CSR format (`d,s`) |
+| Two COO `STensor`s | An `STensor` in COO format (`o,o`) |
 
-## Choosing the output format
-
-By default the SpGEMM returns a sparse {class}`~scorch.STensor`. You can request a
-specific output layout with the `format=` keyword. Requesting `format="ds"` yields
-a **CSR** STensor — the standard row-compressed layout, ideal when the result feeds
-another row-major sparse consumer:
+All four cases run a hand-written kernel. The CSR × CSR kernel takes `float32`,
+`float64`, `int32` and `int64` values, and the COO × COO kernel takes `float32`.
 
 ```python
-C_csr = scorch.matmul(A, A_T, format="ds")    # CSR output
-print(C_csr.format)                            # -> "d,s"
-
-C_csr_dense = C_csr.to_dense().to_torch()
-assert torch.allclose(C_csr_dense, C_ref, atol=1e-3, rtol=1e-3)
+C_torch = scorch.matmul(A.to_sparse_csr(), A_T.to_sparse_csr())
+print(C_torch.layout)                         # torch.sparse_csr
+assert torch.allclose(C_torch.to_dense(), C_ref, atol=1e-3, rtol=1e-3)
 ```
 
-Recall the format-string shorthand: `"ds"` = CSR, `"ss"` = DCSR (doubly
-compressed), `"oo"` = COO, `"dd"` = dense. For SpGEMM you almost always want a
-compressed result (`"ds"` or `"ss"`) — passing `"dd"` would force the dense
-$M \times M$ buffer that keeping the product sparse is meant to avoid. See
-{doc}`the format system </user_guide/format_system>` for the full level-type
-reference.
+`format=` with a sparse format names the result's format, and the result is an
+`STensor`. CSR (`"ds"`) is the format of the hand-written kernel's result. DCSR
+(`"ss"`) has no hand-written kernel, so the first call compiles one.
 
-:::{tip}
-`C_scorch.format` reports the level types per mode (e.g. `"d,s"` for CSR). If you
-plan to chain another sparse op onto the result, pin the format explicitly so the
-downstream kernel sees the layout it expects.
-:::
+```python
+C_csr = scorch.matmul(A, A_T, format="ds")    # CSR
+print(C_csr.format)                           # d,s
 
-## The full benchmark
+C_dcsr = scorch.matmul(A, A_T, format="ss")   # DCSR
+print(C_dcsr.format)                          # s,s
 
-The distilled snippet above is the smallest correct program that exercises the
-API. The complete benchmark harness lives in `examples/kernels/spmspm.py`: it
-iterates the SuiteSparse Matrix Collection, times `scorch.matmul(A, A_T)` against
-`torch.matmul(A, A_T)`, and plots runtime versus nonzero count.
+for R in (C_csr, C_dcsr):
+    assert torch.allclose(R.to_dense().to_torch(), C_ref, atol=1e-3, rtol=1e-3)
+```
 
-A couple of details from that script are worth knowing if you adapt it:
+A dense format such as `"dd"` returns a dense `torch.Tensor` that holds all
+$M \times N$ entries of the result. See
+{doc}`the format system </user_guide/format_system>` for the format strings.
 
-- **Square truncation.** Each matrix is truncated to `min_dim × min_dim` before
-  the product so that `A @ Aᵀ` is well-formed on the collection's rectangular
-  matrices.
-- **Size filters.** It keeps matrices with `max(rows, cols) < 100000` and
-  `nnz < 10_000_000` — SpGEMM output can blow up superlinearly, so the harness
-  caps input size to keep the benchmark tractable.
+## The SuiteSparse benchmark
 
-Across the SuiteSparse suite, Scorch delivers **1.05–5.80× over PyTorch Sparse
-(CGO 2026)** on the sparse-kernel benchmarks.
+`examples/kernels/spmspm.py` keeps the SuiteSparse matrices with
+`max(rows, cols) < 100000` and fewer than 10,000,000 nonzeros, truncates each to
+its leading square block of size `min(rows, cols)`, and converts it to a PyTorch
+COO tensor. It times `torch.matmul(A, A_T)` and `scorch.matmul(A, A_T)`, 10 calls
+each, writes `spmspm_benchmark_results.csv`, and shows a plot of runtime against
+the number of nonzeros (it does not save the plot). The matrices and the extra
+packages are the same as for the {doc}`SpMV benchmark </tutorials/spmv>`.
 
 ## See also
 
-- {doc}`Benchmarks </performance/benchmarks>` — SpGEMM shows up throughout the
-  graph-analytics results (triangle counting, multi-hop link prediction), which
-  are SpMSpM under the hood.
-- {doc}`SpMM: sparse × dense </tutorials/spmm>` — the sibling kernel with a *dense*
-  right operand and a dense result.
-- {doc}`SDDMM: sampled dense-dense product </tutorials/sddmm>` — the other
-  sparsity-pattern-restricted contraction, expressed with
-  {func}`~scorch.einsum`.
-- {doc}`The format system </user_guide/format_system>` — how `"ds"`, `"ss"`,
-  `"oo"`, and `"dd"` map onto compressed layouts.
+- {doc}`SpMM </tutorials/spmm>`: a dense right operand and a dense result.
+- {doc}`SDDMM </tutorials/sddmm>`: a dense product computed at the nonzeros of
+  a sparse matrix, with {func}`~scorch.einsum`.
+- {doc}`Benchmarks </performance/benchmarks>`: the benchmark scripts in
+  `bench/`, including `bench/bench_spmspm.py`.
+- {doc}`The format system </user_guide/format_system>`: `"ds"`, `"ss"`, `"oo"`
+  and `"dd"`.

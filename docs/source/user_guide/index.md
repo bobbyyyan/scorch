@@ -1,9 +1,8 @@
 # User guide
 
-The user guide is the conceptual heart of the documentation. It explains how to
-build and convert sparse tensors, the format notation that names every layout,
-the core operations, the fused neural-network kernels, tracing with
-`@scorch.fuse`, and the autotuning ladder.
+The user guide covers Scorch's tensor type, its storage formats, the `matmul` and
+`einsum` operations, the fused neural-network kernels, tracing with
+`@scorch.fuse`, and autotuning.
 
 ::::{grid} 1 1 2 2
 :gutter: 3
@@ -11,37 +10,42 @@ the core operations, the fused neural-network kernels, tracing with
 :::{grid-item-card} {octicon}`package;1.5em;sd-text-primary` Sparse tensors
 :link: sparse_tensors
 :link-type: doc
-Create, convert, and inspect `STensor`s; interop with PyTorch.
+Build an `STensor` from a PyTorch tensor, convert it between formats, read its arrays
+and return to PyTorch.
 :::
 
 :::{grid-item-card} {octicon}`typography;1.5em;sd-text-primary` The format system
 :link: format_system
 :link-type: doc
-Level types, format strings, and how CSR / COO / DCSR map onto them.
+Level types, format strings, and the arrays Scorch stores for CSR, DCSR, COO and
+dense tensors.
 :::
 
 :::{grid-item-card} {octicon}`x;1.5em;sd-text-primary` Operations
 :link: operations
 :link-type: doc
-`matmul`, `einsum`, SpMV, SpMM, SDDMM, and SpGEMM.
+`matmul` and `einsum` for SpMV, SpMM, SpGEMM and SDDMM, and which calls run a
+hand-written kernel or a generated one.
 :::
 
 :::{grid-item-card} {octicon}`hubot;1.5em;sd-text-primary` Neural-network ops
 :link: neural_network_ops
 :link-type: doc
-Fused `sparse_linear`, `sparse_attention`, `sparse_softmax_csr`, `fast_transpose`.
+`sparse_linear`, `sparse_attention`, `sparse_softmax_csr` and `fast_transpose`.
 :::
 
 :::{grid-item-card} {octicon}`workflow;1.5em;sd-text-primary` `@scorch.fuse`
 :link: scorch_fuse
 :link-type: doc
-Trace a function and fuse contraction + elementwise chains.
+Trace a function with `torch.fx` and fuse a contraction with the elementwise
+operations after it.
 :::
 
 :::{grid-item-card} {octicon}`rocket;1.5em;sd-text-primary` Autotuning
 :link: autotuning
 :link-type: doc
-The `-O` level ladder and the no-regression tiling selector.
+Tiling selection for CSR × dense SpMM, with the levels `off`, `analytic`,
+`balanced`, `max` and `learned`.
 :::
 
 ::::

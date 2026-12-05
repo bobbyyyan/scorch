@@ -1,141 +1,174 @@
 # Operations
 
-Scorch's public operations are the everyday verbs of sparse linear algebra:
-matrix–vector and matrix–matrix products, sampled dense–dense products, and
-sparse–sparse products. They live in {func}`~scorch.matmul`,
-and {func}`~scorch.einsum`, and they share one promise — you write the same call
-you would in PyTorch, and Scorch picks the fastest correct path for the formats
-you hand it.
+Two functions compute products: {func}`~scorch.matmul` and
+{func}`~scorch.einsum`. Under `import scorch as torch` they are `torch.matmul` and
+`torch.einsum`. This page gives, for each, the operand formats and dtypes it
+accepts, what it returns, and which calls run a hand-written kernel and which run a
+generated one.
 
 ```python
 import torch
-import scorch                       # NOT `import scorch as torch`
+import scorch
 
 A_dense = (torch.rand(256, 256) * (torch.rand(256, 256) < 0.1)).float()
 x       = torch.rand(256, 128)
 
-A = scorch.from_torch(A_dense, "A").to_sparse("ds")   # CSR STensor
-Y = scorch.matmul(A, x)                                # -> dense torch.Tensor
+A = scorch.from_torch(A_dense, "A").to_sparse("ds")    # CSR STensor
+Y = scorch.matmul(A, x)                                # dense torch.Tensor
 
 assert torch.allclose(Y, A_dense @ x, atol=1e-3, rtol=1e-3)
 ```
 
-Across the sparse workloads we track, Scorch runs **1.05–5.80× faster than
-PyTorch Sparse** (CGO 2026). This page documents each operation: its signature,
-what it returns, and a runnable example verified against a PyTorch reference.
-
 :::{note}
-Examples use the explicit `import torch` / `import scorch` form. The
-`import scorch as torch` drop-in shim also works — anything Scorch doesn't
-define falls through to real PyTorch — and the application tutorials
-({doc}`GCN </tutorials/gcn>`, {doc}`autoencoder </tutorials/sparse_autoencoder>`,
-{doc}`transformer </tutorials/sparse_transformer>`) use it deliberately. For an
-API reference page we keep the two names separate so it's always obvious which
-library a call belongs to.
+The examples write `import torch` and `import scorch` so that the library of each
+name is clear. `matmul` and `einsum` also accept PyTorch's sparse tensors directly,
+which is how the application tutorials ({doc}`GCN </tutorials/gcn>`,
+{doc}`autoencoder </tutorials/sparse_autoencoder>`,
+{doc}`transformer </tutorials/sparse_transformer>`) call them under
+`import scorch as torch`.
 :::
 
-## How dispatch works
-
-`matmul` and `einsum` both resolve a call through three tiers, tried in order.
-Understanding them explains why the same `matmul` sometimes returns a dense
-`torch.Tensor` and sometimes an {class}`~scorch.STensor`, and why the first call
-for a new format combination is slower than the rest.
+## How a call is dispatched
 
 ```{mermaid}
 flowchart TD
-    call["matmul(a, b) / einsum(expr, ...)"] --> t1{both dense?}
-    t1 -- yes --> dense["torch.matmul → dense torch.Tensor"]
-    t1 -- no --> t2{prebuilt C++ kernel<br/>for these formats?}
-    t2 -- yes --> pre["hand-written scorch_ops kernel"]
-    t2 -- no --> t3["generic JIT compiler<br/>CIN → LLIR → C++ → .so"]
+    call["matmul(a, b) / einsum(expr, ...)"] --> t1{all operands dense?}
+    t1 -- yes --> dense["torch.matmul / torch.einsum"]
+    t1 -- no --> t2{hand-written kernel<br/>for these formats and dtype?}
+    t2 -- yes --> pre["scorch_ops kernel"]
+    t2 -- no --> t3["compiler: concrete index notation → C++ → shared library"]
 ```
 
-1. **Both-dense delegate.** If both operands are dense, the call goes straight to
-   `torch.matmul` and returns a dense `torch.Tensor` (unless you request a sparse
-   output format, in which case it converts).
-2. **Prebuilt hand-written C++ kernel.** For the common sparse shapes — CSR ×
-   dense, CSR × CSR, COO × COO, COO × dense, CSR × vector — Scorch dispatches a
-   hand-optimized kernel in the native `scorch_ops` extension.
-3. **Generic JIT compiler.** Anything else is lowered through the compiler
-   pipeline (Compiler Index Notation → Low-Level IR → generated C++ → a JIT-
-   compiled `.so`) and cached. See {doc}`the compiler pipeline </compiler/pipeline>`.
+1. **All operands dense.** `matmul` hands the product to `torch.matmul`. `einsum`
+   hands it to `torch.einsum` unless the call asks for a sparse `format` or a
+   `schedule`.
+2. **Hand-written kernel.** A call whose formats and dtype match a kernel in the
+   native `scorch_ops` extension runs that kernel and compiles nothing (see the
+   table below).
+3. **Generated kernel.** Every other call is lowered from concrete index notation to
+   C++, compiled and loaded as a shared library ({doc}`/compiler/pipeline`).
 
-Every tier is memoized. The prebuilt resolver and `einsum` keep in-process caches
-keyed by operand formats and dtypes, backed by a persistent `.so` cache on disk.
-The first call for a novel format combination pays a one-time compile;
-subsequent calls hit the cache.
+Generated kernels are cached in memory and on disk under `TORCH_EXTENSIONS_DIR`.
+The first call for each combination of expression, formats and dtype compiles,
+which takes several seconds. A repeated call, including one in a new process, loads
+the cached kernel. A generated kernel holds no operand extents, so a call at a new
+shape loads it too, after scheduling and code generation run again. A shape that
+changes one of the compiler's choices, such as how a conversion sizes its position
+arrays, gives a different kernel.
 
-:::{tip}
-Warm the cache ahead of time with {func}`~scorch.precompile_kernels`, which
-compiles the common SpMM/SpGEMM format combinations up front so the first real
-call is fast. It is not run at import — call it explicitly.
+:::{note}
+`scorch.precompile_kernels()` compiles five `einsum` kernels (CSR × dense, COO ×
+dense, COO × CSR and CSR × CSR with a dense result, and CSR × CSR with a CSR result)
+for float32 values and int32 indices, and prints `Precompiled kernels.` Later
+products of those formats and dtypes load these kernels at any shape that does not
+change one of those choices. It is not run
+at import. To build another `einsum` kernel before its first call, call `einsum`
+with `compile_only=True` and `scorch.TensorSpec` operands, such as
+`scorch.TensorSpec("ds", (61, 43), name="A")`.
 :::
+
+### Hand-written kernels
+
+| Left operand | Right operand | Result | dtypes |
+|---|---|---|---|
+| CSR `"ds"` | dense matrix | dense matrix | float32, float64, int32, int64 |
+| CSR `"ds"` | dense vector | dense vector | float32, float64, int32, int64 |
+| CSR `"ds"` | CSR `"ds"` | CSR `"ds"` | float32, float64, int32, int64 |
+| COO `"oo"` | dense matrix | dense matrix | float32 |
+| COO `"oo"` | COO `"oo"` | COO `"oo"` | float32 |
+
+`matmul` uses these kernels when both operands have the same dtype, `use_cache` is
+`True`, and the call passes no `schedule`, no `output_mode_order` other than the
+identity, and no `format` other than the kernel's result format. A 2-D sparse operand
+stored in mode order `[1, 0]` is first converted to `[0, 1]`. A PyTorch CSR tensor
+counts as `"ds"` and a PyTorch COO tensor as `"oo"`, except that two 2-D PyTorch COO
+operands are both converted to CSR first.
+
+`einsum` has one hand-written kernel, for SDDMM: the expression `"ij,ik,jk->ij"` with
+a float32 COO first operand and dense second and third operands, all in their
+natural mode order (see
+[SDDMM](#sddmm-sampled-dense-dense-product)).
+
+Two more cases run without the compiler. A dense matrix or vector times a sparse
+matrix (`x @ A`), at float32 or float64 with no keyword arguments, is computed with
+`A`'s transpose, which Scorch builds once per sparsity structure and keeps with the
+operand. Two PyTorch CSR matrices are multiplied by a native SpGEMM function that
+returns a PyTorch CSR tensor.
+
+### What `matmul` returns
+
+Without `format=`:
+
+| Operands | Result |
+|---|---|
+| two dense tensors, or two PyTorch tensors neither of which is COO or CSR | `torch.matmul`'s result |
+| a sparse matrix times a dense matrix or vector | a dense `torch.Tensor` |
+| a dense matrix or vector times a sparse matrix, float32 or float64, no keywords | a dense `torch.Tensor` |
+| two PyTorch CSR matrices, or a CSR and a CSC matrix | a PyTorch sparse CSR tensor (an `STensor` with `schedule=`) |
+| any other product | a dense `torch.Tensor` if the result format is dense, else an `STensor` |
+
+With `format=`, the result is a dense `torch.Tensor` for a dense format and an
+`STensor` in that format otherwise. Without it, a sparse result has the format
+inferred as described on {doc}`the format system </user_guide/format_system>` page:
+CSR × CSR gives `"ds"` and COO × COO gives `"oo"`.
 
 ## `matmul`
 
 ```python
-scorch.matmul(a, b, **kwargs) -> Union[torch.Tensor, STensor]
+scorch.matmul(a, b, **kwargs) -> torch.Tensor | STensor
 ```
 
-The general matrix-multiply entry point and the tuned front door to every SpMV,
-SpMM, and SpGEMM path. `a` and `b` may each be a `torch.Tensor` or an
-{class}`~scorch.STensor`; torch inputs are auto-converted (dense stays dense;
-sparse COO inputs are promoted to CSR).
+`a` and `b` are `torch.Tensor`s (dense, COO, CSR or CSC) or `STensor`s, with the same
+dtype; operands of different dtypes raise `OperandDtypeMismatchError`. A 2-D matrix
+times a 1-D vector is an SpMV. Operands of rank three or more follow `torch.matmul`'s
+batching and broadcasting rules.
 
-**Keyword arguments**
+**Keyword arguments.** Any other name raises `KeywordArgumentError` (code
+`unknown_keyword_argument`).
 
-`format` / `output_format` (str | list | {class}`~scorch.TensorFormat`)
-: The requested output layout, e.g. `"dd"` (dense), `"ds"` (CSR), `"oo"` (COO).
-  `matmul` reads `format` first, then `output_format`. If omitted, the output
-  format is inferred from the operands.
+`format`, `output_format` (str, list or {class}`~scorch.TensorFormat`)
+: The result format, such as `"dd"`, `"ds"` or `"oo"`. The two names are the same
+  keyword. Without one, the format is inferred.
+
+`output_mode_order` (list of int)
+: The mode order the result is stored in.
+
+`out` (torch.Tensor)
+: Filled with a dense result, following `torch.matmul`'s rules for `out=`.
 
 `use_cache` (bool, default `True`)
-: When `True`, allow the prebuilt kernels, the adaptive tiling selector and the
-  call plans a sparse operand keeps for a repeated CSR x dense product
-  (`scorch._core.plan`). Set `False` to skip them, so the call gets the generated kernel.
-  It does not compile again: a kernel Scorch already keeps for the same call
-  still serves it, with no scheduling or lowering. To force a loop order, pass
-  `schedule`. `einsum` takes the same keyword (it skips the prebuilt SDDMM
-  kernel); `scorch._core.ops.spmv` accepts it and has nothing to skip.
+: `False` skips the hand-written kernels, the tiling selector and the cached call
+  plans, so the call runs the generated kernel. A generated kernel already compiled
+  for the same call is reused.
+
+`schedule` ({class}`~scorch.Schedule`)
+: Loop order and tiling for the generated kernel. A call with a schedule always runs
+  the generated kernel.
 
 `time_dict` (dict)
-: If supplied, `time_dict["eval_time"]` is filled with the kernel execution wall
-  time in seconds. `time_dict["kernel_path"]` is the path of the generated kernel
-  library the call ran, or `None` when it ran none (a prebuilt kernel or torch's own
-  product), so that timings of several calls can be matched to the kernels they
-  ran. Other keys of the dictionary are left as they are.
-
-**Returns.** A dense `torch.Tensor` when the result format is dense (the common
-SpMM case, `ds @ dd -> dd`), or an {class}`~scorch.STensor` when the result is
-sparse (SpGEMM, `ds @ ds -> ds`). A sparse operand shape drives which prebuilt
-kernel fires; a 1-D right operand routes to SpMV.
+: Receives `"eval_time"`, the kernel's wall-clock time in seconds, and
+  `"kernel_path"`, the path of the generated kernel library that ran, or `None`
+  when none ran (a hand-written kernel or PyTorch's product).
 
 ```python
-import torch, scorch
-
 A_dense = (torch.rand(256, 256) * (torch.rand(256, 256) < 0.1)).float()
 x       = torch.rand(256, 128)
 
-A = scorch.from_torch(A_dense, "A").to_sparse("ds")   # CSR STensor
-Y = scorch.matmul(A, x)                                # dense torch.Tensor [256,128]
+A = scorch.from_torch(A_dense, "A").to_sparse("ds")    # CSR STensor
+Y = scorch.matmul(A, x)                                # dense torch.Tensor [256, 128]
 assert torch.allclose(Y, A_dense @ x, atol=1e-3, rtol=1e-3)
-```
 
-Request a sparse output to keep the result compressed:
-
-```python
 B = scorch.from_torch(A_dense, "B").to_sparse("ds")
-C = scorch.matmul(A, B, format="ds")                  # STensor (CSR)
+C = scorch.matmul(A, B)                                # STensor, format d,s
 assert torch.allclose(C.to_torch(), A_dense @ A_dense, atol=1e-3, rtol=1e-3)
 ```
 
 :::{note}
-Two environment knobs tune the SpMM thread policy for the drop-in CSR kernel,
-both default on: `SCORCH_MATCH_HOST_THREADS=0` disables passing
-`torch.get_num_threads()` to the kernel, and `SCORCH_ATPARALLEL_PIPELINE=0`
-launches the SpMM on a private OpenMP team instead of torch's intra-op pool. You
-rarely need to touch these; they exist for GCN-style pipelines that manage their
-own thread teams.
+Two environment variables, read when `scorch` is imported, set the thread policy of
+the float32 and float64 CSR × dense kernel. Both default to `1`.
+`SCORCH_MATCH_HOST_THREADS=0` stops passing `torch.get_num_threads()` to the
+kernel, and `SCORCH_ATPARALLEL_PIPELINE=0` runs the kernel on its own OpenMP threads
+instead of PyTorch's intra-op thread pool.
 :::
 
 ## `einsum`
@@ -144,95 +177,66 @@ own thread teams.
 scorch.einsum(expression, *tensors, compile_only=False, **kwargs) -> STensor
 ```
 
-The compiler front door. `einsum` takes a numpy-style index expression and any
-number of operands, and lowers the computation through the full CIN → LLIR →
-codegen pipeline (with a fast dispatch cache and dedicated prebuilt fast paths
-for a few common patterns). `matmul` is a thin, tuned wrapper that ultimately
-emits an `einsum` call for shapes without a prebuilt kernel.
-
-:::{warning}
-`einsum` **requires an explicit `->` output specification.** The parser does
-`expression.split("->")`, so an implicit-output form like `"ik,kj"` (valid in
-`numpy.einsum`) raises `IndexError`. Always write the output, e.g.
-`"ik,kj->ij"`.
-:::
-
-**Parameters**
+When an operand is sparse, `einsum` compiles a kernel for the expression and the
+operands' formats and returns an {class}`~scorch.STensor`; for a dense result format,
+call `.to_torch()` on it. When every operand is dense and the call names no sparse
+`format` and no `schedule`, `einsum` calls `torch.einsum`; without keyword
+arguments this route accepts every argument form `torch.einsum` accepts. It returns a
+`torch.Tensor` when every operand is a `torch.Tensor` and the call names no `format`
+or `output_mode_order`, and a dense `STensor` otherwise.
 
 `expression` (str)
-: A comma-separated list of input index groups, then `->`, then the output
-  indices — one character per index. Examples: `"ik,kj->ij"` (matmul),
-  `"ij,ij->ij"` (elementwise multiply), `"ij,ik,jk->ij"` (SDDMM).
+: Comma-separated index terms, `->`, and the result's indices, one letter per index:
+  `"ij,jk->ik"`. The `->` is required: without it, a call with a sparse operand
+  raises `CompileSpecError` (code `einsum_implicit_output_unsupported`). An index may
+  not repeat within one term (`"ii->i"` raises `EinsumRepeatedIndexError`). An empty
+  result term sums over every index (`"ij->"`) and gives an `STensor` of shape `()`.
 
 `*tensors`
-: The operands, torch or {class}`~scorch.STensor`. The count must match the
-  number of comma-separated input groups.
+: One operand per term: `torch.Tensor`s or `STensor`s. With a sparse operand, pass
+  them as separate arguments after the expression.
 
 `compile_only` (bool, default `False`)
-: Compile and cache the kernel but return a placeholder without executing — the
-  mechanism behind {func}`~scorch.precompile_kernels`.
+: Compile and cache the kernel without running it, and return a `TensorSpec`
+  describing the result. Operands can then be `TensorSpec`s.
 
-`format` (str | list | {class}`~scorch.TensorFormat`, keyword)
-: The requested output format. If omitted, it is inferred (see below).
-  `output_mode_order` (a permutation of the output modes) and `time_dict` are
-  also accepted.
-
-**Returns.** An {class}`~scorch.STensor` in the resolved output format. When the
-format is dense, call `.to_torch()` to get a `torch.Tensor` (this is exactly what
-`matmul` does for you on the dense path).
-
-### Output-format inference
-
-When you omit `format=`, Scorch infers the output layout per mode:
-
-- sparse × anything → sparse;
-- dense + anything → dense;
-- otherwise compressed.
-
-Ties prefer coordinate over compressed, and a sparse level may not precede a
-dense level (a preceding sparse level is forced dense). One special case: a
-sparse output with a reduction variable and an input tensor mirroring the output
-sparsity resolves to an all-COO output, which enables the scalar-accumulator
-SDDMM codegen path.
-
-### The supported subset
-
-The compiler covers binary contractions and elementwise / SDDMM patterns.
-Confirmed-working expressions:
-
-| Expression | Operation |
-|---|---|
-| `"ik,kj->ij"` | matmul / SpMM / SpGEMM (all format combos) |
-| `"ij,jk->ik"` | the form `matmul` emits internally |
-| `"ij,ij->ij"` | elementwise multiply |
-| `"ij,ik,jk->ij"` | SDDMM (has a dedicated prebuilt fast path) |
-
-Transposed and non-default mode-order operands, dense-STensor × dense-STensor
-products, and broadcast-vector patterns are all supported too — these live as
-green regression tests in `tests/test_scorch/test_known_compiler_gaps*.py`.
-Despite the filename, those are *passing* tests documenting historically fragile
-combinations that now work; consult them before assuming a format/mode-order
-combination is unsupported. There is no enumerated list of *unsupported*
-expressions — patterns the compiler can't lower surface as compiler exceptions
-rather than documented errors.
+Keyword arguments
+: `format` (or `output_format`), `output_mode_order`, `use_cache`, `schedule` and
+  `time_dict`, as for `matmul`. `einsum` takes no `out`. With `use_cache=False`,
+  `einsum` skips its hand-written SDDMM kernel.
 
 ```python
-import torch, scorch
-
 A = scorch.from_torch((torch.rand(64, 32) < .2).float(), "A").to_sparse("ds")
 B = torch.rand(32, 48)
-C = scorch.einsum("ik,kj->ij", A, B, format="dd")     # STensor, dense format
+C = scorch.einsum("ik,kj->ij", A, B)                  # STensor, format d,d
 assert torch.allclose(C.to_torch(), A.to_torch() @ B, atol=1e-3, rtol=1e-3)
 ```
 
-## SpMV — sparse matrix × dense vector
+These expressions were run with a CSR first operand:
 
-Give `matmul` a 2-D sparse left operand and a 1-D right operand and it computes a
-sparse matrix–vector product $y_i = \sum_j A_{ij}\,x_j$, returning a dense vector.
+| Expression | Operation | Inferred result format |
+|---|---|---|
+| `"ij,jk->ik"` | SpMM with a dense second operand, SpGEMM with a CSR one | `"dd"`, `"ds"` |
+| `"ij,j->i"` | SpMV | `"d"` |
+| `"ij,ij->ij"` | elementwise product | `"ds"` |
+| `"ij,j->ij"` | scale each column | `"ds"` |
+| `"ij->i"` | row sums | `"d"` |
+| `"ij->"` | sum of all entries | `""` (rank 0) |
+| `"ij->ji"` | transpose | `"dd"` |
+| `"ij,ik,jk->ij"` | SDDMM | `"oo"` |
+
+An expression the compiler cannot lower raises a subclass of `scorch.ScorchError`
+whose `code` attribute names the reason. `tests/test_scorch/test_known_compiler_gaps*.py`
+holds regression tests for combinations of formats, mode orders and loop orders that
+once failed, and marks the known gaps `xfail`.
+
+## SpMV: sparse matrix × dense vector
+
+A 2-D sparse left operand and a 1-D right operand give $y_i = \sum_j A_{ij}\,x_j$ as
+a dense `torch.Tensor`. A CSR matrix runs the hand-written kernel (float32, float64,
+int32 or int64); other formats and dtypes run a generated kernel.
 
 ```python
-import torch, scorch
-
 A = scorch.from_torch((torch.rand(128, 128) < .1).float(), "A").to_sparse("ds")
 x = torch.rand(128)
 
@@ -240,144 +244,121 @@ y = scorch.matmul(A, x)                                # dense vector [128]
 assert torch.allclose(y, A.to_torch() @ x, atol=1e-3, rtol=1e-3)
 ```
 
-Under the hood `matmul` tries the prebuilt CSR SpMV kernel first and falls back
-to an internal `spmv` function on a miss.
-
-:::{warning}
-There is no `scorch.spmv`. The `spmv` function exists in `ops.py` but is **not
-exported** — `scorch.spmv` would fall through to `getattr(torch, "spmv")` and
-raise `AttributeError`. Reach SpMV through `matmul(A, x)` with a 1-D `x`.
-Advanced users can call it directly as {func}`~scorch._core.ops.spmv`.
+:::{note}
+There is no `scorch.spmv`: the name falls through to `torch`, which has no `spmv`,
+and raises `AttributeError`. The generated SpMV is `scorch._core.ops.spmv(a, b)`, which
+takes two `STensor`s and returns an `STensor`.
 :::
 
-## SpMM — sparse matrix × dense matrix
+## SpMM: sparse matrix × dense matrix
 
-SpMM computes $C_{ik} = \sum_j A_{ij}\,B_{jk}$ with a sparse `A` (typically CSR,
-`"ds"`) and a dense `B`, producing a dense result. It is Scorch's flagship
-kernel: much of the performance work — adaptive tiling, register-blocking, fused
-Linear layers — targets it.
+SpMM computes $C_{ik} = \sum_j A_{ij}\,B_{jk}$ with a sparse `A` and a dense `B`, and
+returns a dense `torch.Tensor`.
 
 ```python
-import torch, scorch
-
 A_dense = torch.tensor([
     [0., 2., 0., 0., 1.],
     [0., 0., 0., 3., 0.],
     [4., 0., 0., 0., 0.],
     [0., 0., 5., 0., 6.],
 ])
-A = scorch.from_torch(A_dense, "A").to_sparse("ds")   # CSR [4x5]
-B = torch.rand(5, 8)                                   # dense [5x8]
+A = scorch.from_torch(A_dense, "A").to_sparse("ds")    # CSR [4 x 5]
+B = torch.rand(5, 8)                                   # dense [5 x 8]
 
-C = scorch.matmul(A, B)                                # dense torch.Tensor [4x8]
+C = scorch.matmul(A, B)                                # dense torch.Tensor [4 x 8]
 assert torch.allclose(C, A_dense @ B, atol=1e-3, rtol=1e-3)
 ```
 
-For neural-network layers, prefer the fused entry points — `scorch.sparse_linear`
-folds SpMM + bias + activation into one kernel — described in
-{doc}`neural network operations </user_guide/neural_network_ops>`. To control the
-SpMM schedule (tiling, register-blocking, learned cost model), see
+`scorch.sparse_linear` computes a linear layer with a sparse weight, with the bias
+and activation applied in the same kernel
+({doc}`neural network operations </user_guide/neural_network_ops>`). The tiling of
+the CSR × dense kernel is chosen as described in
 {doc}`autotuning </user_guide/autotuning>`.
 
-## SDDMM — sampled dense–dense product
+(sddmm-sampled-dense-dense-product)=
+## SDDMM: sampled dense-dense product
 
-SDDMM samples a dense–dense product only where a sparse pattern `S` is nonzero:
-$\text{Out}_{ij} = S_{ij} \cdot \sum_k A_{ik} B_{jk}$. It keeps `S`'s sparsity and
-is the natural fit for `einsum`, since the sparse operand on the left of the
-output restricts which positions are computed.
+SDDMM computes a dense-dense product only where a sparse matrix `S` stores an entry,
+and multiplies it by `S`'s value there. The result has `S`'s sparsity structure.
+With `einsum`, the index order of the dense operands chooses the product:
+
+- `"ij,ik,kj->ij"` with `A` of shape `[M, r]` and `B` of shape `[r, N]` computes
+  $\text{Out}_{ij} = S_{ij} \sum_k A_{ik} B_{kj}$. It runs a generated kernel.
+- `"ij,ik,jk->ij"` with `A` of shape `[M, r]` and `B` of shape `[N, r]` computes
+  $\text{Out}_{ij} = S_{ij} \sum_k A_{ik} B_{jk}$. With a float32 COO `S` (an
+  `STensor` in format `"oo"` or a PyTorch COO tensor) it runs the hand-written
+  kernel; otherwise a generated one.
 
 ```python
-import torch, scorch
-
-# sparse pattern S as COO [3x4] (all-ones, so S acts as a mask)
 idx = torch.tensor([[0, 1, 2, 2],
                     [1, 3, 0, 3]])
 val = torch.tensor([1.0, 1.0, 1.0, 1.0])
-S = torch.sparse_coo_tensor(idx, val, (3, 4)).coalesce()
+S = torch.sparse_coo_tensor(idx, val, (3, 4)).coalesce()   # a mask of ones
 
-A = torch.rand(3, 1)                                   # [M, 1]
-B = torch.rand(1, 4)                                   # [1, N]
+A = torch.rand(3, 2)                                   # [M, r]
+B = torch.rand(2, 4)                                   # [r, N]
 
-out = scorch.einsum("ij,ik,kj->ij", S, A, B)           # sampled A@B on S's pattern
-ref = torch.mul(S, torch.matmul(A, B)).coalesce()      # torch reference
-assert torch.allclose(out.to_dense().to_torch(),
-                      ref.to_dense(), atol=1e-3, rtol=1e-3)
+out = scorch.einsum("ij,ik,kj->ij", S, A, B)           # STensor, format o,o
+ref = torch.mul(S, torch.matmul(A, B)).to_dense()
+assert torch.allclose(out.to_torch(), ref, atol=1e-3, rtol=1e-3)
 ```
 
-:::{important}
-Mind the index order. The example above uses `"ij,ik,kj->ij"` with `A` shaped
-`[M, r]` and `B` shaped `[r, N]` — here `A @ B` is an ordinary product sampled at
-`S`. Scorch also ships a **dedicated prebuilt fast path** for a *different* order,
-`"ij,ik,jk->ij"`, where `S` is COO, `A` is `[M, r]`, `B` is `[N, r]`, all float32
-— that computes $\text{Out}_{ij} = S_{ij} \cdot \sum_k A_{ik} B_{jk} =
-S_{ij}\,(A B^\top)_{ij}$ and hits the hand-written `sddmm_coo_float_prebuilt`
-kernel. Pick the order that matches your operands.
-:::
-
-Because `S` is a genuine operand in the einsum expression, its *values* multiply
-in — a mask of all ones reproduces pure masking, while nonunit `S` values scale
-each sampled entry:
+`S`'s values multiply in, so a mask of ones samples the product and other values
+scale each sampled entry:
 
 ```python
-import torch, scorch
-
-S = scorch.from_coo(torch.rand(50, 50).to_sparse_coo(), "S")   # nonunit values
+S = scorch.from_coo(torch.rand(50, 50).to_sparse_coo(), name="S")   # COO, values in [0, 1)
 A = torch.rand(50, 16)
 B = torch.rand(50, 16)
 
-Sd  = scorch.einsum("ij,ik,jk->ij", S, A, B)                   # prebuilt fast path
-ref = S.to_torch() * (A @ B.T)                                 # S's values scale in
-assert torch.allclose(Sd.to_dense().to_torch(), ref, atol=1e-3, rtol=1e-3)
+Sd  = scorch.einsum("ij,ik,jk->ij", S, A, B)           # hand-written SDDMM kernel
+ref = S.to_torch(in_place=False) * (A @ B.T)
+assert torch.allclose(Sd.to_torch(), ref, atol=1e-3, rtol=1e-3)
 ```
 
-## SpGEMM / SpMSpM — sparse matrix × sparse matrix
+## SpGEMM: sparse matrix × sparse matrix
 
-When both operands are sparse, `matmul` computes a sparse–sparse product and
-returns a sparse {class}`~scorch.STensor`. Request `format="ds"` (CSR) to keep
-the result compressed.
+When both operands are sparse, `matmul` returns a sparse result. Two CSR
+`STensor`s, or two PyTorch COO matrices, give a CSR `STensor` from the hand-written
+CSR × CSR kernel. Two COO `STensor`s give a COO `STensor` (hand-written at float32).
+Two PyTorch CSR matrices give a PyTorch CSR tensor. Other pairs of formats run a
+generated kernel.
 
 ```python
-import torch, scorch
-
 idx = torch.tensor([[0, 0, 1, 2, 2],
                     [0, 2, 1, 0, 2]])
 val = torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0])
 A   = torch.sparse_coo_tensor(idx, val, (3, 3)).coalesce()
 A_T = A.transpose(0, 1)
 
-C = scorch.matmul(A, A_T, format="ds")                 # STensor (CSR)
+C = scorch.matmul(A, A_T)                              # STensor, format d,s
 ref = A.to_dense() @ A_T.to_dense()
 assert torch.allclose(C.to_torch(), ref, atol=1e-3, rtol=1e-3)
-```
 
-:::{note}
-COO operands are promoted to CSR internally before the sparse–sparse kernel
-runs (`matmul` calls `to_sparse_csr()` when both inputs are torch `sparse_coo`).
-A native COO × COO → COO prebuilt path also exists; which fires depends on the
-operand formats. Either way you get a correct sparse result.
-:::
+C_t = scorch.matmul(A.to_sparse_csr(), A_T.to_sparse_csr())   # torch sparse CSR tensor
+assert torch.allclose(C_t.to_dense(), ref, atol=1e-3, rtol=1e-3)
+```
 
 ## Reference table
 
 | Operation | Scorch call | PyTorch reference |
 |---|---|---|
-| SpMV (sparse · vector) | `scorch.matmul(A_csr, x_vec)` | `torch.matmul` |
-| SpMM (sparse · dense) | `scorch.matmul(A_csr, B_dense)` | `torch.sparse.mm` |
-| SpMM, dense output | `scorch.matmul(A, B, format="dd")` | `torch.sparse.mm` |
-| SDDMM (sampled) | `scorch.einsum("ij,ik,kj->ij", S, A, B)` | `torch.mul(S, A @ B)` |
-| SDDMM (prebuilt order) | `scorch.einsum("ij,ik,jk->ij", S, A, B)` | `S * (A @ B.T)` |
-| SpGEMM (sparse · sparse) | `scorch.matmul(A, B, format="ds")` | `torch.matmul` |
-| Elementwise multiply | `scorch.einsum("ij,ij->ij", A, B)` | `torch.mul` |
+| SpMV | `scorch.matmul(A, x)` | `torch.matmul(A, x)` |
+| SpMM | `scorch.matmul(A, B)` | `torch.sparse.mm(A, B)` |
+| SpGEMM | `scorch.matmul(A, B)` with both sparse | `torch.sparse.mm(A, B)` |
+| SDDMM | `scorch.einsum("ij,ik,kj->ij", S, A, B)` | `torch.mul(S, A @ B)` |
+| SDDMM, transposed `B` | `scorch.einsum("ij,ik,jk->ij", S, A, B)` | `S * (A @ B.T)` |
+| Elementwise product | `scorch.einsum("ij,ij->ij", A, B)` | `torch.mul(A, B)` |
 
-Match the correctness convention when checking your own code: compare against a
-PyTorch reference with `assert torch.allclose(..., atol=1e-3, rtol=1e-3)`.
+To check your own code, compare with a PyTorch reference using
+`torch.allclose(..., atol=1e-3, rtol=1e-3)`, as Scorch's tests do.
 
 ## Next steps
 
-- {doc}`Neural network operations </user_guide/neural_network_ops>` — the fused
-  `sparse_linear`, `sparse_attention`, and softmax kernels built on SpMM.
-- {doc}`Autotuning </user_guide/autotuning>` — controlling the SpMM schedule and
-  the learned cost model.
-- {doc}`Tutorials </tutorials/index>` — end-to-end SpMV, SpMM, SDDMM, and SpGEMM
-  walkthroughs plus full GCN / autoencoder / transformer models.
-- {doc}`API reference: operations </api/operations>` — the complete signatures.
+- {doc}`Neural network operations </user_guide/neural_network_ops>`: `sparse_linear`,
+  `sparse_attention` and `sparse_softmax_csr`.
+- {doc}`Autotuning </user_guide/autotuning>`: tiling selection for the CSR × dense
+  kernel.
+- {doc}`Tutorials </tutorials/index>`: SpMV, SpMM, SDDMM and SpGEMM examples and the
+  GCN, autoencoder and transformer models.
+- {doc}`API reference: operations </api/operations>`: the full signatures.

@@ -1,8 +1,8 @@
 # Get started
 
-New to Scorch? Start here. In a few minutes you'll install the library, build a
-sparse tensor, and run your first compiler-generated kernel — then learn the
-three ideas that everything else builds on.
+These pages install Scorch, run sparse products on PyTorch tensors and on Scorch
+tensors, and describe Scorch's tensor type, its format notation and how it compiles
+and caches kernels.
 
 ::::{grid} 1 1 3 3
 :gutter: 3
@@ -10,19 +10,21 @@ three ideas that everything else builds on.
 :::{grid-item-card} {octicon}`download;1.5em;sd-text-primary` Installation
 :link: installation
 :link-type: doc
-Set up the `scorch` environment and build the native extension on Linux or macOS.
+Build Scorch and its native extension from source on Linux or macOS.
 :::
 
 :::{grid-item-card} {octicon}`zap;1.5em;sd-text-primary` Quickstart
 :link: quickstart
 :link-type: doc
-Your first SpMM in ten lines, verified against PyTorch.
+SpMM, SpMV and SpGEMM through `import scorch as torch`, a chosen storage format,
+and a gradient through a sparse product.
 :::
 
 :::{grid-item-card} {octicon}`light-bulb;1.5em;sd-text-primary` Key concepts
 :link: key_concepts
 :link-type: doc
-STensors, the format notation, and the compile-once execution model.
+`STensor`, the format notation, kernel compilation and caching, and how a call is
+dispatched.
 :::
 
 ::::

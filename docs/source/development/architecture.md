@@ -1,312 +1,209 @@
 # Architecture
 
-A map of the Scorch repository for contributors: where each piece lives, how the
-public API sits on top of the sparse-tensor compiler, and where to add new code.
-If you are here to *understand* the compiler rather than navigate the source tree,
-start with {doc}`/compiler/index` and {doc}`the pipeline walk-through
-</compiler/pipeline>`; this page is the orientation layer beneath them.
+This page maps the repository: which file implements each stage of the compiler,
+where the native code lives, and where new code goes. The
+{doc}`compiler section </compiler/index>` and the {doc}`pipeline walk-through
+</compiler/pipeline>` explain what each stage does.
 
-## The shape of the codebase
-
-Scorch is a sparse-tensor compiler in the [TACO](https://tensor-compiler.org)
-lineage, wrapped in a drop-in PyTorch-style API. A user writes
-`scorch.matmul(A, B)`; Scorch either dispatches to a hand-written C++ kernel or
-JIT-compiles a bespoke kernel for that exact `(operation × operand-format ×
-output-format)` combination. The repository is organized around that flow:
+## Repository layout
 
 ```text
 scorch/
-├── src/scorch/            # the Python package (public API + compiler)
-│   ├── __init__.py        #   the shim: unknown attrs fall through to real torch
-│   ├── stensor.py         #   STensor — the user-facing sparse tensor
-│   ├── storage.py         #   TensorStorage — index + values backing STensor
-│   ├── format.py          #   TensorFormat + LevelType — per-mode layout
-│   ├── ops.py             #   matmul / einsum / spmv dispatch + generic entry
-│   ├── prebuilt_kernels.py #  registry mapping ops → hand-written C++ kernels
-│   ├── tiling.py          #   runtime autotune selector over prebuilt SpMM
-│   ├── trace.py           #   @scorch.fuse (torch.fx fusion decorator)
-│   ├── utils.py           #   JIT compile + .so cache + compiler flags
-│   ├── csrc/              #   packaged native sources, headers, JIT resources
-│   └── compiler/          #   the sparse-tensor compiler (the heart)
-│       ├── cin.py         #     CIN — Compiler Index Notation (highest IR)
-│       ├── scheduler.py   #     loop ordering, workspace insertion, tiling
-│       ├── cin_lowerer.py #     CIN → LLIR (largest file, ~180 KB)
-│       ├── iterator.py    #     per-mode position/coordinate arithmetic
-│       ├── iter_lattice.py #    merge lattices for sparse co-iteration
-│       ├── llir.py        #     LLIR — Low-Level IR (typed, C++-shaped)
-│       └── codegen.py     #     LLIR → C++ source string
-├── tests/                 # pytest suite, mirrors src/ layout
-├── examples/              # runnable applications (gcn, autoencoder, transformer)
-├── bench/                 # reproducible benchmarks
-├── tools/                 # tuning / benchmark utilities
-├── docs/                  # this documentation site
-├── pyproject.toml         # package metadata (a pure-Python distribution)
-├── setup.sh               # development-environment bootstrap
-└── CLAUDE.md / AGENTS.md   # contributor conventions
+├── src/scorch/                  # the Python package
+│   ├── __init__.py              #   public names; other attributes are read from torch
+│   ├── sparse.py                #   scorch.sparse: torch.sparse with Scorch's spsolve
+│   ├── exceptions.py            #   ScorchError and its subclasses
+│   ├── csrc/                    #   C++ sources and headers
+│   └── _core/                   #   the implementation, a private package
+│       ├── ops.py               #     matmul, einsum, spmv, the fused layer functions
+│       ├── stensor.py           #     STensor and its conversions
+│       ├── format.py            #     TensorFormat, LevelFormat, LevelType
+│       ├── storage.py           #     SparseStorage, TensorIndex: values and index arrays
+│       ├── layout.py            #     TensorLayout, TensorMetadata, TensorSpec
+│       ├── prebuilt_kernels.py  #     which hand-written kernel serves which product
+│       ├── tiling.py            #     tiling selector and autotune levels
+│       ├── plan.py              #     cached call plans for repeated CSR × dense products
+│       ├── matmul_rules.py      #     torch.matmul's rank rules as einsum expressions
+│       ├── autograd.py          #     gradients of sparse × dense products
+│       ├── stensor_grad.py      #     autograd for an STensor's values
+│       ├── einsum_grad.py       #     gradients of einsum
+│       ├── threads.py           #     set_num_threads
+│       ├── trace.py             #     @scorch.fuse
+│       ├── utils.py             #     building, caching and loading generated kernels
+│       ├── _native.py           #     compiles or loads scorch_ops at the first import
+│       ├── _native_build.py     #     the build_ext command that compiles scorch_ops
+│       └── compiler/            #     the sparse tensor compiler
+├── src/scorch_ops.py            # makes `import scorch_ops` load the compiled extension
+├── tests/                       # pytest suite
+├── examples/                    # GCN, sparse autoencoder, sparse transformer, kernels
+├── bench/                       # benchmark harnesses
+├── tools/                       # benchmarking and tuning scripts
+├── docs/                        # this documentation
+├── pyproject.toml               # package metadata (a pure-Python distribution)
+├── setup.sh                     # creates the development environment
+└── pre-commit.sh                # black, mypy and flake8
 ```
 
-Two facts to anchor on:
+On this page, a path that starts with `csrc/` is in `src/scorch/`, and a path
+that does not start with `src/`, `csrc/` or `tests/` is in `src/scorch/_core/`.
 
-- **`import scorch` is a shim.** Anything Scorch does not define falls through to
-  real PyTorch via `__getattr__` in `src/scorch/__init__.py`. Only the sparse ops
-  Scorch implements — `matmul`, `einsum`, {func}`~scorch._core.ops.spmv`, and the neural
-  primitives — are intercepted.
-- **The public API is a thin surface over a compiler.** `ops.py` is the doorway;
-  everything under `src/scorch/_core/compiler/` is the machinery that turns an index
-  expression into a compiled `.so`.
+`import scorch` defines `matmul`, `einsum` and the other names in
+`scorch.__all__`. A module-level `__getattr__` in `src/scorch/__init__.py`
+returns `getattr(torch, name)` for every other name, which is what makes
+`import scorch as torch` work.
 
-## The public API layer (`src/scorch`)
+## Stages and files
 
-These are the files a user's calls flow through, and the first place most feature
-work lands.
-
-`stensor.py`
-: Defines {class}`~scorch.STensor`, the user-facing sparse tensor. Interop helpers
-  (`from_torch`, `from_coo`, `from_csr`, `to_torch`, `to_sparse`, `to_dense`) live
-  here. An `STensor` wraps a `TensorStorage` and a `TensorFormat`.
-
-`storage.py`
-: `TensorStorage` — the raw index arrays plus the values buffer that back an
-  `STensor`. This is the boundary that the compiled C++ `evaluate()` reads and
-  writes.
-
-`format.py`
-: {class}`~scorch.TensorFormat` and `LevelType`: the declarative, per-mode layout.
-  Format strings use one character per mode — `d` = dense, `s`/`c` =
-  compressed/sparse, `o` = coordinate — so `"ds"` is CSR, `"oo"` is COO, `"ss"` is
-  DCSR, `"dd"` is dense. See {doc}`the format system </user_guide/format_system>`
-  for the full notation.
-
-`ops.py`
-: The dispatcher and the generic-path entry point. {func}`~scorch.matmul` and
-  {func}`~scorch.einsum` first try fast paths (both-dense → real `torch.matmul`;
-  then a prebuilt-kernel lookup) and only fall into the full compiler for genuinely
-  sparse, non-prebuilt cases. `lower_and_exec_cin()` is the end-to-end generic
-  entry; `einsum()` is the richer front-end that *builds* the CIN and runs the
-  scheduler. This is Stage 1 of {doc}`the pipeline </compiler/pipeline>`.
-
-`prebuilt_kernels.py`
-: The registry that maps an `(op, operand formats)` request to a hand-written C++
-  kernel in the native `scorch_ops` extension. `resolve_prebuilt_matmul()` is what
-  `ops.py` consults before ever building a CIN.
-
-`tiling.py`
-: The runtime autotune selector. Given a resolved prebuilt SpMM, it picks among
-  tiling variants (`none` / `tile-i` / `tile-j` / `tile-ijk`) based on matrix
-  shape, sparsity, and cache size. This is a *separate* mechanism from the
-  compile-time scheduler in `compiler/scheduler.py` — see the note below. User
-  control over it is the autotune-level API ({func}`~scorch.set_autotune`,
-  {func}`~scorch.get_autotune`); see {doc}`/user_guide/autotuning`.
-
-`trace.py`
-: {func}`~scorch.fuse` — a `torch.fx`-based decorator that traces a user
-  function, finds fusible contraction + elementwise chains, and dispatches to
-  prebuilt or JIT-fused kernels. Distinct from the per-op compiler. See
-  {doc}`/user_guide/scorch_fuse`.
-
-`utils.py`
-: The JIT backend. `_load_kernel()` wraps `torch.utils.cpp_extension.load_inline`,
-  manages the two-level module + on-disk `.so` cache, and `get_extra_cflags()` /
-  `get_extra_ldflags()` assemble the per-platform compile and link flags. This is
-  Stage 6 of the pipeline. Build details are covered in
-  {doc}`/development/building`.
-
-:::{note}
-`import scorch` is the standard import. The `import scorch as torch` drop-in idiom
-appears only in the application tutorials ({doc}`/tutorials/gcn`,
-{doc}`/tutorials/sparse_autoencoder`, {doc}`/tutorials/sparse_transformer`), where
-transparently swapping PyTorch for Scorch is the teaching point.
-:::
-
-## The compiler package (`src/scorch/_core/compiler`)
-
-This is where an operation is lowered through progressively lower IRs until it
-becomes emittable C++. Each file owns one stage. The full narrative — with worked
-examples and an end-to-end trace of `C[i,k] = A[i,j] * B[j,k]` — lives in
-{doc}`/compiler/pipeline`, {doc}`/compiler/index_notation`,
-{doc}`/compiler/lowering`, and {doc}`/compiler/codegen`. Here we map stage to file.
-
-`cin.py`
-: **CIN — Compiler Index Notation.** The highest IR: an index-notation AST DSL of
-  `ForAll` / `Where` / `TensorAssign` / `TensorAccess` / `IndexVar` / `TensorVar` /
-  `Workspace` / `BinaryOp`. It describes *what* is computed, not *how* it loops. A
-  `ForAll` deliberately does **not** fix an execution order — that is the
-  scheduler's job.
-
-`scheduler.py`
-: The `Scheduler`. `select_loop_order()` chooses the loop nesting via a calibrated
-  cost model; `auto_schedule()` reorders the `ForAll`s, inserts a `Workspace`
-  (wrapped in a `Where` producer/consumer split) for reductions, and applies tiling
-  heuristics. See {doc}`/compiler/workspaces` for the workspace concept.
-
-`cin_lowerer.py`
-: The `CINLowerer` — **CIN → LLIR**, the largest file in the repository (~180 KB).
-  It walks the CIN, drives the iterator analysis over each tensor's sparsity
-  structure, and emits typed LLIR, ultimately wrapping everything into the
-  `evaluate` function.
-
-`iterator.py`
-: `ModeIterator` — turns one level's `LevelType` into concrete position/coordinate
-  arithmetic. A dense level becomes row-major offset math; a compressed (CSR) level
-  becomes a `pos`-array walk; a coordinate (COO) level iterates a `crd` array. This
-  is where *format* meets *loop code*.
-
-`iter_lattice.py`
-: `LatticePoint` and `IterationLattice` — the **merge lattice** (à la TACO) that
-  co-iterates multiple sparse operands. For a given loop variable it computes the
-  union/intersection of the operands' iteration domains and emits the guarded
-  `while`/`for` merge. The conceptually deepest part of the compiler.
-
-`llir.py`
-: **LLIR — Low-Level IR.** A typed, C++-shaped IR whose nodes (`ForLoop`,
-  `IfThenElse`, `Assign`, `VarInit`, `Function`, …) map roughly 1:1 to emitted C++.
-  `ForLoop` carries the OpenMP metadata (thread counts, schedule, chunk expressions)
-  that codegen turns into pragmas.
-
-`codegen.py`
-: The `LLIRLowerer` — **LLIR → a single C++ source string**. A recursive walker
-  that emits the `evaluate()` function, including all OpenMP pragma synthesis.
-
-### Stage → file, at a glance
-
-| Stage | What it does | File(s) |
-|-------|--------------|---------|
-| 1. Dispatch | fast paths, prebuilt lookup, generic entry | `ops.py`, `prebuilt_kernels.py`, `tiling.py` |
-| 2. CIN | build the index-notation AST | `compiler/cin.py` |
-| 2b. Schedule | loop order, workspace, tiling | `compiler/scheduler.py` |
-| 3. Lower CIN | CIN → LLIR, iterator analysis | `compiler/cin_lowerer.py`, `iterator.py`, `iter_lattice.py` |
-| 4. LLIR | typed C++-shaped IR | `compiler/llir.py` |
-| 5. Codegen | LLIR → C++ string | `compiler/codegen.py` |
-| 6. JIT compile | `load_inline`, `.so` cache, flags | `utils.py` |
-| 7. Execute | run `evaluate()`, wrap result back into an STensor | `ops.py` |
+| Stage | What it does | Files |
+|---|---|---|
+| Dispatch | sends a call to PyTorch, a hand-written kernel or the compiler | `ops.py`, `prebuilt_kernels.py`, `tiling.py`, `plan.py` |
+| Concrete index notation | represents the operation as `forall`, `where` and assignment statements | `compiler/cin.py` |
+| Scheduling | chooses loop order, workspaces, tiling and parallel loops | `compiler/scheduler.py` |
+| Lowering | merges sparse operands with iteration lattices and emits LLIR, Scorch's low-level loop IR | `compiler/cin_lowerer.py`, `compiler/iterator.py`, `compiler/iter_lattice.py` |
+| LLIR passes | rewrites the loops before code generation | `compiler/llir_pass_manager.py`, `compiler/*_pass.py` |
+| Code generation | prints LLIR as C++ | `compiler/codegen.py` |
+| Build and load | compiles the C++ into a shared library, caches it, loads it | `utils.py`, `compiler/compile_options.py`, `csrc/generated_kernel.cpp` |
+| Execution | calls the kernel and wraps its arrays as a result | `ops.py`, `stensor.py` |
 
 ```{mermaid}
 flowchart TD
-    U["scorch.matmul(A, B)<br/>scorch.einsum(...)"] --> D
-    D["Dispatch<br/>ops.py"] -->|prebuilt hit| K["scorch_ops C++ kernel<br/>src/scorch/csrc/"]
-    D -->|generic sparse| C["CIN<br/>compiler/cin.py"]
-    C --> S["Scheduler<br/>compiler/scheduler.py"]
-    S --> L["CINLowerer<br/>compiler/cin_lowerer.py"]
-    L --> LL["LLIR<br/>compiler/llir.py"]
-    LL --> CG["Codegen<br/>compiler/codegen.py"]
-    CG --> J["JIT compile + cache<br/>utils.py"]
-    J --> E["evaluate() → STensor<br/>ops.py"]
+    U["scorch.matmul / scorch.einsum"] --> D["Dispatch<br/>ops.py"]
+    D -->|two dense operands| T["torch.matmul / torch.einsum"]
+    D -->|hand-written kernel matches| K["scorch_ops kernel<br/>csrc/"]
+    D -->|otherwise| C["Concrete index notation<br/>compiler/cin.py"]
+    C --> S["Scheduling<br/>compiler/scheduler.py"]
+    S --> L["Lowering<br/>compiler/cin_lowerer.py"]
+    L --> P["LLIR passes<br/>compiler/llir_pass_manager.py"]
+    P --> CG["Code generation<br/>compiler/codegen.py"]
+    CG --> J["Build, cache, load<br/>utils.py"]
+    J --> E["Run kernel, wrap result<br/>ops.py"]
     K --> E
 ```
 
-:::{note}
-Two tiling mechanisms coexist and should not be confused. The **compile-time**
-`Scheduler` (`compiler/scheduler.py`) orders and tiles loops in the *generic JIT*
-path. The **runtime** selector (`tiling.py`) picks among *hand-written prebuilt*
-SpMM kernels during dispatch — it never touches the compiler IRs.
-:::
+### Dispatch
 
-## The native layer (`src/scorch/csrc`)
+`ops.matmul` sends two dense operands to `torch.matmul`. Otherwise
+`prebuilt_kernels.resolve_prebuilt_matmul` looks up the operand formats, ranks
+and dtype in a table of hand-written kernels; for a float32 CSR × dense product,
+`tiling.py` may pick a tiled variant. A product with no hand-written kernel
+becomes an `einsum` call, or an `spmv` call for a matrix times a vector. The
+tiling selector is separate from the compiler's scheduler: it picks among
+hand-written kernels during dispatch and never touches the compiler's IRs.
+`ops.einsum` sends a call whose operands are all dense to `torch.einsum` and
+compiles everything else. `ops.lower_and_exec_cin` runs a hand-built statement
+in concrete index notation through the rest of the pipeline; tests use it to
+reach the compiler directly.
 
-The `src/scorch/csrc/` directory holds the hand-written C++ compiled into the
-`scorch_ops` pybind extension — the fast prebuilt kernels — plus the packaged
-runtime support that JIT-generated kernels are compiled against. The wheel ships
-these files, and the first `import scorch` compiles `scorch_ops` from them on the
-user's machine (`src/scorch/_core/_native.py`, `src/scorch/_core/_native_build.py`), so the
-distribution is self-contained and works with any PyTorch from 2.6 on.
+### The compiler package
 
-| File | Role |
-|------|------|
-| `ops.cpp` | The main compilation unit of `scorch_ops` (`scorch._core._native.SOURCES` lists them all); hosts the prebuilt kernel entry points. |
-| `spmm.h` | Hand-optimized SpMM kernels (the tiling variants, thread policy). |
-| `kernels.h` | Other prebuilt kernels (SpMV, SDDMM, fused neural ops). |
-| `header.h` | Canonical runtime prepended to every JIT kernel: tensor result types, checked `std::vector` assembly, and move-only workspaces. |
-| `scorch_policy.h` | The parallel thread-policy header shared by prebuilt and JIT paths. |
-| `prebuilt_types.h` | Shared type declarations for the prebuilt kernels. |
+`compiler/cin.py`
+: Concrete index notation: `IndexVar`, `TensorVar`, `Workspace`, `TensorAccess`,
+  `BinaryOp`, and the statements `ForAll`, `Where` and `TensorAssign`.
 
-:::{warning}
-`src/scorch/csrc/pybind.cpp` and the top-level `CMakeLists.txt` are **legacy /
-IDE-indexing only**. The supported build path is the compile on first import
-(`src/scorch/_core/_native.py`, with the PyTorch `BuildExtension` subclass in
-`src/scorch/_core/_native_build.py`), not CMake. Do not add production build logic to
-either legacy file.
-:::
+`compiler/scheduler.py`
+: The `Scheduler` class orders the loops (`select_loop_order`), inserts
+  workspaces (`insert_workspace`) and chooses tiling (`auto_schedule`). It also
+  defines `Schedule`, `TileSpec` and `RelayoutSpec`, which a caller passes as
+  `schedule=` to fix these choices, and `schedule_force`.
 
-Generated kernels (from `codegen.py`) are compiled *separately at runtime* by
-`utils.py`. It reads `header.h` and `scorch_policy.h` from the installed package
-with `importlib.resources`, expands the policy include, and passes a self-contained
-source string to PyTorch's JIT compiler. No repository-relative include path is
-required.
+`compiler/cin_lowerer.py`
+: `CINLowerer` lowers a scheduled statement to LLIR and wraps it in the kernel's
+  entry function. `iterator.py` turns each level type into position and
+  coordinate arithmetic (a dense level computes positions, a compressed level
+  walks `pos` and `crd`, a coordinate level reads `crd`). `iter_lattice.py`
+  builds the iteration lattice that merges the coordinates of several sparse
+  operands into loops and conditionals.
 
-:::{tip}
-After editing anything under `src/scorch/csrc/`, import Scorch again: the build
-is keyed on every source and header there, so the import compiles `scorch_ops`
-anew. Because
-compiled JIT kernels are memoized aggressively — in-process operation and
-generated-kernel caches keyed by canonical identity *plus* a persistent `.so`
-cache — clear the torch extensions build dir when a codegen or template change
-seems to have no effect. The test suite sidesteps this by isolating
-`TORCH_EXTENSIONS_DIR` to a tmp dir per session (`tests/conftest.py`).
-:::
+`compiler/llir.py`
+: LLIR, a typed loop-level IR whose nodes (`ForLoop`, `IfThenElse`, `Assign`,
+  `VarInit`, `Function` and others) map to C++ statements. A `ForLoop` carries
+  its OpenMP schedule and thread count.
 
-## Supporting directories
+`compiler/llir_pass_manager.py`
+: Runs seven LLIR passes in a fixed order: OpenMP parallelization of compressed
+  `where` statements, result writes, sparse prefetching, hoisting of dense
+  pointers, removal of single-iteration loops, hoisting of loop-invariant
+  factors, and dynamic vector accesses. Each pass is in its own
+  `*_pass.py` file.
 
-`tests/`
-: The pytest suite, mirroring the `src/` layout under `tests/test_scorch/`, with
-  code-generation cases in `tests/test_scorch/codegen/`. Correctness tests compare
-  against a PyTorch reference with `assert_close()` (`atol=rtol=1e-3`) rather than
-  hardcoded numerics. Known-limitation tests live in
-  `tests/test_scorch/test_known_compiler_gaps*.py` — consult these before assuming
-  a format / loop-order combination is supported. See {doc}`/development/testing`.
+`compiler/codegen.py`
+: `LLIRLowerer` prints LLIR as C++, including the OpenMP pragmas. The kernel's
+  source starts with the preamble from `csrc/kernel_runtime.h`.
 
-`examples/`
-: Runnable applications — `gcn/`, `sparse_autoencoder/`, `sparse_transformer/`, and
-  per-op `kernels/` demos. These back the {doc}`tutorials </tutorials/index>`.
+`compiler/compile_options.py`
+: A snapshot of the compiler flags, the C++ compiler and the other build
+  settings, read from the environment.
 
-`bench/`
-: Reproducible benchmarks. Benchmark result CSVs are run artifacts and are
-  gitignored — never commit them.
+`compiler/loopir/`
+: A second lowering path, from concrete index notation through a loop plan to
+  LLIR, under development. `matmul` and `einsum` do not call it, and
+  `import scorch` does not import it.
 
-`tools/`
-: Tuning and benchmark utilities.
+## Native code (`src/scorch/csrc`)
 
-## Where to add things
+The first `import scorch` compiles one extension module, `scorch_ops`, from the six
+C++ files listed in `SOURCES` in `_native.py`, and caches it. It holds the hand-written kernels and the loader for generated kernels.
 
-Adapted from the project conventions in `CLAUDE.md`. Match the surrounding stage's
-patterns and add a regression test near the affected subsystem.
+| File | Contents |
+|---|---|
+| `ops.cpp` | the pybind11 module definition and the hand-written kernel entry points |
+| `spmm.h` | CSR and COO SpMM kernels with their tiled variants, the fused layer, attention and softmax kernels, and the transpose |
+| `spmm_gathered.cpp`, `spmm_panelled.cpp` | two more instantiations of the SpMM kernel, each in its own translation unit |
+| `kernels.h` | CSR SpMV, CSR and COO SpGEMM, and COO SDDMM kernels |
+| `plan.h`, `planned_matmul.h`, `torch_structures.h` | call plans and the C entry point of `scorch.matmul` |
+| `sparse_grad.h` | kernels for the gradients of a sparse × dense product |
+| `generated_kernel.cpp` | loads a generated kernel's shared library and calls it |
+| `kernel_abi.h` | the C interface between `scorch_ops` and a generated kernel |
+| `kernel_runtime.h`, `kernel_support.h`, `scorch_policy.h` | the preamble of every generated kernel; `scorch_policy.h` holds the rules for thread counts and OpenMP chunk sizes, which the hand-written kernels use too |
+| `header.h`, `native_abi.h` | PyTorch-facing types and the argument checks of `scorch_ops` |
+| `sealed_values.cpp`, `schedule_key.cpp` | C implementations of immutable value objects and of the schedule cache key |
 
-**A new sparse operation**
-: Add it to `ops.py`, following the {func}`~scorch.matmul` / {func}`~scorch.einsum`
-  pattern — build a CIN, then call `lower_and_exec_cin`. Test in
-  `tests/test_scorch/test_kernels*.py`; add a demo under `examples/kernels/`.
+A generated kernel includes no PyTorch, pybind11 or Python header. It exports
+the C interface declared in `kernel_abi.h`; `scorch_ops` checks each call
+against it, passes pointers and lengths, and turns the result arrays into torch
+tensors. `utils.py` reads the preamble headers from the installed package with
+`importlib.resources`, so a kernel's build directory needs no header files.
 
-**A new format level type**
-: Extend `LevelType` in `format.py`, then teach the merge lattice to co-iterate it
-  in `compiler/iter_lattice.py` (and `iterator.py` for its position/coordinate
-  arithmetic). Test in `tests/test_scorch/test_format_*.py`.
+`CMakeLists.txt` and `csrc/pybind.cpp` are not part of the build. The build is
+`_native.py`, which compiles `scorch_ops` at the first import with the `build_ext`
+command in `_native_build.py`; see {doc}`/development/building`.
 
-**A new codegen or scheduling optimization**
-: Work in `compiler/scheduler.py` (loop order, workspace, tiling) and/or
-  `compiler/codegen.py` (emitted C++). Test in `tests/test_scorch/codegen/` and
+## Tests
+
+`tests/test_scorch/` holds the unit tests, with code generation tests in
+`tests/test_scorch/codegen/`. `tests/packaging/` and `tests/sanitizers/` hold the
+install smoke test and the AddressSanitizer and UndefinedBehaviorSanitizer
+checks that CI runs. {doc}`/development/testing` describes the conventions.
+
+## Where to add code
+
+A new sparse operation
+: Add it to `ops.py`: build the statement in concrete index notation and run it
+  with `lower_and_exec_cin`, or express it as an `einsum`. Test it in
+  `tests/test_scorch/test_kernels*.py` against a PyTorch reference, and add an
+  example under `examples/kernels/`.
+
+A new level type
+: Add it to `LevelType` in `format.py` and to the format parser, give it
+  position and coordinate arithmetic in `compiler/iterator.py`, and handle it in
+  the iteration lattice in `compiler/iter_lattice.py`. Test it in
+  `tests/test_scorch/test_format_*.py`.
+
+A new scheduling or code generation optimization
+: Work in `compiler/scheduler.py`, in an LLIR pass, or in `compiler/codegen.py`.
+  Test it in `tests/test_scorch/codegen/`, including
   `test_codegen_perf_optimizations.py`.
 
-**A new prebuilt C++ kernel**
-: Implement it in `src/scorch/csrc/kernels.h` (or `src/scorch/csrc/spmm.h` for
-  SpMM variants), register
-  it in `prebuilt_kernels.py`; the next import compiles it into the extension. Test in
-  `test_prebuilt_kernel_registry.py`.
-
-:::{admonition} Performance changes must generalize
-:class: warning
-An optimization ships only if it is neutral-or-better across the whole space Scorch
-cares about — narrow- and wide-`k` SpMM, small and large row counts, sparse and
-near-dense, and the GCN / autoencoder / attention workload families — with no
-regressions on any of them. If a change only helps a sub-regime, gate it behind a
-runtime condition that provably cannot fire on the shapes it would hurt, and always
-measure across a shape / format / density grid before and after. See
-{doc}`/development/contributing` and {doc}`/performance/tuning_guide`.
-:::
+A new hand-written kernel
+: Write it in `csrc/kernels.h` (or `csrc/spmm.h` for SpMM), bind it in
+  `ops.cpp`, and add it to the table in `prebuilt_kernels.py`. A new `.cpp` file
+  goes in `SOURCES` in `_native.py`. The next `import scorch` compiles it. Test it in
+  `tests/test_scorch/test_prebuilt_kernel_registry.py`.
 
 ## See also
 
-- {doc}`/compiler/index` — the compiler internals section, and
-  {doc}`/compiler/pipeline` for the full end-to-end lowering walk-through.
-- {doc}`/development/building` — how the native extension and JIT kernels are
-  compiled, and the caching gotchas.
-- {doc}`/development/contributing` — coding style, commit conventions, and the
-  performance policy.
+- {doc}`/compiler/index`: the compiler's stages in detail.
+- {doc}`/development/building`: how `scorch_ops` and generated kernels are built
+  and cached.
+- {doc}`/development/contributing`: style, checks and the performance
+  requirements for a change.

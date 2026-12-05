@@ -40,44 +40,30 @@ if TYPE_CHECKING:
 
 
 class LevelType(Enum):
-    """Per-mode storage discipline for one tensor dimension.
+    """The level type of one stored mode.
 
-    Scorch describes a sparse tensor's physical layout the TACO way: as an
-    ordered, per-mode sequence of level types (one per dimension, in storage
-    order). A single ``LevelType`` answers, for one mode, whether every
-    coordinate is stored (dense) or only the nonzeros are (compressed /
-    coordinate / singleton).
+    Scorch describes a tensor's storage as in the TACO compiler: a sequence of
+    levels, one per mode in storage order, each with a level type.
 
-    There are four level types:
-
-    - ``DENSE`` (``"d"``) -- no coordinates stored; the mode occupies its full
-      extent and positions are computed arithmetically. Iterates every index
-      ``0 .. size-1`` with a plain counted loop.
-    - ``COMPRESSED`` (``"s"``) -- CSR-style segmented storage: a ``pos``
-      (row-pointer) array indexing into a ``crd`` (coordinate) array. Only
-      nonzeros are stored; iteration walks ``pos[parent] .. pos[parent+1]``.
-    - ``COORDINATE`` (``"o"``) -- flat COO-style coordinate list; iteration
-      reads stored coordinates directly over the position range.
-    - ``SINGLETON`` (``"singleton"``) -- one coordinate per parent (the COO
-      tail companion to a coordinate head). Declared in the type system but
-      **not yet lowered** by codegen (see Notes).
+    - ``DENSE`` (``"d"``): stores no coordinates. Every coordinate from 0 to the
+      extent minus 1 is present, and positions are computed from coordinates.
+    - ``COMPRESSED`` (``"s"``): for each position of the parent level, a ``pos``
+      array gives the range of its children in a ``crd`` array of coordinates. Only
+      stored entries appear. The column level of CSR is compressed.
+    - ``COORDINATE`` (``"o"``): stores one coordinate per stored entry, as the
+      levels of COO do.
+    - ``SINGLETON`` (``"singleton"``): one coordinate per parent position. Parsed,
+      but generated kernels do not support it.
 
     Notes
     -----
-    ``SINGLETON`` is the only level type with **no single-character alias**;
-    its enum value is the full word ``"singleton"``. The single-letter
-    alphabet is ``d`` / ``s`` / ``o``. Note also that ``s`` and ``c`` are
-    synonyms -- both parse to ``COMPRESSED`` (there is no ``c``-vs-``s``
-    distinction), as do the words ``"sparse"`` and ``"compressed"``.
-
-    ``SINGLETON`` is parsed consistently by the canonical format parser but is
-    still reserved for future lowering; generated kernels currently support
-    ``DENSE`` / ``COMPRESSED`` / ``COORDINATE``.
+    The one-letter names are ``d``, ``s`` and ``o``; ``c`` is accepted as another
+    name for compressed, as are ``"compressed"`` and ``"sparse"``. ``SINGLETON`` has
+    no one-letter name.
 
     Examples
     --------
-    >>> import scorch
-    >>> from scorch._core.format import LevelType
+    >>> from scorch import LevelType
     >>> LevelType.DENSE.value
     'd'
     >>> LevelType.COMPRESSED.value
@@ -85,8 +71,8 @@ class LevelType(Enum):
 
     See Also
     --------
-    LevelFormat : One mode's format (a ``LevelType`` plus optional bit width).
-    TensorFormat : The ordered per-mode list for a whole tensor.
+    LevelFormat : The format of one mode.
+    TensorFormat : The formats of all modes of a tensor.
     """
 
     DENSE = "d"
@@ -387,34 +373,33 @@ _LEVEL_BIT_WIDTH = _LevelFormatFields.__dict__["_bit_width"]
 
 @dataclass(frozen=True, init=False)
 class LevelFormat(_LevelFormatFields):
-    """The format of a single tensor mode: a level type plus optional bit width.
+    """The format of one mode: a level type and an optional index bit width.
 
-    A ``LevelFormat`` bundles one :class:`LevelType` -- ``DENSE``,
-    ``COMPRESSED``, ``COORDINATE``, or ``SINGLETON`` -- with an optional index
-    bit-width hint. A :class:`TensorFormat` is an ordered list of these, one
-    per mode.
+    A :class:`TensorFormat` is an ordered list of ``LevelFormat`` objects, one per
+    stored mode.
 
     Parameters
     ----------
     mode : str or LevelType
-        The level type for this mode. May be a :class:`LevelType` directly, or
-        a string alias parsed via the full alias table (so it accepts
-        ``"dense"``/``"d"``; ``"compressed"``/``"sparse"``/``"c"``/``"s"``;
-        ``"coordinate"``/``"coord"``/``"o"``; and ``"singleton"``/``"single"``).
-        An unknown alias raises ``ValueError``.
+        The level type, or one of its names: ``"dense"`` or ``"d"``;
+        ``"compressed"``, ``"sparse"``, ``"c"`` or ``"s"``; ``"coordinate"``,
+        ``"coord"`` or ``"o"``; ``"singleton"`` or ``"single"``.
     bit_width : int, optional
-        Reserved index bit-width hint for optimization. Stored but not
-        otherwise exercised by the mainline path.
+        Bit width of the level's index arrays. Stored and included in
+        ``TensorFormat.serialize()``; code generation does not read it.
+
+    Raises
+    ------
+    TensorFormatError
+        If ``mode`` is not a recognized name. It is a ``ValueError``.
 
     Notes
     -----
-    ``s`` and ``c`` are synonyms for ``COMPRESSED`` -- do not read a semantic
-    difference into them. ``str(level_format)`` returns the underlying
-    ``LevelType`` value string, e.g. ``str(LevelFormat("d")) == "d"``.
+    ``str(LevelFormat("d"))`` is ``"d"``, the level type's value.
 
     Examples
     --------
-    >>> from scorch._core.format import LevelFormat, LevelType
+    >>> from scorch import LevelFormat, LevelType
     >>> LevelFormat("s").get_level_type() is LevelType.COMPRESSED
     True
     >>> str(LevelFormat(LevelType.DENSE))
@@ -422,8 +407,8 @@ class LevelFormat(_LevelFormatFields):
 
     See Also
     --------
-    LevelType : The four per-mode storage disciplines.
-    TensorFormat : The ordered per-mode list for a whole tensor.
+    LevelType : The level types.
+    TensorFormat : The formats of all modes of a tensor.
     """
 
     # Read-only fields held by LevelFormatFields: see "Read-only stored state" above.
@@ -477,6 +462,13 @@ class LevelFormat(_LevelFormatFields):
             )
 
     def get_level_type(self) -> LevelType:
+        """Return the level type.
+
+        Returns
+        -------
+        LevelType
+            The level type of this mode.
+        """
         return self._mode
 
     @property
@@ -585,51 +577,45 @@ _TEXT_CACHE_MAX = 1024
 
 @dataclass(frozen=True, init=False)
 class TensorFormat(_TensorFormatFields):
-    """The whole-tensor physical layout: an ordered list of per-mode formats.
+    """The storage format of a tensor: one level format per stored mode.
 
-    A ``TensorFormat`` is the central format abstraction -- an ordered list of
-    :class:`LevelFormat` objects, one per mode in storage order. The compiler
-    pipeline keys kernel generation and iteration strategy off it. Reading the
-    format left-to-right tells you how you descend from the outermost mode to
-    the innermost. The familiar names map directly: CSR is ``"ds"`` (dense
-    rows, compressed columns), COO is ``"oo"``, a dense matrix is ``"dd"``, and
-    doubly-compressed CSR is ``"ss"``.
+    A ``TensorFormat`` is an ordered list of :class:`LevelFormat` objects, outermost
+    first. Code generation reads it to decide how each loop iterates over each
+    operand. The common matrix formats are ``"ds"`` (CSR: dense rows, compressed
+    columns), ``"ss"`` (DCSR: compressed rows and columns), ``"oo"`` (COO) and
+    ``"dd"`` (dense).
 
     Parameters
     ----------
-    level_formats : LevelFormat or list of LevelFormat or list of str or str, optional
-        The per-mode formats. Accepted shapes:
+    level_formats : str, LevelFormat, LevelType or list, optional
+        The level formats, in one of these forms:
 
-        - ``None`` -> empty format (order 0).
-        - a single :class:`LevelFormat` -> a one-mode format.
-        - a ``list`` of :class:`LevelFormat` -> used directly.
-        - a ``list`` of ``str`` aliases -> each parsed to a ``LevelFormat``
-          (e.g. ``["dense", "compressed"]`` for CSR).
-        - a compact ``str`` such as ``"ds"`` -> one character per mode.
-        - a long alias such as ``"dense"`` -> one mode.
-        - a canonical comma string such as ``"d,s"`` -> one token per mode.
+        - a string with one letter per mode, such as ``"ds"``;
+        - a comma-separated string, such as ``"d,s"`` (the form ``str`` returns);
+        - a single level name, such as ``"dense"``, for a one-mode format;
+        - a list of level names, letters, ``LevelType`` or ``LevelFormat`` values,
+          such as ``["dense", "compressed"]``;
+        - a single ``LevelFormat`` or ``LevelType``, for a one-mode format;
+        - ``None``, for a format with no modes.
+
+    Raises
+    ------
+    TensorFormatError
+        If a level name is not recognized.
 
     Notes
     -----
-    Parsing is centralized in :func:`parse_format`; constructor calls, compiler
-    inputs, compact strings, long aliases, sequences, and the comma-delimited
-    display form all use the same grammar.
+    ``s`` and ``c`` both mean compressed. ``singleton`` is accepted but generated
+    kernels do not support it; they support dense, compressed and coordinate levels.
 
-    ``s`` and ``c`` are synonyms for ``COMPRESSED``. ``singleton`` constructs
-    fine here but is not lowered by codegen (reserved / not-yet-supported).
-
-    ``__str__`` is comma-joined (``str(TensorFormat("ds")) == "d,s"``), and
-    that representation can be parsed again. :meth:`serialize` includes level
-    bit widths and is the canonical cache/metadata form.
-
-    The implicit / fill value is fixed at ``0.0`` (class attribute
-    ``_fill_value``); non-zero fill values are not supported.
+    ``str(TensorFormat("ds"))`` is ``"d,s"``, and that string parses back to the same
+    format. The fill value, the value of every entry that is not stored, is 0.
 
     Examples
     --------
-    >>> from scorch._core.format import TensorFormat, LevelType
-    >>> csr = TensorFormat("ds")                     # bare string -> CSR
-    >>> csr == TensorFormat(["dense", "compressed"]) # list of aliases -> same
+    >>> from scorch import TensorFormat, LevelType
+    >>> csr = TensorFormat("ds")
+    >>> csr == TensorFormat(["dense", "compressed"])
     True
     >>> str(csr)
     'd,s'
@@ -642,8 +628,8 @@ class TensorFormat(_TensorFormatFields):
 
     See Also
     --------
-    LevelType : The four per-mode storage disciplines.
-    LevelFormat : One mode's format.
+    LevelType : The level types.
+    LevelFormat : The format of one mode.
     """
 
     # Read-only fields held by TensorFormatFields: see "Read-only stored state" above. The
@@ -701,7 +687,7 @@ class TensorFormat(_TensorFormatFields):
             )
 
     def get_level_formats(self) -> Tuple[LevelFormat, ...]:
-        """Return immutable per-mode :class:`LevelFormat` values in storage order.
+        """Return the level formats, in storage order.
 
         Returns
         -------
@@ -711,13 +697,12 @@ class TensorFormat(_TensorFormatFields):
         return self._level_formats
 
     def get_level_types(self) -> List[LevelType]:
-        """Return the per-mode :class:`LevelType` list, in storage order.
+        """Return the level type of each mode, in storage order.
 
         Returns
         -------
         list of LevelType
-            The bare level type of each mode, e.g. ``[LevelType.DENSE,
-            LevelType.COMPRESSED]`` for CSR.
+            For example ``[LevelType.DENSE, LevelType.COMPRESSED]`` for CSR.
         """
         return list(self.level_types)
 
@@ -731,25 +716,23 @@ class TensorFormat(_TensorFormatFields):
         return self._level_types
 
     def get_order(self) -> int:
-        """Return the tensor's order (rank) -- the number of modes.
+        """Return the number of modes.
 
         Returns
         -------
         int
-            ``len(get_level_formats())``.
+            ``len(self.get_level_formats())``.
         """
         return len(self.get_level_formats())
 
     def is_dense(self) -> bool:
-        """Return ``True`` iff every mode is :attr:`LevelType.DENSE`.
-
-        Used throughout the op layer to pick fast all-dense paths.
+        """Return whether every mode is dense.
 
         Returns
         -------
         bool
-            ``True`` only when all modes are ``DENSE`` (an empty format is
-            vacuously dense).
+            ``True`` when every level type is ``LevelType.DENSE``, including for a
+            format with no modes.
         """
         # Derived at construction: the op layer asks this three times per matmul. Not a
         # declared field, so it takes no part in __eq__ or __hash__.

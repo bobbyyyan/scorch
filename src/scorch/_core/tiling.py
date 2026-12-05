@@ -157,40 +157,40 @@ def _level_probes(level: str) -> bool:
 
 
 def set_autotune(level: str) -> None:
-    """Set the process-global autotune level for the SpMM tiling selector.
+    """Set the autotune level for the process.
 
-    Selects, for the whole process, how ``scorch.matmul``'s drop-in
-    **CSR-sparse x dense** SpMM path is dispatched. Autotuning affects *only*
-    that path — it does not touch einsum, other operations, or the general JIT
-    compiler. On shapes the selector does not target (essentially all GCN,
-    autoencoder, attention and FEM workloads, where the dense operand fits the
-    last-level cache) every level dispatches to the byte-identical default
-    kernel, so the level is a no-op there by design.
+    The autotune level controls the tiling selector, which chooses how
+    ``scorch.matmul`` runs a float32 CSR x dense product: the untiled kernel, a
+    kernel that tiles the columns of the sparse matrix, or one that also tiles the
+    columns of the dense operand. ``scorch.fuse`` consults it for its fused CSR x
+    dense kernel too. It applies to no other product, to :func:`einsum`, or to
+    generated kernels. It considers tiling only for shapes whose dense operand does
+    not fit in the last-level cache and, unless a ``"learned"`` model is in use,
+    whose sparse rows hold many nonzeros on average. Every other shape runs the
+    untiled kernel at every level.
 
-    The level is a compiler-style ``-O`` ladder trading dispatch overhead for
-    execution speed. The eligibility gate is identical at every non-``off``
-    level; only the decision made for an already-eligible shape changes:
+    Levels:
 
-    - ``"off"`` — no tiling; the pure default-kernel baseline.
-    - ``"analytic"`` — **default.** Cost-model pick, confirmed against the default
-      kernel once per shape, so it can never be slower than not tiling.
-    - ``"balanced"`` — first-call micro-probe over the candidate kernels,
-      memoized in-process; the default kernel is always a candidate, so the
-      pick is never slower than the baseline.
-    - ``"max"`` — the ``balanced`` probe plus a persistent on-disk cache, so the
-      search is paid once per machine.
-    - ``"learned"`` — experimental; an offline-trained cost model. Falls back to
-      ``analytic`` unless a per-machine model file is installed.
+    - ``"off"``: always the untiled kernel.
+    - ``"analytic"`` (default): a cost model picks a kernel; a tiled pick is timed
+      once against the untiled kernel and kept only if it is faster.
+    - ``"balanced"``: on the first call for a shape, the candidate kernels, the
+      untiled one included, are timed and the fastest is kept for the process.
+    - ``"max"``: as ``"balanced"``, and the choice is also stored in a file, so
+      later processes on the same machine reuse it.
+    - ``"learned"``: a trained cost model picks the kernel, with the same timing
+      check as ``"analytic"``. Without a model file for the machine it behaves as
+      ``"analytic"``.
 
-    This is the process-global default; use :class:`autotune` for a
-    thread-local, scoped override, and :func:`get_autotune` to read back the
-    effective level.
+    The ``SCORCH_AUTOTUNE`` environment variable sets the level at import. Use
+    :class:`autotune` to change the level for a block of code or a function in one
+    thread, and :func:`get_autotune` to read the level in force.
 
     Parameters
     ----------
     level : str
-        One of ``"off"``, ``"analytic"``, ``"balanced"``, ``"max"``,
-        ``"learned"``. Case- and whitespace-insensitive.
+        ``"off"``, ``"analytic"``, ``"balanced"``, ``"max"`` or ``"learned"``.
+        Case and surrounding whitespace are ignored.
 
     Returns
     -------
@@ -199,24 +199,23 @@ def set_autotune(level: str) -> None:
     Raises
     ------
     ValueError
-        If ``level`` is a string but not one of the allowed levels.
+        If ``level`` is a string that names no level.
     TypeError
         If ``level`` is not a string.
 
     See Also
     --------
-    get_autotune : Read the effective level.
-    autotune : Scoped (thread-local) context-manager / decorator override.
-    clear_autotune_cache : Wipe the persistent ``"max"`` cache.
+    get_autotune : Read the level in force.
+    autotune : Set the level for a block of code or a function, in one thread.
+    clear_autotune_cache : Delete the file the ``"max"`` level writes.
 
     Examples
     --------
-    >>> import torch
     >>> import scorch
     >>> scorch.set_autotune("max")
     >>> scorch.get_autotune()
     'max'
-    >>> scorch.set_autotune("off")   # pure baseline, no tiling
+    >>> scorch.set_autotune("analytic")
     """
     global _global_level
     _global_level = _validate_level(level)
@@ -226,75 +225,62 @@ def set_autotune(level: str) -> None:
 
 
 def get_autotune() -> str:
-    """Return the effective SpMM autotune level currently in force.
+    """Return the autotune level in force in the calling thread.
 
-    Resolves the level exactly as the dispatcher does: an active thread-local
-    override (from an :class:`autotune` context manager or decorator) wins;
-    otherwise the process-global level set by :func:`set_autotune` (or its
-    environment / built-in default, ``"analytic"``) is returned.
+    A level set by an active :class:`autotune` block or decorator in this thread
+    takes precedence; otherwise the level set by :func:`set_autotune` is returned,
+    or the one from the ``SCORCH_AUTOTUNE`` environment variable, or ``"analytic"``.
 
     Returns
     -------
     str
-        One of ``"off"``, ``"analytic"``, ``"balanced"``, ``"max"``,
-        ``"learned"``.
+        ``"off"``, ``"analytic"``, ``"balanced"``, ``"max"`` or ``"learned"``.
 
     See Also
     --------
-    set_autotune : Set the process-global level.
-    autotune : Scoped (thread-local) override.
+    set_autotune : Set the level for the process.
+    autotune : Set the level for a block of code or a function, in one thread.
 
     Examples
     --------
     >>> import scorch
     >>> scorch.set_autotune("balanced")
     >>> with scorch.autotune("max"):
-    ...     scorch.get_autotune()      # the scoped override wins
+    ...     scorch.get_autotune()
     'max'
-    >>> scorch.get_autotune()          # back to the global level
+    >>> scorch.get_autotune()
     'balanced'
+    >>> scorch.set_autotune("analytic")
     """
     return _current_level()
 
 
 class autotune:
-    """Scope the SpMM autotune level, as a context manager or a decorator.
+    """Set the autotune level for a block of code or a function, in one thread.
 
-    Mirrors ``torch.no_grad()``: constructing ``autotune(level)`` and entering
-    it installs a **thread-local** override of the autotune level for the
-    duration of the block, restoring the previous value on exit. The override is
-    per-thread and nests correctly; it does not affect other threads or the
-    process-global default set by :func:`set_autotune`.
-
-    Like the rest of the autotune API, this affects only ``scorch.matmul``'s
-    CSR-sparse x dense SpMM dispatch; see :func:`set_autotune` for the level
-    ladder and scope.
-
-    Two usage forms:
-
-    - **Context manager** — ``with scorch.autotune("max"): ...`` sets the
-      override for the block and restores the prior level on exit.
-    - **Decorator** — ``@scorch.autotune("balanced")`` on a function runs each
-      call inside a fresh ``autotune(level)`` scope (reentrant).
+    Use it as a context manager, ``with scorch.autotune("max"): ...``, or as a
+    decorator, ``@scorch.autotune("balanced")``, which runs every call of the
+    function at that level. The level applies to the calling thread only and is
+    restored on exit; blocks can be nested. The level set by :func:`set_autotune`
+    for the process does not change. :func:`set_autotune` describes the levels.
 
     Parameters
     ----------
     level : str
-        One of ``"off"``, ``"analytic"``, ``"balanced"``, ``"max"``,
-        ``"learned"``. Validated at construction (case- / whitespace-
-        insensitive).
+        ``"off"``, ``"analytic"``, ``"balanced"``, ``"max"`` or ``"learned"``.
+        Case and surrounding whitespace are ignored.
 
     Raises
     ------
     ValueError
-        If ``level`` is a string but not an allowed level.
+        If ``level`` is a string that names no level.
     TypeError
         If ``level`` is not a string.
 
     See Also
     --------
-    set_autotune : Set the process-global level.
-    get_autotune : Read the effective level.
+    set_autotune : Set the level for the process.
+    get_autotune : Read the level in force.
 
     Examples
     --------
@@ -302,30 +288,59 @@ class autotune:
     >>> import scorch
     >>> A = scorch.from_torch(
     ...     torch.tensor([[1., 0., 2.], [0., 3., 0.], [4., 0., 5.]]), "A"
-    ... )
+    ... ).to_sparse("ds")
     >>> B = torch.randn(3, 128)
-    >>> with scorch.autotune("max"):     # scoped override
+    >>> with scorch.autotune("off"):
     ...     C = scorch.matmul(A, B)
-    >>> @scorch.autotune("balanced")     # decorator form
+    >>> @scorch.autotune("balanced")
     ... def run(A, B):
     ...     return scorch.matmul(A, B)
+    >>> tuple(run(A, B).shape)
+    (3, 128)
     """
 
     def __init__(self, level: str):
         self.level = _validate_level(level)
 
     def __enter__(self):
+        """Set the level for the calling thread.
+
+        Returns
+        -------
+        autotune
+            This object.
+        """
         self._prev = getattr(_tls, "level", None)
         _tls.level = self.level
         _plan_invalidate_all()  # see set_autotune
         return self
 
     def __exit__(self, *exc):
+        """Restore the calling thread's level from before ``__enter__``.
+
+        Returns
+        -------
+        bool
+            ``False``: an exception raised in the block propagates.
+        """
         _tls.level = self._prev
         _plan_invalidate_all()
         return False
 
     def __call__(self, fn):
+        """Wrap a function so that each of its calls runs at this level.
+
+        Parameters
+        ----------
+        fn : callable
+            The function to wrap.
+
+        Returns
+        -------
+        callable
+            A function with ``fn``'s name and docstring that enters ``autotune(level)``
+            around each call.
+        """
         level = self.level
 
         @functools.wraps(fn)
@@ -682,18 +697,55 @@ def compiler_schedule_search_space(
     panel_var: str,
     free_var: str,
 ) -> Tuple[tuple, ...]:
-    """Build the opt-in compiler tile-ijk tuner choice space.
+    """List tiled schedules for a sparse x dense product, as choices for a tuner.
 
-    The returned immutable choices form the Cartesian product of ``Nc``, ``Jc``,
-    operand staging scope, and result accumulation placement. Staging is scoped
-    to either the sparse panel tile (``panel_var``) or the enclosing dense free-axis
-    tile (``free_var``); accumulation is either direct to the result or through a
-    heap-backed compact result tile. Each choice can be passed to
-    :func:`schedule_from_tuner_choice`.
+    Returns every combination of a strip width ``Nc`` from ``nc_values``, a panel
+    width ``Jc`` from ``jc_values``, a scope for packing the dense operand
+    (``panel_var`` or ``free_var``) and an accumulation mode (``"direct"`` into the
+    result, or ``"heap"`` through a heap-allocated tile of the result). Each choice
+    is a tuple ``("tileijk", (Nc, Jc, scope_var, accum))`` that
+    :func:`schedule_from_tuner_choice` turns into a :class:`Schedule`.
 
-    This helper only describes compiler schedules. It does not participate in the
-    production native selector, its persistent cache, or its learned-model features.
-    Duplicate widths are removed while preserving the caller's order.
+    These schedules are for the generated kernel. The tiling selector that
+    ``scorch.matmul`` uses (:func:`set_autotune`) does not read them, and they do
+    not touch its cache or its cost model.
+
+    Parameters
+    ----------
+    nc_values : iterable of int
+        Positive strip widths for the dense operand's columns. Repeated widths are
+        removed, keeping the first occurrence.
+    jc_values : iterable of int
+        Positive panel widths for the contracted index. Repeated widths are removed.
+    panel_var : str
+        Name of the contracted index, for example ``"j"`` in ``"ij,jk->ik"``.
+    free_var : str
+        Name of the dense operand's column index, for example ``"k"``. Must differ
+        from ``panel_var``.
+
+    Returns
+    -------
+    tuple of tuple
+        The choices, ``len(nc_values) * len(jc_values) * 4`` of them.
+
+    Raises
+    ------
+    TypeError
+        If a name is not a string or a width is not an integer.
+    ValueError
+        If a name is empty, the two names are equal, a list of widths is empty, or a
+        width is not positive.
+
+    Examples
+    --------
+    >>> import scorch
+    >>> space = scorch.compiler_schedule_search_space(
+    ...     [32, 64], [128], panel_var="j", free_var="k"
+    ... )
+    >>> len(space)
+    8
+    >>> space[0]
+    ('tileijk', (32, 128, 'j', 'direct'))
     """
     panel_var = _compiler_structural_name("panel_var", panel_var)
     free_var = _compiler_structural_name("free_var", free_var)
@@ -719,16 +771,58 @@ def schedule_from_tuner_choice(
     free_var: str,
     packed_operand: str,
 ) -> Optional[Schedule]:
-    """Translate a normalized tile-ijk tuner choice into a compiler schedule.
+    """Turn a tuner choice into a :class:`Schedule` for the generated kernel.
 
-    The structural names are deliberately required: the compiler owns the mapping
-    from tuner decisions to tensor accesses and index variables. The legacy
-    ``("tileijk", (Nc, Jc))`` form remains an alias for panel-scoped staging with
-    direct result accumulation. The compiler-only extended form is
-    ``("tileijk", (Nc, Jc, scope_var, accum))``, where ``scope_var`` must be the
-    supplied panel or free logical variable and ``accum`` is ``"direct"`` or
-    ``"heap"``. Non-tile-ijk choices have no compiler adapter yet and return
-    ``None``. This helper is opt-in and is not used by production dispatch.
+    A choice ``("tileijk", (Nc, Jc, scope_var, accum))``, as listed by
+    :func:`compiler_schedule_search_space`, becomes a schedule with loop order
+    ``row_var``, ``panel_var``, ``free_var``, parallel over ``row_var``, that tiles
+    ``free_var`` by ``Nc`` (outermost) and ``panel_var`` by ``Jc``, and packs the
+    operand ``packed_operand`` into strips ``Nc`` wide. The short form
+    ``("tileijk", (Nc, Jc))`` means ``scope_var=panel_var`` and ``accum="direct"``.
+    The choices ``("v2", None)`` and ``("tilej", Jc)`` name kernels of the tiling
+    selector that have no schedule here; they return ``None``. The tiling selector
+    that ``scorch.matmul`` uses does not call this function.
+
+    Parameters
+    ----------
+    choice : tuple
+        ``(kind, parameter)`` with ``kind`` one of ``"v2"``, ``"tilej"`` or
+        ``"tileijk"``.
+    row_var : str
+        Name of the result's row index, for example ``"i"``.
+    panel_var : str
+        Name of the contracted index, for example ``"j"``.
+    free_var : str
+        Name of the dense operand's column index, for example ``"k"``.
+    packed_operand : str
+        Name of the tensor whose strips are packed: the dense operand.
+
+    Returns
+    -------
+    Schedule or None
+        The schedule, or ``None`` for a ``"v2"`` or ``"tilej"`` choice.
+
+    Raises
+    ------
+    TypeError
+        If ``choice`` or one of its fields has the wrong type.
+    ValueError
+        If the names are not distinct, ``kind`` is unknown, or a width, scope or
+        accumulation mode is invalid.
+
+    Examples
+    --------
+    >>> import scorch
+    >>> choice = ("tileijk", (32, 128, "j", "direct"))
+    >>> schedule = scorch.schedule_from_tuner_choice(
+    ...     choice, row_var="i", panel_var="j", free_var="k", packed_operand="B"
+    ... )
+    >>> type(schedule).__name__
+    'Schedule'
+    >>> print(scorch.schedule_from_tuner_choice(
+    ...     ("v2", None), row_var="i", panel_var="j", free_var="k", packed_operand="B"
+    ... ))
+    None
     """
     structural_names = {
         "row_var": row_var,
@@ -988,17 +1082,18 @@ def _persist_put(sig: tuple, kind: str, param, baseline_tag: str = "v2") -> None
 
 
 def clear_autotune_cache() -> None:
-    """Wipe the persistent on-disk autotune cache used by the ``"max"`` level.
+    """Delete the file of kernel choices that the ``"max"`` autotune level writes.
 
-    The ``"max"`` level records each measured SpMM probe winner in a per-machine
-    JSON cache (by default under ``$XDG_CACHE_HOME/scorch/autotune.json``) so the
-    search is paid only once per machine. This deletes that file and resets the
-    in-memory copy, forcing the next ``"max"`` dispatch to re-probe.
+    The ``"max"`` level stores the kernel it chose for each shape in a JSON file,
+    keyed by machine, so that later processes do not time the kernels again. The file
+    is ``$XDG_CACHE_HOME/scorch/autotune.json`` (``~/.cache/scorch/autotune.json``
+    when ``XDG_CACHE_HOME`` is unset), or the path in the ``SCORCH_AUTOTUNE_CACHE``
+    environment variable. This function deletes the file and the copy read into
+    memory. Choices already made in this process stay in memory and are reused; a
+    shape not yet seen in this process, and every shape in a new process, is timed
+    again. Compiled kernels are not affected.
 
-    Best-effort: a missing cache file is fine and any I/O error is swallowed so a
-    failed wipe never breaks a matmul. It does **not** clear the in-process
-    per-shape decision memo (that lives for the process lifetime) nor the
-    compiled ``.so`` kernel cache.
+    A missing file is not an error, and other errors from the deletion are ignored.
 
     Returns
     -------
@@ -1006,7 +1101,7 @@ def clear_autotune_cache() -> None:
 
     See Also
     --------
-    set_autotune : Select the ``"max"`` level that writes this cache.
+    set_autotune : Select the ``"max"`` level.
 
     Examples
     --------

@@ -1,46 +1,32 @@
 # SDDMM: sampled dense-dense product
 
-**SDDMM** (Sampled Dense-Dense Matrix Multiplication) evaluates a dense
-matrix product *only* at the nonzero positions of a sparse mask. It is the
-workhorse behind graph attention, factorization-machine scoring, and the
-similarity step of many self-supervised losses — anywhere you need
-`A @ B` but only care about a handful of its entries.
+SDDMM (sampled dense-dense matrix multiplication) computes a product of two dense
+matrices only at the nonzero positions of a sparse matrix, and scales each
+computed entry by the sparse matrix's value there. Dot-product attention
+restricted to a sparse mask computes its scores this way. Scorch expresses SDDMM
+as one {func}`~scorch.einsum` call.
 
-Formally, given a sparse pattern `S` and dense factors `A`, `B`:
+## Definition
 
-$$\text{Out}[i,j] = S[i,j] \cdot (A B)[i,j], \qquad \text{only where } S[i,j] \neq 0.$$
+Given a sparse matrix $S \in \mathbb{R}^{M \times N}$ and dense matrices
+$A \in \mathbb{R}^{M \times K}$ and $B \in \mathbb{R}^{K \times N}$,
 
-The output keeps `S`'s sparsity. Because you never materialize the full dense
-product `A @ B` — you evaluate it at the (typically few) sampled positions — the
-work scales with `nnz(S)` rather than `M·N`. Scorch expresses this as a single
-{func}`~scorch.einsum`.
+$$ C_{ij} = S_{ij} \sum_{k} A_{ik}\, B_{kj}. $$
 
-## The one-liner
+$C$ has the sparsity pattern of $S$, and only the entries at nonzeros of $S$ are
+computed, so the work is $\mathrm{nnz}(S) \cdot K$ multiply-adds where the full
+product $AB$ takes $MNK$. When $S$ holds only ones, $C$ is $AB$ restricted to the
+pattern of $S$.
 
-The kernel benchmark in `examples/kernels/sddmm.py` samples a **rank-1** product
-(`A` is `[M, 1]`, `B` is `[1, N]`) at the pattern of a COO matrix `S`. The Scorch
-call is one line:
+In einsum notation this is `"ij,ik,kj->ij"`: `S` is indexed by `ij`, `A` by
+`ik` and `B` by `kj`. The index `k` does not appear in the output, so it is
+summed over.
 
-```python
-result = scorch.einsum("ij,ik,kj->ij", S, A, B)
-```
+## Example
 
-Read the einsum string operand-by-operand: `S` is `ij` (the sparse mask and the
-output support), `A` is `ik`, `B` is `kj`, and the output is `ij`. The `k` index
-is contracted; the sparse operand `S` on the left of `->ij` restricts which `(i,
-j)` positions are ever computed. This is the defining move of a sampled product:
-the sparse pattern gates the dense contraction.
-
-:::{note}
-Scorch's `einsum` requires an **explicit** `->` and output spec. There is no
-implicit-output mode — always write the full `"...->ij"` form.
-:::
-
-## A complete, verified example
-
-Here is the smallest correct SDDMM you can paste and run. It builds a `[3, 4]`
-COO pattern, samples a rank-1 dense product, and checks the result against a
-PyTorch reference that computes the full product and masks it.
+`examples/kernels/sddmm.py` samples a rank-1 product ($K = 1$) at the nonzeros
+of a COO matrix. The same computation on a `[3, 4]` matrix with four nonzeros,
+checked against a PyTorch reference that computes the full product and masks it:
 
 ```python
 import torch
@@ -48,118 +34,82 @@ import scorch
 
 torch.manual_seed(0)
 
-# Sparse pattern S as COO [3 x 4] — four sampled positions.
 idx = torch.tensor([[0, 1, 2, 2],
                     [1, 3, 0, 3]])
-val = torch.tensor([1.0, 1.0, 1.0, 1.0])
-S = torch.sparse_coo_tensor(idx, val, (3, 4)).coalesce()
+S = torch.sparse_coo_tensor(idx, torch.ones(4), (3, 4)).coalesce()   # PyTorch COO
 
-A = torch.rand(3, 1, dtype=torch.float32)   # [M, 1]
-B = torch.rand(1, 4, dtype=torch.float32)   # [1, N]
+A = torch.rand(3, 1)                         # M x K
+B = torch.rand(1, 4)                         # K x N
 
-out = scorch.einsum("ij,ik,kj->ij", S, A, B)
+C = scorch.einsum("ij,ik,kj->ij", S, A, B)
+print(type(C).__name__, C.format)            # STensor o,o
 
-# torch reference: form the full product, then mask by S's pattern.
-ref = torch.mul(S, torch.matmul(A, B)).coalesce()
-
-out_dense = out.to_dense().to_torch() if hasattr(out, "to_dense") else out
-assert torch.allclose(out_dense, ref.to_dense(), atol=1e-3, rtol=1e-3)
-print("SDDMM OK")
+ref = torch.mul(S, torch.matmul(A, B)).to_dense()
+assert torch.allclose(C.to_dense().to_torch(), ref, atol=1e-3, rtol=1e-3)
 ```
 
-The result comes back as an {class}`~scorch.STensor`; call `.to_dense().to_torch()`
-(or `.to_torch()`) to compare it against a dense torch tensor.
+`einsum` returns an {class}`~scorch.STensor`; for this pattern its format is COO
+(`o,o`). `.to_dense().to_torch()` converts it to a dense `torch.Tensor`.
+`einsum` needs an explicit output, written after `->`.
 
-:::{note}
-The `atol=rtol=1e-3` tolerance is Scorch's project-wide correctness convention —
-every kernel is validated against a PyTorch reference at that precision, and your
-own SDDMM code should follow the same pattern rather than hard-coding expected
-values. Here the reference `torch.mul(S, A @ B)` deliberately computes the *whole*
-dense product and throws most of it away; Scorch does the same math but only at
-`S`'s nonzeros.
-:::
+## The hand-written kernel
 
-`S` above is a 0/1 mask, so `Out` equals the sampled product itself. If `S`
-carries real weights, each sampled entry is additionally scaled by `S[i,j]` — the
-$S[i,j]\cdot$ factor in the definition — which is exactly what you want for a
-weighted-attention or weighted-similarity score.
+`einsum` has one hand-written SDDMM kernel. It runs when the expression string
+equals `"ij,ik,jk->ij"` (other index letters do not match), `S` is a `float32`
+COO matrix, and the other two operands are dense, all three in their default mode
+order. In that form the second factor is
+stored as $N \times K$, the transpose of $B$ above, and the kernel reads row $i$
+of `A` and row $j$ of the second factor as contiguous arrays. Every other SDDMM,
+including the `"ij,ik,kj->ij"` form above, is compiled on its first call.
 
-## Two index orders: `kj` vs `jk`
+With $F$ for the second dense factor:
 
-There is a subtlety worth pinning down. The example above uses the index order
-`"ij,ik,kj->ij"`, where the second dense factor `B` is `[k, j]`. Scorch also ships
-a **prebuilt fast-path** SDDMM kernel (`sddmm_coo_float_prebuilt`) that fires for
-the *transposed* order `"ij,ik,jk->ij"` — where `B` is `[j, k]` — with a COO `S`
-and `float32` `A`, `B`.
-
-The two are the same mathematics with `B` laid out differently:
-
-| einsum string | `A` shape | `B` shape | product at `(i,j)` |
+| Expression | `A` shape | $F$ shape | Value at a nonzero $(i, j)$ of `S` |
 |---|---|---|---|
-| `"ij,ik,kj->ij"` | `[M, r]` | `[r, N]` | $\sum_k A[i,k]\,B[k,j]$ |
-| `"ij,ik,jk->ij"` | `[M, r]` | `[N, r]` | $\sum_k A[i,k]\,B[j,k]$ |
-
-In the `jk` form both dense factors are indexed by their *row* (`i` for `A`, `j`
-for `B`) and share the contraction index `k` in the last position — the
-row-major, cache-friendly layout the prebuilt kernel is written for. To hit it,
-transpose your second factor so it is `[N, r]` instead of `[r, N]`:
+| `"ij,ik,kj->ij"` | `[M, K]` | `[K, N]` | $S_{ij} \sum_k A_{ik} F_{kj}$ |
+| `"ij,ik,jk->ij"` | `[M, K]` | `[N, K]` | $S_{ij} \sum_k A_{ik} F_{jk}$ |
 
 ```python
-import torch
-import scorch
-
 torch.manual_seed(1)
 
-idx = torch.tensor([[0, 1, 2, 2],
-                    [1, 3, 0, 3]])
-val = torch.tensor([1.0, 1.0, 1.0, 1.0])
-S = torch.sparse_coo_tensor(idx, val, (3, 4)).coalesce()
+A = torch.rand(3, 3)                          # M x K
+Bt = torch.rand(4, 3)                         # N x K
 
-r = 3
-A = torch.rand(3, r, dtype=torch.float32)   # [M, r]
-B = torch.rand(4, r, dtype=torch.float32)   # [N, r]  (note: N rows, r cols)
-
-# Prebuilt fast-path order: B is [j, k], contraction k is last on both factors.
-out = scorch.einsum("ij,ik,jk->ij", S, A, B)
-
-# torch reference: mask the full A @ B.T by S.
-ref = torch.mul(S, torch.matmul(A, B.t())).coalesce()
-
-out_dense = out.to_dense().to_torch() if hasattr(out, "to_dense") else out
-assert torch.allclose(out_dense, ref.to_dense(), atol=1e-3, rtol=1e-3)
-print("SDDMM (jk fast-path) OK")
+C = scorch.einsum("ij,ik,jk->ij", S, A, Bt)   # hand-written kernel
+ref = torch.mul(S, torch.matmul(A, Bt.t())).to_dense()
+assert torch.allclose(C.to_dense().to_torch(), ref, atol=1e-3, rtol=1e-3)
 ```
 
 :::{warning}
-The index letters are load-bearing. `"ij,ik,kj->ij"` and `"ij,ik,jk->ij"` compute
-the same values **only if you also transpose `B`** — `[r, N]` for `kj` versus
-`[N, r]` for `jk`. Mixing the string with the wrong `B` shape either errors on the
-dimension mismatch or silently computes a different contraction. Match the string
-to the layout, and verify against `torch.mul(S, A @ B)` (or `A @ B.T`) whenever you
-switch orders.
+The index letters decide which mode of the second factor is summed over. With
+`"ij,ik,kj->ij"` it must be `[K, N]`, and with `"ij,ik,jk->ij"` it must be
+`[N, K]`. A factor whose extents do not match is refused with
+`IndexExtentMismatchError`. When $K = N$ both shapes are accepted, and unless the
+factor is symmetric the two expressions give different values, so check against
+`torch.mul(S, A @ B)` or
+`torch.mul(S, A @ B.T)` after switching forms.
 :::
 
-Both orders produce the same result — the reference check passes for each — so the
-choice is purely about performance. Prefer the `jk` order with `float32` factors
-and a COO `S` when you want the hand-tuned kernel; the general `kj` form goes
-through the JIT-generated codegen path and works for any dtype and layout.
+`einsum(..., use_cache=False)` skips the hand-written kernel and runs the
+compiled one.
 
-## The full benchmark
+## The SuiteSparse benchmark
 
-`examples/kernels/sddmm.py` runs this same operation across the SuiteSparse
-Matrix Collection — loading each matrix as COO, sampling a rank-1 product, timing
-Scorch against the `torch.mul(S, A @ B)` baseline, and plotting runtime versus
-nonzero count. It filters to matrices with `max(rows, cols) < 800000`. See that
-script for the reproducible benchmark harness; the distilled snippets above are
-the minimal correct programs that exercise the same API.
+`examples/kernels/sddmm.py` loads the SuiteSparse matrices with
+`max(rows, cols) < 800000` as PyTorch COO tensors and samples a rank-1 product
+(`A` is `[M, 1]`, `B` is `[1, N]`). It times
+`scorch.einsum("ij,ik,kj->ij", S, A, B)` against
+`torch.mul(S, torch.matmul(A, B))`, 10 calls each, writes
+`sddmm_benchmark_results.csv`, and saves a plot of runtime against the number of
+nonzeros to `sddmm_benchmark_plot.pdf`. It uses the `"ij,ik,kj->ij"` form, so
+Scorch runs a compiled kernel. The matrices and the extra packages are the same as
+for the {doc}`SpMV benchmark </tutorials/spmv>`.
 
 ## See also
 
-- {doc}`Operations </user_guide/operations>` — the full reference for
-  {func}`~scorch.matmul` and {func}`~scorch.einsum`, including output-format
-  control and the sparse-operand dispatch rules that decide when a prebuilt kernel
-  versus the JIT path fires.
-- {doc}`SpMM </tutorials/spmm>` — the sparse × dense product, Scorch's flagship
-  kernel and the closest cousin of SDDMM.
-- {doc}`SpGEMM </tutorials/spgemm>` — sparse × sparse, when both operands carry a
-  pattern.
+- {doc}`Operations </user_guide/operations>`: {func}`~scorch.matmul` and
+  {func}`~scorch.einsum`, including output formats.
+- {doc}`SpMM </tutorials/spmm>`: sparse × dense.
+- {doc}`SpGEMM </tutorials/spgemm>`: sparse × sparse.
+- {doc}`Sparse transformer </tutorials/sparse_transformer>`: attention scores
+  computed at the positions of a sparse mask.

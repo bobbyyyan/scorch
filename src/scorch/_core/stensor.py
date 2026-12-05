@@ -1306,83 +1306,77 @@ def _refuse_unlike_kept(key: tuple, kept: Any, built: Any) -> None:
 
 
 class STensor:
-    """A sparse tensor stored in a custom, per-mode layout.
+    """A tensor stored in a per-mode format: Scorch's sparse tensor type.
 
-    ``STensor`` is Scorch's user-facing sparse tensor. It is a thin *logical*
-    handle: one immutable :class:`~scorch.TensorMetadata` owns its name,
-    dtype, device, and :class:`~scorch.TensorLayout`; numeric payload and
-    structural indices live in a validated
-    :class:`~scorch.SparseStorage`. The layout's
-    :class:`~scorch.TensorFormat` has one
-    :class:`~scorch.LevelType` per physical mode (dense, compressed, or
-    coordinate).
+    An ``STensor`` holds a name, a dtype, a shape, a :class:`TensorFormat` with one
+    level type per stored mode (dense, compressed or coordinate), the index arrays of
+    each level, and a flat tensor of stored values. Build one from a PyTorch tensor
+    with :meth:`from_torch`, :meth:`from_csr` or :meth:`from_coo`, or from explicit
+    index arrays with :meth:`from_components`. The four are also available as
+    ``scorch.from_torch``, ``scorch.from_csr``, ``scorch.from_coo`` and
+    ``scorch.from_components``. :meth:`to_torch` returns a dense ``torch.Tensor``.
 
-    Users almost never construct an ``STensor`` directly. Build one from a torch
-    tensor with the factories :meth:`from_torch`, :meth:`from_csr`, or
-    :meth:`from_coo` (also re-exported at module scope as ``scorch.from_torch``,
-    ``scorch.from_csr``, ``scorch.from_coo``), or use
-    ``scorch.from_components`` for explicit storage. Exit back to PyTorch with
-    :meth:`to_torch`. Matmul is the top-level function ``scorch.matmul(a, b)`` /
-    ``scorch.einsum(...)`` — ``STensor`` deliberately defines no ``__matmul__``,
-    so ``a @ b`` will not work.
+    ``STensor`` defines no ``@`` operator: call ``scorch.matmul(a, b)`` or
+    ``scorch.einsum``. ``a + b`` adds two tensors of the same shape elementwise;
+    ``a * b`` raises ``NotImplementedError``.
 
     Notes
     -----
-    This is a plain Python class, not an ``nn.Module``. Because the payload lives
-    in ``self._storage`` and never as a direct tensor attribute, ``nn.Module``
-    registered nothing useful — it only added per-instance
-    ``__init__``/``__setattr__``/``isinstance`` overhead that dominated matmul
-    latency on small matrices. STensors are transient data, are never registered
-    as submodules, and carry no autograd, so dropping ``nn.Module`` is
-    behaviour-preserving. ``requires_grad`` is stored but inert (no autograd).
+    The values can take part in autograd. ``A.requires_grad_()`` makes them a leaf,
+    and after ``backward`` the gradient ``A.grad`` is an ``STensor`` with ``A``'s
+    index arrays. Gradients flow through :func:`matmul` for sparse x dense products.
 
-    Scorch is a CPU compiler library. ``repr(stensor)`` is uninformative (it
-    always prints ``"Tensor"``); inspect a tensor via :attr:`shape`,
-    ``str(x.format)`` (e.g. ``"d,s"``), :attr:`values`, and
-    ``x.index.mode_indices`` instead.
+    ``repr`` and ``str`` print ``Tensor``. Inspect a tensor through :attr:`shape`,
+    :attr:`format`, :attr:`values` and ``index.mode_indices``.
 
-    **Index arrays must not change after construction.** :meth:`from_torch`,
-    :meth:`from_csr` and :meth:`from_coo` given a torch sparse tensor keep that
-    tensor's own index arrays rather than copying them, as torch itself does
-    (``torch.sparse_csr_tensor(crow, col, values)`` keeps ``crow`` and ``col``);
-    ``scorch.from_components``, and :meth:`from_coo` given raw arrays, copy them,
-    and a torch COO tensor flagged coalesced whose coordinates are out of order is
-    sorted into arrays of Scorch's own.
-    Scorch sees a write that moves PyTorch's version counter (``tensor._version``):
-    an in-place torch operation on the array, on a view of it, or through the
-    accessors of the torch sparse tensor the STensor was built from. The next call
-    re-checks the indices, and a call plan cached before the write is not used.
-    Scorch cannot see a write that moves no counter it holds:
+    **Index arrays must not change after construction.** Given a torch sparse
+    tensor, :meth:`from_torch`, :meth:`from_csr` and :meth:`from_coo` keep that
+    tensor's index arrays without copying them, as
+    ``torch.sparse_csr_tensor(crow, col, values)`` keeps ``crow`` and ``col``.
+    :meth:`from_components`, and :meth:`from_coo` given raw arrays, copy them; a
+    torch COO tensor marked coalesced whose coordinates are out of order is sorted
+    into new arrays.
 
-    - a write made inside ``torch.inference_mode()``, whose tensors have no version
-      counter (re-checking there would put an O(nnz) scan back on every inference
-      call);
-    - a write through another tensor that aliases the array's memory with a counter
-      of its own: one made with ``.data`` or ``set_()``, a numpy array
-      (``.numpy()``, ``torch.from_numpy``), or a raw pointer;
+    Scorch detects a write that changes PyTorch's version counter
+    (``tensor._version``): an in-place torch operation on an index array, on a view
+    of it, or through the accessors of the torch sparse tensor the ``STensor`` was
+    built from. The next call checks the indices again, and a call plan cached before
+    the write is not used. Scorch does not detect a write that changes no version
+    counter it holds:
+
+    - a write inside ``torch.inference_mode()``, whose tensors have no version
+      counter;
+    - a write through another tensor that shares the array's memory and has its own
+      counter: one made with ``.data`` or ``set_()``, through a NumPy array
+      (``.numpy()``, ``torch.from_numpy``), or through a raw pointer;
     - a write through the accessors (``crow_indices()``, ``col_indices()``,
       ``indices()``) of a different torch sparse tensor built on the same arrays.
 
     After such a write a result can be wrong. Kernels read int32 index arrays in
-    place, so a bad int32 index written this way can make a kernel read out of
-    bounds; int64 index arrays are read through an int32 copy Scorch has checked and
-    owns, so the result is stale instead. To change a structure, build a new tensor.
+    place, so an invalid int32 index written this way can make a kernel read out of
+    bounds; int64 index arrays are read through a checked int32 copy that Scorch
+    owns, so the result is stale instead. To change the structure, build a new
+    tensor.
 
     Examples
     --------
     >>> import torch
     >>> import scorch
-    >>> t = torch.arange(12, dtype=torch.float32).reshape(3, 4)
-    >>> a = scorch.from_torch(t, "A")     # dense STensor, format "d,d"
+    >>> t = torch.tensor([[1., 0., 2.], [0., 3., 0.]])
+    >>> a = scorch.from_torch(t, "A").to_sparse("ds")   # CSR
+    >>> print(a.format)
+    d,s
     >>> a.shape
-    (3, 4)
+    (2, 3)
+    >>> a.values
+    tensor([1., 2., 3.])
     >>> torch.equal(a.to_torch(), t)
     True
 
     See Also
     --------
-    from_torch : Build an STensor from a dense/COO/CSR torch tensor.
-    to_torch : Materialize back to a dense ``torch.Tensor``.
+    from_torch : Build an ``STensor`` from a dense, COO, CSR or CSC tensor.
+    to_torch : Convert back to a dense ``torch.Tensor``.
     """
 
     _metadata: TensorMetadata
@@ -1701,7 +1695,7 @@ class STensor:
         return copied
 
     def insert(self, indices, values):
-        """Insert values into the tensor.
+        """Insert values into the tensor (not implemented).
 
         Parameters
         ----------
@@ -1713,7 +1707,8 @@ class STensor:
         Raises
         ------
         NotImplementedError
-            Always. Build a new tensor with a factory instead.
+            Always. Build a new tensor with :meth:`from_components` or another
+            constructor instead.
         """
         raise ScorchNotImplementedError(
             "STensor insertion is not implemented", code="stensor_insert_unsupported"
@@ -1725,15 +1720,13 @@ class STensor:
 
     @property
     def has_index(self) -> bool:
-        """Whether the tensor's storage carries a sparsity index.
+        """Whether the storage holds an index (format and index arrays).
 
         Returns
         -------
         bool
-            ``True`` if the underlying storage has a
-            :class:`~scorch.TensorIndex` (format + coordinates),
-            ``False`` for a value-only storage. Delegates to
-            ``self.storage.has_index``.
+            ``self.storage.has_index``: ``True`` when the storage has a
+            ``TensorIndex``, ``False`` when it holds values only.
         """
         return self.storage.has_index
 
@@ -1744,11 +1737,7 @@ class STensor:
         Returns
         -------
         str
-            The name assigned at construction (the factories default it to
-            ``"tensor"``).
-
-        Runtime tensors always have a validated non-empty name; factories use
-        ``"tensor"`` when none is supplied.
+            A non-empty name. The constructors use ``"tensor"`` when none is given.
         """
         return self._metadata.name
 
@@ -1764,17 +1753,15 @@ class STensor:
 
     @property
     def values(self) -> torch.Tensor:
-        """The flat 1-D tensor of stored (nonzero) values.
+        """The stored values, as a 1-D tensor in storage order.
 
         Returns
         -------
         torch.Tensor
-            A 1-D tensor holding every stored value in physical order — the
-            entire numeric payload. For a dense tensor this is the row-major
-            flattening; for CSR/COO it is the ``nnz`` nonzeros. When the values
-            require grad it is the tensor autograd tracks for them, as torch's
-            ``values()`` is, so a computation on it is differentiated; otherwise
-            it is ``self.storage.value``, which has no history.
+            Every stored value: the row-major flattening for a dense tensor, the ``nnz``
+            stored values for CSR or COO. When the values require grad this is the
+            tensor autograd tracks, as torch's ``values()`` is, so computations on it
+            are recorded. Otherwise it is ``self.storage.value``, which has no history.
         """
         values = self.__dict__.get(_AUTOGRAD_VALUES)
         if values is not None:
@@ -1817,15 +1804,14 @@ class STensor:
 
     @property
     def index(self) -> TensorIndex:
-        """The sparsity index (format plus coordinate arrays).
+        """The index of the tensor: format, index arrays and mode order.
 
         Returns
         -------
         TensorIndex
-            The :class:`~scorch.TensorIndex` describing structure: the
-            :class:`~scorch.TensorFormat`, the ``mode_indices``
-            (e.g. CSR ``[[], [crow, col]]`` or COO ``[[row], [col]]``), and the
-            ``mode_order`` permutation. Equivalent to ``self.storage.index``.
+            Holds the :class:`TensorFormat`, the ``mode_indices`` (for example CSR
+            ``[[], [crow, col]]``, COO ``[[row], [col]]``) and the ``mode_order``.
+            Equal to ``self.storage.index``.
         """
         return self.storage.index
 
@@ -1835,40 +1821,36 @@ class STensor:
 
     @property
     def format(self) -> TensorFormat:
-        """The per-mode storage format.
+        """The storage format.
 
         Returns
         -------
         TensorFormat
-            The :class:`~scorch.TensorFormat`, one
-            :class:`~scorch.LevelType` per mode. ``str(fmt)`` renders a
-            comma-joined level string, e.g. ``"d,d"`` (dense), ``"d,s"`` (CSR),
-            or ``"o,o"`` (COO).
-
-        Runtime tensors always have a format whose rank matches their layout.
+            One level type per stored mode. ``str`` of it joins the levels with commas:
+            ``"d,d"`` (dense), ``"d,s"`` (CSR), ``"s,s"`` (DCSR), ``"o,o"`` (COO).
         """
         return self.layout.format
 
     @property
     def storage(self) -> SparseStorage:
-        """The physical storage container.
+        """The storage object that holds the values and index arrays.
 
         Returns
         -------
         SparseStorage
-            The frozen :class:`~scorch.SparseStorage` holding flat
-            values, index arrays, and the canonical layout.
+            The immutable storage: flat values, index arrays and layout.
         """
         return self._storage
 
     @property
     def dtype(self):
-        """The authoritative component dtype.
+        """Dtype of the stored values.
 
         Returns
         -------
         torch.dtype
-            The metadata dtype, cross-validated against stored values.
+            The dtype recorded in the tensor's metadata, checked against the values
+            tensor.
         """
         return self._metadata.dtype
 
@@ -2003,13 +1985,13 @@ class STensor:
 
     @property
     def shape(self) -> Tuple[int, ...]:
-        """The current physical shape (retained for API compatibility).
+        """Extents of the stored modes, in storage order.
 
         Returns
         -------
         tuple of int
-            Extents in physical storage-level order. Use
-            :attr:`logical_shape` for the original logical axis order.
+            The stored shape. After :meth:`change_mode_order` it differs from the
+            logical shape, which :attr:`logical_shape` returns.
         """
         # Compatibility: historically ``shape`` is the current physical shape.  Read
         # from the metadata the ``layout`` property returns, without calling it: every
@@ -2027,13 +2009,19 @@ class STensor:
         return self.__str__()
 
     def validate(self) -> None:
-        """Validate the tensor's internal consistency.
+        """Check that the tensor's metadata and index arrays are consistent.
 
-        Re-runs metadata/storage agreement and sparse storage invariant checks.
-        Returns ``None`` when the tensor is valid and raises a Scorch domain
-        exception otherwise. The structural checks are re-run in full, not taken
-        from the verdict the storage already carries -- an explicit call asks for
-        the work to be done.
+        Runs every structural check again, including those already recorded as passed
+        when the tensor was built.
+
+        Returns
+        -------
+        None
+
+        Raises
+        ------
+        TensorValidationError
+            If a check fails (a subclass of this error names the problem).
         """
         self._set_state(self._metadata, self._storage, recheck_storage=True)
 
@@ -2082,7 +2070,7 @@ class STensor:
         return self.copy()
 
     def dim(self):
-        """Number of tensor dimensions (order).
+        """Number of modes (the tensor's order).
 
         Returns
         -------
@@ -2091,7 +2079,7 @@ class STensor:
 
         Notes
         -----
-        ``STensor`` has no ``.ndim`` property; use this method instead.
+        ``STensor`` has no ``ndim`` attribute.
         """
         # ``len(self.shape)``, read as ``shape`` reads it, so one frame and not three.
         return len(self._metadata.layout.physical_shape)
@@ -2275,21 +2263,20 @@ class STensor:
         raise ScorchNotImplementedError(code="stensor_multiply_unsupported")
 
     def copy(self) -> STensor:
-        """Return a deep copy of the tensor.
+        """Return a copy that shares no arrays with this tensor.
 
-        Duplicates the storage: the values tensor is cloned and every index
-        array is cloned and detached, so the copy shares no state with the
-        original. Name and shape are preserved.
+        The values and every index array are cloned; the name, format and shape are
+        kept. :meth:`clone` does the same.
 
         Returns
         -------
         STensor
-            An independent copy.
+            The copy.
 
-        :meth:`clone` is an alias for this operation.
-
-        Values that require grad are copied as torch's ``clone`` copies them: in grad
-        mode the copy's values are recorded as a function of these.
+        Notes
+        -----
+        Values that require grad are copied as ``torch.Tensor.clone`` copies them: in
+        grad mode the copy's values are recorded as a function of these.
         """
         if _AUTOGRAD_VALUES in self.__dict__:
             return _grad.converted(self, STensor.copy, (), {}, identity=True)
@@ -2360,11 +2347,56 @@ class STensor:
         index_dtype: Optional[torch.dtype] = None,
         requires_grad: bool = False,
     ) -> STensor:
-        """Build a fully validated runtime tensor from explicit components.
+        """Build an ``STensor`` from a format, index arrays and values.
 
-        ``shape`` and ``mode_order`` describe physical storage. The constructor
-        derives logical shape, validates format rank and permutation, then checks
-        all dense/COO/compressed storage invariants before returning.
+        The arrays are checked against the format and shape before the tensor is
+        returned: the offsets of each compressed level, the range of every coordinate,
+        and the number of values.
+
+        Parameters
+        ----------
+        shape : sequence of int
+            Extents of the stored modes, in storage order.
+        tensor_format : TensorFormat, str or list of str
+            One level type per stored mode, for example ``"ds"``.
+        mode_indices : sequence of sequence of torch.Tensor
+            The index arrays of each level, outermost first: ``[]`` for a dense level,
+            ``[pos, crd]`` for a compressed level, ``[crd]`` for a coordinate level.
+            CSR is ``[[], [crow, col]]`` and COO is ``[[row], [col]]``.
+        values : torch.Tensor
+            The stored values, in storage order.
+        name : str, optional
+            Name of the tensor. Defaults to ``"tensor"``.
+        mode_order : sequence of int, optional
+            Which logical mode each stored mode holds. Defaults to the identity.
+        index_dtype : torch.dtype, optional
+            Dtype of the stored index arrays.
+        requires_grad : bool, default False
+            Make the values an autograd leaf.
+
+        Returns
+        -------
+        STensor
+            The tensor. Its index arrays are copies of ``mode_indices``.
+
+        Raises
+        ------
+        TensorValidationError
+            If the arrays do not form a valid tensor of the given format and shape (a
+            subclass of this error names the problem).
+
+        Examples
+        --------
+        >>> import torch
+        >>> import scorch
+        >>> crow = torch.tensor([0, 2, 2, 3])
+        >>> col = torch.tensor([0, 2, 1])
+        >>> val = torch.tensor([1., 2., 3.])
+        >>> A = scorch.from_components((3, 3), "ds", [[], [crow, col]], val, name="A")
+        >>> A.to_torch()
+        tensor([[1., 0., 2.],
+                [0., 0., 0.],
+                [0., 3., 0.]])
         """
         if isinstance(shape, (str, bytes)) or not isinstance(shape, Sequence):
             raise TensorTypeError(
@@ -2389,36 +2421,32 @@ class STensor:
         csr_matrix: torch.Tensor,
         name: Optional[str] = None,
     ) -> STensor:
-        """Create an STensor from a PyTorch CSR matrix.
+        """Build a CSR ``STensor`` from a PyTorch CSR matrix.
 
-        Wraps a 2-D ``torch.sparse_csr`` tensor as a Scorch tensor with the
-        canonical CSR layout: format ``"d,s"`` (dense rows, compressed cols),
-        ``mode_indices = [[], [crow_indices, col_indices]]``, and the CSR values
-        as the flat payload. The index arrays and the values are the input's own,
-        not copies, exactly as torch's sparse constructors share the arrays they are
-        given: a later write to the input's indices is a write to this tensor's.
-        Nothing is silently cast.
+        The result has format ``"d,s"`` (dense rows, compressed columns), index
+        arrays ``index.mode_indices == [[], [crow_indices, col_indices]]`` and the CSR
+        values as its stored values. The index arrays and the values are the input's
+        own, not copies, as torch's sparse constructors share the arrays they are
+        given: a later write to the input's arrays is a write to this tensor's. No
+        dtype is converted.
 
         Parameters
         ----------
         csr_matrix : torch.Tensor
-            A 2-D sparse tensor in CSR format (``is_sparse_csr`` must be True).
+            A 2-D CSR tensor on the CPU.
         name : str, optional
-            Name for the tensor. Defaults to ``"tensor"``.
+            Name of the tensor. Defaults to ``"tensor"``.
 
         Returns
         -------
         STensor
-            A Scorch tensor in CSR (``"d,s"``) format.
+            A tensor in CSR format.
 
-        Raises a Scorch domain exception if the input is not a valid rank-2 CPU
-        CSR tensor.
-
-        Notes
-        -----
-        Unlike :meth:`from_torch`, this does not set an explicit ``mode_order``,
-        so the index uses the identity permutation. For n-D sparse data use
-        :meth:`from_coo`. Re-exported as ``scorch.from_csr``.
+        Raises
+        ------
+        TensorValidationError
+            If ``csr_matrix`` is not a valid 2-D CSR tensor on the CPU (a subclass of
+            this error names the problem).
 
         Examples
         --------
@@ -2426,15 +2454,15 @@ class STensor:
         >>> import scorch
         >>> dense = torch.tensor([[0., 2., 0.], [1., 0., 3.]])
         >>> a = scorch.from_csr(dense.to_sparse_csr(), "W")
-        >>> str(a.format)
-        'd,s'
+        >>> print(a.format)
+        d,s
         >>> torch.equal(a.to_torch(), dense)
         True
 
         See Also
         --------
-        from_torch : Auto-detects dense/COO/CSR inputs.
-        from_coo : Build from COO (arbitrary rank).
+        from_torch : Build from a dense, COO, CSR or CSC tensor.
+        from_coo : Build a COO tensor of any rank.
         """
         if not isinstance(csr_matrix, torch.Tensor):
             raise TensorTypeError(
@@ -2479,47 +2507,41 @@ class STensor:
         shape: Optional[Tuple[int, ...]] = None,
         name: Optional[str] = None,
     ) -> STensor:
-        """Create an STensor from COO data (arbitrary rank).
+        """Build a COO ``STensor`` of any rank.
 
-        Two calling conventions are supported:
-
-        1. Pass ``coo_matrix`` — a ``torch.sparse_coo_tensor``. It is coalesced
-           and its indices, values, and shape are read from it.
-        2. Pass ``indices``, ``values``, and ``shape`` directly to build COO
-           from raw arrays without a torch sparse tensor.
-
-        Every mode is stored as ``LevelType.COORDINATE`` (format ``"o,o,..."``)
-        with ``mode_indices[i] = [indices[i]]``. Works for any number of modes,
-        unlike :meth:`from_csr` (2-D only).
+        Takes either a torch COO tensor, ``coo_matrix``, or the three arrays
+        ``indices``, ``values`` and ``shape``. Every mode is stored as a coordinate
+        level (format ``"o,o,..."``), with ``index.mode_indices[i] == [indices[i]]``.
 
         Parameters
         ----------
         coo_matrix : torch.Tensor, optional
-            A sparse COO tensor. If given, ``indices``/``values``/``shape`` are
-            derived from it (after coalescing) and need not be passed.
+            A sparse COO tensor. It is coalesced, and its indices, values and shape are
+            read from it. Cannot be combined with ``indices``, ``values`` or ``shape``.
         indices : torch.Tensor, optional
-            Coordinate array of shape ``[ndim, nnz]``. Used when ``coo_matrix``
-            is not supplied.
+            Coordinates, of shape ``(ndim, nnz)``.
         values : torch.Tensor, optional
-            The ``nnz`` nonzero values, shape ``[nnz]``.
+            The ``nnz`` stored values.
         shape : tuple of int, optional
-            The logical shape. Required in the raw-arrays form.
+            The tensor's shape. Required with ``indices`` and ``values``.
         name : str, optional
-            Name for the tensor. Defaults to ``"tensor"``.
+            Name of the tensor. Defaults to ``"tensor"``.
 
         Returns
         -------
         STensor
-            A Scorch tensor in COO (``"o,o,..."``) format.
+            A tensor in COO format.
+
+        Raises
+        ------
+        RepeatedCoordinateError
+            If raw ``indices`` store one coordinate twice. A torch COO tensor's
+            repeated coordinates are summed, as torch defines them.
 
         Notes
         -----
-        The caller's indices are never mutated or narrowed. Raw COO input is
-        sorted into canonical int64 coordinates, and that dtype is recorded
-        by :attr:`layout`. Raw arrays that store one coordinate twice are
-        refused with :class:`~scorch.exceptions.RepeatedCoordinateError`; a torch
-        COO tensor's repeats are summed, as torch defines them. Re-exported as
-        ``scorch.from_coo``.
+        The caller's arrays are not modified. Raw coordinates are copied, sorted, and
+        stored as int64.
 
         Examples
         --------
@@ -2530,9 +2552,11 @@ class STensor:
         >>> coo = torch.sparse_coo_tensor(i, v, (2, 3)).coalesce()
         >>> a = scorch.from_coo(coo, name="S")
         >>> b = scorch.from_coo(indices=i, values=v, shape=(2, 3), name="S")
-        >>> str(a.format)
-        'o,o'
+        >>> print(a.format)
+        o,o
         >>> torch.equal(a.to_torch(), coo.to_dense())
+        True
+        >>> torch.equal(b.to_torch(), coo.to_dense())
         True
         """
         if coo_matrix is not None:
@@ -2688,66 +2712,47 @@ class STensor:
         name: Optional[str] = None,
         mode_order: Optional[List[int]] = None,
     ) -> STensor:
-        """Create an STensor from a ``torch.Tensor``, auto-detecting layout.
+        """Build an ``STensor`` from a ``torch.Tensor`` in a format set by its layout.
 
-        The primary constructor. Accepts a dense tensor, a ``torch.sparse_coo``
-        tensor, or a 2-D ``torch.sparse_csr`` or ``torch.sparse_csc`` tensor and
-        picks the Scorch format automatically:
+        The format follows the input's layout:
 
-        - **dense** input → every mode ``DENSE`` (format ``"d,d,..."``); values
-          are the row-major flattening.
-        - **sparse_coo** input → coalesced; every mode ``COORDINATE``
-          (format ``"o,o,..."``).
-        - **sparse_csr** input (2-D) → format ``"d,s"`` (canonical CSR).
-        - **sparse_csc** input (2-D) → format ``"d,s"`` over the storage order
-          ``[1, 0]``: the CSC arrays are the CSR arrays of the transpose, shared,
-          not copied. An explicit identity ``mode_order`` converts it to CSR (a
-          copy) instead.
+        - dense: every mode dense (``"d,d,..."``); the values are the row-major
+          flattening.
+        - ``torch.sparse_coo``: coalesced; every mode coordinate (``"o,o,..."``).
+        - ``torch.sparse_csr`` (2-D): CSR, format ``"d,s"``.
+        - ``torch.sparse_csc`` (2-D): format ``"d,s"`` in mode order ``[1, 0]``, that
+          is, the CSC arrays read as the CSR arrays of the transpose, shared without a
+          copy. An explicit ``mode_order=[0, 1]`` converts it to CSR (a copy).
 
-        The block layouts (``sparse_bsr``, ``sparse_bsc``) are refused with
-        ``torch_layout_unsupported``: scorch has no blocked levels yet.
-        ``matmul`` hands torch every product of two torch tensors with no COO
-        or CSR operand, so a block or CSC operand times a dense one is torch's
-        product, as it always was.
+        The block layouts ``torch.sparse_bsr`` and ``torch.sparse_bsc`` raise
+        ``TensorStorageError`` (code ``torch_layout_unsupported``).
 
         Parameters
         ----------
         tensor : torch.Tensor
-            The source tensor (dense, COO, CSR or CSC).
+            The source tensor: dense, COO, CSR or CSC.
         name : str, optional
-            Name for the tensor. Defaults to ``"tensor"``.
+            Name of the tensor. Defaults to ``"tensor"``.
         mode_order : list of int, optional
-            A permutation of the axes. If given, the input is first
-            ``tensor.permute(*mode_order)`` and the permutation is recorded on
-            the index (physical axis → logical axis), so :meth:`to_torch` can
-            invert it. Defaults to the identity order.
+            A permutation of the modes. The input is first permuted with
+            ``tensor.permute(*mode_order)`` and the permutation is recorded, so
+            :meth:`to_torch` returns the tensor in its original order. Defaults to the
+            identity.
 
         Returns
         -------
         STensor
-            A Scorch tensor whose format matches the input layout.
+            A tensor whose format matches the input's layout.
 
         Notes
         -----
-        ``mode_order`` is how Scorch represents a transposed/relaid-out operand
-        without recomputing; most tensors use the identity order.
-
-        A sparse input's index arrays are shared, not copied: the STensor keeps the
-        torch tensor's own compressed and plain index arrays (CSR, and CSC in its
-        natural order; a CSC input converted to CSR by an explicit identity
-        ``mode_order`` is a copy) or its ``indices`` (COO: the caller's arrays when
-        the input is coalesced with its coordinates in order, those of the coalesced
-        tensor torch makes when it is not coalesced, and a sorted copy of Scorch's
-        own when torch flags it coalesced although its coordinates are out of order,
-        as torch's ``permute`` leaves them when dimension 0 stays first; a
-        ``mode_order`` other than the identity reads torch's permute of the input,
-        whose indices are new arrays), as torch does. They must
-        not change afterwards except through in-place torch operations, which
-        Scorch sees and re-checks at the next call. A write that moves no version
-        counter -- inside ``torch.inference_mode()``, through ``.data``,
-        ``set_()``, numpy or a raw pointer -- is not seen and can give a wrong
-        result, or for int32 indices an out-of-bounds read. :class:`STensor`
-        states the whole contract.
+        A sparse input's index arrays are shared, not copied: the CSR (or CSC) row or
+        column offsets and indices, or the COO ``indices``. For COO input these are the
+        caller's arrays when the input is coalesced with its coordinates in order, and
+        the arrays of the coalesced tensor torch makes otherwise. A ``mode_order`` other
+        than the identity reads torch's permuted tensor, whose indices are new arrays.
+        The arrays must not change afterwards except through in-place torch operations,
+        which Scorch detects; :class:`STensor` describes the writes it cannot detect.
 
         Examples
         --------
@@ -2755,15 +2760,18 @@ class STensor:
         >>> import scorch
         >>> t = torch.arange(12, dtype=torch.float32).reshape(3, 4)
         >>> a = scorch.from_torch(t, "A")
-        >>> str(a.format)
-        'd,d'
-        >>> torch.equal(a.to_torch(), t)
+        >>> print(a.format)
+        d,d
+        >>> c = scorch.from_torch(t.to_sparse_csr(), "C")
+        >>> print(c.format)
+        d,s
+        >>> torch.equal(c.to_torch(), t)
         True
 
         See Also
         --------
-        from_csr : Build specifically from a CSR matrix.
-        from_coo : Build from COO indices/values.
+        from_csr : Build from a CSR matrix.
+        from_coo : Build from a COO tensor or from coordinate arrays.
         """
         if not isinstance(tensor, torch.Tensor):
             raise TensorTypeError(
@@ -2875,24 +2883,23 @@ class STensor:
         return _dense_from_torch(tensor, name, mode_order, rank)
 
     def to_torch(self, in_place=True) -> torch.Tensor:
-        """Materialize to a dense ``torch.Tensor`` (exit to PyTorch).
+        """Convert to a dense ``torch.Tensor``.
 
-        Densifies the tensor (via :meth:`to_dense`), casts the values back to
-        the logical :attr:`dtype`, reshapes to the tensor's shape, and — if the
-        tensor has a non-identity ``mode_order`` — permutes by the inverse
-        permutation so the result is returned in the original logical axis
-        order. The result is always a dense ``torch.Tensor``.
+        Densifies the tensor with :meth:`to_dense`, casts the values to :attr:`dtype`,
+        reshapes them to the tensor's shape and, for a non-identity mode order, permutes
+        the result back to the logical order. When the values require grad the result
+        is recorded by autograd.
 
         Parameters
         ----------
         in_place : bool, default True
-            Forwarded to :meth:`to_dense`. When ``True`` the underlying storage
-            may be replaced with the densified storage as a side effect.
+            Passed to :meth:`to_dense`. When ``True`` a sparse tensor's storage may be
+            replaced by the dense storage.
 
         Returns
         -------
         torch.Tensor
-            A dense tensor equal to the sparse tensor's contents.
+            A dense tensor with the same entries.
 
         Examples
         --------
@@ -2939,38 +2946,42 @@ class STensor:
         _compilation_context: Optional[CompilationContext] = None,
         _deferred_options: Optional["_DeferredOptions"] = None,
     ) -> STensor:
-        """Densify to an all-dense ``STensor`` (stays within Scorch).
+        """Convert to a dense ``STensor``.
 
-        Returns an ``STensor`` (not a ``torch.Tensor``) whose format is
-        all-``DENSE`` by default. If the tensor is already dense, returns
-        ``self`` (when ``in_place``) or a copy. Otherwise Scorch JIT-compiles a
-        C++ kernel to scatter the stored values into a dense buffer.
+        Returns an ``STensor`` whose levels are all dense. A tensor that is already
+        dense is returned as it is (``in_place=True``) or copied. Otherwise a kernel
+        that scatters the stored values into a dense array is compiled on the first
+        call for the format and cached.
 
         Parameters
         ----------
-        fmt : TensorFormat or str or list of str, optional
-            Target format (e.g. ``"dd"`` or ``["dense", "dense"]``), parsed via
-            ``parse_format``. If ``None`` the output is all-dense. Passing a
-            non-dense ``fmt`` here is an under-specified path — this method is
-            intended for densification.
+        fmt : TensorFormat, str or list of str, optional
+            Format of the result, for example ``"dd"``. Defaults to all dense.
         in_place : bool, default False
-            When ``True`` the densified storage replaces ``self._storage`` and
-            ``self`` is returned; otherwise a new ``STensor`` is returned.
+            When ``True``, the dense storage replaces this tensor's storage and the
+            tensor itself is returned. Otherwise a new ``STensor`` is returned.
 
         Returns
         -------
         STensor
-            A dense Scorch tensor.
-
-        Notes
-        -----
-        The first densification of a given shape/format incurs a C++ compile;
-        compiled kernels are cached. To exit to PyTorch use :meth:`to_torch`.
+            A dense tensor.
 
         See Also
         --------
-        to_sparse : The inverse (compress to a sparse format).
-        to_torch : Materialize to a dense ``torch.Tensor``.
+        to_sparse : Convert to a sparse format.
+        to_torch : Convert to a dense ``torch.Tensor``.
+
+        Examples
+        --------
+        >>> import torch
+        >>> import scorch
+        >>> t = torch.tensor([[0., 5.], [6., 0.]])
+        >>> a = scorch.from_torch(t, "A").to_sparse("ds")
+        >>> d = a.to_dense()
+        >>> print(d.format)
+        d,d
+        >>> d.values
+        tensor([0., 5., 6., 0.])
         """
 
         if _AUTOGRAD_VALUES in self.__dict__:
@@ -3131,47 +3142,43 @@ class STensor:
         _compilation_context: Optional[CompilationContext] = None,
         _deferred_options: Optional["_DeferredOptions"] = None,
     ) -> STensor:
-        """Compress to a sparse ``STensor``, mutating in place.
+        """Convert to a sparse format, in place.
 
-        Filters out zeros and stores the tensor in a sparse format. **This
-        method always mutates ``self._storage`` in place and returns ``self``**
-        (there is no ``in_place`` flag). By default every mode becomes
-        ``COMPRESSED``.
+        Drops the zero entries and stores the tensor in the given format. The tensor's
+        storage is replaced and the tensor itself is returned; there is no out-of-place
+        form. Without ``fmt`` every level becomes compressed.
 
         Parameters
         ----------
-        fmt : TensorFormat or str or list of str, optional
-            Target sparse format, parsed via ``parse_format``. If ``None`` the
-            output is all-``COMPRESSED``.
+        fmt : TensorFormat, str or list of str, optional
+            The target format, for example ``"ds"`` (CSR), ``"ss"`` (DCSR) or ``"oo"``
+            (COO). Defaults to compressed at every level.
 
         Returns
         -------
         STensor
-            ``self``, with its storage replaced by the sparse form.
+            This tensor, in the new format.
 
         Notes
         -----
-        The 1-D case is special-cased and builds a single compressed or
-        coordinate level directly from ``torch.nonzero`` (no kernel compile).
-        Rank-2-and-higher formats that the per-entry filter kernel cannot
-        assemble -- a dense value-bearing suffix, or a dense level above a
-        compressed level other than one leading prefix -- materialize their
-        blocked output directly from a dense snapshot; sparse inputs may
-        first use the ordinary densification kernel.  Other rank-2-and-higher
-        formats JIT-compile a filter-zeros kernel honoring ``mode_order``.
+        A rank-1 tensor's single level is built directly with ``torch.nonzero``. For
+        rank 2 and higher, most conversions compile a kernel the first time a pair of
+        source and target formats is seen, and cache it.
 
         Examples
         --------
         >>> import torch
         >>> import scorch
         >>> a = scorch.from_torch(torch.tensor([[0., 5.], [0., 0.]]), "A")
-        >>> _ = a.to_sparse("ss")   # both modes COMPRESSED; a mutated in place
-        >>> str(a.format)
-        's,s'
+        >>> _ = a.to_sparse("ss")     # DCSR; a is converted in place
+        >>> print(a.format)
+        s,s
+        >>> a.values
+        tensor([5.])
 
         See Also
         --------
-        to_dense : The inverse (densify).
+        to_dense : Convert to a dense format.
         """
         if _AUTOGRAD_VALUES in self.__dict__:
             return _grad.converted(
@@ -3574,46 +3581,51 @@ class STensor:
         _keep_every_stored_entry: bool = False,
         _deferred_options: Optional["_DeferredOptions"] = None,
     ) -> STensor:
-        """Relay out the tensor into a new logical mode order (transpose).
+        """Store the tensor's modes in another order, in place.
 
-        Permutes the tensor's modes, updating storage and shape in place. A
-        fast path handles the common 2-D core formats (``"d,d"``, ``"d,s"``,
-        ``"o,o"``) without compiling a kernel; the general path compiles and
-        executes a ``Where(producer, consumer)`` CIN, where the producer
-        iterates in the old mode order and the consumer in the new one, with a
-        multi-dimensional workspace as intermediate.
+        Rewrites the storage so that the stored modes follow ``mode_order``, and updates
+        :attr:`shape`. For a 2-D tensor, ``change_mode_order([1, 0])`` stores a CSR
+        matrix by columns, which is CSC. Dense, CSR and COO matrices take a path that
+        compiles nothing; other formats run a kernel, compiled on the first call and
+        cached, that reads the tensor in the old order and writes it in the new order
+        through a workspace.
 
         Parameters
         ----------
         mode_order : list of int
-            The new mode-order permutation. Must be a permutation of
-            ``range(self.dim())``.
+            The new order: element ``p`` is the logical mode stored at position ``p``.
+            Must be a permutation of ``range(self.dim())``.
 
         Returns
         -------
         STensor
-            ``self``, with updated storage and shape. If the requested order
-            already matches, ``self`` is returned unchanged.
+            This tensor. When ``mode_order`` is already the tensor's order, nothing
+            changes.
 
         Raises
         ------
+        TensorTypeError
+            If ``mode_order`` is not a list or tuple of integers.
         TensorLayoutError
-            If ``mode_order`` is not a valid permutation matching the tensor
-            order.
+            If ``mode_order`` is not a permutation of ``range(self.dim())``.
 
         Notes
         -----
-        ``mode_order`` maps physical axis → logical axis. This is how Scorch
-        represents a transposed operand without recomputing; the general
-        (non-fast-path) route triggers a JIT C++ compile on first use.
+        The format's level types stay at their storage positions. The path that
+        compiles a kernel keeps only entries with nonzero values. :meth:`to_torch` still
+        returns the tensor in its logical order.
 
-        The general path keeps the format's letters by storage position and
-        copies only the entries whose value is nonzero.  Two internal
-        keyword arguments, set only by einsum's operand relayout
-        (``scorch._core.ops._einsum_operand_relayout``), change that:
-        ``_target_format`` stores the result in another format of the same
-        rank, and ``_keep_every_stored_entry`` copies every stored entry
-        whatever its value.
+        Examples
+        --------
+        >>> import torch
+        >>> import scorch
+        >>> t = torch.tensor([[1., 0., 2.], [0., 3., 0.]])
+        >>> a = scorch.from_torch(t, "A").to_sparse("ds")
+        >>> _ = a.change_mode_order([1, 0])      # CSC
+        >>> a.shape                              # stored shape
+        (3, 2)
+        >>> torch.equal(a.to_torch(), t)
+        True
         """
         if _AUTOGRAD_VALUES in self.__dict__:
             return _grad.converted(

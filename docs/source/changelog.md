@@ -1,12 +1,11 @@
 # Changelog
 
-Scorch is research software. Versions follow the source `__version__` in
+Scorch is research software. Versions follow `__version__` in
 `src/scorch/__init__.py`.
 
 ```{admonition} Research software
 :class: warning
-Scorch is at version **0.1.0**. The public API may change between releases as the
-compiler and kernel set evolve.
+Scorch is at version **0.1.0**. The API can change between releases.
 ```
 
 ## 0.1.0
@@ -43,23 +42,25 @@ Fixes:
 
 ## 0.0.1
 
-Initial research release accompanying the [CGO 2026 paper](https://ieeexplore.ieee.org/abstract/document/11394842).
+First research release, accompanying the
+[CGO 2026 paper](https://doi.org/10.1109/CGO68049.2026.11394842). Git tag
+`v0.0.1`.
 
-Highlights:
-
-- **Sparse tensor compiler** — expressions lower through Compiler Index Notation
-  (CIN) → LLIR → C++, which is JIT-compiled and cached as a shared library.
-- **Format notation** — declare any layout as a per-mode sequence of level types
-  (`d`, `s`/`c`, `o`); CSR is `"ds"`, COO is `"oo"`, DCSR is `"ss"`.
-- **PyTorch shim** — `import scorch as torch` with fall-through to real PyTorch
-  for anything Scorch does not define.
-- **Core operations** — {func}`~scorch.matmul`, {func}`~scorch.einsum`, and SpMV
-  / SpMM / SDDMM / SpGEMM via the compiler and hand-written prebuilt kernels.
-- **Fused neural-network kernels** — {func}`~scorch.sparse_linear`,
-  {func}`~scorch.sparse_linear_fm`, {func}`~scorch.sparse_attention`,
-  {func}`~scorch.sparse_softmax_csr`, and {func}`~scorch.fast_transpose`.
-- **Autotuning** — the `off` / `analytic` / `balanced` / `max` / `learned`
-  optimization-level ladder over a no-regression SpMM tiling selector.
-- **`@scorch.compile`** — an FX-based decorator that fuses contraction +
-  elementwise chains.
-```
+- **Sparse tensor compiler**: operations are written in concrete index notation,
+  lowered to Scorch's low-level IR (LLIR) and then to C++, which is compiled at
+  run time and cached as a shared library.
+- **Format notation**: a format is a list of level types, one per mode (`d`, `s`
+  or `c`, `o`); CSR is `"ds"`, COO is `"oo"`, DCSR is `"ss"`.
+- **PyTorch interface**: under `import scorch as torch`, `torch.matmul` and
+  `torch.einsum` run on Scorch, and names Scorch does not define come from PyTorch.
+- **Core operations**: {func}`~scorch.matmul` and {func}`~scorch.einsum`, with
+  SpMV, SpMM, SDDMM and SpGEMM computed by generated kernels and by hand-written
+  kernels in the `scorch_ops` extension.
+- **Fused neural-network kernels**: {func}`~scorch.sparse_linear`,
+  {func}`~scorch.sparse_linear_fm`, {func}`~scorch.sparse_attention` and
+  {func}`~scorch.sparse_softmax_csr`, and the cache-blocked dense transpose
+  {func}`~scorch.fast_transpose`.
+- **Autotuning**: the levels `off`, `analytic`, `balanced`, `max` and `learned`
+  select a tiling for CSR × dense SpMM.
+- **`@scorch.compile`**: a decorator that traces a function with `torch.fx` and
+  fuses a contraction with the elementwise operations after it.

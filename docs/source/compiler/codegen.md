@@ -1,330 +1,252 @@
-# Code generation & JIT compilation
+# Code generation and the kernel build
 
-This page follows a Scorch operation through the last three stages of the
-compiler: the **Low-Level IR (LLIR)**, the **codegen** pass that prints LLIR as a
-C++ source string, and the **JIT compile + cache** step that turns that string
-into a running, OpenMP-parallel kernel. If you have read
+This page covers the last stages of the compiler: LLIR, the LLIR passes, the printer
+that turns LLIR into C++, and the build that turns the C++ into a shared library that
+`scorch_ops` loads and calls. For the stages before, see
 {doc}`the compiler pipeline </compiler/pipeline>` and
-{doc}`lowering </compiler/lowering>`, this is where the abstract loop nest finally
-becomes machine code.
-
-The one-sentence summary: **LLIR is a typed, C++-shaped IR; codegen walks it and
-emits a string; `torch.utils.cpp_extension.load_inline` compiles that string once
-(~7 s) into a `.so` that every later call — even across process restarts — reuses
-from disk.**
+{doc}`lowering </compiler/lowering>`.
 
 ```{contents}
 :local:
 :depth: 2
 ```
 
-## Stage 4 — LLIR (Low-Level IR)
+## LLIR
 
-LLIR is the compiler's lowest intermediate representation. Where
-{doc}`CIN </compiler/index_notation>` describes *what* is computed in
-index-notation form, LLIR describes *how* it executes as concrete typed loops,
-conditionals, and assignments — nodes that map **~1:1 to C++**. It is produced by
-the `CINLowerer` (see {doc}`lowering </compiler/lowering>`) and consumed by
-codegen.
+LLIR (`compiler/llir.py`) is a typed tree of C++ constructs. `CINLowerer` produces it
+and `LLIRLowerer` prints it. Every node is an `Expr` or a `Stmt`, and most nodes print
+as one C++ construct.
 
-Every LLIR node is a `Node`, split into `Expr` (expressions) and `Stmt`
-(statements), defined in `compiler/llir.py`.
+Types are the `DataType` enum, whose values are C++ spellings: scalars
+(`INT64 = "int64_t"`, `FLOAT32 = "float"`), pointers (`PTR_FLOAT32 = "float*"`),
+`std::vector` types for sparse results, the `coo_workspace<T, N>` workspace types,
+and the kernel interface types (`CONST_PTR_SCORCH_KERNEL_CALL =
+"const ScorchKernelCall*"`, `INT64_SPAN = "scorch_native::span<const int64_t>"`).
+The printer writes a type as its value.
 
-### Types
+| Statement | Prints as |
+|---|---|
+| `VarDecl`, `VarInit`, `DirectInit` | a declaration, with `= value` or with constructor arguments |
+| `Assign` | `name op value;`, with `op` an `AssignOp` such as `ADD_ASSIGN` (`+=`) |
+| `FixedStackArrayDecl` | `type name[extent] = {};` |
+| `ForLoop`, `ForLoopAuto`, `WhileLoop` | `for`, range-based `for` and `while` loops |
+| `IfThenElse` | an `if` / `else if` / `else` chain |
+| `Function` | a function definition |
+| `FunctionCallStmt`, `MemberCallStmt`, `GuardedCallStmt` | calls |
+| `Return`, `Break`, `Continue`, `Comment`, `BlankLine`, `RawStmt` | the statement or text |
 
-Types are the `DataType` enum — a set of concrete C++ type *strings*: scalars
-(`INT64 = "int64_t"`, `FLOAT32 = "float"`), the torch/runtime structs
-(`TORCH_TENSOR = "torch::Tensor"`, `TACO_TENSOR = "Tensor"`), pointer families
-(`PTR_FLOAT32 = "float*"`), standard vectors used by sparse builders, and
-`coo_workspace<T, dim>` that backs Scorch's {doc}`workspaces </compiler/workspaces>`.
-Because a `DataType` *is* its C++ spelling, codegen never has to translate types —
-it prints them verbatim.
+Expressions are `Var`, `Literal`, `QualifiedName`, `BinOp` (with `Add` and `Mul`),
+`UnaryOp`, `Cast`, `Select`, `Sizeof`, `AddressOf`, `FunctionCall`, `MemberAccess`,
+`MemberCall`, `Array` and `ArrayAccess`.
 
-### Statement and expression nodes
+A `ForLoop` carries its OpenMP decisions as fields: `omp_parallel_for`,
+`omp_num_threads` (the expression for `num_threads(...)`), `omp_schedule` and
+`omp_chunk_expr` (the `schedule(...)` clause), `unroll` and `simd` (`#pragma unroll`,
+`#pragma omp simd`), and statement lists placed before the parallel region
+(`before_parallel_body`) or inside it around the loop (`pre_parallel_body`,
+`post_parallel_body`). The lowerer sets these fields and the printer writes them.
 
-The statement nodes are exactly the C++ constructs you would expect a loop nest to
-need:
-
-| Node | Emits |
-|------|-------|
-| `VarDecl(var)` | `type name;` |
-| `VarInit(var, value, op, cast)` | `type name = value;` |
-| `DirectInit(var, args)` | `type name(args...);` |
-| `Assign(var, value, op)` | `name op value;` (`op` includes `+=`, `*=`, …) |
-| `Increment(var)` | `x++;` |
-| `FixedStackArrayDecl(...)` | `type name[extent] = {};` |
-| `ForLoop(...)` | a C `for` loop, carrying OpenMP metadata (below) |
-| `ForLoopAuto(var, array, body)` | `for (type x : arr)` |
-| `WhileLoop(cond, body)` | `while (…)` — used for sparse merge co-iteration |
-| `IfThenElse(...)` | `if` / else-if chains |
-| `Function(return_type, name, args, body)` | a full C++ function definition |
-| `FunctionCallStmt` / `RawStmt` | call and compatibility statements |
-| `Return` / `Break` / `Continue` / `Comment` / `BlankLine` | control flow and formatting |
-
-Expressions cover the arithmetic and memory-access surface: `Var` (with optional
-`__restrict__`), `Literal`, `QualifiedName`, `BinOp` / `Add` / `Mul`, `UnaryOp`,
-`Cast`, `Sizeof`, `FunctionCall`, `MemberAccess` / `MemberCall`, and `Array` /
-`ArrayAccess`.
-
-As a concrete example, the innermost SpMM update `C[i,k] += A[i,j] * B[j,k]`
-lowers to a single `Assign`:
+This builds the innermost update of the SpMM in {doc}`/compiler/pipeline` inside a
+parallel row loop and prints it:
 
 ```python
-llir.Assign(
-    var=llir.Var("C_vals[pC1]", DataType.NO_TYPE),
-    value=llir.Mul(
-        llir.Var("A_vals[pA1]", ...),
-        llir.Var("B_vals[pB1]", ...),
-    ),
-    op=AssignOp.ADD_ASSIGN,   # +=
+from scorch._core.compiler import llir
+from scorch._core.compiler.codegen import LLIRLowerer
+
+D = llir.DataType
+
+def element(array, position):
+    return llir.ArrayAccess(array=llir.Var(array, D.PTR_FLOAT32),
+                            index=llir.Var(position, D.INT))
+
+update = llir.Assign(
+    var=element("C_values", "pC1"),
+    value=llir.Mul(element("A_val", "pA1"), element("B_val", "pB1")),
+    op=llir.AssignOp.ADD_ASSIGN,
 )
+loop = llir.ForLoop(
+    init=llir.VarInit(var=llir.Var("i", D.INT64), value=llir.Literal(0, D.INT64)),
+    cond=llir.BinOp(op="<", left=llir.Var("i", D.INT64),
+                    right=llir.Var("A0_size", D.INT64)),
+    update=llir.Increment(llir.Var("i", D.INT64)),
+    body=[update],
+    omp_parallel_for=True,
+    omp_num_threads="scorch_nthreads(A1_pos[A0_size], A0_size)",
+    omp_chunk_expr="scorch_chunk(A0_size, A1_pos[A0_size])",
+)
+print(LLIRLowerer().lower_llir(loop))
 ```
 
-Read left to right, that node *is* the C++ line `C_vals[pC1] += A_vals[pA1] *
-B_vals[pB1];`. This near-literal correspondence is the whole point of LLIR — by the
-time you reach it, all the interesting decisions (iteration order, workspace
-insertion, sparse merges) have already been made upstream, and codegen becomes a
-mechanical pretty-printer.
-
-### The parallel policy lives on `ForLoop`
-
-The one place LLIR carries more than plain C++ is the OpenMP metadata on
-`ForLoop`. These fields encode Scorch's work-aware threading policy, which codegen
-turns into `#pragma` directives:
-
-`omp_parallel_for` (bool), `omp_schedule` (e.g. `"dynamic"`), `unroll`, `simd`
-: the basic pragma switches.
-
-`omp_num_threads`
-: a C++ expression for the `num_threads(...)` clause — e.g.
-  `scorch_nthreads(work, rows)`, so thread count adapts to the actual work of the
-  matrix at runtime rather than being fixed at compile time.
-
-`omp_chunk_expr`
-: a dynamic-schedule chunk-size expression that overrides the static chunk.
-
-`pre_parallel_body` / `post_parallel_body`
-: statements placed *inside* `#pragma omp parallel` but outside the `for`, so
-  codegen can split a `parallel for` into `parallel { pre; for; post }` — used for
-  per-thread setup/teardown around the parallel loop.
-
-## Stage 5 — Codegen (LLIR → C++ string)
-
-Codegen is `LLIRLowerer` in `compiler/codegen.py`. Its docstring is exactly *"lower
-LLIR to C++ code (string)."* It is a recursive, **string-emitting** walker —
-`lower_llir(ir, indent_level, ...)` — that dispatches on exact Python node types:
-
-- bare strings pass through with indentation applied;
-- exact lists and tuples of statements are joined with newlines (empties dropped);
-- `VarInit` prints `type name = value;`, `Assign` prints `name op value;`;
-- expression nodes route to `lower_expression`;
-- loops route to `lower_loop_construct`, conditionals to `lower_conditional`,
-  functions to `lower_function_definition`.
-
-The declared-node and traversal registries contain the same exact node families
-that this emitter accepts. Unknown subclasses and list/tuple subclasses fail
-closed. Scalar strings are an internal formatting path rather than LLIR nodes.
-
-:::{note}
-LLIR node definitions live in `compiler/llir.py`. The production C++ emitter is
-`LLIRLowerer` in `compiler/codegen.py`; `llir.py` does not contain a second code
-generator.
-:::
-
-The output of this stage is one big C++ string containing an `evaluate(...)`
-function whose arguments are `result_shape` followed by a `(shape, mode_indices,
-values)` triple per input tensor. That argument layout is exactly how the caller
-packs its arguments at execution time (see
-{doc}`the pipeline's execute stage </compiler/pipeline>`).
-
-### How the parallel policy becomes pragmas
-
-`lower_loop_construct` is where the `ForLoop` OpenMP fields turn into text. The
-mapping is direct:
-
-- `num_threads(<expr>)` is appended when `omp_num_threads` is set;
-- `schedule(dynamic, <chunk>)` is emitted when `omp_chunk_expr` is present,
-  otherwise `schedule(<omp_schedule>)`;
-- when `pre_parallel_body` / `post_parallel_body` are set, codegen emits the split
-  form `#pragma omp parallel { pre; #pragma omp for …; post }`;
-- otherwise a plain `#pragma omp parallel for …`, plus optional `#pragma unroll`
-  and `#pragma omp simd`.
-
-For the running SpMM example, the emitted body looks roughly like:
-
-```cpp
-Tensor evaluate(std::vector<int64_t> result_shape,
-                std::vector<int64_t> A_shape,
-                std::vector<std::vector<torch::Tensor>> A_mode_indices,
-                torch::Tensor A_values,
-                /* B ... */) {
-    // ... allocate C ...
-    #pragma omp parallel for schedule(dynamic) num_threads(scorch_nthreads(...))
-    for (int64_t i = 0; i < M; ++i) {
-        float accum_c[K] = {0};
-        for (int64_t pA = A1_pos[i]; pA < A1_pos[i + 1]; ++pA) {
-            int64_t j = A1_crd[pA];
-            for (int64_t k = 0; k < K; ++k)
-                accum_c[k] += A_values[pA] * B_values[j * K + k];
-        }
-        for (int64_t k = 0; k < K; ++k)
-            C_vals[i * K + k] = accum_c[k];
-    }
-    // ... wrap into the runtime Tensor struct and return ...
+```text
+#pragma omp parallel for num_threads(scorch_nthreads(A1_pos[A0_size], A0_size)) schedule(dynamic, scorch_chunk(A0_size, A1_pos[A0_size]))
+for (int64_t i = 0; i < A0_size; i++) {
+  C_values[pC1] += A_val[pA1] * B_val[pB1];
 }
 ```
 
-The `accum_c[K]` scratch row is the dense {doc}`workspace </compiler/workspaces>`
-the scheduler inserted; the `A1_pos` / `A1_crd` arithmetic is the CSR iteration
-that {doc}`lowering </compiler/lowering>` generated from A's `"ds"` format.
+A `Function` built by the lowerer also carries a `KernelInterface`: the dtype, level
+types and mode order of each operand, and the level types of the result. The printer
+emits it as the library's interface table (described below). It holds no extents:
+the kernel reads them from each call, and its entry compares the extents of every
+index that two operand dimensions share.
 
-## Stage 6 — JIT compile & the two-tier cache
+## LLIR passes
 
-Before compilation, the generated `evaluate(...)` string is prepended with the
-packaged `src/scorch/csrc/header.h` resource — the runtime support layer that
-defines the `Tensor` / `TensorStorage` structs, RAII vector-to-tensor transfer,
-`coo_workspace<T, dim>`, and the `#include "scorch_policy.h"` threading policy.
-`utils.py` reads both files through `importlib.resources` and expands that include
-before handing the self-contained source to `_load_kernel(...)`.
+After lowering a statement, `CINLowerer` runs seven passes over the LLIR, in this
+order (`compiler/llir_pass_manager.py`, `CURRENT_LLIR_PASSES`):
 
-### Compiler and linker flags
+| Pass | What it does |
+|---|---|
+| `transform_compressed_where_for_openmp` | Makes the row loop that fills a compressed result in parallel: a counting pass, a prefix sum, and a filling pass (see {doc}`/compiler/workspaces`) |
+| `rewrite_result_writes` | Rewrites the compressed result's writes for the counting and filling passes |
+| `insert_sparse_prefetch` | In a loop over a compressed level, prefetches the dense row that the next stored coordinate will read (`__builtin_prefetch`) |
+| `hoist_dense_pointers` | Moves the address of a dense row out of the inner loop into a `__restrict__` pointer |
+| `eliminate_single_iteration_loops` | Removes loops that run once |
+| `hoist_loop_invariant_factors` | Rewrites `acc += s * x` in a loop where `s` does not change as `acc += x`, followed by `acc *= s` after the loop |
+| `rewrite_dynamic_vector_accesses` | Writes indexed stores into `std::vector` results through the checked `scorch_vector_set` |
 
-Kernels are compiled with `torch.utils.cpp_extension.load_inline`. The default base
-compile flags (`get_extra_cflags`) are:
+The listing on {doc}`/compiler/pipeline` shows the prefetch and the hoisted
+`_B_val_ptr`.
 
-```python
-["-O3", "-march=native", "-ffast-math", "-funroll-loops"]
+## C++ generation
+
+`LLIRLowerer` (`compiler/codegen.py`) prints LLIR as C++. `lower_generated_source`
+prints a kernel's function and returns the text; `lower_llir` dispatches on the exact
+type of each node. Lists of statements are joined by newlines, expressions go to
+`lower_expression`, loops to `lower_loop_construct`, conditionals to
+`lower_conditional` and functions to `lower_function_definition`. A node of an
+unknown type is refused with a `CodegenError` that carries a code.
+
+`lower_loop_construct` prints a `ForLoop` in one of four forms:
+
+- a plain `for`;
+- `#pragma omp parallel for` with `num_threads(...)` and
+  `schedule(dynamic, <chunk>)` (or `schedule(<omp_schedule>)`), optionally followed by
+  `#pragma unroll` and `#pragma omp simd`;
+- a parallel region, `#pragma omp parallel { ... #pragma omp for ... }`, when there
+  are statements to run in each thread before or after the loop;
+- a parallel region whose threads take chunks of the iterations from a shared atomic
+  counter.
+
+The thread count comes from `scorch_nthreads(work, rows)` in `csrc/scorch_policy.h`.
+By default it gives each thread at least 16 rows and 500 units of work (stored
+entries, in the listing above), and it uses no more threads than the processors
+available or the count set with `scorch.set_num_threads`. `scorch_chunk` gives the
+dynamic schedule's chunk size from the same quantities.
+
+Without torch's headers, a kernel's identifiers meet the macros of the C and C++
+library headers directly. `utils.kernel_macro_names` asks the build's compiler which
+macros are defined where the kernel's code begins (`-dM -E`) and keeps the answer
+on disk; codegen renames any variable that has one of those names, and brackets the
+kernel's code with `#pragma push_macro`, `#undef` and `#pragma pop_macro` for each
+identifier it uses.
+
+## The kernel's interface
+
+A generated kernel's function has one parameter:
+
+```cpp
+SCORCH_KERNEL_BODY void evaluate(const ScorchKernelCall* scorch_call)
 ```
 
-OpenMP is added **per platform**, because the two OSes disagree on how to enable and
-link it:
+It reads the shapes, level arrays and values of its operands through helpers such as
+`scorch_input_level<int>(scorch_call, 0, 2)` and
+`scorch_input_values<float>(scorch_call, 0)`, allocates its result arrays through
+`scorch_array_empty`, and hands them back with `scorch_result_assign`. After the function the library defines two C symbols
+(`csrc/kernel_abi.h`):
 
-- **macOS:** `-Xpreprocessor -fopenmp`, plus a Homebrew `libomp` include path and
-  the macOS SDK C++ stdlib include.
-- **Linux:** `-fopenmp`.
+- `scorch_kernel_interface`, the interface table;
+- `scorch_kernel_run`, the entry point.
 
-The policy header is embedded into the generated source, so runtime compilation
-does not depend on a repository-relative include directory.
+Only C types cross this interface, and no C++ exception does: a failure is reported
+through a callback, and `scorch_ops` raises it in Python.
 
-CLAUDE.md summarizes the effective flag set as
-`-O3 -march=native -ffast-math -funroll-loops -fopenmp`.
+## The build
 
-Linking is the platform-specific part most likely to bite you. `get_extra_ldflags`
-links **PyTorch's own bundled OpenMP** rather than the system one, to avoid a
-dual-runtime conflict: `libomp.dylib` (with an rpath) on macOS, `libgomp*.so*` on
-Linux, with Homebrew/system fallbacks. See {doc}`building from source
-</development/building>` for the environment setup this depends on.
+`utils.py` assembles the source and builds it:
 
-### Two-tier `.so` cache
+1. **Source.** The preamble (`jit_preamble_text`: `csrc/kernel_runtime.h` with
+   `kernel_abi.h`, `kernel_support.h` and `scorch_policy.h` expanded into it), then the
+   generated code. It includes no torch, pybind11 or Python header.
+2. **Name.** `kernel_` and the first 12 hex digits of the MD5 digest of the source and
+   `torch.__version__` (`_kernel_name`).
+3. **Directory.** `<root>/kernel_<hash>/scorch_<digest>/`, where `<root>` is
+   `$TORCH_EXTENSIONS_DIR` or, when it is not set, PyTorch's per-user extension
+   directory, and `<digest>` is a SHA-256 digest of the source, the flags and the
+   toolchain.
+4. **Compile and link**, in a private staging directory:
 
-The core performance property of the JIT path is that **compilation cost is paid
-once**. `_load_kernel` implements two levels of caching:
+   ```text
+   c++ -std=c++17 -fPIC -fvisibility=hidden <cflags> -c main.cpp -o main.o
+   c++ -shared <link flags> main.o -o kernel_<hash>.so <ldflags>
+   ```
 
-1. **In-process memo.** A module-level dict `_so_cache` keyed by kernel name — a hit
-   returns the already-loaded module immediately, no filesystem access.
-2. **On-disk `.so`.** If the module is not in the dict, `_load_kernel` computes the
-   build directory and checks whether `<name>.so` already exists. **If it does, the
-   module is loaded directly with `importlib` — bypassing ninja and
-   `load_inline` entirely.** Only if there is no `.so` does it fall through to
-   `load_inline`, which invokes the compiler.
+5. **Publish.** `main.cpp`, `main.o` and then the library are moved into the
+   directory; the library appears whole or not at all.
 
-The `importlib` shortcut exists for a specific reason, called out in the
-`_load_kernel` docstring: PyTorch's `JIT_EXTENSION_VERSIONER` is *in-memory only*,
-so `load_inline` would recompile on the first call of **every** process (~7 s each),
-even when a perfectly good `.so` is sitting on disk. Loading it directly sidesteps
-that.
+The compiler is `$CXX`, or `c++` when it is not set. When `ccache` or `sccache` is on
+`PATH`, the compiler runs through it, unless `TORCH_NO_COMPILER_WRAPPER` is set. The
+flags:
 
-The net behavior:
+| | Linux | macOS |
+|---|---|---|
+| `cflags` | `-O3 -march=native -ffast-math -funroll-loops -fopenmp` | `-O3 -march=native -ffast-math -funroll-loops`, the SDK's libc++ include directory, `-Xpreprocessor -fopenmp`, the Homebrew `libomp` include directory when it exists, and PyTorch's include directory when it holds `omp.h` |
+| link flags | a version script that exports only the two symbols, and `-static-libstdc++ -static-libgcc` when a trial link with them succeeds | none beyond `-shared` |
+| `ldflags` | PyTorch's bundled `libgomp` with an rpath, else `-fopenmp` | PyTorch's bundled `libomp.dylib` with an rpath, else Homebrew's `libomp` |
 
-> The first call to an operation compiles a specialized C++ kernel (~7 s); every
-> subsequent call with the same format combination — **including after a process
-> restart** — loads the cached shared library from disk and runs at full speed.
+Kernels link the OpenMP runtime that PyTorch loads, so a process holds one. On an
+Apple M5 Max, compiling and linking one generated kernel took 0.3 to 0.5 s.
 
-### The cache key
+`scorch_ops.load_generated_kernel` opens the library with `dlopen`, checks the
+interface table's ABI version, and returns an object whose `evaluate(...)` checks
+each call's operands against the table, passes pointers to their arrays, makes the
+result arrays torch tensors, and returns them. A library it cannot load is refused
+with a `ScorchRuntimeError` that carries a code.
 
-The kernel name doubles as the cache key. `_kernel_name(*sources)` is the MD5 of
-`concat(sources) + policy_header_text + torch.__version__`, truncated to 12 hex
-digits (`kernel_<hash>`). Folding those two extra strings into the hash matters:
-
-- **`torch.__version__`** invalidates every cached `.so` across a PyTorch upgrade
-  (ABI changes would otherwise silently mismatch).
-- **the parallel-policy header text** invalidates the cache when the per-host
-  threading policy is re-tuned.
-
-:::{warning}
-**Stale caches can mask codegen edits.** Because compiled kernels are memoized
-aggressively — the typed operation and generated-kernel caches in `ops.py` plus
-the persistent on-disk `.so` cache — a change you make to codegen or to a
-`src/scorch/csrc/` template may not take effect until the old cached kernel is
-removed. If you edit codegen and your change appears to do nothing, clear the
-torch extensions build directory (`TORCH_EXTENSIONS_DIR`) before re-running.
-
-The test suite isolates this automatically: a session fixture in
-`tests/conftest.py` points `TORCH_EXTENSIONS_DIR` at a fresh temp directory, so a
-`pytest` run never reuses a stale `.so` from a previous edit. `clear_autotune_cache`
-is unrelated — it wipes the autotune probe cache, **not** the JIT `.so` cache.
-:::
-
-## Observing the JIT in action
-
-You cannot see the C++ string from the public API, but you *can* observe the
-compile-once-then-cache behavior directly, and verify the result against a PyTorch
-reference. The standard convention is `import torch` then `import scorch`:
+This reads the source of the kernel a call ran:
 
 ```python
-import time
+import os
 import torch
 import scorch
 
-# Sparse (CSR) A @ dense B, routed through the compiler pipeline.
-A = torch.randn(256, 512)
-A[A.abs() < 1.0] = 0.0                        # ~68% zeros
-As = scorch.from_torch(A.to_sparse_csr(), "A")  # STensor, "ds" / CSR
-B = torch.randn(512, 64)
+torch.manual_seed(0)
+dense = torch.where(torch.rand(256, 512) < 0.05, torch.rand(256, 512), 0.0)
+A = scorch.from_torch(dense, "A").to_sparse("ds")
+B = torch.rand(512, 32)
 
-# First call: compiles (or resolves a prebuilt kernel) — the slow one.
-t0 = time.perf_counter()
-C1 = scorch.matmul(As, B)
-first = time.perf_counter() - t0
-
-# Second call, same format combination: served from cache — much faster.
-t0 = time.perf_counter()
-C2 = scorch.matmul(As, B)
-second = time.perf_counter() - t0
-
-print(f"first={first*1e3:.1f} ms  second={second*1e3:.1f} ms")
-
-# Correctness: match a dense PyTorch reference (project convention).
-ref = A @ B
-out = C1 if isinstance(C1, torch.Tensor) else C1.to_torch()
-assert torch.allclose(out, ref, atol=1e-3, rtol=1e-3)
-```
-
-To time only the compiled `evaluate()` call (excluding dispatch and wrapping), pass
-a `time_dict`:
-
-```python
 td = {}
-_ = scorch.matmul(As, B, time_dict=td)
-print(td["eval_time"])        # seconds spent inside module.evaluate()
+C = scorch.einsum("ik,kj->ij", A, B, format="dd", time_dict=td)
+build_dir = os.path.dirname(td["kernel_path"])
+print(sorted(f for f in os.listdir(build_dir) if not f.startswith(".")))
+source = open(os.path.join(build_dir, "main.cpp")).read()
+print("void evaluate(const ScorchKernelCall* scorch_call)" in source)   # True
 ```
 
-:::{note}
-Whether a given `matmul` goes through the **JIT compiler** or a hand-written
-**prebuilt kernel** is decided in dispatch — many common SpMM shapes hit a prebuilt
-kernel and never build a JIT `.so` at all. Either way the two-tier caching story is
-the same; the prebuilt path just skips straight to a shared library that ships with
-the extension. See {doc}`the pipeline overview </compiler/pipeline>` for how
-dispatch chooses.
-:::
+On macOS the first `print` shows `['kernel_<hash>.so', 'main.cpp', 'main.o']`; a
+Linux build directory also holds `exports.map`, the version script.
+
+## Caches
+
+A kernel is reused at three levels: `einsum`'s dispatch cache and the generated-kernel
+caches in `ops.py` and `stensor.py`, the loaded-library cache in `utils.py`
+(`_so_cache`), and the library on disk. A call that misses the in-memory caches but
+finds the library on disk loads it without compiling, including in a new process.
+The source holds no extents, so a call at a new shape loads the same library unless
+the shape changes one of the lowering's choices; {doc}`/compiler/pipeline` shows
+this.
+
+The kernel's name is a digest of its source, so a change to code generation or to
+the packaged headers that changes the emitted source builds a new library on its
+next call. A running process keeps the kernels it has loaded. The test suite points
+`TORCH_EXTENSIONS_DIR` at a new temporary directory for each session
+(`tests/conftest.py`). `scorch.clear_autotune_cache` clears the tiling selector's
+cache and does not touch kernel libraries.
 
 ## See also
 
-- {doc}`The compiler pipeline </compiler/pipeline>` — the full journey from a
-  `matmul` call to a running kernel, of which this page is the tail.
-- {doc}`Lowering </compiler/lowering>` — how CIN and iterator/merge-lattice
-  analysis produce the LLIR that codegen consumes.
-- {doc}`Autotuning </user_guide/autotuning>` — the `-O` level ladder over the
-  prebuilt SpMM kernels, and its own separate persistent cache.
-- {doc}`Building from source </development/building>` — the toolchain and OpenMP
-  setup the JIT path depends on.
+- {doc}`/compiler/pipeline`: the stages from dispatch to the running kernel.
+- {doc}`/compiler/lowering`: how CIN and iteration lattices produce LLIR.
+- {doc}`/compiler/workspaces`: the workspaces the generated loops use.
+- {doc}`/user_guide/autotuning`: the tiling selector for hand-written SpMM kernels.
+- {doc}`/development/building`: the toolchain and OpenMP setup.

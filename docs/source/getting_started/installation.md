@@ -1,28 +1,29 @@
 # Installation
 
-Scorch is a CPU sparse-tensor library for PyTorch. It is installed from PyPI as
-`scorchpy` and imported as `scorch`. This page covers the prerequisites, the
-install itself, what the first import compiles and where it keeps the result, the
-install from a clone for development, and how to verify the result.
+Scorch is installed from PyPI as `scorchpy` and imported as `scorch`. This
+page lists the prerequisites, the install, what the first import compiles and
+where it keeps the result, the install from a clone for development, and how to
+check the result.
 
-Scorch runs on **Linux** and **macOS** (Apple Silicon and Intel). It is a **CPU
-library — there is no CUDA build**. Windows is untested.
+Scorch's kernels run on the CPU (x86-64 and ARM64) and are tested on Linux and
+macOS. There is no CUDA build. Windows is untested: a native Windows build would
+need MSVC equivalents of the GCC/Clang flags Scorch compiles with. WSL2 provides a
+Linux environment where the Linux steps should apply, but that is untested too.
 
 ## Prerequisites
 
 | Requirement | Version | Notes |
 |---|---|---|
-| Python | **3.10** or newer | `scorch_ops` uses a CPython 3.10 C API flag. |
-| PyTorch | **2.6** or newer | **2.8** or newer on macOS with Xcode 26 or newer (see below). |
+| Python | 3.10 or newer | `scorch_ops` uses a CPython 3.10 C API flag. |
+| PyTorch | 2.6 or newer | 2.8 or newer on macOS with Xcode 26 or newer (see below). |
 | C++ compiler | C++17 | Linux: GCC (`sudo apt install g++`). macOS: the Xcode Command Line Tools (`xcode-select --install`). |
-| Python headers | — | Linux with the distribution's Python: `sudo apt install python3-dev` (Debian, Ubuntu) or `sudo dnf install python3-devel` (Fedora). Python from conda, uv, pyenv or python.org has them. |
+| Python headers | Any | Linux with the distribution's Python: `sudo apt install python3-dev` (Debian, Ubuntu) or `sudo dnf install python3-devel` (Fedora). Python from Conda, uv, pyenv or python.org includes them. |
 
-The compiler is a run-time requirement, not only an install-time one: Scorch
-generates and compiles a C++ kernel for each operation and combination of storage
-formats it is given. OpenMP needs nothing extra. On Linux, GCC ships `omp.h` and
-PyTorch bundles `libgomp`. On macOS, PyTorch's wheels ship `omp.h` and
-`libomp.dylib`, and Scorch compiles and links against those, so Homebrew's
-`libomp` is not needed.
+Scorch needs the compiler at run time as well as at install time: it generates and
+compiles a C++ kernel for each operation and combination of storage formats it is
+given. OpenMP needs nothing extra. On Linux, GCC ships `omp.h` and PyTorch bundles
+`libgomp`. On macOS, PyTorch's wheels ship `omp.h` and `libomp.dylib`, and Scorch
+compiles and links against those, so Homebrew's `libomp` is not needed.
 
 :::{admonition} macOS with Xcode 26 or newer: use PyTorch 2.8 or newer
 :class: important
@@ -34,171 +35,180 @@ Upgrade with `pip install --upgrade torch`.
 
 ## Install
 
-```console
-$ pip install scorchpy
+```bash
+pip install scorchpy
 ```
 
 or, in a [uv](https://docs.astral.sh/uv/) project,
 
-```console
-$ uv add scorchpy
+```bash
+uv add scorchpy
 ```
 
 The distribution is named `scorchpy` because `scorch` on PyPI is another
-project; the package it installs is still `import scorch`. pip installs PyTorch
-if it is not installed yet. On Linux, PyPI's PyTorch includes CUDA libraries that
-Scorch does not use. To get the smaller CPU-only build, install PyTorch first from
-its CPU index, or let uv choose it:
+project; the package it installs is `scorch`. pip installs PyTorch if it is not
+installed yet. On Linux, PyPI's PyTorch includes CUDA libraries that Scorch does
+not use. To get the smaller CPU-only build, install PyTorch from its CPU index
+first, or let uv choose it:
 
-```console
-$ pip install torch --index-url https://download.pytorch.org/whl/cpu
-$ pip install scorchpy
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+pip install scorchpy
 ```
 
-```console
-$ uv pip install scorchpy --torch-backend cpu
+```bash
+uv pip install scorchpy --torch-backend cpu
 ```
 
 To install the latest commit from GitHub instead of a release:
 
-```console
-$ pip install git+https://github.com/bobbyyyan/scorch
+```bash
+pip install git+https://github.com/bobbyyyan/scorch
 ```
 
 (native-extension-and-openmp)=
 ## The first import compiles `scorch_ops`
 
 Scorch's hand-written kernels (CSR × dense SpMM, SDDMM, sparse softmax and the
-others in `src/scorch/csrc/`) live in a native extension, `scorch_ops`. It is
+others in `src/scorch/csrc/`) are in a native extension, `scorch_ops`. It is
 compiled against PyTorch's C++ API, parts of which change between PyTorch
 releases, and with `-march=native`, so a compiled copy is valid for one PyTorch
-installation and one kind of CPU. The wheel therefore carries the C++ sources,
-and the first `import scorch` compiles them:
+installation and one kind of CPU. The wheel therefore carries the C++ sources, and
+the first `import scorch` compiles them:
 
 ```console
 $ python -c "import scorch"
 scorch: compiling scorch_ops, Scorch's native extension, for this machine. This happens once per PyTorch installation and can take a few minutes (log: …/build.log).
-scorch: compiled scorch_ops in 25 s; it is kept in ~/.cache/scorch/native/scorch_ops-torch2.15.0-cpython-311-…
+scorch: compiled scorch_ops in 25 s; it is kept in ~/.cache/scorch/native/scorch_ops-torch2.13.0-cpython-311-…
 ```
 
-That took 25 seconds on an Apple M5; machines with fewer cores take longer. Every
-later import loads the compiled module directly. The build is keyed on everything
-that changes what the compiler produces: the C++ sources, the compile flags,
-PyTorch's version and location, the Python build, the compiler, the CPU, and the
-environment variables setuptools and the compiler read (`CC`, `CXX`, `CFLAGS`,
-`LDFLAGS`, `CPATH` and the others in `scorch._core._native.BUILD_ENVIRONMENT`). A
-change to any of them gets a build of its own, so upgrading PyTorch or sharing a
-home directory between machines with different CPUs never loads a module
-compiled for something else.
+That took 25 seconds on an Apple M5; machines with fewer cores take longer. Later
+imports load the compiled module. The build is keyed on everything that changes
+what the compiler produces: the C++ sources, the compile flags, PyTorch's version
+and location, the Python build, the compiler, the CPU, and the environment
+variables setuptools and the compiler read (`CC`, `CXX`, `CFLAGS`, `LDFLAGS`,
+`CPATH` and the others in `scorch._core._native.BUILD_ENVIRONMENT`). A change to
+any of them gets a build of its own, so upgrading PyTorch, or sharing a home
+directory between machines with different CPUs, never loads a module compiled for
+something else.
 
-- **Where builds are kept:** `$SCORCH_CACHE_DIR/native/`, else
-  `$XDG_CACHE_HOME/scorch/native/`, else `~/.cache/scorch/native/`. Each build's
-  directory holds the module, its `build.log`, `build.json` (what it was keyed on)
-  and a copy of the sources it was compiled from. Deleting the directory is always
-  safe: the next import compiles again.
-- **Compiling ahead of time:** run `python -c "import scorch"` with the
-  environment the program will run with, on a machine with the same CPU: a build
-  is compiled with `-march=native`, so a container image built on one machine
-  compiles again (and needs a compiler and a writable cache) on a machine with
-  another CPU.
-- **Upgrading the compiler in place** (a new Xcode or Command Line Tools, a
-  distribution's GCC package) is detected from the compiler's files; a compiler
-  reached through a wrapper the key cannot see into keeps the old build. Delete
+Where builds are kept
+: `$SCORCH_CACHE_DIR/native/`, else `$XDG_CACHE_HOME/scorch/native/`, else
+  `~/.cache/scorch/native/`. Each build's directory holds the module, its
+  `build.log`, `build.json` (what the build was keyed on) and a copy of the sources
+  it was compiled from. Deleting the directory is safe: the next import compiles
+  again.
+
+Compiling ahead of time
+: Run `python -c "import scorch"` with the environment the program will run with,
+  on a machine with the same CPU. A build is compiled with `-march=native`, so a
+  container image built on one machine compiles again on a machine with another
+  CPU, and needs a compiler and a writable cache there.
+
+Upgrading the compiler in place
+: A new Xcode or Command Line Tools, or a new version of a distribution's GCC
+  package, is detected from the compiler's files. A compiler reached through a
+  wrapper the key cannot see into keeps the old build; delete
   `~/.cache/scorch/native/` to compile again.
-- **Concurrent first imports:** one process compiles while the others wait for it
-  (a lock file beside the build directory) and then load its result. On a
-  filesystem without `flock` each process compiles on its own, and the first to
-  finish publishes its build. A build is
-  compiled in a staging directory and renamed into place only when it succeeded,
-  so a failed or killed build never leaves a partial module behind.
-- **When the compile fails:** `import scorch` raises an `ImportError` with the end
-  of the build log, the path of the whole log, and what Scorch needs to compile.
 
-The flags are `-O3 -march=native -ffast-math -funroll-loops` plus OpenMP. On
-macOS the extension is compiled with `-Xpreprocessor -fopenmp` and linked against
-PyTorch's own `libomp.dylib` by its full path, so a second OpenMP runtime is
-never loaded beside PyTorch's. On Linux it is compiled with `-fopenmp` and linked
-against PyTorch's bundled `libgomp`.
+Concurrent first imports
+: One process compiles while the others wait for it, on a lock file beside the
+  build directory, and then load its result. On a filesystem without `flock` each
+  process compiles on its own, and the first to finish publishes its build. A
+  build is compiled in a staging directory and renamed into place only when it
+  succeeded, so a failed or killed build never leaves a partial module behind.
+
+When the compile fails
+: `import scorch` raises an `ImportError` with the end of the build log, the path
+  of the whole log, and what Scorch needs to compile.
+
+The flags are `-O3 -march=native -ffast-math -funroll-loops` plus OpenMP. Both
+`scorch_ops` and the generated kernels link the OpenMP runtime that ships with
+PyTorch, so a process loads one OpenMP runtime:
+
+macOS
+: Compile with `-Xpreprocessor -fopenmp`. Link PyTorch's `libomp.dylib` by its
+  full path, with an rpath to PyTorch's `lib` directory; if PyTorch has no
+  `libomp.dylib`, link Homebrew's with `-lomp`. After linking `scorch_ops`, the
+  build rewrites its reference to `libomp.dylib` with `install_name_tool`, because
+  PyTorch's copy records an install name from the machine PyTorch was built on.
+
+Linux
+: Compile with `-fopenmp`. Link the `libgomp` in PyTorch's `lib` directory with an
+  rpath when there is one, else link with `-fopenmp`.
 
 ## Install from a clone, for development
 
-`setup.sh` makes a complete development environment:
-
-```console
-$ git clone https://github.com/bobbyyyan/scorch && cd scorch
-$ bash setup.sh
+```bash
+git clone https://github.com/bobbyyyan/scorch.git
+cd scorch
+bash setup.sh
+conda activate scorch         # or `source venv/bin/activate` when Conda is not installed
+python scripts/verify_quickstart.py
 ```
 
-When `conda` is available (the preferred path) `setup.sh` will:
+`setup.sh` creates a Python 3.11 Conda environment named `scorch` or, without
+Conda, a `venv/` directory. With Conda, it runs these steps:
 
-1. Detect macOS and export `CC=/usr/bin/clang` / `CXX=/usr/bin/clang++`, so the
-   system clang compiles rather than a Homebrew LLVM on `PATH`.
-2. Back up any existing `scorch` environment, then create a fresh
-   `conda create -n scorch python=3.11`.
-3. Install `pybind11` via conda (pinning `mkl<2025` on x86-64), then install
-   PyTorch and the rest via **pip** — not the conda `pytorch` channel, which
-   pins an older torch that fails to compile under recent toolchains:
+1. On macOS, set `CC=/usr/bin/clang` and `CXX=/usr/bin/clang++`, so that Apple's
+   clang compiles rather than a Homebrew LLVM on `PATH`.
+2. If an environment named `scorch` exists, clone it to
+   `scorch_backup_<date>_<time>` and remove it. Then create `scorch` with
+   `python=3.11`.
+3. Install `pybind11` with Conda (with `mkl<2025` on x86-64), then install PyTorch
+   and the other packages with pip. The Conda `pytorch` channel is not used for
+   PyTorch: it provides an older PyTorch that fails to compile with recent
+   toolchains.
 
    ```bash
-   pip install "torch>=2.6" "numpy<2" scipy ninja \
-       black flake8 mypy pytest matplotlib pandas seaborn
+   pip install "torch>=2.6" "numpy<2" scipy ninja black flake8 mypy pytest matplotlib pandas seaborn
    ```
-4. On macOS, write conda `activate.d` / `deactivate.d` hooks so that every
-   `conda activate scorch` re-pins `CC`/`CXX` to the system clang.
-5. Install Scorch in editable mode, which installs Python
-   code only.
-6. Verify with `python3 -c "import scorch"`, which compiles `scorch_ops`.
 
-If `conda` is not found, `setup.sh` falls back to a `venv/` virtual environment
-(Python ≥ 3.10) and installs from `requirements.txt`. By hand, the same
-sequence is:
+4. On macOS, add Conda activation hooks that set `CC` and `CXX` to Apple's clang
+   on every `conda activate scorch` and unset them on deactivation.
+5. Upgrade `pip` and `setuptools`, then run
+   `pip install -e . --no-build-isolation`, which compiles nothing.
+6. Run `import scorch`, which compiles `scorch_ops`.
+
+Without Conda, `setup.sh` checks that `python3` is 3.10 or newer, creates `venv/`
+if it does not exist, installs `requirements.txt`, and then runs steps 5 and 6.
+The same steps by hand are:
 
 ```bash
-python3 -m venv venv && source venv/bin/activate   # Python >= 3.10
+python3 -m venv venv && source venv/bin/activate   # Python 3.10 or newer
 pip install -r requirements.txt
 pip install -e .
 ```
 
-There is no rebuild step. After editing anything under `src/scorch/csrc/`, the
-next `import scorch` sees different sources and compiles `scorch_ops` again; the
+There is no rebuild step. After you edit anything under `src/scorch/csrc/`, the
+next `import scorch` sees different sources and compiles `scorch_ops` again. The
 build for the old sources stays in the cache, so switching back to them loads it
 without compiling.
 
-## Verifying the install
+## Verify the install
 
-A minimal end-to-end check — build two sparse tensors, multiply them, and confirm
-the result matches a dense PyTorch reference:
-
-```python
-import torch
-import scorch
-
-A = scorch.from_torch(
-    torch.tensor([[1., 0., 2.], [0., 3., 0.], [4., 0., 5.]]), "A"
-)
-B = scorch.from_torch(torch.tensor([[1., 2.], [3., 4.], [5., 6.]]), "B")
-
-C = scorch.matmul(A, B)
-
-expected = torch.tensor([[1., 0., 2.], [0., 3., 0.], [4., 0., 5.]]) @ \
-    torch.tensor([[1., 2.], [3., 4.], [5., 6.]])
-assert torch.allclose(C.to_torch(), expected, atol=1e-3, rtol=1e-3)
+```bash
+python scripts/verify_quickstart.py
 ```
 
-The first call JIT-compiles a kernel, so it is slower than subsequent runs.
+The script converts a 3 × 3 matrix to CSR, multiplies it by a 3 × 2 matrix with
+{func}`~scorch.matmul` and with {func}`~scorch.einsum`, checks both against
+PyTorch, and prints the two results:
 
-The repo also ships a script that runs the full README workflow (`from_torch` →
-{func}`~scorch.matmul` → {func}`~scorch.einsum`):
-
-```console
-$ python scripts/verify_quickstart.py
+```text
+tensor([[11., 14.],
+        [ 9., 12.],
+        [29., 38.]])
+tensor([[11., 14.],
+        [ 9., 12.],
+        [29., 38.]])
 ```
 
-It prints two identical 3×2 tensors. For a broader check, run the test suite
-(skip the slow performance tests with `-m "not perf"`):
+For a broader check, run the test suite. `-m "not perf"` skips the performance
+tests.
 
-```console
-$ pytest -m "not perf"
+```bash
+pytest -m "not perf"
 ```
 
 ## Troubleshooting
@@ -206,15 +216,15 @@ $ pytest -m "not perf"
 **`ImportError: Scorch could not compile its native extension scorch_ops`.** The
 message quotes the end of the build log and names the whole log. The usual causes
 are a missing compiler or missing Python headers (`Python.h: No such file or
-directory`; install them as in [Prerequisites](#prerequisites)), and on macOS with
+directory`; install them as in [Prerequisites](#prerequisites)) and, on macOS with
 Xcode 26 or newer, PyTorch 2.6 or 2.7 (upgrade PyTorch). The message names the
 cause when it is one of these.
 
 **`ImportError: Python found scorch_ops at …, which is not the build Scorch
 compiled`.** A `scorch_ops*.so` from an install that compiled the extension ahead
-of time (Scorch before it compiled on first import, or a
-`build_ext --inplace`) is on the import path ahead of Scorch's own. Delete the
-file the message names.
+of time (a Scorch that did not yet compile on first import, or a
+`build_ext --inplace`) is on the import path ahead of Scorch's own. Delete the file
+the message names.
 
 **`Scorch cannot write its cache directory`** or **`could not write its build`.**
 Set `SCORCH_CACHE_DIR` to a writable directory with a few hundred megabytes free.
@@ -224,28 +234,30 @@ directory was damaged (its module deleted) on a filesystem where Scorch cannot l
 the cache, so it does not replace the directory while another process might be
 writing there. Delete the directory the message names.
 
-**Upgrading a clone installed before Scorch compiled on first import.** That
-install's distribution was named `scorch`, and it left a compiled
-`src/scorch_ops*.so` in the tree. Run `pip uninstall scorch`, delete the `.so`,
-then `pip install -e .`.
+**A clone installed before Scorch compiled on first import.** That install's
+distribution was named `scorch`, and it left a compiled `src/scorch_ops*.so` in
+the tree. Run `pip uninstall scorch`, delete the `.so`, then `pip install -e .`.
 
 (jit-kernel-cache-and-rebuilds)=
-**A codegen change seems to have no effect (stale JIT cache).** Generic sparse
-ops are lowered to C++ and JIT-compiled at runtime, then cached as shared
-libraries keyed by their source. A stale cache can mask a codegen edit. The cache
-lives under `TORCH_EXTENSIONS_DIR` (default `~/.cache/torch_extensions/…`); point
-it at a fresh directory to force recompilation:
+**Where compiled kernels are stored.** Each generated kernel is a directory
+`kernel_<hash>/scorch_<digest>/` holding `main.cpp` and the shared library, under
+`TORCH_EXTENSIONS_DIR` when it is set. Otherwise the directory is PyTorch's
+extension build root, for example `~/.cache/torch_extensions/py311_cpu` on Linux or
+`~/Library/Caches/torch_extensions/py311_cpu` on macOS; the last component names
+the Python version and the PyTorch build. The hash and the digest are computed
+from the generated source, the compiler flags and the build options, so generated
+code that differs is compiled into a new directory. To start from an empty cache,
+point `TORCH_EXTENSIONS_DIR` at a new directory:
 
 ```bash
 export TORCH_EXTENSIONS_DIR=$(mktemp -d)
 ```
 
-The test suite already does this automatically via a session fixture, so tests
-never see a stale kernel.
+The test suite sets `TORCH_EXTENSIONS_DIR` to a temporary directory for each run.
 
 ## Next steps
 
-- {doc}`Quickstart </getting_started/quickstart>` — your first sparse matmul and
-  einsum, end to end.
-- {doc}`Building from source </development/building>` — deeper detail on the
-  build system, compile flags, and the JIT codegen path.
+- {doc}`Quickstart </getting_started/quickstart>`: sparse products on PyTorch
+  tensors and on Scorch tensors.
+- {doc}`Building from source </development/building>`: the build system, compile
+  flags and code generation in more detail.

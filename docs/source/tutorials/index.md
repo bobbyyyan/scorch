@@ -1,10 +1,10 @@
 # Tutorials
 
-Hands-on, runnable walkthroughs. The first four cover Scorch's core sparse
-kernels one at a time; the last three build complete models — a graph
-convolutional network, a sparse autoencoder, and a sparse-attention transformer.
-Every tutorial verifies its result against a PyTorch reference, following the
-project's correctness convention (`atol = rtol = 1e-3`).
+Each tutorial is a sequence of code blocks that run in order as one script. The
+first four cover one sparse kernel each. The last three follow the
+examples in `examples/`: a graph convolutional network, a sparse autoencoder and a
+sparse-attention transformer. Every tutorial checks its results against PyTorch
+with `atol = rtol = 1e-3`, the tolerance Scorch's tests use.
 
 ## Core kernels
 
@@ -26,13 +26,13 @@ Sparse matrix × dense matrix.
 :::{grid-item-card} SDDMM
 :link: sddmm
 :link-type: doc
-Sampled dense-dense product.
+Sampled dense-dense matrix multiplication.
 :::
 
 :::{grid-item-card} SpGEMM
 :link: spgemm
 :link-type: doc
-Sparse × sparse matmul.
+Sparse matrix × sparse matrix.
 :::
 
 ::::
@@ -51,13 +51,13 @@ A graph convolutional network for node classification.
 :::{grid-item-card} {octicon}`package;1.5em;sd-text-primary` Sparse autoencoder
 :link: sparse_autoencoder
 :link-type: doc
-Exploit sparse inputs in a reconstruction model.
+An autoencoder with sparse input batches, and linear layers with sparse weights.
 :::
 
 :::{grid-item-card} {octicon}`comment-discussion;1.5em;sd-text-primary` Sparse transformer
 :link: sparse_transformer
 :link-type: doc
-BigBird-style sparse attention over long sequences.
+Attention computed over the positions of a sparse mask.
 :::
 
 ::::

@@ -1,30 +1,27 @@
 # SpMM: sparse matrix × dense matrix
 
-**SpMM** — sparse matrix times dense matrix — is the workhorse of sparse deep
-learning. Graph convolutions, sparse linear layers, and sparse attention all
-bottom out in a sparse `A` multiplied against a dense `B`. It is also Scorch's
-**flagship kernel**: most of the compiler's performance work — tiling,
-register-blocking, autotune levels, and the fused `Linear` path — targets exactly
-this shape.
+SpMM multiplies a sparse matrix by a dense matrix. A graph convolution multiplies
+a sparse adjacency matrix by dense node features, and a linear layer with a sparse
+input or a sparse weight computes an SpMM. Scorch's autotuning and its fused
+linear-layer kernels both work on CSR × dense SpMM.
 
-This page shows how to run SpMM with {func}`~scorch.matmul`, how to verify it
-against PyTorch, and where to go next for the tuned and fused variants.
+This page runs SpMM with {func}`~scorch.matmul`, checks it against PyTorch, and
+lists the options for making it faster.
 
-## What it computes
+## Definition
 
 Given a sparse matrix $A \in \mathbb{R}^{M \times N}$ and a dense matrix
 $B \in \mathbb{R}^{N \times K}$, SpMM computes the dense product
 
 $$C = A B, \qquad C_{ik} = \sum_{j} A_{ij}\, B_{jk}.$$
 
-Only the nonzeros of $A$ contribute to the sum, so the cost scales with
-$\mathrm{nnz}(A) \cdot K$ rather than $M \cdot N \cdot K$ — the reason a sparse
-kernel wins when $A$ is sparse enough.
+Only the stored entries of $A$ contribute, so a CSR SpMM does
+$\mathrm{nnz}(A) \cdot K$ multiply-adds, where a dense product does $MNK$.
 
-## A first example
+## Example
 
-Build a small CSR matrix `A`, a dense `B`, and call `scorch.matmul`. We verify
-the result against `torch.sparse.mm`, the PyTorch reference for SpMM.
+Build a small CSR matrix `A` and a dense `B`, call `scorch.matmul`, and check
+the result against `torch.sparse.mm`:
 
 ```python
 import torch
@@ -38,96 +35,79 @@ dense_A = torch.tensor([
     [4., 0., 0., 0., 0.],
     [0., 0., 5., 0., 6.],
 ])
-A = dense_A.to_sparse_csr()                # torch sparse CSR  [4 x 5]
-B = torch.rand(5, 8, dtype=torch.float32)  # dense            [5 x 8]  (K = 8)
+A = dense_A.to_sparse_csr()                # PyTorch CSR tensor, 4 x 5
+B = torch.rand(5, 8)                       # dense, 5 x 8
 
-C_scorch = scorch.matmul(A, B)             # SpMM: sparse A @ dense B
-C_ref = torch.sparse.mm(A, B)              # PyTorch reference
+C = scorch.matmul(A, B)                    # SpMM
+print(type(C).__name__, C.shape)           # Tensor torch.Size([4, 8])
 
-# scorch may return an STensor; bring it back to a torch tensor if so
-if hasattr(C_scorch, "to_torch"):
-    C_scorch = C_scorch.to_dense().to_torch()
-
-assert torch.allclose(C_scorch, C_ref, atol=1e-3, rtol=1e-3)
-print("SpMM OK, shape:", C_scorch.shape)   # -> [4, 8]
+assert torch.allclose(C, torch.sparse.mm(A, B), atol=1e-3, rtol=1e-3)
 ```
 
-The `atol=rtol=1e-3` tolerance is the project's correctness convention — every
-Scorch operation is validated against a PyTorch reference at that tolerance rather
-than against hardcoded values.
+The product of a sparse matrix and a dense matrix comes back as a dense
+`torch.Tensor`. For a CSR matrix with `float32`, `float64`, `int32` or `int64`
+values, the call runs the hand-written CSR × dense kernel in the `scorch_ops`
+extension and compiles nothing. The tolerance `atol = rtol = 1e-3` is the one
+Scorch's tests use against their PyTorch references.
 
-:::{note}
-`scorch.matmul` accepts a torch sparse tensor directly — you do not have to wrap
-it in an {class}`~scorch.STensor` first. Internally it detects the sparse operand
-and dispatches SpMM. To hand it a Scorch-native tensor instead, build one with
-{func}`~scorch.from_csr`, {func}`~scorch.from_coo`, or
-`` {func}`~scorch.from_torch`(dense).to_sparse("ds") `` (`"ds"` is Scorch's format
-string for CSR).
-:::
+`scorch.matmul` takes PyTorch sparse tensors as they are. An
+{class}`~scorch.STensor` built with {func}`~scorch.from_csr`,
+{func}`~scorch.from_coo` or `scorch.from_torch(dense).to_sparse("ds")` works the
+same way (`"ds"` is the format string for CSR).
 
-## Choosing the output layout
+## The `format=` keyword
 
-`matmul` takes an optional `format=` kwarg that selects the output layout as a
-Scorch format string (`d` = dense, `s`/`c` = compressed, `o` = coordinate). For
-SpMM the result is dense, so `format="dd"` forces a plain dense output — this is
-the idiom the GCN example uses on every graph-conv layer:
+`matmul` takes a `format=` keyword (alias `output_format=`) that names the
+result's format. For a sparse × dense product the result is a dense tensor with
+or without it: `format="dd"` names that same result, and `matmul` removes the
+keyword and computes the call as if it were not given. The GCN example passes
+`format="dd"` on every layer; the call is the same as without it.
 
 ```python
-# sparse adjacency @ dense features, dense result
-out = scorch.matmul(adjacency, x, format="dd")
+C_dd = scorch.matmul(A, B, format="dd")
+assert torch.equal(C_dd, C)
 ```
 
-Passing `format="dd"` returns a dense tensor directly, saving the
-`.to_dense().to_torch()` round-trip. Without it, `matmul` chooses an output format
-from the operands and may return an {class}`~scorch.STensor`.
+`format=` changes the result when the product can be sparse, as in
+{doc}`SpGEMM </tutorials/spgemm>`.
 
-:::{tip}
-When you already know the product is dense — which is always true for SpMM —
-prefer `format="dd"`. It documents intent and lets the compiler skip building a
-sparse output structure it would only densify anyway.
-:::
+## The SuiteSparse benchmark
 
-## The full benchmark
-
-The distilled snippet above is the smallest correct program that exercises the
-kernel. The shipped example, `examples/kernels/spmm.py`, is a benchmark harness:
-it iterates the SuiteSparse Matrix Collection, loads each matrix as CSR, multiplies
-it by a dense `[N, 100]` matrix in both PyTorch and Scorch, and plots runtime
-against nonzero count. Its two timed lines are exactly:
+`examples/kernels/spmm.py` loads matrices from the SuiteSparse Matrix Collection
+as CSR, multiplies each by a dense matrix with 100 columns, and times the last
+two lines below, 10 calls each:
 
 ```python
+torch_sparse_matrix = A                    # the script loads a SuiteSparse matrix here
 dense_matrix = torch.rand((torch_sparse_matrix.shape[1], 100), dtype=torch.float32)
 
-result = torch.sparse.mm(torch_sparse_matrix, dense_matrix)  # baseline
-result = scorch.matmul(torch_sparse_matrix, dense_matrix)    # scorch
+result = torch.sparse.mm(torch_sparse_matrix, dense_matrix)  # PyTorch
+result = scorch.matmul(torch_sparse_matrix, dense_matrix)    # Scorch
 ```
 
-Across that collection Scorch runs SpMM at **1.05–5.80× over PyTorch Sparse
-(CGO 2026)**. Running the harness yourself requires the SuiteSparse matrices on
-disk plus `ssgetpy`, `scipy`, `pandas`, `matplotlib`, and `seaborn`; see the
-example's README for the download step.
+It writes `spmm_benchmark_results.csv` and saves a plot of runtime against the
+number of nonzeros to `spmm_benchmark_plot.pdf`. The matrices and the extra
+packages are the same as for the {doc}`SpMV benchmark </tutorials/spmv>`; see
+`examples/kernels/README.md` for the download step.
 
 ## Making it faster
 
-SpMM is where Scorch invests the most, and there are two levers you can pull
-without changing the call site:
-
-- **Autotuning.** The autotune level chooses the schedule — tiling strategy,
-  register-blocking, thread policy — for each SpMM shape. See
-  {doc}`/user_guide/autotuning` for the `off` / `analytic` / `balanced` / `max` /
-  `learned` ladder and the {func}`~scorch.set_autotune` API.
-- **Fused neural-network kernels.** When SpMM is followed by a bias add and an
-  activation — the sparse `Linear` pattern — Scorch ships
-  {func}`~scorch.sparse_linear` (and the feature-major
-  {func}`~scorch.sparse_linear_fm` plus {func}`~scorch.fast_transpose`) that fuse
-  the whole epilogue into one pass. See {doc}`/user_guide/neural_network_ops`.
+- **Autotuning.** {func}`~scorch.set_autotune` sets how `matmul`'s CSR × dense
+  path chooses a tiling: `off`, `analytic` (the default), `balanced`, `max` or
+  `learned`. It changes no other operation. On shapes that autotuning does not
+  target, such as those whose dense operand fits in the last-level cache,
+  every level runs the default kernel. See {doc}`/user_guide/autotuning`.
+- **Fused linear layers.** {func}`~scorch.sparse_linear` computes
+  `act(x @ weight.T + bias)` for a CSR weight in one kernel, so the bias add and
+  the activation are not separate passes over the output.
+  {func}`~scorch.sparse_linear_fm` does the same on transposed activations
+  (`[in, batch]`), and {func}`~scorch.fast_transpose` transposes a `float32`
+  matrix for it.
+  See {doc}`/user_guide/neural_network_ops` and the
+  {doc}`sparse autoencoder tutorial </tutorials/sparse_autoencoder>`.
 
 ## See also
 
-- {doc}`/tutorials/spmv` — the vector case, `A @ x`, reached through the same
-  `matmul` entry point.
-- {doc}`/tutorials/spgemm` — SpGEMM (SpMSpM), when **both** operands are sparse.
-- {doc}`/user_guide/autotuning` — pick a schedule for your SpMM shapes.
-- {doc}`/user_guide/neural_network_ops` — the fused `sparse_linear` successor to
-  a bare SpMM.
-- {doc}`/tutorials/gcn` — SpMM in a real model, using `format="dd"` per layer.
+- {doc}`/tutorials/spmv`: the vector case, through the same `matmul` call.
+- {doc}`/tutorials/spgemm`: both operands sparse.
+- {doc}`/tutorials/gcn`: SpMM in a graph convolutional network.

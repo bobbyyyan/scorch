@@ -1,8 +1,9 @@
 # Formats
 
-The format notation names a tensor's physical layout as a per-mode sequence of
-level types. See the {doc}`Format system user guide </user_guide/format_system>`
-for the full explanation and the familiar-format reference table.
+A format gives one level type per tensor mode, outermost first: `"ds"` is CSR,
+`"ss"` is DCSR, `"oo"` is COO and `"dd"` is dense. The {doc}`format guide
+</user_guide/format_system>` explains the level types and lists the common
+formats.
 
 ## TensorFormat
 
@@ -24,5 +25,5 @@ for the full explanation and the familiar-format reference table.
 ```
 
 ```{note}
-`TensorFormat`, `LevelType` and `LevelFormat` are all exported from `scorch`.
+`TensorFormat`, `LevelType` and `LevelFormat` are exported from `scorch`.
 ```

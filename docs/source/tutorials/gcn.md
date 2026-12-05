@@ -1,24 +1,25 @@
 # Graph convolutional network (GCN)
 
-A graph convolutional network classifies the nodes of a graph by repeatedly
-mixing each node's features with those of its neighbours. The neighbour-mixing
-step is a **sparse matrix × dense matrix product** (SpMM): the graph adjacency
-`A` is sparse, the node features `X` are dense. This tutorial builds a two-layer
-GCN with Scorch, shows the one line that makes the sparse product fast, and runs
-a self-contained toy graph you can paste and execute — no PyTorch Geometric or
-OGB required.
+A graph convolutional network classifies the nodes of a graph. Each layer combines
+every node's features with those of its neighbors, which is a product of the
+sparse adjacency matrix $A$ and the dense node-feature matrix $H$: an SpMM. This
+tutorial builds the two-layer GCN of `examples/gcn/scorch_gcn.py` with Scorch and
+runs it on a five-node graph, without PyTorch Geometric or a dataset.
 
-Each graph-convolution layer computes
+Each layer computes
 
-$$H' = A \, X \, W + b,$$
+$$H' = A \, H \, W + b,$$
 
-where `A` is the `[N, N]` sparse adjacency, `X` is the `[N, F]` dense node-feature
-matrix, and `W`/`b` are an ordinary linear layer. A full node classifier stacks
-two of these: `conv1 → relu → dropout → conv2 → log_softmax`.
+where $A$ is the `[N, N]` sparse adjacency matrix, $H$ the `[N, F]` node features,
+and $W$, $b$ the weight and bias of a linear layer. The example uses $A$ as
+stored: the PyTorch Geometric reference model in `pyg_gcn.py` sets
+`normalize=False` and `add_self_loops=False`, so there is no self-loop or degree
+normalization as in Kipf and Welling's GCN. The model stacks two layers:
+`conv1 → relu → dropout → conv2 → log_softmax`.
 
-## The drop-in idiom
+## Imports
 
-The GCN example is written as a **drop-in replacement** for PyTorch:
+The example imports Scorch under the name `torch`:
 
 ```python
 import scorch as torch
@@ -26,240 +27,170 @@ import torch.nn as nn
 import torch.nn.functional as F
 ```
 
-After `import scorch as torch`, every `torch.*` call goes through Scorch first.
-Operations Scorch specializes — `matmul`, `einsum` — get sparse implementations;
-everything else (`torch.nn`, `torch.rand`, `F.relu`, `torch.zeros`, …) falls
-through to real PyTorch unchanged. So the model reads like ordinary PyTorch, and
-only the calls that *can* benefit from sparsity are rerouted.
-
-:::{note}
-This `import scorch as torch` idiom is specific to the end-to-end model
-tutorials, where treating Scorch as a shim is the teaching point. In library code
-the recommended style is `import torch` **and** `import scorch` as separate
-names — see {doc}`/getting_started/quickstart`.
-:::
+`import scorch as torch` makes `torch.matmul` and `torch.einsum` Scorch's
+functions and adds Scorch's own names, such as `torch.from_coo`. The other
+PyTorch names on this page (`torch.rand`, `torch.zeros`, `nn.Linear`, `F.relu`)
+are PyTorch's own, and `import torch.nn` imports PyTorch's `nn` package. The
+kernel tutorials use `import torch` and `import scorch` as separate names; both
+styles call the same functions.
 
 ## The graph-convolution layer
-
-Here is the layer. The single load-bearing line is the SpMM:
 
 ```python
 class GraphConvolution(nn.Module):
     def __init__(self, in_channels, out_channels):
         super().__init__()
         self.lin = nn.Linear(in_channels, out_channels, bias=False)
-        self.bias = nn.Parameter(torch.empty(out_channels))
+        self.bias = nn.Parameter(torch.zeros(out_channels))
 
     def forward(self, x, adjacency):
-        out = torch.matmul(adjacency, x, format="dd")  # sparse A @ dense X
+        out = torch.matmul(adjacency, x, format="dd")  # SpMM: sparse A times dense X
         out = self.lin(out)
         out += self.bias
         return out
 ```
 
-### `format="dd"` — forcing a dense output
+`torch.matmul(adjacency, x, format="dd")` multiplies the sparse adjacency matrix
+by the dense features and returns a dense `torch.Tensor`. `format="dd"` names a
+dense result, which is what a sparse × dense product returns without the keyword,
+so `matmul` removes the keyword and computes the call as if it were not given.
+`self.lin` applies $W$ and `self.bias` adds $b$. The example creates the bias with
+`torch.empty` and loads trained weights over it; this page uses `torch.zeros` so
+the layer can run untrained.
 
-`torch.matmul(adjacency, x, format="dd")` multiplies the **sparse** adjacency by
-the **dense** feature matrix. The `format=` keyword names the *output* layout as a
-{doc}`format string </user_guide/format_system>`: `"dd"` means "dense rows, dense
-columns", i.e. a fully dense result.
+## Building the adjacency matrix
 
-Why spell it out? The product of a sparse matrix and a dense matrix is dense in
-general — every row of `A` that has at least one neighbour produces a fully
-populated row of features. Passing `format="dd"` tells Scorch to allocate a dense
-output buffer and run the SpMM kernel that writes directly into it, instead of
-inferring a sparse output format and paying to build compressed index structures
-it would immediately have to densify. For the `A · X` step of a GCN this is
-exactly the right choice: the result feeds straight into `self.lin`, which
-expects a dense tensor.
-
-:::{tip}
-`format=` (equivalently `output_format=`) is how you pin the result layout for any
-Scorch matmul. Reach for `"dd"` whenever the sparse product is dense downstream —
-GCN feature propagation, sparse-input linear layers, and similar cases. See
-{doc}`SpMM </tutorials/spmm>` for the kernel behind this call.
-:::
-
-The rest of the layer is plain PyTorch: `self.lin` applies the learnable weight
-`W` (a bias-free `nn.Linear`), and `+= self.bias` adds `b`.
-
-## Building the sparse adjacency — three idioms
-
-`A` must be a Scorch sparse tensor ({class}`~scorch.STensor`). Depending on where
-your graph comes from, you construct it one of three ways. All three produce the
-same operand; pick whichever matches the data you already have.
-
-**1. From an edge list (COO).** The most common case — you have a `[2, E]` tensor
-of `(source, destination)` pairs:
+`adjacency` is an {class}`~scorch.STensor`. The toy graph below has five nodes, a
+self-loop at each, and one edge in each direction between nodes 0 and 1. Three
+constructors build it from the data you have:
 
 ```python
-adjacency = torch.from_coo(
-    indices=edge_index,                      # [2, E] long tensor
-    values=torch.ones(edge_index.shape[1]),  # edge weights (1.0 = unweighted)
-    shape=(N, N),
-)
-```
-
-**2. From a PyG CSR adjacency.** When a PyG `data` object already carries a
-transposed CSR adjacency (e.g. after `ToSparseTensor`), hand it straight to
-{func}`~scorch.from_torch`'s CSR sibling:
-
-```python
-adjacency = torch.from_csr(data.adj_t)       # data.adj_t is a torch sparse CSR
-```
-
-**3. From a dense adjacency.** If you built `A` densely, convert it and choose the
-sparse level types explicitly. `"ds"` = dense rows + compressed columns, i.e. CSR:
-
-```python
-adjacency = torch.from_torch(dense_adj).to_sparse("ds")
-```
-
-:::{note}
-`"ds"` is the CSR layout (dense-outer / compressed-inner) and is the natural
-choice for a graph adjacency: one compressed list of neighbours per node. The
-{doc}`format system </user_guide/format_system>` page covers the other level types
-(`"oo"` = COO, `"ss"` = DCSR).
-:::
-
-## Runnable: one conv layer on a toy graph
-
-This is the complete, self-contained program — a five-node toy graph, one
-`GraphConvolution` layer, and a check against a dense reference. It needs only
-`scorch` (no PyG, no OGB, no dataset download):
-
-```python
-import scorch as torch
-import torch.nn as nn
-import torch.nn.functional as F
-
 torch.manual_seed(0)
 
-N, F_in, H = 5, 8, 4                      # 5 nodes, 8 features, 4 hidden units
+N, F_in, H, C = 5, 8, 4, 3          # nodes, input features, hidden units, classes
 
-# Toy undirected edges as COO, with self-loops.
+# Edges as (source, target) pairs.
 edge_index = torch.tensor([[0, 1, 2, 3, 4, 0, 1],
                            [0, 1, 2, 3, 4, 1, 0]])
-adjacency = torch.from_coo(
-    indices=edge_index,
-    values=torch.ones(edge_index.shape[1]),
-    shape=(N, N),
-)
 x = torch.rand(N, F_in)
 
+# 1. From an edge list: COO
+adj_coo = torch.from_coo(
+    indices=edge_index,                         # [2, E] integer tensor
+    values=torch.ones(edge_index.shape[1]),     # edge weights
+    shape=(N, N),
+)
+print(adj_coo.format)                           # o,o
 
-class GraphConvolution(nn.Module):
-    def __init__(self, cin, cout):
-        super().__init__()
-        self.lin = nn.Linear(cin, cout, bias=False)
-        self.bias = nn.Parameter(torch.zeros(cout))
-
-    def forward(self, x, adj):
-        out = torch.matmul(adj, x, format="dd")   # SpMM, dense output
-        return self.lin(out) + self.bias
-
-
-conv = GraphConvolution(F_in, H)
-h = F.relu(conv(x, adjacency))
-print("GCN layer output:", h.shape)               # [5, 4]
-
-# Reference: dense A @ X, then the same linear + bias + activation.
+# 2. From a PyTorch CSR tensor
 A_dense = torch.zeros(N, N)
 A_dense[edge_index[0], edge_index[1]] = 1.0
+adj_csr = torch.from_csr(A_dense.to_sparse_csr())
+print(adj_csr.format)                           # d,s
+
+# 3. From a dense tensor, converted to CSR
+adj_ds = torch.from_torch(A_dense).to_sparse("ds")
+print(adj_ds.format)                            # d,s
+```
+
+All three hold the same matrix. The COO tensor's product with dense features runs
+Scorch's hand-written COO × dense kernel (`float32` only), and the CSR tensors'
+runs the hand-written CSR × dense kernel. `scorch_gcn.py` uses the second
+constructor on `data.adj_t`, the PyTorch CSR tensor that PyTorch Geometric's
+`ToSparseTensor(layout=torch.sparse_csr)` transform produces (see
+`examples/gcn/utils.py`), and the first on the edge list of each Reddit
+mini-batch. {doc}`The format system </user_guide/format_system>` describes
+`"ds"`, `"oo"` and the other format strings.
+
+## One layer, checked against PyTorch
+
+```python
+conv = GraphConvolution(F_in, H)
 ref = F.relu(conv.lin(A_dense @ x) + conv.bias)
 
-assert torch.allclose(h, ref, atol=1e-3, rtol=1e-3)
-print("GCN layer matches dense reference")
+for adjacency in (adj_coo, adj_csr, adj_ds):
+    h = F.relu(conv(x, adjacency))
+    assert torch.allclose(h, ref, atol=1e-3, rtol=1e-3)
+
+print(h.shape)                                  # torch.Size([5, 4])
 ```
 
-Running it prints:
+The reference uses the `@` operator, which runs PyTorch's own kernel under
+`import scorch as torch`, so the check compares Scorch's product with PyTorch's.
+The tolerance `atol = rtol = 1e-3` is the one Scorch's tests use.
 
-```console
-GCN layer output: torch.Size([5, 4])
-GCN layer matches dense reference
-```
+## Two layers
 
-The `assert torch.allclose(..., atol=1e-3, rtol=1e-3)` follows Scorch's
-correctness convention: every sparse result is checked against a dense PyTorch
-reference at `atol = rtol = 1e-3`. Because `import scorch as torch` shims the
-namespace, the reference path (`A_dense @ x`, `conv.lin`, `F.relu`) runs on real
-PyTorch, giving a genuine cross-check rather than Scorch-vs-Scorch.
-
-:::{admonition} Stacking two layers
-:class: tip
-A full node classifier chains two `GraphConvolution` layers, reusing the same
-`adjacency` for both:
+This is the model of `scorch_gcn.py` (`CustomGCN` there):
 
 ```python
 class GCN(nn.Module):
-    def __init__(self, in_channels, hidden, num_classes):
+    def __init__(self, in_channels, hidden_channels, out_channels):
         super().__init__()
-        self.conv1 = GraphConvolution(in_channels, hidden)
-        self.conv2 = GraphConvolution(hidden, num_classes)
+        self.conv1 = GraphConvolution(in_channels, hidden_channels)
+        self.conv2 = GraphConvolution(hidden_channels, out_channels)
 
-    def forward(self, x, adj):
-        x = F.relu(self.conv1(x, adj))
-        x = F.dropout(x, training=self.training)
-        x = self.conv2(x, adj)
+    def forward(self, x, adjacency):
+        x = F.relu(self.conv1(x, adjacency))
+        x = F.dropout(x, p=0.5, training=self.training)
+        x = self.conv2(x, adjacency)
         return F.log_softmax(x, dim=1)
-```
 
-The adjacency is built once and shared, so its sparse structure is amortized
-across both propagation steps.
-:::
+
+model = GCN(F_in, H, C).eval()
+with torch.no_grad():
+    pred = model(x, adj_csr).argmax(dim=1)      # one predicted class per node
+print(pred.shape)                               # torch.Size([5])
+```
 
 ## Running the full example
 
-The shipped example (`examples/gcn/`) trains a 128-hidden-unit GCN with PyTorch
-Geometric and then runs Scorch for inference against a PyG/DGL baseline.
-
-**Extra dependencies** (beyond Scorch and PyTorch):
+The scripts in `examples/gcn/` train the model with PyTorch Geometric and run
+inference with Scorch, PyTorch, PyTorch Geometric or DGL. Run them from
+`examples/gcn/`:
 
 ```bash
-pip install torch_geometric ogb tqdm
+python pyg_gcn.py --mode train --dataset cora   # writes weights/gcn_cora_weights.pth
+python scorch_gcn.py --dataset cora             # Scorch inference with those weights
+python pyg_gcn.py --dataset cora                # PyTorch Geometric inference
 ```
 
-`torch_geometric` supplies the datasets and `ToSparseTensor`; `ogb` supplies
-`ogbn-arxiv`. The DGL/PyG baseline scripts (`dgl_gcn.py`, `pyg_gcn.py`) may need
-`dgl` as well.
-
-**Datasets** (downloaded automatically into `./data/<dataset>`):
-
-| Dataset | Source | Notes |
+| Script | What it does | Flags (defaults) |
 |---|---|---|
-| `cora`, `citeseer`, `pubmed` | PyG `Planetoid` | small citation graphs, full-batch |
-| `ogbn-arxiv` | OGB `PygNodePropPredDataset` | larger citation graph |
-| `reddit` | PyG `Reddit` | mini-batch inference (`--batch-size`, default 2) |
+| `pyg_gcn.py` | Trains the model (`--mode train`) and saves `weights/gcn_<dataset>_weights.pth`, or runs inference (`--mode test`) | `--mode` (`test`), `--dataset` (`cora`), `--batch-size` (2), `--epochs` (200) |
+| `scorch_gcn.py` | Loads the weights, runs inference with Scorch, and prints the inference time and the test accuracy | `--dataset` (`cora`), `--batch-size` (2) |
+| `torch_gcn.py` | Inference with PyTorch | `--dataset`, `--batch-size`, `--sparse`, `--gather`, `--gpu` |
+| `dgl_gcn.py` | Inference with DGL on `cora`, `citeseer` or `pubmed` | `--dataset` |
 
-**Train, then test.** Training runs through PyG; Scorch loads the trained weights
-(`weights/gcn_<dataset>_weights.pth`) for inference:
+`scorch_gcn.py` and `torch_gcn.py` have no `--mode` flag. The hidden layer has
+128 units in every script, so the weights from `pyg_gcn.py` load into the others.
+All the scripts run on the CPU, except `torch_gcn.py --gpu`.
 
-```bash
-# Train with PyTorch Geometric (produces the weight file).
-python pyg_gcn.py --mode train --dataset cora
+**Datasets.** `--dataset` takes `cora`, `citeseer` and `pubmed` (PyTorch
+Geometric's `Planetoid`), `ogbn-arxiv` (OGB) and `reddit` (PyTorch Geometric's
+`Reddit`). They are downloaded into `./data/<dataset>` on first use. On `reddit`,
+`pyg_gcn.py` trains and `scorch_gcn.py` infers in mini-batches of `--batch-size`
+nodes; the other graphs run full-batch.
 
-# Run Scorch inference against the PyG reference.
-python scorch_gcn.py --mode test --dataset cora
-```
+**Dependencies.** `utils.py` imports `torch_geometric` and `ogb` for every
+dataset, and the scripts use `tqdm`; `setup.sh` installs none of them. In
+`examples/gcn/`, `pip install -r requirements.txt` installs them. `torch_gcn.py`
+also needs `torch_scatter`, which PyPI has only as source code that compiles
+against the installed PyTorch: install it with
+`pip install --no-build-isolation torch-scatter`. `dgl_gcn.py` needs DGL in an
+environment of its own, because DGL's latest release (2.4.0) supports PyTorch up
+to 2.4 and Scorch needs 2.6 or later; the DGL scripts do not import Scorch.
 
-:::{note}
-`hidden_channels` is fixed at 128 and must match the trained PyG model, since
-Scorch loads its weights. The example runs CPU-only (`device = "cpu"`). Larger
-graphs such as `reddit` switch to mini-batch inference; the citation graphs run
-full-batch.
-:::
-
-Across sparse workloads like this, Scorch delivers **1.05–5.80× over PyTorch
-Sparse** (CGO 2026). The win comes entirely from the `format="dd"` SpMM: it is
-Scorch's most heavily tuned kernel, and the GCN forward pass is dominated by the
-two `A · X` propagation steps.
+The CGO 2026 paper reports 1.05–5.80× speedups over PyTorch Sparse on end-to-end
+graph neural network, sparse autoencoder and sparse transformer workloads,
+measured on an Intel Core i9-14900K and an Apple M1 Ultra with the paper's version
+of Scorch.
 
 ## See also
 
-- {doc}`SpMM — sparse × dense matrix product </tutorials/spmm>` — the kernel
-  behind `torch.matmul(adjacency, x, format="dd")`, in depth.
-- {doc}`Neural-network operations </user_guide/neural_network_ops>` — fused sparse
-  building blocks ({func}`~scorch.sparse_linear`, {func}`~scorch.sparse_attention`)
-  for the layers around your GCN.
-- {doc}`The format system </user_guide/format_system>` — what `"dd"`, `"ds"`, and
+- {doc}`SpMM </tutorials/spmm>`: the product `torch.matmul(adjacency, x)`.
+- {doc}`Neural-network operations </user_guide/neural_network_ops>`:
+  {func}`~scorch.sparse_linear`, {func}`~scorch.sparse_attention` and the other
+  fused functions.
+- {doc}`The format system </user_guide/format_system>`: what `"dd"`, `"ds"` and
   the other format strings mean.

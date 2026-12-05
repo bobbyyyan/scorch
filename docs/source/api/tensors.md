@@ -1,9 +1,9 @@
 # Tensors
 
-The `STensor` is Scorch's user-facing sparse tensor. It wraps a PyTorch tensor
-together with a {class}`~scorch.TensorFormat` describing its layout. See the
-{doc}`Sparse tensors user guide </user_guide/sparse_tensors>` for a narrative
-introduction.
+`STensor` is Scorch's sparse tensor type. It holds a {doc}`format
+</user_guide/format_system>` with one level type per mode, the index arrays of
+each level, and the stored values. The {doc}`sparse tensors guide
+</user_guide/sparse_tensors>` introduces it with examples.
 
 ## STensor
 
@@ -17,8 +17,9 @@ introduction.
 
 ## Constructors
 
-The factory methods are bound as top-level functions and are the recommended way
-to build an `STensor`:
+The constructors are methods of the `STensor` class and are also bound at the top
+level: `scorch.from_torch` is `STensor.from_torch`, and likewise for `from_coo`,
+`from_csr` and `from_components`.
 
 ```{eval-rst}
 .. autofunction:: scorch.from_torch
@@ -26,10 +27,6 @@ to build an `STensor`:
 .. autofunction:: scorch.from_coo
 
 .. autofunction:: scorch.from_csr
-```
 
-```{note}
-`from_torch` and `from_coo` are listed in `scorch.__all__`; `from_csr` is bound
-as `scorch.from_csr` but omitted from `__all__`. All three are usable, and each
-is equivalent to the corresponding `STensor.from_*` static method.
+.. autofunction:: scorch.from_components
 ```

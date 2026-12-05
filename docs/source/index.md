@@ -8,87 +8,92 @@ sd_hide_title: true
   <img class="scorch-hero-mark only-light" src="_static/img/scorch-mark.svg" alt="">
   <img class="scorch-hero-mark only-dark" src="_static/img/scorch-mark-dark.svg" alt="">
   <h1><span class="scorch-gradient-text">Scorch</span></h1>
-  <p class="scorch-tagline">A compiler-based sparse tensor library for PyTorch — declare a format, and Scorch generates the kernel.</p>
+  <p class="scorch-tagline">A sparse tensor compiler for PyTorch</p>
   <div class="scorch-cta">
     <a class="scorch-btn scorch-btn-primary" href="getting_started/index.html">Get started</a>
     <a class="scorch-btn scorch-btn-secondary" href="https://github.com/bobbyyyan/scorch">GitHub</a>
-    <a class="scorch-btn scorch-btn-secondary" href="https://ieeexplore.ieee.org/abstract/document/11394842">Read the paper</a>
+    <a class="scorch-btn scorch-btn-secondary" href="https://doi.org/10.1109/CGO68049.2026.11394842">Read the paper</a>
   </div>
 </div>
 
 ```{code-block} bash
-pip install -e .   # from a clone; see the install guide
+git clone https://github.com/bobbyyyan/scorch.git
+cd scorch
+./setup.sh                    # macOS: run `brew install libomp` first
 ```
 
-Scorch is a **sparse tensor compiler** wearing a PyTorch shim. You `import scorch`,
-describe each tensor's layout with a compact **format notation** (`"ds"` is CSR,
-`"oo"` is COO), and call familiar operations like {func}`~scorch.matmul` and
-{func}`~scorch.einsum`. The first call **JIT-compiles a specialized C++ kernel**
-with OpenMP parallelism; every call after that reuses the cached shared library
-and runs at full speed. In the [CGO 2026 paper](https://ieeexplore.ieee.org/abstract/document/11394842),
-Scorch reached **1.05–5.80× speedups over PyTorch Sparse** across sparse-matrix
-and graph-neural-network workloads.
+Scorch generates, compiles and caches a C++ kernel for each sparse tensor
+operation and each combination of operand storage formats. It works on ordinary
+PyTorch tensors: under `import scorch as torch`, {func}`~scorch.matmul` and
+{func}`~scorch.einsum` run on Scorch, and names Scorch does not define come from
+PyTorch.
+
+The [CGO 2026 paper](https://doi.org/10.1109/CGO68049.2026.11394842) reports 1.05–5.80× speedups over PyTorch Sparse
+on end-to-end graph neural network, sparse autoencoder and sparse transformer
+workloads, measured on an Intel Core i9-14900K and an Apple M1 Ultra with the
+paper's version of Scorch.
 
 ---
 
-## Why Scorch
+## Features
 
 ::::{grid} 1 2 2 2
 :gutter: 3
 
-:::{grid-item-card} {octicon}`cpu;1.5em;sd-text-primary` Compiler, not a kernel zoo
-Instead of hand-writing a kernel for every format × operation pair, Scorch
-lowers your expression through **Compiler Index Notation → LLIR → C++** and
-compiles it on demand. New formats need *no* new kernel code.
+:::{grid-item-card} {octicon}`cpu;1.5em;sd-text-primary` Generated kernels
+Generic operations are lowered from concrete index notation through iteration
+lattices to C++ with OpenMP. Loop order, tiling and parallelization are chosen
+automatically, as described in the CGO 2026 paper.
 :::
 
-:::{grid-item-card} {octicon}`typography;1.5em;sd-text-primary` One notation for every layout
-Every dimension is `d` (dense), `s`/`c` (compressed), or `o` (coordinate). CSR
-is `"ds"`, COO is `"oo"`, DCSR is `"ss"`. The same notation drives storage *and*
-code generation.
+:::{grid-item-card} {octicon}`typography;1.5em;sd-text-primary` Storage formats
+One letter per mode: `d` is dense, `s` or `c` is compressed and `o` is coordinate.
+`"ds"` is CSR, `"ss"` is DCSR and `"oo"` is COO. Operands of one call can have
+different formats.
 :::
 
-:::{grid-item-card} {octicon}`plug;1.5em;sd-text-primary` Drop-in for PyTorch
-`STensor`s wrap ordinary `torch.Tensor`s. Anything Scorch doesn't define falls
-through to real PyTorch, so `import scorch as torch` turns a model sparse with
-almost no rewrites.
+:::{grid-item-card} {octicon}`plug;1.5em;sd-text-primary` PyTorch tensors and autograd
+`torch.matmul` takes PyTorch dense, CSR and COO tensors and returns a dense result
+as a `torch.Tensor`. Gradients flow through `matmul` to the dense operand and to a
+sparse operand that requires grad.
 :::
 
-:::{grid-item-card} {octicon}`rocket;1.5em;sd-text-primary` Autotuned, never regressed
-An optional `-O` ladder (`off` → `analytic` → `balanced` → `max` → `learned`)
-picks the best SpMM schedule per matrix — behind gates that *provably* cannot
-fire on the shapes they would hurt.
+:::{grid-item-card} {octicon}`rocket;1.5em;sd-text-primary` Hand-written kernels
+CSR × dense, CSR × vector, CSR × CSR, COO × dense and COO × COO products run
+hand-written kernels without compiling. {func}`~scorch.set_autotune` sets how
+CSR × dense SpMM selects a tiling.
 :::
 
 ::::
 
 ---
 
-## Quick example
+## Example
 
 ```python
 import torch
 import scorch
 
-# Build STensors from PyTorch tensors.
 A = scorch.from_torch(
     torch.tensor([[1., 0., 2.], [0., 3., 0.], [4., 0., 5.]]), "A"
-).to_sparse("ds")            # CSR
+).to_sparse("ds")                    # CSR
 B = torch.tensor([[1., 2.], [3., 4.], [5., 6.]])
 
-# Sparse × dense matrix multiply → dense torch.Tensor.
-C = scorch.matmul(A, B)
+C = scorch.matmul(A, B)              # a dense torch.Tensor
 print(C)
+# tensor([[11., 14.],
+#         [ 9., 12.],
+#         [29., 38.]])
 
-# The same result with Einstein summation.
-D = scorch.einsum("ij,jk->ik", A, B)
-assert torch.allclose(C, D.to_torch(), atol=1e-3)
+D = scorch.einsum("ij,jk->ik", A, B, format="dd")   # an STensor with format d,d
+assert torch.allclose(C, D.to_torch(), atol=1e-3, rtol=1e-3)
 ```
 
 ```{note}
-The **first** call to a new operation/format combination compiles a C++ kernel
-(a few seconds). Subsequent calls — even across process restarts — load the
-cached `.so` and run at full speed.
+`matmul` runs the hand-written CSR × dense kernel. `to_sparse` and `einsum`
+compile a C++ kernel on their first call. A compiled kernel is cached in memory
+and on disk, so a later call with the same operation, formats and dtype,
+including one at another shape or in a new process, does not compile again.
 ```
 
 ---
@@ -102,35 +107,39 @@ cached `.so` and run at full speed.
 :link: getting_started/index
 :link-type: doc
 :class-card: scorch-nav-card
-Install Scorch and run your first sparse kernel in five minutes.
+Install Scorch, run sparse products on PyTorch tensors, and learn the tensor type
+and format notation.
 :::
 
 :::{grid-item-card} {octicon}`book;1.5em;sd-text-primary` User guide
 :link: user_guide/index
 :link-type: doc
 :class-card: scorch-nav-card
-Formats, tensors, operations, fused neural-net ops, and autotuning.
+Formats, tensors, operations, neural-network kernels, `scorch.fuse` and
+autotuning.
 :::
 
 :::{grid-item-card} {octicon}`mortar-board;1.5em;sd-text-primary` Tutorials
 :link: tutorials/index
 :link-type: doc
 :class-card: scorch-nav-card
-SpMV, SpMM, SDDMM, SpGEMM, and full GCN / autoencoder / transformer models.
+SpMV, SpMM, SDDMM and SpGEMM, and GCN, sparse autoencoder and sparse transformer
+models.
 :::
 
 :::{grid-item-card} {octicon}`gear;1.5em;sd-text-primary` Compiler internals
 :link: compiler/index
 :link-type: doc
 :class-card: scorch-nav-card
-How CIN lowers to LLIR and then to JIT-compiled C++.
+Concrete index notation, scheduling, lowering with iteration lattices, and C++
+code generation.
 :::
 
 :::{grid-item-card} {octicon}`graph;1.5em;sd-text-primary` Performance
 :link: performance/index
 :link-type: doc
 :class-card: scorch-nav-card
-Benchmarks, the no-regression philosophy, and a tuning guide.
+Benchmarks and tuning.
 :::
 
 :::{grid-item-card} {octicon}`code;1.5em;sd-text-primary` API reference

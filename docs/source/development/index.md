@@ -1,8 +1,7 @@
 # Develop
 
-Everything you need to build Scorch from source, understand the repository
-layout, run the test suite, and contribute a change that fits the project's
-conventions.
+These pages cover building Scorch from source, the layout of the repository,
+the tests, and the conventions for a change.
 
 ::::{grid} 1 1 2 2
 :gutter: 3
@@ -10,25 +9,27 @@ conventions.
 :::{grid-item-card} {octicon}`git-pull-request;1.5em;sd-text-primary` Contributing
 :link: contributing
 :link-type: doc
-Coding style, commit conventions, and the pre-commit checks.
+Code style, the checks in `pre-commit.sh`, tests, commit messages and pull
+requests.
 :::
 
 :::{grid-item-card} {octicon}`tools;1.5em;sd-text-primary` Building from source
 :link: building
 :link-type: doc
-The editable install, the native extension, and the JIT cache.
+The editable install, the `scorch_ops` extension, and how generated kernels are
+built and cached.
 :::
 
 :::{grid-item-card} {octicon}`file-directory;1.5em;sd-text-primary` Architecture
 :link: architecture
 :link-type: doc
-A map of the repository and where each compiler stage lives.
+The repository layout and the files of each compiler stage.
 :::
 
 :::{grid-item-card} {octicon}`beaker;1.5em;sd-text-primary` Testing
 :link: testing
 :link-type: doc
-Running pytest, the correctness convention, and performance markers.
+Running pytest, the correctness convention, the session fixtures, and CI.
 :::
 
 ::::

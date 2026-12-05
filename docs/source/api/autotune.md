@@ -1,8 +1,8 @@
 # Autotuning
 
-Control how Scorch dispatches the CSR-sparse × dense SpMM path. See the
-{doc}`Autotuning user guide </user_guide/autotuning>` for the level ladder and
-the no-regression design.
+The autotune level controls how `scorch.matmul` runs a float32 CSR × dense
+product: with the untiled kernel or with a tiled variant. The {doc}`autotuning
+guide </user_guide/autotuning>` describes the levels and when tiling applies.
 
 ```{eval-rst}
 .. autoclass:: scorch.autotune
@@ -20,6 +20,7 @@ the no-regression design.
 .. autofunction:: scorch.schedule_from_tuner_choice
 ```
 
-The compiler schedule helpers are opt-in and separate from the production native
-SpMM selector. They neither read nor update its memoized decisions, persistent
-cache, or learned cost model.
+`compiler_schedule_search_space` and `schedule_from_tuner_choice` build schedules
+for generated kernels. The tiling selector that the autotune level controls does
+not use them, and they neither read nor change its in-memory choices, its
+`"max"` cache file or its learned model.
