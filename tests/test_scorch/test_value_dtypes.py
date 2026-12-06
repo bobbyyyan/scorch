@@ -145,9 +145,7 @@ Case = Tuple[object, torch.Tensor, torch.Tensor, int]
 
 def spmm(dtype, fmt: str, result_format: str) -> Case:
     A, B = matrix(dtype, (40, 36)), dense(dtype, (36, 12))
-    result = scorch.einsum(
-        "ik,kj->ij", stored(A, fmt), B, format=result_format
-    )
+    result = scorch.einsum("ik,kj->ij", stored(A, fmt), B, format=result_format)
     return result, W(A) @ W(B), W(A).abs() @ W(B).abs(), 36
 
 
@@ -193,9 +191,7 @@ def _row_sums(d):
 
 def _sddmm(d):
     A, X, Y = matrix(d, (30, 26)), dense(d, (30, 6)), dense(d, (6, 26), seed=5)
-    result = scorch.einsum(
-        "ij,ik,kj->ij", stored(A, "ds"), X, Y, format="ds"
-    )
+    result = scorch.einsum("ij,ik,kj->ij", stored(A, "ds"), X, Y, format="ds")
     return (
         result,
         W(A) * (W(X) @ W(Y)),
@@ -519,8 +515,10 @@ def test_complex_product_gradients_are_torchs(layout, side):
     G = dense(torch.complex128, (6, 3), seed=9)
     if side == "right":
         A, B, G = A.t().contiguous(), B.t().contiguous(), G.t().contiguous()
-    make = (lambda d: d.to_sparse_csr()) if layout == "csr" else (
-        lambda d: d.to_sparse().coalesce()
+    make = (
+        (lambda d: d.to_sparse_csr())
+        if layout == "csr"
+        else (lambda d: d.to_sparse().coalesce())
     )
 
     def product(f, sparse, other):
@@ -556,6 +554,117 @@ def test_a_product_with_a_torch_sparse_operand_is_a_dense_tensor(dtype, layout, 
         terms = 12
     assert type(result) is torch.Tensor and result.layout == torch.strided
     assert_within_bound(result, reference, magnitude, terms, dtype)
+
+
+_COMPRESSED_VALUE_DTYPES = [
+    torch.int8,
+    torch.uint8,
+    torch.float16,
+    torch.bfloat16,
+    torch.complex64,
+    torch.complex128,
+]
+
+
+def _compressed_operand(dtype, shape, layout, seed):
+    if dtype.is_floating_point or dtype.is_complex:
+        values = matrix(dtype, shape, seed=seed)
+    else:
+        generator = torch.Generator().manual_seed(seed)
+        kept = torch.rand(shape, generator=generator) < 0.3
+        values = (torch.randint(1, 4, shape, generator=generator) * kept).to(dtype)
+    return values, values.to_sparse_csc() if layout == "csc" else values.to_sparse_csr()
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    _COMPRESSED_VALUE_DTYPES,
+    ids=[str(d)[6:] for d in _COMPRESSED_VALUE_DTYPES],
+)
+@pytest.mark.parametrize("layouts", [("csr", "csr"), ("csc", "csr"), ("csr", "csc")])
+@pytest.mark.parametrize("route", ["c_entry", "python"])
+def test_two_torch_compressed_operands_give_a_torch_csr_tensor_in_every_dtype(
+    dtype, layouts, route
+):
+    """The product of two torch CSR or CSC matrices is the torch sparse CSR tensor torch
+    returns for it at every value dtype, not only at the dtypes the prebuilt CSR x CSR
+    kernel serves (float32, float64, int32, int64): the dtype chooses the kernel, not
+    the result's type. ``format=`` still asks for an STensor."""
+
+    from scorch._core import ops
+
+    A, a = _compressed_operand(dtype, (14, 11), layouts[0], seed=1)
+    B, b = _compressed_operand(dtype, (11, 13), layouts[1], seed=2)
+    product = ops.matmul if route == "c_entry" else ops._matmul_python
+    result = product(a, b)
+    assert type(result) is torch.Tensor and result.layout is torch.sparse_csr
+    assert result.dtype is dtype and result.shape == (14, 13)
+    index = torch.int64 if ops._SPGEMM_INT64_INDICES else torch.int32
+    assert result.crow_indices().dtype is index and result.col_indices().dtype is index
+    torch._validate_sparse_csr_tensor_args(
+        result.crow_indices(), result.col_indices(), result.values(), result.shape
+    )
+    if dtype.is_floating_point or dtype.is_complex:
+        assert_within_bound(result, W(A) @ W(B), W(A).abs() @ W(B).abs(), 11, dtype)
+    else:
+        expected = (A.to(torch.int64) @ B.to(torch.int64)).to(dtype)
+        assert torch.equal(result.to_dense(), expected)
+    assert type(product(a, b, format="ds")) is STensor
+
+
+@pytest.mark.parametrize(
+    "dtype", [torch.complex64, torch.complex128], ids=["complex64", "complex128"]
+)
+@pytest.mark.parametrize("order", [[0, 1], [1, 0]], ids=["csr", "csc"])
+@pytest.mark.parametrize("gradient", ["same", "strided", "coo", "compressed"])
+def test_a_complex_product_of_torch_compressed_operands_records_its_gradient(
+    dtype, order, gradient
+):
+    """torch's CSR and CSC constructors refuse to record a gradient of complex values,
+    so the complex product of two torch compressed operands is returned through a
+    Function whose backward is the constructor's derivative (einsum_grad,
+    ``_ComplexCompressedOver``). Its operands' gradients equal those of the dense
+    product given the output gradient at the result's stored positions, for an output
+    gradient over the result's own arrays, a strided one, a COO one, and a compressed
+    one over other arrays."""
+
+    A, a = _compressed_operand(dtype, (9, 7), "csr", seed=1)
+    B, b = _compressed_operand(dtype, (7, 8), "csr", seed=2)
+    a.requires_grad_()
+    b.requires_grad_()
+    result = scorch.matmul(a, b, output_mode_order=order)
+    layout = torch.sparse_csr if order == [0, 1] else torch.sparse_csc
+    assert result.layout is layout and result.requires_grad
+    weights = dense(dtype, (9, 8), seed=3)
+    stored = result.detach()
+    if gradient == "same":
+        output_gradient = weights.sparse_mask(stored)
+    elif gradient == "strided":
+        output_gradient = weights
+    elif gradient == "coo":
+        output_gradient = weights.to_sparse()
+    else:
+        kept = torch.rand(9, 8, generator=torch.Generator().manual_seed(4)) < 0.5
+        other = weights * kept
+        output_gradient = (
+            other.to_sparse_csr()
+            if layout is torch.sparse_csr
+            else other.to_sparse_csc()
+        )
+    torch.autograd.backward(result, grad_tensors=output_gradient)
+
+    positions = stored.to_sparse_coo().coalesce().indices()
+    at_stored = torch.zeros(9, 8, dtype=torch.bool)
+    at_stored[positions[0], positions[1]] = True
+    given = output_gradient
+    given = given if given.layout is torch.strided else given.to_dense()
+    A_dense = W(A).requires_grad_()
+    B_dense = W(B).requires_grad_()
+    torch.autograd.backward(A_dense @ B_dense, grad_tensors=W(given) * at_stored)
+    tolerance = 1e-12 if dtype is torch.complex128 else 1e-5
+    for got, want in ((a.grad, A_dense.grad), (b.grad, B_dense.grad)):
+        error = (W(got.to_dense()) - want).abs().max()
+        assert error <= tolerance * max(1.0, want.abs().max().item())
 
 
 def test_complex_einsum_gradient_of_stored_values_passes_gradcheck():
@@ -627,6 +736,7 @@ def test_16_bit_product_gradients_round_float32_results(dtype):
 # The value types of csrc/kernel_support.h, in hand-written kernel libraries
 # --------------------------------------------------------------------------- #
 
+
 # The table every hand-written library below exports: a dense result of the given rank
 # and dtype, no inputs.
 def _interface(rank: int, dtype: str) -> str:
@@ -688,7 +798,9 @@ def test_every_16_bit_encoding_converts_to_torchs_float(tmp_path):
         got = result[row]
         nan = torch.isnan(expected)
         assert torch.equal(torch.isnan(got), nan), row
-        assert torch.equal(got[~nan].view(torch.int32), expected[~nan].view(torch.int32)), row
+        assert torch.equal(
+            got[~nan].view(torch.int32), expected[~nan].view(torch.int32)
+        ), row
 
 
 # Quotients of complex64 values whose parts are near 1e30 (even k) or 1e-30 (odd k): the
@@ -729,7 +841,9 @@ def test_complex_division_scales_by_the_divisor(tmp_path):
         return scale * x.to(torch.float32)
 
     a = torch.complex(part(k % 7 - 3.5), part(0.25 * k - 2.0))
-    b = torch.complex(part(1.5 * ((k * 5) % 11) - 7.0), part(0.75 * ((k * 3) % 13) - 4.5))
+    b = torch.complex(
+        part(1.5 * ((k * 5) % 11) - 7.0), part(0.75 * ((k * 3) % 13) - 4.5)
+    )
     reference = a.to(torch.complex128) / b.to(torch.complex128)
     assert bool(torch.isfinite(got).all()), got
     error = (got.to(torch.complex128) - reference).abs()

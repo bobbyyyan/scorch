@@ -117,6 +117,7 @@ from .format import (
 )
 from .matmul_rules import matmul_result_rank, operand_shape, operands_expression
 from .layout import (
+    SUPPORTED_VALUE_DTYPES,
     TensorLayout,
     TensorSpec,
     common_value_dtype,
@@ -1865,11 +1866,13 @@ _SPGEMM_INT64_INDICES = True
 
 def _torch_compressed_product(a: torch.Tensor, b: torch.Tensor) -> bool:
     """Whether ``matmul`` returns ``a @ b`` in torch's type: two 2-D torch compressed matrices
-    on the CPU, CSR or CSC, at a value dtype the prebuilt CSR x CSR kernel takes in this build,
+    on the CPU, CSR or CSC, at any value dtype Scorch computes (``SUPPORTED_VALUE_DTYPES``),
     whose inner extents match (else the ordinary path raises the shape error). The caller has
     checked the dtypes match. Without keywords such a product is the torch sparse CSR tensor
     torch returns for it; ``matmul`` reads its keywords against ``_TORCH_RESULT_KEYWORDS`` for
-    the type with them. Torch's product of CSC with CSR, either way round, is that same CSR
+    the type with them. The dtype chooses the kernel that computes the product (the prebuilt
+    CSR x CSR kernel at the dtypes ``_torch_csr_spgemm_serves`` names, the ordinary path at
+    the others), never the type it is returned in. Torch's product of CSC with CSR, either way round, is that same CSR
     tensor (torch 2.14.1 with MKL), so a CSC operand, which from_torch adopts, gives the type
     CSR in its place gives. Two CSC operands never come here: they are torch's own product
     (``matmul``'s tier 1).
@@ -1881,7 +1884,7 @@ def _torch_compressed_product(a: torch.Tensor, b: torch.Tensor) -> bool:
         and b.dim() == 2
         and a.device.type == "cpu"
         and b.device.type == "cpu"
-        and _SPGEMM_SERVES.get(a.dtype, False)
+        and a.dtype in SUPPORTED_VALUE_DTYPES
         and a.shape[1] == b.shape[0]
     )
 
@@ -1889,13 +1892,15 @@ def _torch_compressed_product(a: torch.Tensor, b: torch.Tensor) -> bool:
 def _torch_csr_spgemm_serves(a: torch.Tensor, b: torch.Tensor) -> bool:
     """Whether ``_torch_csr_spgemm`` makes ``a @ b``: a product ``_torch_compressed_product``
     accepts whose operands are both CSR, the pair the prebuilt CSR x CSR kernel reads as they
-    are. A CSC operand's product is computed on the ordinary path, which reads the CSC as the
-    CSR of its transpose (stensor._csc_from_torch), and returned in torch's type all the same
-    (``_as_torch_compressed``).
+    are, at a value dtype that kernel takes in this build (``_SPGEMM_SERVES``). A CSC
+    operand's product, and the product at any other dtype, is computed on the ordinary path,
+    which reads a CSC operand as the CSR of its transpose (stensor._csc_from_torch), and
+    returned in torch's type all the same (``_as_torch_compressed``).
     """
     return (
         a.layout is _SPARSE_CSR
         and b.layout is _SPARSE_CSR
+        and _SPGEMM_SERVES.get(a.dtype, False)
         and _torch_compressed_product(a, b)
     )
 
@@ -3347,6 +3352,7 @@ def matmul(
             and not kwargs
             and a.layout is _SPARSE_CSR
             and b.layout is _SPARSE_CSR
+            and _SPGEMM_SERVES.get(a.dtype, False)
             and (served := _torch_csr_spgemm(a, b)) is not None
         ):
             return served

@@ -17,6 +17,11 @@ Scorch is at version **0.1.0**. The API can change between releases.
   gradients (conjugated). `STensor.to(dtype)` converts the stored values, with the
   shorthands `half()`, `bfloat16()`, `float()`, `double()`, `cfloat()` and
   `cdouble()`; `conj()`, `conj_physical()`, `abs()`, `.real` and `.imag` map them.
+- **The product of two PyTorch CSR or CSC matrices is a PyTorch CSR tensor at every
+  value dtype.** The result's type followed the dtypes of the hand-written CSR × CSR
+  kernel (float32, float64, int32, int64), so an int8 or uint8 product was an `STensor`;
+  the dtype now chooses only the kernel. A complex product records its gradient,
+  although PyTorch's CSR and CSC constructors refuse to record one for complex values.
 - **A `scale` that is not finite is refused.** `scorch.sparse_softmax_csr` and
   `scorch.sparse_attention` raise `ScorchValueError` (code `scale_invalid`) for a NaN
   or infinite `scale`, or one outside float32's range. The native check was compiled

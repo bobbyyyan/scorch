@@ -92,8 +92,10 @@ natural mode order (see
 Two more cases run without the compiler. A dense matrix or vector times a sparse
 matrix (`x @ A`), at float32 or float64 with no keyword arguments, is computed with
 `A`'s transpose, which Scorch builds once per sparsity structure and keeps with the
-operand. Two PyTorch CSR matrices are multiplied by a native SpGEMM function that
-returns a PyTorch CSR tensor.
+operand. Two PyTorch CSR matrices of float32, float64, int32 or int64 values are
+multiplied by a native SpGEMM function that returns a PyTorch CSR tensor; at the other
+value dtypes a generated kernel computes the product, returned as a PyTorch CSR tensor
+as well.
 
 ### What `matmul` returns
 
@@ -104,7 +106,7 @@ Without `format=`:
 | two dense tensors, or two PyTorch tensors neither of which is COO or CSR | `torch.matmul`'s result |
 | a sparse matrix times a dense matrix or vector | a dense `torch.Tensor` |
 | a dense matrix or vector times a sparse matrix, float32 or float64, no keywords | a dense `torch.Tensor` |
-| two PyTorch CSR matrices, or a CSR and a CSC matrix | a PyTorch sparse CSR tensor (an `STensor` with `schedule=`) |
+| two PyTorch CSR matrices, or a CSR and a CSC matrix, of any value dtype | a PyTorch sparse CSR tensor (an `STensor` with `schedule=`) |
 | any other product | a dense `torch.Tensor` if the result format is dense, else an `STensor` |
 
 With `format=`, the result is a dense `torch.Tensor` for a dense format and an
@@ -324,8 +326,9 @@ assert torch.allclose(Sd.to_torch(), ref, atol=1e-3, rtol=1e-3)
 When both operands are sparse, `matmul` returns a sparse result. Two CSR
 `STensor`s, or two PyTorch COO matrices, give a CSR `STensor` from the hand-written
 CSR × CSR kernel. Two COO `STensor`s give a COO `STensor` (hand-written at float32).
-Two PyTorch CSR matrices give a PyTorch CSR tensor. Other pairs of formats run a
-generated kernel.
+Two PyTorch CSR matrices give a PyTorch CSR tensor at every value dtype; a complex one
+records its gradient, which PyTorch's own CSR constructor refuses to do for complex
+values. Other pairs of formats run a generated kernel.
 
 ```python
 idx = torch.tensor([[0, 0, 1, 2, 2],

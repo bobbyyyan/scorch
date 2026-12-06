@@ -615,9 +615,21 @@ def _torch_result_over(result: torch.Tensor, values: torch.Tensor) -> torch.Tens
     are ``values``, the tensor autograd tracks for them: torch's constructor is
     differentiable in its values, so the gradient reaches them through its own backward.
     The arrays, their index type and the values' bits are the forward's, so the product
-    is the same tensor in every grad mode."""
+    is the same tensor in every grad mode. torch's compressed constructors refuse to
+    record a gradient of complex values, so complex values are recorded by
+    :class:`_ComplexCompressedOver` instead, whose backward is the constructor's
+    derivative."""
 
     shape = tuple(result.shape)
+    if values.is_complex():
+        if result.layout is torch.sparse_csr:
+            outer, inner = result.crow_indices(), result.col_indices()
+        else:
+            outer, inner = result.ccol_indices(), result.row_indices()
+        return cast(
+            torch.Tensor,
+            _ComplexCompressedOver.apply(values, outer, inner, result.layout, shape),
+        )
     if result.layout is torch.sparse_csr:
         return torch.sparse_csr_tensor(
             result.crow_indices(), result.col_indices(), values, shape
@@ -625,6 +637,61 @@ def _torch_result_over(result: torch.Tensor, values: torch.Tensor) -> torch.Tens
     return torch.sparse_csc_tensor(
         result.ccol_indices(), result.row_indices(), values, shape
     )
+
+
+_COMPRESSED_CONSTRUCTORS: Dict[torch.layout, Callable[..., torch.Tensor]] = {
+    torch.sparse_csr: torch.sparse_csr_tensor,
+    torch.sparse_csc: torch.sparse_csc_tensor,
+}
+
+
+class _ComplexCompressedOver(torch.autograd.Function):
+    """A torch compressed matrix (CSR or CSC) over the index arrays ``outer``, ``inner``
+    whose values are the complex ``values``, recording their gradient.
+
+    torch's ``sparse_csr_tensor`` and ``sparse_csc_tensor`` refuse to record a gradient
+    of complex values ("does not support automatic differentiation for outputs with
+    complex dtype"); this Function makes the same tensor and gives the values' gradient
+    itself: the output's gradient at the matrix's stored positions, in their storage
+    order, as the constructor's derivative is for real values. The output's gradient may
+    come in any layout: strided and COO gradients are read through ``sparse_mask``; a
+    compressed one over the same arrays gives its values as they are, and one over other
+    arrays is read through COO, where ``sparse_mask`` takes the mask's positions (a
+    compressed gradient's ``sparse_mask`` takes the positions both matrices store)."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        values: torch.Tensor,
+        outer: torch.Tensor,
+        inner: torch.Tensor,
+        layout: torch.layout,
+        shape: Tuple[int, ...],
+    ) -> torch.Tensor:
+        ctx.save_for_backward(outer, inner)
+        ctx.layout, ctx.shape = layout, shape
+        return _COMPRESSED_CONSTRUCTORS[layout](outer, inner, values.detach(), shape)
+
+    @staticmethod
+    def backward(  # type: ignore[override]
+        ctx: Any, grad: torch.Tensor
+    ) -> Tuple[Optional[torch.Tensor], None, None, None, None]:
+        outer, inner = ctx.saved_tensors
+        layout = ctx.layout
+        if grad.layout is layout:
+            outer_of, inner_of = (
+                (grad.crow_indices(), grad.col_indices())
+                if layout is torch.sparse_csr
+                else (grad.ccol_indices(), grad.row_indices())
+            )
+            if torch.equal(outer_of, outer) and torch.equal(inner_of, inner):
+                return grad.values(), None, None, None, None
+        if grad.layout is not torch.strided:
+            grad = grad.to_sparse_coo().coalesce()
+        mask = _COMPRESSED_CONSTRUCTORS[layout](
+            outer, inner, torch.ones(inner.numel(), dtype=grad.dtype), ctx.shape
+        )
+        return grad.sparse_mask(mask).values(), None, None, None, None
 
 
 def recorded(
