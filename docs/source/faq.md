@@ -159,9 +159,9 @@ print(A.grad.format, X.grad.shape)   # d,s torch.Size([64, 8])
 ```
 
 See the {doc}`quickstart </getting_started/quickstart>` and the
-{doc}`GCN </tutorials/gcn>`,
+{doc}`GCN </tutorials/gcn>`, {doc}`sparse attention </tutorials/sparse_attention>`,
 {doc}`sparse autoencoder </tutorials/sparse_autoencoder>` and
-{doc}`sparse transformer </tutorials/sparse_transformer>` tutorials.
+{doc}`pruned autoencoder </tutorials/pruned_autoencoder>` tutorials.
 
 ## See also
 

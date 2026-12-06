@@ -34,8 +34,10 @@ contains a path from a maintainer's machine.
   `:undoc-members:`).
 - `literalinclude` shows a file of the repository, as Sphinx does: the path is relative
   to the page (or to `source/` when it starts with `/`), with the options `:language:`,
-  `:start-after:`, `:end-before:` and `:lines:` (for example `1-20,25`, numbered within
-  what the two markers keep). A missing file, a marker that is not found or a line
+  `:start-after:` or `:start-at:`, `:end-before:` or `:end-at:` (the `-at` forms keep
+  the line with the marker), `:lines:` (for example `1-20,25`, numbered within what
+  the markers keep) and `:dedent:` (removes the indentation of an excerpt from inside
+  a class). A missing file, a marker that is not found or a line
   number past the end stops the build. The tutorials include the examples' `model.py`
   files this way, so the code on the page is the code that is tested.
 - Roles: `func`, `class`, `meth`, `attr`, `mod`, `data`, `obj`, `exc`, `doc`, `term`,

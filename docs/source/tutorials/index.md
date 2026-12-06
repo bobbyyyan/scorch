@@ -1,10 +1,11 @@
 # Tutorials
 
-Each tutorial is a sequence of code blocks that run in order as one script. The
-first four cover one sparse kernel each. The last three follow the
-examples in `examples/`: a graph convolutional network, a sparse autoencoder and a
-sparse-attention transformer. Every tutorial checks its results against PyTorch
-with `atol = rtol = 1e-3`, the tolerance Scorch's tests use.
+Each tutorial is a sequence of code blocks that run in order as one script, and the
+test suite runs every page. The first four cover one sparse kernel each. The other
+four follow the models in `examples/`: a graph convolutional network, sparse
+attention, a TopK sparse autoencoder and a pruned autoencoder. Every tutorial checks
+its results against PyTorch with `atol = rtol = 1e-3`, the tolerance Scorch's tests
+use, and ends with the command that times it in `bench/`.
 
 ## Core kernels
 
@@ -39,25 +40,31 @@ Sparse matrix × sparse matrix.
 
 ## End-to-end models
 
-::::{grid} 1 2 3 3
+::::{grid} 1 2 2 4
 :gutter: 2
 
-:::{grid-item-card} {octicon}`share-android;1.5em;sd-text-primary` GCN
+:::{grid-item-card} GCN
 :link: gcn
 :link-type: doc
-A graph convolutional network for node classification.
+A graph convolutional network for node classification, trained on Scorch.
 :::
 
-:::{grid-item-card} {octicon}`package;1.5em;sd-text-primary` Sparse autoencoder
+:::{grid-item-card} Sparse attention
+:link: sparse_attention
+:link-type: doc
+Longformer and BigBird attention, forward and backward, over a CSR pattern.
+:::
+
+:::{grid-item-card} Sparse autoencoder
 :link: sparse_autoencoder
 :link-type: doc
-An autoencoder with sparse input batches, and linear layers with sparse weights.
+A TopK sparse autoencoder for GPT-2, whose decoder multiplies sparse latents.
 :::
 
-:::{grid-item-card} {octicon}`comment-discussion;1.5em;sd-text-primary` Sparse transformer
-:link: sparse_transformer
+:::{grid-item-card} Pruned autoencoder
+:link: pruned_autoencoder
 :link-type: doc
-Attention computed over the positions of a sparse mask.
+An image autoencoder pruned to 50–99% zeros, its layers fused with `sparse_linear`.
 :::
 
 ::::
@@ -77,6 +84,7 @@ spgemm
 :caption: End-to-end models
 
 gcn
+sparse_attention
 sparse_autoencoder
-sparse_transformer
+pruned_autoencoder
 ```

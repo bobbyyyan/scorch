@@ -71,24 +71,24 @@ assert torch.equal(C_dd, C)
 `format=` changes the result when the product can be sparse, as in
 {doc}`SpGEMM </tutorials/spgemm>`.
 
-## The SuiteSparse benchmark
+## Benchmark on SuiteSparse
 
-`examples/kernels/spmm.py` loads matrices from the SuiteSparse Matrix Collection
-as CSR, multiplies each by a dense matrix with 100 columns, and times the last
-two lines below, 10 calls each:
+`bench/kernels/kernels.py` times `torch.matmul(A, X)` against `scorch.matmul(A, X)` for `X` with 16, 64 and 256
+columns on 94 matrices of the
+[SuiteSparse Matrix Collection](https://sparse.tamu.edu/), drawn to cover four decades
+of stored entries and four ranges of entries per row. It checks every result against
+a float64 product with a rounding-error bound, and records each matrix's time for
+PyTorch, for Scorch and for a second, independent run of Scorch that measures the
+noise.
 
-```python
-torch_sparse_matrix = A                    # the script loads a SuiteSparse matrix here
-dense_matrix = torch.rand((torch_sparse_matrix.shape[1], 100), dtype=torch.float32)
-
-result = torch.sparse.mm(torch_sparse_matrix, dense_matrix)  # PyTorch
-result = scorch.matmul(torch_sparse_matrix, dense_matrix)    # Scorch
+```bash
+python bench/kernels/kernels.py download             # the 94 matrices, into ~/suitesparse
+python bench/kernels/kernels.py run --ops spmm16 spmm64 spmm256
+python bench/report.py bench/results/kernels/<run>
 ```
 
-It writes `spmm_benchmark_results.csv` and saves a plot of runtime against the
-number of nonzeros to `spmm_benchmark_plot.pdf`. The matrices and the extra
-packages are the same as for the {doc}`SpMV benchmark </tutorials/spmv>`; see
-`examples/kernels/README.md` for the download step.
+{doc}`Benchmarks </performance/benchmarks>` describes the method and the other
+operations.
 
 ## Making it faster
 

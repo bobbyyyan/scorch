@@ -19,8 +19,7 @@ only when rows $i$ and $j$ of $A$ share a nonzero column.
 
 ## Example
 
-The example follows `examples/kernels/spmspm.py`: a PyTorch COO matrix times its
-transpose, checked against a dense `torch.matmul`.
+A PyTorch COO matrix times its transpose, checked against a dense `torch.matmul`:
 
 ```python
 import torch
@@ -29,11 +28,11 @@ import scorch
 idx = torch.tensor([[0, 0, 1, 2, 2],
                     [0, 2, 1, 0, 2]])
 val = torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0])
-A = torch.sparse_coo_tensor(idx, val, (3, 3)).coalesce()   # PyTorch COO tensor
+A = torch.sparse_coo_tensor(idx, val, (3, 3)).coalesce()  # PyTorch COO tensor
 A_T = A.transpose(0, 1)
 
-C = scorch.matmul(A, A_T)                     # SpGEMM
-print(type(C).__name__, C.format)             # STensor d,s
+C = scorch.matmul(A, A_T)                                 # SpGEMM
+print(type(C).__name__, C.format)                         # STensor d,s
 
 C_ref = torch.matmul(A.to_dense(), A_T.to_dense())
 assert torch.allclose(C.to_dense().to_torch(), C_ref, atol=1e-3, rtol=1e-3)
@@ -87,22 +86,30 @@ A dense format such as `"dd"` returns a dense `torch.Tensor` that holds all
 $M \times N$ entries of the result. See
 {doc}`the format system </user_guide/format_system>` for the format strings.
 
-## The SuiteSparse benchmark
+## Benchmark on SuiteSparse
 
-`examples/kernels/spmspm.py` keeps the SuiteSparse matrices with
-`max(rows, cols) < 100000` and fewer than 10,000,000 nonzeros, truncates each to
-its leading square block of size `min(rows, cols)`, and converts it to a PyTorch
-COO tensor. It times `torch.matmul(A, A_T)` and `scorch.matmul(A, A_T)`, 10 calls
-each, writes `spmspm_benchmark_results.csv`, and shows a plot of runtime against
-the number of nonzeros (it does not save the plot). The matrices and the extra
-packages are the same as for the {doc}`SpMV benchmark </tutorials/spmv>`.
+`bench/kernels/kernels.py` times `torch.matmul(A, A)` against `scorch.matmul(A, A)` (PyTorch's CSR product
+needs MKL; without it the benchmark uses `torch.sparse.mm` on COO tensors) on 94 matrices of the
+[SuiteSparse Matrix Collection](https://sparse.tamu.edu/), drawn to cover four decades
+of stored entries and four ranges of entries per row. It checks every result against
+a float64 product with a rounding-error bound, and records each matrix's time for
+PyTorch, for Scorch and for a second, independent run of Scorch that measures the
+noise.
+
+```bash
+python bench/kernels/kernels.py download             # the 94 matrices, into ~/suitesparse
+python bench/kernels/kernels.py run --ops spgemm
+python bench/report.py bench/results/kernels/<run>
+```
+
+{doc}`Benchmarks </performance/benchmarks>` describes the method and the other
+operations.
 
 ## See also
 
 - {doc}`SpMM </tutorials/spmm>`: a dense right operand and a dense result.
 - {doc}`SDDMM </tutorials/sddmm>`: a dense product computed at the nonzeros of
   a sparse matrix, with {func}`~scorch.einsum`.
-- {doc}`Benchmarks </performance/benchmarks>`: the benchmark scripts in
-  `bench/`, including `bench/bench_spmspm.py`.
+- {doc}`Benchmarks </performance/benchmarks>`: the benchmarks in `bench/`.
 - {doc}`The format system </user_guide/format_system>`: `"ds"`, `"ss"`, `"oo"`
   and `"dd"`.

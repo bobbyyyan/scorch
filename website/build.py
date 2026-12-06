@@ -628,7 +628,8 @@ class Renderer:
             return f'<div class="math math-display" data-tex="{esc(body)}">{esc(body)}</div>\n'
         raise SystemExit(f"{self.page}: unknown directive {{{name}}}; website/build.py renders the directives listed in docs/README.md")
 
-    INCLUDE_OPTIONS = {"language", "lines", "start-after", "end-before"}
+    INCLUDE_OPTIONS = {"language", "lines", "start-after", "start-at", "end-before", "end-at",
+                       "dedent"}
     INCLUDE_LANGUAGE = {".py": "python", ".sh": "bash", ".cpp": "cpp", ".h": "cpp",
                         ".toml": "toml", ".yaml": "yaml", ".yml": "yaml", ".json": "json"}
 
@@ -636,9 +637,11 @@ class Renderer:
         """Sphinx's ``literalinclude`` for the options docs/README.md lists. The file is
         relative to the page, or to docs/source when it starts with ``/``, and must be in
         the repository. ``:start-after:`` keeps the lines after the first line containing
-        its text, ``:end-before:`` the lines before the next line containing its text,
-        then ``:lines:`` (``2,4-6,9-``, numbered from 1) selects among those, the order
-        Sphinx applies them in. A missing file, an option not listed, a marker that is
+        its text and ``:start-at:`` that line too; ``:end-before:`` keeps the lines before
+        the next line containing its text and ``:end-at:`` that line too; then ``:lines:``
+        (``2,4-6,9-``, numbered from 1) selects among those, and ``:dedent:`` removes the
+        indentation the selected lines share (or, given a number, that many characters
+        from each line), the order Sphinx applies them in. A missing file, an option not listed, a marker that is
         not found or a line number past the end stops the build. Returns
         ``(code, language)``."""
         where = f"{self.page}: {{literalinclude}} {arg}"
@@ -650,16 +653,24 @@ class Renderer:
         if REPO not in path.parents or not path.is_file():
             raise SystemExit(f"{where}: no such file in the repository")
         lines = path.read_text().splitlines()
-        if "start-after" in opts:
-            hit = next((i for i, ln in enumerate(lines) if opts["start-after"] in ln), None)
-            if hit is None:
-                raise SystemExit(f"{where}: start-after text not found: {opts['start-after']!r}")
-            lines = lines[hit + 1:]
-        if "end-before" in opts:
-            hit = next((i for i, ln in enumerate(lines) if opts["end-before"] in ln), None)
-            if hit is None:
-                raise SystemExit(f"{where}: end-before text not found: {opts['end-before']!r}")
-            lines = lines[:hit]
+        for first, second in (("start-after", "start-at"), ("end-before", "end-at")):
+            if first in opts and second in opts:
+                raise SystemExit(f"{where}: :{first}: and :{second}: cannot be combined")
+        for key, keep_marker in (("start-after", False), ("start-at", True)):
+            if key in opts:
+                hit = next((i for i, ln in enumerate(lines) if opts[key] in ln), None)
+                if hit is None:
+                    raise SystemExit(f"{where}: {key} text not found: {opts[key]!r}")
+                lines = lines[hit if keep_marker else hit + 1:]
+        for key, keep_marker in (("end-before", False), ("end-at", True)):
+            if key in opts:
+                # end-at may not match the line start-at kept: Sphinx searches after it.
+                skip = 1 if key == "end-at" and "start-at" in opts else 0
+                hit = next((i for i, ln in enumerate(lines) if i >= skip and opts[key] in ln),
+                           None)
+                if hit is None:
+                    raise SystemExit(f"{where}: {key} text not found: {opts[key]!r}")
+                lines = lines[:hit + 1 if keep_marker else hit]
         if "lines" in opts:
             keep = []
             for part in opts["lines"].split(","):
@@ -675,6 +686,16 @@ class Renderer:
             lines = keep
         if not any(ln.strip() for ln in lines):
             raise SystemExit(f"{where}: the selection is empty")
+        if "dedent" in opts:
+            if not opts["dedent"]:
+                lines = textwrap.dedent("\n".join(lines)).splitlines()
+            elif opts["dedent"].isdigit():
+                n = int(opts["dedent"])
+                if any(ln[:n].strip() for ln in lines):
+                    raise SystemExit(f"{where}: :dedent: {n} would remove code")
+                lines = [ln[n:] for ln in lines]
+            else:
+                raise SystemExit(f"{where}: cannot read :dedent: {opts['dedent']!r}")
         language = opts.get("language") or self.INCLUDE_LANGUAGE.get(path.suffix, "text")
         return "\n".join(lines) + "\n", language
 
@@ -1227,7 +1248,9 @@ def check_private() -> list[str]:
 # in dist/_redirects, which Workers static assets apply before serving a file, for the
 # clean URL and for the ``.html`` one. The build stops if an old page still exists or a
 # new one does not.
-REDIRECTS: dict = {}
+REDIRECTS = {
+    "tutorials/sparse_transformer": "tutorials/sparse_attention",
+}
 
 
 def write_redirects():

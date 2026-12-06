@@ -314,7 +314,7 @@ the mask set to $-\infty$, computed only at the mask's stored positions.
 The `scorch_sparse_attention_csr_float` kernel makes one parallel pass over the
 rows. For each row and head it computes the scores (an SDDMM), the softmax, and
 the weighted sum of `V`, with no intermediate tensor the size of the mask. See
-the {doc}`sparse transformer tutorial </tutorials/sparse_transformer>` for an
+the {doc}`sparse attention tutorial </tutorials/sparse_attention>` for an
 attention layer built on it.
 
 ### Parameters
@@ -387,8 +387,8 @@ assert torch.allclose(out, ref, atol=1e-3, rtol=1e-3)
 
 ## See also
 
-- {doc}`/tutorials/sparse_autoencoder`: an autoencoder built on a chain of
+- {doc}`/tutorials/pruned_autoencoder`: an autoencoder built on a chain of
   `sparse_linear_fm` calls.
-- {doc}`/tutorials/sparse_transformer`: sparse attention with
+- {doc}`/tutorials/sparse_attention`: sparse attention with
   `sparse_attention` and `sparse_softmax_csr`.
 - {doc}`/api/operations`: the API reference for these functions.

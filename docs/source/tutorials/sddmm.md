@@ -24,9 +24,9 @@ summed over.
 
 ## Example
 
-`examples/kernels/sddmm.py` samples a rank-1 product ($K = 1$) at the nonzeros
-of a COO matrix. The same computation on a `[3, 4]` matrix with four nonzeros,
-checked against a PyTorch reference that computes the full product and masks it:
+A rank-1 product ($K = 1$) sampled at the four nonzeros of a `[3, 4]` PyTorch COO
+matrix, checked against a PyTorch reference that computes the full product and masks
+it:
 
 ```python
 import torch
@@ -36,7 +36,7 @@ torch.manual_seed(0)
 
 idx = torch.tensor([[0, 1, 2, 2],
                     [1, 3, 0, 3]])
-S = torch.sparse_coo_tensor(idx, torch.ones(4), (3, 4)).coalesce()   # PyTorch COO
+S = torch.sparse_coo_tensor(idx, torch.ones(4), (3, 4)).coalesce()
 
 A = torch.rand(3, 1)                         # M x K
 B = torch.rand(1, 4)                         # K x N
@@ -94,17 +94,22 @@ factor is symmetric the two expressions give different values, so check against
 `einsum(..., use_cache=False)` skips the hand-written kernel and runs the
 compiled one.
 
-## The SuiteSparse benchmark
+## Benchmark on SuiteSparse
 
-`examples/kernels/sddmm.py` loads the SuiteSparse matrices with
-`max(rows, cols) < 800000` as PyTorch COO tensors and samples a rank-1 product
-(`A` is `[M, 1]`, `B` is `[1, N]`). It times
-`scorch.einsum("ij,ik,kj->ij", S, A, B)` against
-`torch.mul(S, torch.matmul(A, B))`, 10 calls each, writes
-`sddmm_benchmark_results.csv`, and saves a plot of runtime against the number of
-nonzeros to `sddmm_benchmark_plot.pdf`. It uses the `"ij,ik,kj->ij"` form, so
-Scorch runs a compiled kernel. The matrices and the extra packages are the same as
-for the {doc}`SpMV benchmark </tutorials/spmv>`.
+`bench/kernels/kernels.py` times SDDMM with `K = 64` on 94 matrices of the
+[SuiteSparse Matrix Collection](https://sparse.tamu.edu/): PyTorch's
+`torch.sparse.sampled_addmm(S, A, B, beta=0)` times `S`'s values, against
+`scorch.einsum("ij,ik,kj->ij", S, A, B, format="ds")` with `S` a CSR tensor. It checks
+every result against a float64 product with a rounding-error bound.
+
+```bash
+python bench/kernels/kernels.py download             # the 94 matrices, into ~/suitesparse
+python bench/kernels/kernels.py run --ops sddmm64
+python bench/report.py bench/results/kernels/<run>
+```
+
+{doc}`Benchmarks </performance/benchmarks>` describes the method and the other
+operations.
 
 ## See also
 
@@ -112,5 +117,5 @@ for the {doc}`SpMV benchmark </tutorials/spmv>`.
   {func}`~scorch.einsum`, including output formats.
 - {doc}`SpMM </tutorials/spmm>`: sparse × dense.
 - {doc}`SpGEMM </tutorials/spgemm>`: sparse × sparse.
-- {doc}`Sparse transformer </tutorials/sparse_transformer>`: attention scores
-  computed at the positions of a sparse mask.
+- {doc}`Sparse attention </tutorials/sparse_attention>`: attention scores computed at
+  the positions of a sparse mask.

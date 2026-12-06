@@ -1,204 +1,112 @@
 # Sparse autoencoder
 
-An autoencoder maps its input to a smaller code and reconstructs the input from
-it. The model in `examples/sparse_autoencoder/` has an encoder `Linear → ReLU`
-that maps the input to a 256-value code and a decoder `Linear → sigmoid` that maps
-the code back, trained with mean squared error.
+A sparse autoencoder reconstructs a language model's activations from a much wider
+latent vector of which only a few entries are nonzero; interpretability research
+reads the latents as features of the model. In a TopK sparse autoencoder (Gao et al.,
+2024) each token keeps its `k` largest latents:
 
-The example trains with dense inputs. At test time it converts each input batch
-to a PyTorch CSR tensor, so the encoder's first product, `input @ W.T`, is an SpMM
-with a sparse left operand, which Scorch computes. A CSR SpMM does work
-proportional to the number of nonzeros, so it does less work the more zeros the
-input has; most pixels of an MNIST digit are zero. The second half of the page
-covers the opposite case, a linear layer whose weight is sparse.
+$$z = \operatorname{TopK}\big(W_\text{enc} (x - b_\text{pre}) + b_\text{enc}\big), \qquad \hat{x} = W_\text{dec}^\top z + b_\text{pre},$$
 
-The code uses `import scorch as torch`, as the example does. Under it,
-`torch.matmul` is Scorch's, and the other names used here (`torch.relu`,
-`torch.sigmoid`, `nn.Module`, `nn.Linear`) are PyTorch's.
+with $x$ normalized per token. The latents of a batch of tokens form a sparse matrix
+with `k` entries per row, so the decoder is a sparse-dense matrix product (SpMM). For
+OpenAI's released autoencoders for GPT-2 small (`k = 32` of 32,768 or 131,072
+latents) it does 1,024 to 4,096 times fewer multiply-adds than the dense product most
+sparse-autoencoder code computes. `examples/sparse_autoencoder/` runs those
+autoencoders and computes the decoder with {func}`scorch.matmul`.
+
+## The latents as a CSR matrix
+
+`torch.topk` returns each token's `k` values and latent indices, two `(tokens, k)`
+tensors. They are already a CSR matrix with `k` entries per row: the row pointers are
+`0, k, 2k, ...`, and within a row the indices only need sorting:
+
+```python
+import torch
+import scorch
+
+torch.manual_seed(0)
+tokens, d_model, n_latents, k = 64, 768, 4096, 32
+w_enc = torch.randn(n_latents, d_model) / d_model**0.5
+w_dec = torch.randn(n_latents, d_model) / k**0.5    # row j: the direction of latent j
+x = torch.randn(tokens, d_model)
+
+top = torch.topk(x @ w_enc.T, k, dim=-1)            # values and indices, (tokens, k)
+values, indices = torch.relu(top.values), top.indices
+
+order = torch.argsort(indices, dim=1)               # sort each row's latents
+crow = torch.arange(0, tokens * k + 1, k)
+z = torch.sparse_csr_tensor(crow,
+                            torch.gather(indices, 1, order).reshape(-1),
+                            torch.gather(values, 1, order).reshape(-1),
+                            (tokens, n_latents), check_invariants=True)
+```
+
+## The decoder product
+
+`scorch.matmul` multiplies the CSR latents with the decoder matrix, reading only the
+`k` rows of `w_dec` each token selects. The dense reference scatters the latents
+into a `(tokens, n_latents)` matrix first, as OpenAI's code does:
+
+```python
+x_hat = scorch.matmul(z, w_dec)                     # (tokens, d_model), SpMM
+
+dense_z = torch.zeros(tokens, n_latents).scatter_(1, indices, values)
+assert torch.allclose(x_hat, dense_z @ w_dec, atol=1e-3, rtol=1e-3)
+print(f"{k * d_model:,} multiply-adds per token instead of {n_latents * d_model:,}")
+```
+
+The tolerance `atol = rtol = 1e-3` is the one Scorch's tests use. Under
+`import scorch as torch`, `torch.matmul(z, w_dec)` is the same call.
 
 ## The model
 
-The encoder's linear layer is written out as `SparseLinear`, whose forward pass
-is an explicit `torch.matmul`; the decoder is an `nn.Linear`. This is the model of
-`scorch_sparse_autoencoder.py`:
+`examples/sparse_autoencoder/model.py` holds the TopK result in `Latents`, a
+dataclass, and builds the CSR matrix the same way:
 
-```python
-import scorch as torch
-import torch.nn as nn
-
-
-class SparseLinear(nn.Module):
-    """A linear layer whose forward pass is input @ W.T + bias."""
-
-    def __init__(self, in_features, out_features):
-        super().__init__()
-        self.weight = nn.Parameter(torch.Tensor(out_features, in_features))
-        self.bias = nn.Parameter(torch.Tensor(out_features))
-        self.reset_parameters()
-
-    def reset_parameters(self):
-        nn.init.kaiming_uniform_(self.weight, a=torch.nn.init.calculate_gain("relu"))
-        fan_in, _ = nn.init._calculate_fan_in_and_fan_out(self.weight)
-        bound = 1 / fan_in**0.5
-        nn.init.uniform_(self.bias, -bound, bound)
-
-    def forward(self, input):
-        # With a CSR input, this is a CSR x dense SpMM on Scorch.
-        return torch.matmul(input, self.weight.t()) + self.bias
-
-
-class SparseAutoencoder(nn.Module):
-    def __init__(self, input_size, encoding_dim=256):
-        super().__init__()
-        self.encoder = SparseLinear(input_size, encoding_dim)
-        self.decoder = nn.Linear(encoding_dim, input_size)
-
-    def forward(self, x):
-        x = torch.relu(self.encoder(x))     # encode: [batch, 256]
-        x = torch.sigmoid(self.decoder(x))  # decode: [batch, input_size]
-        return x
+```{literalinclude} ../../../examples/sparse_autoencoder/model.py
+:start-at: class Latents
+:end-before: def to_dense
 ```
 
-The weights are dense. The sparsity is in the input: a CSR batch makes
-`torch.matmul` in `SparseLinear.forward` a product of a 2-D sparse matrix and a
-dense matrix, which Scorch runs with its hand-written CSR × dense kernel. A dense
-batch makes it a product of two dense tensors, which `scorch.matmul` passes to
-PyTorch's `torch.matmul`.
+`TopKSAE` loads OpenAI's files, stores the decoder as `(n_latents, d_model)` (the
+layout the CSR product reads row by row), and decodes with Scorch:
 
-## Running the model on a sparse batch
-
-The program below runs the model on a batch with about 90% zeros, once as a CSR
-tensor and once dense, and checks that the outputs agree:
-
-```python
-torch.manual_seed(0)
-model = SparseAutoencoder(784).eval()        # 784 = 28 * 28 MNIST pixels
-
-batch = torch.rand(16, 784)
-batch[batch < 0.9] = 0.0                     # about 90% zeros
-sparse_batch = batch.to_sparse_csr()         # PyTorch CSR tensor
-
-with torch.no_grad():
-    out = model(sparse_batch)                # encoder runs a CSR x dense SpMM on Scorch
-    ref = model(batch)                       # dense input: PyTorch's matmul
-assert torch.allclose(out, ref, atol=1e-3, rtol=1e-3)
-print(out.shape)                             # torch.Size([16, 784])
+```{literalinclude} ../../../examples/sparse_autoencoder/model.py
+:start-at: def encode
+:end-before: def forward
+:dedent:
 ```
 
-The tolerance `atol = rtol = 1e-3` is the one Scorch's tests use.
-
-:::{note}
-`.to_sparse_csr()` makes PyTorch print a `UserWarning` that sparse CSR support is
-in beta. The example scripts silence it with `warnings.filterwarnings`.
-:::
-
-## Sparse weights: `sparse_linear`
-
-{func}`~scorch.sparse_linear` takes the arguments of
-`torch.nn.functional.linear` plus an optional activation, and computes
-`act(x @ weight.T + bias)` in one kernel: the SpMM, the bias add and the
-activation (`None`, `"relu"` or `"sigmoid"`) run in one parallel region. Its
-sparse operand is the weight, a CSR `[out, in]` matrix such as the weight of a
-pruned layer, and `x` is a dense `[batch, in]` tensor. This is the opposite case
-from `SparseLinear` above, whose input is sparse.
-
-```python
-import scorch
-import torch.nn.functional as F
-
-torch.manual_seed(0)
-
-batch, cin, cout = 16, 784, 256
-x = torch.rand(batch, cin)                   # dense activations [batch, in]
-W_dense = torch.rand(cout, cin)
-W_dense[W_dense < 0.9] = 0.0                 # about 90% zeros
-b = torch.rand(cout)
-
-W = scorch.from_csr(W_dense.to_sparse_csr(), "weight")   # build once, reuse
-
-y = scorch.sparse_linear(x, W, b, "relu")
-ref = F.relu(F.linear(x, W_dense, b))
-assert torch.allclose(y, ref, atol=1e-3, rtol=1e-3)
-print(y.shape)                               # torch.Size([16, 256])
-```
-
-`sparse_linear` also takes a dense `torch.Tensor` weight, but then converts it to
-CSR on every call. Build the {class}`~scorch.STensor` weight once, as above, when
-you call the layer repeatedly.
-
-## Transposed activations: `sparse_linear_fm` and `fast_transpose`
-
-`sparse_linear` computes on the transpose of `x`, an `[in, batch]` matrix with
-one row per input feature: it transposes `x` with {func}`~scorch.fast_transpose`,
-calls {func}`~scorch.sparse_linear_fm`, and returns the transpose of the result
-as a view. `sparse_linear_fm` takes and returns transposed activations
-(`[in, batch]` in, `[out, batch]` out), so in a stack of layers one layer's
-output feeds the next without a transpose. Transpose once before the first layer
-and once after the last:
-
-```python
-x_fm = scorch.fast_transpose(x)              # [batch, in] -> [in, batch]
-assert torch.equal(x_fm, x.T.contiguous())
-
-y_fm = scorch.sparse_linear_fm(x_fm, W, b, "relu")   # relu(W @ x_fm + b[:, None])
-print(y_fm.shape)                                    # torch.Size([256, 16])
-
-assert torch.allclose(y_fm.T, ref, atol=1e-3, rtol=1e-3)
-```
-
-`fast_transpose` is a cache-blocked transpose for 2-D `float32` tensors, and its
-result is equal to `x.T.contiguous()`. For other inputs it returns
-`x.T.contiguous()`.
-
-:::{note}
-`sparse_linear` and `sparse_linear_fm` run a hand-written kernel for `float32`
-operands. For other dtypes, or a build without the kernel, they compute the same
-result with dense PyTorch operations.
-:::
-
-See {doc}`/user_guide/neural_network_ops` for the parameters of these functions.
-
-## Running the full example
-
-`examples/sparse_autoencoder/` has a PyTorch version and a Scorch version of the
-model. Train with the PyTorch script, then test both. Run them from
-`examples/sparse_autoencoder/`:
+## Run the example
 
 ```bash
-mkdir -p models
-python torch_sparse_autoencoder.py --mode train --dataset mnist   # saves models/mnist_sparse_autoencoder.pt
-python scorch_sparse_autoencoder.py --mode test --dataset mnist
-python torch_sparse_autoencoder.py --mode test --dataset mnist
+pip install -r examples/requirements.txt
+python examples/sparse_autoencoder/run.py
+python examples/sparse_autoencoder/run.py --family v5_128k --tokens 8192
 ```
 
-Training saves `models/<dataset>_sparse_autoencoder.pt` and does not create the
-`models/` directory. In test mode both scripts convert each test batch to CSR;
-the Scorch script computes the encoder's product with Scorch and the PyTorch
-script with PyTorch. Each prints the average test loss and the inference time.
+The first run downloads the autoencoder (202 MB for `v5_32k`, 808 MB for `v5_128k`),
+GPT-2 small (about 500 MB) and the IMDB review archive (84 MB), whose test reviews
+supply the text. The script computes the activations after block 8 of GPT-2 small,
+encodes and decodes them, and prints the normalized reconstruction error
+$\lVert \hat{x} - x \rVert^2 / \lVert x \rVert^2$ and the time of the decoder product,
+dense and with Scorch.
 
-The example needs `torchvision`, which `setup.sh` does not install. `--dataset`
-takes these values; torchvision downloads them to `./data`:
+## Measure it
 
-| Dataset | `input_size` | Preprocessing |
-|---|---|---|
-| `mnist` | 784 | 28 × 28, flattened |
-| `cifar10` | 1024 | Converted to grayscale, 32 × 32, flattened |
-| `cifar100` | 1024 | Converted to grayscale, 32 × 32, flattened |
-| `celeba` | 4096 | Converted to grayscale, resized to 64 × 64, flattened |
+`bench/workloads/sparse_autoencoder.py` times the decode and the whole autoencoder
+for 64 to 32,768 tokens with the decoder product computed four ways: the dense
+product of OpenAI's code (the baseline), `F.embedding_bag` with per-sample weights,
+`torch.sparse.mm`, and `scorch.matmul`.
 
-The code has 256 values (`encoding_dim=256`) for every dataset. Flags:
-`--mode` (`test`), `--dataset` (`mnist`), `--batch-size` (64, for training),
-`--test-batch-size` (1000), `--epochs` (10), `--lr` (0.01) and `--no-cuda`. Both
-scripts run on the CPU.
-
-The CGO 2026 paper reports 1.05–5.80× speedups over PyTorch Sparse on end-to-end
-graph neural network, sparse autoencoder and sparse transformer workloads,
-measured on an Intel Core i9-14900K and an Apple M1 Ultra with the paper's version
-of Scorch.
+```bash
+python bench/workloads/sparse_autoencoder.py --families v5_32k
+python bench/report.py bench/results/sparse_autoencoder/<run>
+```
 
 ## See also
 
-- {doc}`/user_guide/neural_network_ops`: {func}`~scorch.sparse_linear`,
-  {func}`~scorch.sparse_linear_fm` and {func}`~scorch.fast_transpose`.
-- {doc}`/tutorials/spmm`: the sparse × dense product in the encoder.
-- {doc}`/tutorials/gcn`: another model built on SpMM.
+- {doc}`SpMM </tutorials/spmm>`: the product on its own.
+- {doc}`Pruned autoencoder </tutorials/pruned_autoencoder>`: sparse weights instead
+  of sparse activations.
+- {doc}`Benchmarks </performance/benchmarks>`: the measurement method.

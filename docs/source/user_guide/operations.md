@@ -22,10 +22,10 @@ assert torch.allclose(Y, A_dense @ x, atol=1e-3, rtol=1e-3)
 :::{note}
 The examples write `import torch` and `import scorch` so that the library of each
 name is clear. `matmul` and `einsum` also accept PyTorch's sparse tensors directly,
-which is how the application tutorials ({doc}`GCN </tutorials/gcn>`,
-{doc}`autoencoder </tutorials/sparse_autoencoder>`,
-{doc}`transformer </tutorials/sparse_transformer>`) call them under
-`import scorch as torch`.
+which is how the model tutorials ({doc}`GCN </tutorials/gcn>`,
+{doc}`sparse attention </tutorials/sparse_attention>`,
+{doc}`sparse autoencoder </tutorials/sparse_autoencoder>`) call them. Under
+`import scorch as torch`, `torch.matmul` and `torch.einsum` are the same calls.
 :::
 
 ## How a call is dispatched

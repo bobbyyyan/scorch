@@ -39,10 +39,9 @@ assert torch.equal(back, dense)
 ```
 
 The examples on this page write `import torch` and `import scorch` so that the
-library of each name is clear. The application tutorials ({doc}`GCN
-</tutorials/gcn>`, {doc}`autoencoder </tutorials/sparse_autoencoder>`,
-{doc}`transformer </tutorials/sparse_transformer>`) use `import scorch as torch`,
-described in [PyTorch interop](#pytorch-interop-and-the-shim) below.
+library of each name is clear, as the tutorials do. Code written for PyTorch can
+instead use `import scorch as torch`, described in
+[PyTorch interop](#pytorch-interop-and-the-shim) below.
 
 ## Construction
 

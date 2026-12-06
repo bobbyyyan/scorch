@@ -3,7 +3,7 @@
 SpMV multiplies a sparse matrix by a dense vector. Iterative solvers such as
 conjugate gradient, and PageRank's power iteration, compute one SpMV per
 iteration. This page computes SpMV with Scorch, checks it against PyTorch and
-describes the SuiteSparse benchmark in `examples/kernels/`.
+shows how to time it on SuiteSparse matrices.
 
 ## Definition
 
@@ -72,40 +72,42 @@ later calls in this process, and in new processes, load it from the cache. See
 {doc}`/user_guide/format_system` for format strings and
 {doc}`/user_guide/sparse_tensors` for the other `STensor` constructors.
 
-## Benchmark on SuiteSparse
+## Matrices from SciPy
 
-`examples/kernels/spmv.py` times `torch.matmul(A, x)` and `scorch.matmul(A, x)`
-on matrices from the [SuiteSparse Matrix Collection](https://sparse.tamu.edu/),
-10 calls each. It writes `spmv_benchmark_results.csv` and saves a plot of runtime
-against the number of nonzeros to `figures/spmv_benchmark_plot.pdf`; create the
-`figures/` directory first.
-
-The script reads each matrix from `~/.ssgetpy/MM/<group>/<name>/<name>.mtx`.
-`examples/kernels/download_all_ss.py` downloads the matrices there with `ssgetpy`.
-The scripts need `ssgetpy` and `tqdm`, which `setup.sh` does not install, and
-`pandas`, `matplotlib` and `seaborn`, which it installs only in the Conda
-environment.
-
-Each kernel script converts a SciPy matrix to a PyTorch sparse tensor with this
-function (CSR branch shown):
+A SciPy CSR matrix's three arrays make a PyTorch CSR tensor. `torch.from_numpy`
+shares their memory, and `.float()` converts the values to `float32`, the type of the
+single-precision kernels:
 
 ```python
 import scipy.sparse
 
-def scipy_sparse_to_torch_sparse(matrix):
-    matrix = matrix.tocsr()
-    crow_indices = torch.LongTensor(matrix.indptr)
-    col_indices = torch.LongTensor(matrix.indices)
-    values = torch.FloatTensor(matrix.data)
-    return torch.sparse_csr_tensor(crow_indices, col_indices, values,
-                                   torch.Size(matrix.shape))
-
 M = scipy.sparse.random(1000, 800, density=0.01, format="csr", random_state=0)
-A_ss = scipy_sparse_to_torch_sparse(M)
+A_ss = torch.sparse_csr_tensor(torch.from_numpy(M.indptr),
+                               torch.from_numpy(M.indices),
+                               torch.from_numpy(M.data).float(),
+                               M.shape)
 x_ss = torch.rand(800)
 assert torch.allclose(scorch.matmul(A_ss, x_ss), A_ss.to_dense() @ x_ss,
                       atol=1e-3, rtol=1e-3)
 ```
+
+## Benchmark on SuiteSparse
+
+`bench/kernels/kernels.py` times `torch.matmul(A, x)` against `scorch.matmul(A, x)` on 94 matrices of the
+[SuiteSparse Matrix Collection](https://sparse.tamu.edu/), drawn to cover four decades
+of stored entries and four ranges of entries per row. It checks every result against
+a float64 product with a rounding-error bound, and records each matrix's time for
+PyTorch, for Scorch and for a second, independent run of Scorch that measures the
+noise.
+
+```bash
+python bench/kernels/kernels.py download             # the 94 matrices, into ~/suitesparse
+python bench/kernels/kernels.py run --ops spmv
+python bench/report.py bench/results/kernels/<run>
+```
+
+{doc}`Benchmarks </performance/benchmarks>` describes the method and the other
+operations.
 
 ## Next steps
 
