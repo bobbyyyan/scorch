@@ -11,7 +11,7 @@
 
 #include "header.h"
 #include "kernel_abi.h"
-#include "kernel_timing.h"
+#include "kernel_profiling.h"
 
 #include <dlfcn.h>
 
@@ -463,7 +463,7 @@ py::object GeneratedKernel::evaluate(const py::args& args) const {
   // is open on this thread, from here: after the arguments are converted and validated.
   int32_t status;
   {
-    scorch_timing::Scope timed(scorch_timing::Kind::Generated, op_.c_str(), path_.c_str());
+    scorch_timing::KernelScope timed(scorch_timing::Kind::Generated, op_.c_str(), path_.c_str());
     status = entry_(&call);
     if (status != 0 || state.failure != 0) timed.discard();
   }

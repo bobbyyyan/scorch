@@ -3,9 +3,11 @@
 // A Scorch call that runs a kernel reaches it through a native entry: a prebuilt kernel's
 // binding (ops.cpp), a plan (plan.h, from the C entry point or from Python), or a generated
 // kernel's loader (generated_kernel.cpp). Each entry puts a `Scope` around the kernel function
-// it calls, after its arguments are converted and validated. While a timing context is open on
-// the calling thread, the scope reads std::chrono::steady_clock before and after the kernel and
-// appends a record to that thread's buffer; the context takes its records when it closes.
+// it calls, after its arguments are converted and validated; there it is held by a
+// `KernelScope` (kernel_profiling.h), which also gives PyTorch's profiler an event. While a
+// timing context is open on the calling thread, the scope reads std::chrono::steady_clock
+// before and after the kernel and appends a record to that thread's buffer; the context takes
+// its records when it closes.
 //
 // Timing is an observer, not a route: a timed call takes the same path, runs the same kernel
 // and returns the same result as the call without a context, because nothing on the path reads

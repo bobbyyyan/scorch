@@ -1,4 +1,4 @@
-#include "kernel_timing.h"
+#include "kernel_profiling.h"
 #include "header.h"
 
 #include <limits>
@@ -126,7 +126,7 @@ Tensor spmm_csr_v2_binding(std::vector<int64_t> result_shape, std::vector<int64_
   // (native_abi.h, abi_csr_row_panels).
   if (scorch_native::abi_csr_needs_row_panels(A_mode_indices)) {
     // Each panel is validated inside, between panel kernels: the record includes that.
-    scorch_timing::Scope timed(scorch_timing::Kind::Prebuilt, op);
+    scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, op);
     return spmm_csr_v2_panelled<scalar_t>(op, result_shape, A_shape, A_mode_indices, A_values,
                                           B_shape, B_mode_indices, B_values, tile_size,
                                           nthreads_override, atparallel);
@@ -140,7 +140,7 @@ Tensor spmm_csr_v2_binding(std::vector<int64_t> result_shape, std::vector<int64_
   const auto c_shape = scorch_native::narrow_legacy_shape(result_shape, op, "result_shape");
   const auto a_shape = scorch_native::narrow_legacy_shape(A_shape, op, "A_shape");
   const auto b_shape = scorch_native::narrow_legacy_shape(B_shape, op, "B_shape");
-  scorch_timing::Scope timed(scorch_timing::Kind::Prebuilt, op);
+  scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, op);
   if constexpr (kFloat)
     return spmm_csr_float_v2(c_shape, a_shape, A_mode_indices, A_values, b_shape,
                              B_mode_indices, B_values, tile_size, nthreads_override, atparallel);
@@ -208,7 +208,7 @@ torch::Tensor spgemm_csr_torch_result_typed(
   // The kernel indexes rows, the inner extent and columns with int, as every prebuilt kernel does.
   const auto e = scorch_native::narrow_legacy_shape(std::vector<int64_t>{rows, inner, cols},
                                                     op.c_str(), "extents");
-  scorch_timing::Scope timed(scorch_timing::Kind::Prebuilt, op.c_str());
+  scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, op.c_str());
   const SpgemmCsrArrays product =
       int64_indices
           ? spmspm_csr_core<scalar_t, int64_t>(e[0], a.pos, a.crd, a_values.data_ptr<scalar_t>(),
@@ -295,7 +295,7 @@ std::tuple<torch::Tensor, torch::Tensor> spgemm_csr_symbolic(
   TORCH_CHECK(b_values.scalar_type() == a_values.scalar_type(),
               "spgemm_csr_symbolic: A and B values differ in dtype");
   const auto& e = o.extents;
-  scorch_timing::Scope timed(scorch_timing::Kind::Prebuilt, "spgemm_csr_symbolic");
+  scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, "spgemm_csr_symbolic");
   const SpgemmCsrStructure c =
       int64_indices
           ? spmspm_csr_symbolic<int64_t>(e[0], o.a.pos, o.a.crd, e[1], o.b.pos, o.b.crd, e[2])
@@ -306,7 +306,7 @@ std::tuple<torch::Tensor, torch::Tensor> spgemm_csr_symbolic(
 template <typename scalar_t, typename index_t>
 torch::Tensor spgemm_csr_numeric_typed(const SpgemmOperands& o, const torch::Tensor& c_positions,
                                        const torch::Tensor& c_coordinates) {
-  scorch_timing::Scope timed(scorch_timing::Kind::Prebuilt, "spgemm_csr_numeric");
+  scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, "spgemm_csr_numeric");
   torch::Tensor values = torch::empty({c_coordinates.numel()},
                                       c_coordinates.options().dtype(scorch_torch_dtype<scalar_t>()));
   const auto& e = o.extents;
@@ -402,7 +402,7 @@ void bind_binary_kernel(py::module_& m, const char* name, BinaryKernelFn fn,
           scorch_native::validate_binary_inputs(
               op, contract, dtype, result_shape, A_shape, A_mode_indices,
               A_values, B_shape, B_mode_indices, B_values);
-          scorch_timing::Scope timed(scorch_timing::Kind::Prebuilt, op);
+          scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, op);
           return fn(
               scorch_native::narrow_legacy_shape(result_shape, op,
                                                   "result_shape"),
@@ -436,7 +436,7 @@ void bind_binary_kernel_with_tile(py::module_& m, const char* name,
               A_values, B_shape, B_mode_indices, B_values);
           tile_size = scorch_native::validate_tile_size(
               tile_size, op, "tile_size", B_shape[1]);
-          scorch_timing::Scope timed(scorch_timing::Kind::Prebuilt, op);
+          scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, op);
           return fn(
               scorch_native::narrow_legacy_shape(result_shape, op,
                                                   "result_shape"),
@@ -474,7 +474,7 @@ void bind_binary_kernel_with_two_tiles(py::module_& m, const char* name,
               i_tile_size, op, "i_tile_size", A_shape[0]);
           k_tile_size = scorch_native::validate_tile_size(
               k_tile_size, op, "k_tile_size", B_shape[1]);
-          scorch_timing::Scope timed(scorch_timing::Kind::Prebuilt, op);
+          scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, op);
           return fn(
               scorch_native::narrow_legacy_shape(result_shape, op,
                                                   "result_shape"),
@@ -643,7 +643,7 @@ void bind_experimental_spmm_variants(py::module_& m) {
           TORCH_CHECK(B_shape[0] > 0, op,
                       ": zero contraction extent is not supported");
           scorch_native::validate_thread_override(nthreads_override, op);
-          scorch_timing::Scope timed(scorch_timing::Kind::Prebuilt, op);
+          scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, op);
           return spmm_csr_float_tilej(
               scorch_native::narrow_legacy_shape(result_shape, op,
                                                   "result_shape"),
@@ -679,7 +679,7 @@ void bind_experimental_spmm_variants(py::module_& m) {
           TORCH_CHECK(B_shape[0] > 0 && result_shape[1] > 0, op,
                       ": zero contraction/free extents are not supported");
           scorch_native::validate_thread_override(nthreads_override, op);
-          scorch_timing::Scope timed(scorch_timing::Kind::Prebuilt, op);
+          scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, op);
           return spmm_csr_float_tileijk(
               scorch_native::narrow_legacy_shape(result_shape, op,
                                                   "result_shape"),
@@ -717,7 +717,7 @@ void bind_experimental_spmm_variants(py::module_& m) {
           tile_size = scorch_native::validate_tile_size(
               tile_size, op, "tile_size", B_shape[1]);
           scorch_native::validate_thread_override(nthreads_override, op);
-          scorch_timing::Scope timed(scorch_timing::Kind::Prebuilt, op);
+          scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, op);
           return spmm_csr_linear_fused_float(
               scorch_native::narrow_legacy_shape(result_shape, op,
                                                   "result_shape"),
@@ -744,7 +744,7 @@ void bind_experimental_spmm_variants(py::module_& m) {
           scorch_native::checked_product({src.size(0), src.size(1)}, op,
                                          "src shape");
           scorch_native::validate_thread_override(nthreads_override, op);
-          scorch_timing::Scope timed(scorch_timing::Kind::Prebuilt, op);
+          scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, op);
           return scorch_transpose_2d_float(src, nthreads_override);
         },
         "Fast cache-blocked 2D float32 transpose ([R,C]->[C,R])",
@@ -759,7 +759,7 @@ void bind_experimental_spmm_variants(py::module_& m) {
           scorch_native::validate_csr_segments(op, crow_indices, values);
           scorch_native::validate_finite_scale(scale, op);
           scorch_native::validate_thread_override(nthreads_override, op);
-          scorch_timing::Scope timed(scorch_timing::Kind::Prebuilt, op);
+          scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, op);
           return scorch_sparse_softmax_csr_float(crow_indices, values, scale,
                                                  nthreads_override);
         },
@@ -782,7 +782,7 @@ void bind_experimental_spmm_variants(py::module_& m) {
           scorch_native::validate_finite_scale(scale, op);
           scorch_native::validate_thread_override(nthreads_override, op);
           py::gil_scoped_release release;
-          scorch_timing::Scope timed(scorch_timing::Kind::Prebuilt, op);
+          scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, op);
           return scorch_sparse_softmax_csr_float_backward(
               crow_indices, out, grad_out, scale, nthreads_override);
         },
@@ -803,7 +803,7 @@ void bind_experimental_spmm_variants(py::module_& m) {
                                                    Q, K, V);
           scorch_native::validate_finite_scale(scale, op);
           scorch_native::validate_thread_override(nthreads_override, op);
-          scorch_timing::Scope timed(scorch_timing::Kind::Prebuilt, op);
+          scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, op);
           return scorch_sparse_attention_csr_float(
               crow_indices, col_indices, Q, K, V, scale, nthreads_override);
         },
@@ -828,7 +828,7 @@ void bind_experimental_spmm_variants(py::module_& m) {
           scorch_native::validate_finite_scale(scale, op);
           scorch_native::validate_thread_override(nthreads_override, op);
           py::gil_scoped_release release;
-          scorch_timing::Scope timed(scorch_timing::Kind::Prebuilt, op);
+          scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, op);
           const int64_t S = Q.size(0), H = Q.size(1), D = Q.size(2);
           torch::Tensor out = torch::empty({S, H, D}, Q.options());
           torch::Tensor lse;
@@ -879,7 +879,7 @@ void bind_experimental_spmm_variants(py::module_& m) {
           scorch_native::validate_finite_scale(scale, op);
           scorch_native::validate_thread_override(nthreads_override, op);
           py::gil_scoped_release release;
-          scorch_timing::Scope timed(scorch_timing::Kind::Prebuilt, op);
+          scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, op);
           const int64_t S = Q.size(0), H = Q.size(1), D = Q.size(2);
           torch::Tensor dQ, dK, dV;
           if (need_dq) dQ = torch::empty({S, H, D}, Q.options());
@@ -961,7 +961,7 @@ void bind_fused_kernel(py::module_& m, const char* name, FusedKernelFn fn,
               B_shape, B_mode_indices, B_values);
           scorch_native::check_flat_values(bias, torch::kFloat32, B_shape[1],
                                            op, "bias");
-          scorch_timing::Scope timed(scorch_timing::Kind::Prebuilt, op);
+          scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, op);
           return fn(
               scorch_native::narrow_legacy_shape(result_shape, op,
                                                   "result_shape"),
@@ -995,7 +995,7 @@ void bind_sddmm_variants(py::module_& m) {
           scorch_native::validate_sddmm_inputs(
               op, result_shape, S_shape, S_mode_indices, S_values, A_shape,
               A_mode_indices, A_values, B_shape, B_mode_indices, B_values);
-          scorch_timing::Scope timed(scorch_timing::Kind::Prebuilt, op);
+          scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, op);
           return sddmm_coo_float_prebuilt(
               scorch_native::narrow_legacy_shape(result_shape, op,
                                                   "result_shape"),

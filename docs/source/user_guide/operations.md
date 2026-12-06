@@ -401,6 +401,26 @@ trial runs are recorded with `candidate=True` and left out of `t.seconds`.
 
 Records are per thread, and blocks nest. A kernel that raises is not recorded.
 
+The same kernels appear in `torch.profiler`'s trace, with or without a
+`scorch.timing()` block: each is an event named `scorch::<kernel>`, for example
+`scorch::spmm_csr_float_v2`, and a generated kernel is named by its library, as in
+`scorch::kernel_f200ba1b767c::evaluate`. A product Scorch hands to PyTorch is
+PyTorch's own event (`aten::matmul`).
+
+Scorch asks PyTorch for these events only while `torch.profiler` or
+`torch.autograd.profiler` is recording, which both mark by setting
+`torch.autograd.profiler._is_profiler_enabled`. With no profiler running, a kernel
+call reads one more flag for this and does nothing else. A profiler started some
+other way, from C++ for instance, sees no Scorch events.
+
+```python
+from torch.profiler import profile, ProfilerActivity
+
+with profile(activities=[ProfilerActivity.CPU]) as prof:
+    y = scorch.matmul(A, X)
+print(prof.key_averages().table(sort_by="cpu_time_total"))
+```
+
 ## Reference table
 
 | Operation | Scorch call | PyTorch reference |

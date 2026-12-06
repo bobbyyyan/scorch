@@ -40,7 +40,7 @@
 #include <limits>
 #include <string>
 
-#include "kernel_timing.h"
+#include "kernel_profiling.h"
 #include "sparse_grad.h"
 #include <utility>
 #include <vector>
@@ -367,7 +367,7 @@ class SpmmCsrPlan {
     // own; a v2 product on one worker runs on the caller's thread.
     const bool v2 = kind_ == SpmmPlanKind::V2 || kind_ == SpmmPlanKind::V2Double;
     // The values' fill and the product are one record, under the product's kernel.
-    scorch_timing::Scope timed(scorch_timing::Kind::Prebuilt, kernel_symbol());
+    scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, kernel_symbol());
     if (!v2 || scorch_spmm_v2_workers(nnz_, empty_rows_, free_dim_, free_dim_, rows_, nt,
                                       scorch_spmm_full_team(atparallel)) <= 1) {
       torch::Tensor filled = values;
@@ -419,7 +419,7 @@ class SpmmCsrPlan {
     // Taken afresh on every call from the layout this plan owns, so it never outlives it.
     ScorchWideRows wide;
     const ScorchWideRows* wide_arg = wide_.view(&wide) ? &wide : nullptr;
-    scorch_timing::Scope timed(scorch_timing::Kind::Prebuilt, kernel_symbol());
+    scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, kernel_symbol());
     torch::Tensor values;
     switch (kind_) {
       case SpmmPlanKind::V2:

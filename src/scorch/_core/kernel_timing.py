@@ -3,16 +3,24 @@ changing the call (see ``timing``).
 
 The clocks are in the native entries that call kernels (csrc/kernel_timing.h); this
 module opens and closes the contexts that collect their records, and times the
-products Scorch hands to PyTorch.
+products Scorch hands to PyTorch.  It also keeps the native entries' profiler flag
+(csrc/kernel_profiling.h) equal to PyTorch's (``follow_torch_profiler``).
 """
 
+import functools
 import threading
 import time
+from types import ModuleType
 from typing import Any, Callable, List, NamedTuple, Optional
 
-import scorch_ops as _scorch_ops  # type: ignore[import-not-found]
+import scorch_ops as _compiled  # type: ignore[import-not-found]
+import torch
 
 from ..exceptions import ScorchRuntimeError
+
+# The compiled extension. Its functions are made when it is compiled; mypy sees only
+# src/scorch_ops.py, which stands in for it until the first import.
+_scorch_ops: Any = _compiled
 
 # The names of csrc/kernel_timing.h's Kind values, by value.
 KIND_NAMES = ("prebuilt", "generated", "torch")
@@ -128,6 +136,11 @@ def timing() -> KernelTiming:
     inner one holds.  While no block is open anywhere in the process, a kernel's native
     entry reads one integer and does nothing else for timing.
 
+    The same kernel entries give ``torch.profiler``'s trace an event named
+    ``scorch::<kernel>`` while it records, whether or not a block is open.  With no
+    profiler recording, a kernel entry reads one more flag for this and does nothing
+    else.
+
     Returns
     -------
     KernelTiming
@@ -161,3 +174,41 @@ class candidate_runs:
     def __exit__(self, *exc_info: Any) -> None:
         if self._previous is not None:
             _scorch_ops.timing_set_candidate(self._previous)
+
+
+def follow_torch_profiler(profiler: ModuleType) -> bool:
+    """Keep the native entries' profiler flag equal to ``profiler._is_profiler_enabled``.
+
+    ``profiler`` is ``torch.autograd.profiler``.  ``torch.profiler`` and
+    ``torch.autograd.profiler`` set that flag through ``_set_is_profiler_enabled`` when
+    they start recording and clear it when they stop; this wraps that function so each
+    change is copied to ``scorch_ops.profiler_running``.  While the flag is clear, a
+    kernel entry does not ask PyTorch whether to record an event, which costs about 240
+    instructions a call on glibc 2.31.  Returns whether the function could be wrapped;
+    if not, the flag stays set and every entry asks PyTorch, so no profiler loses
+    Scorch's events.  Wrapping twice is a no-op.
+    """
+
+    setter = getattr(profiler, "_set_is_profiler_enabled", None)
+    if not callable(setter) or not isinstance(
+        getattr(profiler, "_is_profiler_enabled", None), bool
+    ):
+        _scorch_ops.profiler_running_set(True)
+        return False
+    if getattr(setter, "_scorch_follows", False):
+        return True
+
+    @functools.wraps(setter)
+    def _set_is_profiler_enabled(enable: bool) -> None:
+        try:
+            setter(enable)
+        finally:
+            _scorch_ops.profiler_running_set(bool(profiler._is_profiler_enabled))
+
+    _set_is_profiler_enabled._scorch_follows = True  # type: ignore[attr-defined]
+    profiler._set_is_profiler_enabled = _set_is_profiler_enabled  # type: ignore
+    _scorch_ops.profiler_running_set(bool(profiler._is_profiler_enabled))
+    return True
+
+
+follow_torch_profiler(torch.autograd.profiler)

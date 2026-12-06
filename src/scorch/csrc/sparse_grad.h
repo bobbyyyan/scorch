@@ -22,7 +22,7 @@
 #include <tuple>
 #include <vector>
 
-#include "kernel_timing.h"
+#include "kernel_profiling.h"
 #include "scorch_policy.h"
 
 namespace scorch_native {
@@ -88,7 +88,7 @@ inline std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> csr_transpose(
                       rows <= std::numeric_limits<int32_t>::max() &&
                       cols < std::numeric_limits<int32_t>::max();
   const torch::ScalarType out = narrow ? torch::kInt32 : torch::kInt64;
-  scorch_timing::Scope timed(scorch_timing::Kind::Prebuilt, "csr_transpose");
+  scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, "csr_transpose");
   if (positions.scalar_type() == torch::kInt32)
     return narrow ? csr_transpose_typed<int32_t, int32_t>(positions, coordinates, rows, cols, out)
                   : csr_transpose_typed<int32_t, int64_t>(positions, coordinates, rows, cols, out);
@@ -167,7 +167,7 @@ inline void gather_values(const torch::Tensor& values, const torch::Tensor& perm
   TORCH_CHECK(values.is_contiguous() && perm.is_contiguous() && out.is_contiguous() &&
                   values.device().is_cpu() && perm.device().is_cpu() && out.device().is_cpu(),
               "gather_values: values, perm and out must be contiguous CPU tensors");
-  scorch_timing::Scope timed(scorch_timing::Kind::Prebuilt, "gather_values");
+  scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, "gather_values");
   const int64_t n = perm.numel();
   const int64_t pool = at::get_num_threads();
   const int64_t* p = perm.data_ptr<int64_t>();
@@ -277,7 +277,7 @@ inline torch::Tensor sddmm_csr(const torch::Tensor& positions, const torch::Tens
               "sddmm_csr: nthreads must be -1 or a thread count");
   const int64_t nnz = coordinates.numel();
   const int64_t k = x.size(1);
-  scorch_timing::Scope timed(scorch_timing::Kind::Prebuilt, "sddmm_csr");
+  scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, "sddmm_csr");
   torch::Tensor out = torch::empty({nnz}, x.options());
   if (nnz == 0 || rows == 0) return out;
   if (k == 0) return out.zero_();

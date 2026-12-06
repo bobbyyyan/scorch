@@ -7,6 +7,9 @@ the prebuilt kernels of ``scorch_ops`` through their bindings and through plans 
 call returns the same type and bits as the untimed one, is served by the same plan and
 keeps its derivative.  Contexts nest, are per thread, and close when their block raises.
 ``time_dict=``, the keyword this replaces, is refused by every entry.
+
+The same kernel entries put an event named ``scorch::<kernel>`` in ``torch.profiler``'s trace
+while it records, with or without a timing context, and change nothing about the call.
 """
 
 from __future__ import annotations
@@ -422,7 +425,173 @@ def test_candidate_marking_costs_nothing_with_no_context() -> None:
         assert scorch_ops.timing_set_candidate(False) is False
 
 
-# 5. time_dict= is gone.
+# 5. torch.profiler events.
+
+
+def _profiled(call: Callable[[], object]):
+    from torch.profiler import ProfilerActivity, profile
+
+    with profile(activities=[ProfilerActivity.CPU]) as prof:
+        result = call()
+    return result, [e.name for e in prof.events() if e.name.startswith("scorch::")]
+
+
+@pytest.mark.parametrize("route", sorted(NOT_GENERATED))
+def test_the_profiler_sees_the_kernel_a_timing_context_records(route: str) -> None:
+    """Each prebuilt kernel a call runs is an event of the profiler's trace, under the
+    name a timing context records it by; a product handed to PyTorch is PyTorch's own
+    event (aten::matmul, aten::einsum) and no Scorch event."""
+
+    call, (kind, name) = NOT_GENERATED[route]()
+    _, events = _profiled(call)
+    if kind == "torch":
+        assert events == []
+    else:
+        assert f"scorch::{name}" in events, events
+
+
+@pytest.mark.parametrize("route", sorted(GENERATED))
+def test_the_profiler_names_a_generated_kernel_by_its_library(route: str) -> None:
+    call = GENERATED[route]()
+    call()  # built and loaded before the profiled call
+    with scorch.timing() as t:
+        call()
+    (record,) = [r for r in t.records if r.kind == "generated"]
+    assert record.path is not None
+    stem = os.path.basename(record.path).split(".")[0]
+    _, events = _profiled(call)
+    assert f"scorch::{stem}::{record.name}" in events, events
+
+
+@pytest.mark.parametrize("route", sorted(_matmul_routes()))
+def test_a_profiled_call_returns_the_unprofiled_result(route: str) -> None:
+    a, b = _matmul_routes()[route]
+    plain = scorch.matmul(a, b)
+    profiled, _ = _profiled(lambda: scorch.matmul(a, b))
+    _same(profiled, plain)
+
+
+def test_a_profiled_call_is_served_by_the_plan_and_timed_alike() -> None:
+    a = _sparse("ds", 64, 64)
+    X = _dense(64, 8, seed=5)
+    for _ in range(3):
+        scorch.matmul(a, X)
+    (plan,) = plans_of(a).values()
+    before = plan.served
+    with scorch.timing() as t:
+        _, events = _profiled(lambda: scorch.matmul(a, X))
+    assert plan.served == before + 1
+    assert events == ["scorch::spmm_csr_float_v2"]
+    assert [(r.kind, r.name) for r in t.records] == [("prebuilt", "spmm_csr_float_v2")]
+
+
+def test_a_kernel_that_raises_under_the_profiler_closes_its_event() -> None:
+    """A refused call inside a profiled block raises its own error, and the profiler
+    records the calls after it."""
+
+    a, bad, good = _csr(), _dense(6, 5), _dense(7, 5)
+    from torch.profiler import ProfilerActivity, profile
+
+    with profile(activities=[ProfilerActivity.CPU]) as prof:
+        with pytest.raises(Exception):
+            scorch.matmul(a, bad)
+        scorch.matmul(a, good)
+    names = [e.name for e in prof.events() if e.name.startswith("scorch::")]
+    assert "scorch::spmm_csr_float_v2" in names, names
+
+
+def test_the_entries_ask_for_events_only_while_a_torch_profiler_records() -> None:
+    """The native flag follows torch.autograd.profiler._is_profiler_enabled, which both
+    profiler APIs set on start and clear on stop; PyTorch's own flag is unchanged."""
+
+    from torch.profiler import ProfilerActivity, profile
+
+    flag = torch.autograd.profiler
+    assert flag._is_profiler_enabled is False
+    assert scorch_ops.profiler_running() is False
+    with profile(activities=[ProfilerActivity.CPU]):
+        assert flag._is_profiler_enabled is True
+        assert scorch_ops.profiler_running() is True
+    assert (flag._is_profiler_enabled, scorch_ops.profiler_running()) == (False, False)
+    with torch.autograd.profiler.profile():
+        assert scorch_ops.profiler_running() is True
+    assert (flag._is_profiler_enabled, scorch_ops.profiler_running()) == (False, False)
+
+
+def test_following_the_profiler_again_wraps_nothing_twice() -> None:
+    from scorch._core.kernel_timing import follow_torch_profiler
+
+    wrapped = torch.autograd.profiler._set_is_profiler_enabled
+    assert follow_torch_profiler(torch.autograd.profiler) is True
+    assert torch.autograd.profiler._set_is_profiler_enabled is wrapped
+    assert scorch_ops.profiler_running() is False
+
+
+def test_a_torch_without_the_flag_leaves_every_entry_asking_pytorch() -> None:
+    """If a PyTorch has no _set_is_profiler_enabled to follow, the flag stays set: every
+    kernel entry asks PyTorch, and a profiler still gets Scorch's events."""
+
+    from types import ModuleType
+
+    from scorch._core.kernel_timing import follow_torch_profiler
+
+    try:
+        assert follow_torch_profiler(ModuleType("profiler_without_the_flag")) is False
+        assert scorch_ops.profiler_running() is True
+        a, X = _csr(), _dense(7, 5)
+        _, events = _profiled(lambda: scorch.matmul(a, X))
+        assert "scorch::spmm_csr_float_v2" in events, events
+    finally:
+        running = torch.autograd.profiler._is_profiler_enabled
+        scorch_ops.profiler_running_set(bool(running))
+
+
+def test_every_timed_native_entry_gives_the_profiler_an_event() -> None:
+    """An entry that opens a bare scorch_timing::Scope is recorded by scorch.timing()
+    and missing from the profiler's trace. Every entry opens a KernelScope, which
+    holds both."""
+
+    import pathlib
+    import re
+
+    csrc = pathlib.Path(scorch.__file__).parent / "csrc"
+    sources = [p for p in sorted(csrc.iterdir()) if p.suffix in (".h", ".cpp")]
+    assert any(p.name == "ops.cpp" for p in sources), sources
+    bare = [
+        f"{p.name}:{number}"
+        for p in sources
+        if p.name not in ("kernel_timing.h", "kernel_profiling.h")
+        for number, line in enumerate(p.read_text().splitlines(), 1)
+        if re.search(r"\bscorch_timing::Scope\s+\w+\s*\(", line)
+    ]
+    assert bare == []
+
+
+def test_the_attention_kernels_and_their_gradients_are_profiler_events() -> None:
+    crow = torch.tensor([0, 2, 3, 5])
+    col = torch.tensor([0, 2, 1, 0, 2])
+    g = torch.Generator().manual_seed(0)
+    Q, K, V = (torch.randn(3, 2, 4, generator=g, requires_grad=True) for _ in range(3))
+    values = torch.randn(5, generator=g, requires_grad=True)
+
+    def forward_and_backward() -> None:
+        out = scorch.sparse_attention(crow, col, Q, K, V)
+        soft = scorch.sparse_softmax_csr(crow, values)
+        (out.sum() + (soft * torch.arange(5.0)).sum()).backward()
+
+    with scorch.timing() as t:
+        _, events = _profiled(forward_and_backward)
+    recorded = {r.name for r in t.records}
+    for name in (
+        "scorch_sparse_attention_csr_forward",
+        "scorch_sparse_attention_csr_backward",
+        "scorch_sparse_softmax_csr_float_backward",
+    ):
+        assert name in recorded, recorded
+        assert f"scorch::{name}" in events, events
+
+
+# 6. time_dict= is gone.
 
 
 def _matmul_with(**kwargs):

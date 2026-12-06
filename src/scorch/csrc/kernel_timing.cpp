@@ -1,8 +1,11 @@
 // kernel_timing.cpp: the functions scorch.timing (src/scorch/_core/kernel_timing.py) opens
-// and closes a timing context with, over the thread state of kernel_timing.h.
+// and closes a timing context with, over the thread state of kernel_timing.h, and the
+// flag that lets kernel entries ask PyTorch for a profiler event (kernel_profiling.h).
 #include "kernel_timing.h"
 
 #include <pybind11/pybind11.h>
+
+#include "kernel_profiling.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -89,6 +92,18 @@ void bind_kernel_timing(py::module_& m) {
   m.def(
       "timing_open", []() { return thread_state().open; },
       "The timing contexts open on this thread");
+  m.def(
+      "profiler_running_set",
+      [](bool running) {
+        return scorch_timing::profiler_running.exchange(running, std::memory_order_relaxed);
+      },
+      "Set whether a PyTorch profiler may be recording (kernel entries ask PyTorch for an event "
+      "only while it is set); returns the previous value",
+      py::arg("running"));
+  m.def(
+      "profiler_running",
+      []() { return scorch_timing::profiler_running.load(std::memory_order_relaxed); },
+      "Whether kernel entries ask PyTorch for a profiler event");
 }
 
 }  // namespace scorch

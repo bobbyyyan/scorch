@@ -56,6 +56,10 @@ Scorch is at version **0.1.0**. The API can change between releases.
   records every kernel they run, prebuilt, generated or PyTorch's, with its time;
   `t.seconds` replaces `time_dict["eval_time"]`, and a generated kernel's
   `record.path` replaces `time_dict["kernel_path"]`.
+- **Scorch kernels in `torch.profiler`** — each kernel Scorch runs is an event named
+  `scorch::<kernel>` in the profiler's trace; before, only the PyTorch operations
+  around it appeared. With no profiler running, they cost a kernel call one flag
+  read.
 - **`scorch.sparse_attention` and `scorch.sparse_softmax_csr` are differentiable.**
   Their float32 kernels used to return a tensor with no gradient function, so a model
   trained through them got no gradient for any layer below them, and no error.
