@@ -3746,16 +3746,19 @@ def sparse_softmax_csr(
     sequentially (max, exp+sum, normalize) with no scatter and no nnz-sized
     intermediates, parallel over rows on torch's warm intra-op pool.
 
-    Falls back to a torch segment-softmax if the kernel is unavailable or the
-    values are not float32 (exactness preserved either way).
+    Falls back to a pure-torch segment softmax if the kernel is unavailable or the
+    values are not float32. The fallback accumulates in
+    ``torch.promote_types(values.dtype, torch.float32)``: float64 is computed in
+    float64, and float16/bfloat16 accumulate in float32 and are rounded once at the
+    end, as ``torch.softmax`` does on CPU.
 
     Parameters
     ----------
     crow_indices : torch.Tensor
         CSR row-pointer tensor of length ``nrows + 1``.
     values : torch.Tensor
-        CSR nonzero values (``float32`` for the fast path); softmax is computed
-        within each row's span.
+        CSR nonzero values; softmax is computed within each row's span. float32
+        takes the native kernel, other dtypes the fallback.
     scale : float, default 1.0
         Multiplier folded into the logits before softmax (e.g. the attention
         scaling ``1 / sqrt(d)``).
@@ -3764,6 +3767,8 @@ def sparse_softmax_csr(
     -------
     torch.Tensor
         Dense tensor the same length as ``values``, normalized per CSR row span.
+        It has the dtype of ``values`` when that is a floating-point dtype, and
+        float32 otherwise.
 
     Examples
     --------
@@ -3779,20 +3784,40 @@ def sparse_softmax_csr(
 
     fn = getattr(_native, "scorch_sparse_softmax_csr_float", None)
     if fn is None or values.dtype != torch.float32:
-        crow = crow_indices.long()
-        nrows = crow.numel() - 1
-        row_ids = torch.repeat_interleave(
-            torch.arange(nrows, device=values.device), crow[1:] - crow[:-1]
-        )
-        logits = values * scale
-        row_max = torch.full((nrows,), float("-inf"), device=values.device)
-        row_max.scatter_reduce_(0, row_ids, logits, reduce="amax", include_self=False)
-        exp_vals = torch.exp(logits - row_max[row_ids])
-        row_sum = torch.zeros(nrows, device=values.device)
-        row_sum.scatter_add_(0, row_ids, exp_vals)
-        return exp_vals / row_sum[row_ids]
+        return _sparse_softmax_csr_fallback(crow_indices, values, scale)
     nthreads = torch.get_num_threads() if _MATCH_HOST_THREADS else -1
     return fn(crow_indices, values.contiguous(), float(scale), nthreads)
+
+
+def _sparse_softmax_csr_fallback(
+    crow_indices: torch.Tensor,
+    values: torch.Tensor,
+    scale: float,
+) -> torch.Tensor:
+    """Pure-torch segment softmax for ``sparse_softmax_csr`` (kernel unavailable/dtype).
+
+    Every intermediate is in the accumulation dtype
+    ``torch.promote_types(values.dtype, torch.float32)``, and the scatter buffers
+    are allocated in it too: ``scatter_reduce_`` and ``scatter_add_`` require the
+    destination and source dtypes to be equal. float16/bfloat16 therefore
+    accumulate in float32, as torch's own CPU softmax does, and the result is
+    rounded to the input dtype once.
+    """
+    acc_dtype = torch.promote_types(values.dtype, torch.float32)
+    out_dtype = values.dtype if values.is_floating_point() else acc_dtype
+    device = values.device
+    crow = crow_indices.long()
+    nrows = crow.numel() - 1
+    row_ids = torch.repeat_interleave(
+        torch.arange(nrows, device=device), crow[1:] - crow[:-1]
+    )
+    logits = values.to(acc_dtype) * scale
+    row_max = torch.full((nrows,), float("-inf"), dtype=acc_dtype, device=device)
+    row_max.scatter_reduce_(0, row_ids, logits, reduce="amax", include_self=False)
+    exp_vals = torch.exp(logits - row_max[row_ids])
+    row_sum = torch.zeros(nrows, dtype=acc_dtype, device=device)
+    row_sum.scatter_add_(0, row_ids, exp_vals)
+    return (exp_vals / row_sum[row_ids]).to(out_dtype)
 
 
 def _sparse_attention_fallback(
@@ -3808,20 +3833,27 @@ def _sparse_attention_fallback(
     Reproduces the fused kernel's math head-by-head with a gather SDDMM, the
     CSR-native row softmax (``sparse_softmax_csr``, itself torch-fallback safe),
     and a torch sparse SpMM — so the API always returns the right ``[S,H,D]``.
+
+    Computes in ``torch.promote_types(Q.dtype, torch.float32)``: float64 stays
+    float64, and float16/bfloat16 accumulate in float32 (torch has no CPU sparse
+    matmul for them) with the output rounded to ``Q.dtype`` once at the end.
     """
     S, H, D = int(Q.shape[0]), int(Q.shape[1]), int(Q.shape[2])
+    acc_dtype = torch.promote_types(Q.dtype, torch.float32)
+    out_dtype = Q.dtype if Q.is_floating_point() else acc_dtype
+    Q, K, V = Q.to(acc_dtype), K.to(acc_dtype), V.to(acc_dtype)
     crow = crow_indices.long()
     col = col_indices.long()
     counts = crow[1:] - crow[:-1]
     rows = torch.repeat_interleave(torch.arange(S, device=Q.device), counts)
-    out = torch.empty_like(Q)
+    out = torch.empty((S, H, D), dtype=acc_dtype, device=Q.device)
     for h in range(H):
         Qh, Kh, Vh = Q[:, h, :], K[:, h, :], V[:, h, :]
         score = (Qh[rows] * Kh[col]).sum(dim=-1)  # (nnz,)
         attn = sparse_softmax_csr(crow_indices, score.contiguous(), scale)
         attn_csr = torch.sparse_csr_tensor(crow, col, attn, (S, S))
         out[:, h, :] = torch.sparse.mm(attn_csr, Vh.contiguous())
-    return out
+    return out.to(out_dtype)
 
 
 def sparse_attention(
@@ -3840,7 +3872,7 @@ def sparse_attention(
     the same masked-attention math the dense path does with ``-inf`` fills, over
     exactly the mask's structural nonzeros.
 
-    ``Q``/``K``/``V`` are dense ``[S, H, D]`` float32 tensors (as produced by
+    ``Q``/``K``/``V`` are dense ``[S, H, D]`` tensors (as produced by
     ``q_proj(x).view(S, H, D)``); the CSR mask structure is passed once. Returns a
     dense ``[S, H, D]`` tensor. The prebuilt ``scorch_sparse_attention_csr_float``
     does the whole thing in ONE parallel pass over rows (inline SDDMM + two-pass
@@ -3851,7 +3883,9 @@ def sparse_attention(
     (``sparse_softmax_csr``, "lever 1").
 
     Falls back to a pure-torch per-head reference if the kernel is unavailable or
-    the tensors are not float32 (result identical up to float rounding).
+    the tensors are not float32 (result identical up to float rounding). The
+    fallback computes float64 in float64, and float16/bfloat16 in float32 with the
+    output rounded to their dtype once at the end.
 
     Parameters
     ----------
@@ -3859,15 +3893,23 @@ def sparse_attention(
         Shared CSR attention **mask** structure over the ``[S, S]`` query x key
         grid (passed once, shared across heads).
     Q, K, V : torch.Tensor
-        Dense ``[S, H, D]`` ``float32`` tensors (``S`` = sequence length,
-        ``H`` = heads, ``D`` = head dim).
+        Dense ``[S, H, D]`` tensors of one dtype (``S`` = sequence length,
+        ``H`` = heads, ``D`` = head dim). float32 takes the native kernel, other
+        dtypes the fallback.
     scale : float, default 1.0
         Attention scale, e.g. ``1 / sqrt(D)``, folded into the logits.
 
     Returns
     -------
     torch.Tensor
-        Dense ``[S, H, D]`` attention output.
+        Dense ``[S, H, D]`` attention output, in the dtype of ``Q`` when that is a
+        floating-point dtype and float32 otherwise.
+
+    Raises
+    ------
+    TypeError
+        If ``Q``, ``K`` and ``V`` do not all have the same dtype (as
+        ``torch.nn.functional.scaled_dot_product_attention`` requires).
 
     Examples
     --------
@@ -3884,13 +3926,13 @@ def sparse_attention(
     """
     import scorch_ops as _native
 
+    if not (Q.dtype == K.dtype == V.dtype):
+        raise TypeError(
+            "sparse_attention: Q, K and V must have the same dtype, got "
+            f"Q {Q.dtype}, K {K.dtype}, V {V.dtype}"
+        )
     fn = getattr(_native, "scorch_sparse_attention_csr_float", None)
-    if (
-        fn is None
-        or Q.dtype != torch.float32
-        or K.dtype != torch.float32
-        or V.dtype != torch.float32
-    ):
+    if fn is None or Q.dtype != torch.float32:
         return _sparse_attention_fallback(crow_indices, col_indices, Q, K, V, scale)
     nthreads = torch.get_num_threads() if _MATCH_HOST_THREADS else -1
     return fn(
