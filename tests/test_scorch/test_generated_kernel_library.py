@@ -510,10 +510,48 @@ def test_a_static_runtime_link_strips_debug_information_only_when_the_object_has
 ) -> None:
     """With a static C++ runtime the link leaves debug information out (-Wl,-S) only
     when the kernel's object holds none, so a kernel compiled with -g keeps its lines.
-    The object's debug information is read from its ELF section headers: objects are
+    A file that is not ELF, or that does not exist, holds none
+    (test_debug_information_is_read_from_objects_the_compiler_builds reads real
+    objects)."""
+    from scorch._core.compiler.compile_options import KernelCxxRuntime
+
+    build = utils._resolve_compile_options(None).build
+    (tmp_path / "text.o").write_text("not an object\n")
+    assert not utils._elf_object_has_debug_info(str(tmp_path / "text.o"))
+    assert not utils._elf_object_has_debug_info(str(tmp_path / "absent.o"))
+
+    for debug in (False, True):
+        flags = utils._kernel_link_flags(build, object_has_debug_info=debug)
+        strips = build.kernel_cxx_runtime is KernelCxxRuntime.STATIC and not debug
+        assert (utils._KERNEL_STRIP_DEBUG_FLAG in flags) == strips, flags
+
+
+def _objdump_lists_debug_info(path: Path) -> bool | None:
+    """Whether ``objdump -h`` lists a ``.debug_info`` or ``.zdebug_info`` section in the
+    object at ``path``, or None when no objdump is on PATH. GNU objdump and LLVM's
+    (macOS's /usr/bin/objdump) both read ELF objects of any target."""
+
+    objdump = shutil.which("objdump")
+    if objdump is None:
+        return None
+    listing = subprocess.run(
+        [objdump, "-h", str(path)], capture_output=True, text=True, check=True
+    ).stdout
+    return any(word in (".debug_info", ".zdebug_info") for word in listing.split())
+
+
+def test_debug_information_is_read_from_objects_the_compiler_builds(
+    tmp_path: Path,
+) -> None:
+    """The object's debug information is read from its ELF section headers: objects are
     built here with and without -g by the snapshot's compiler (for Linux, when it is
-    clang on another host), and a file that is not ELF holds none."""
-    from scorch._core.compiler.compile_options import KernelCxxRuntime, TargetOS
+    clang on another host), and the reading agrees with objdump's section list.
+
+    A compiler that adds debug information to every object, as
+    tests/sanitizers/sanitizer_cxx.sh does by appending -g after the caller's
+    arguments, cannot build the object without it: when objdump shows that, the test
+    is skipped. Without objdump the object built without -g must hold none."""
+    from scorch._core.compiler.compile_options import TargetOS
 
     build = utils._resolve_compile_options(None).build
     command = [build.cxx_compiler_path]
@@ -526,7 +564,7 @@ def test_a_static_runtime_link_strips_debug_information_only_when_the_object_has
         command += ["-target", "x86_64-unknown-linux-gnu"]
     source = tmp_path / "unit.cpp"
     source.write_text("int scaled(int x) { return 3 * x; }\n")
-    found = {}
+    found, listed = {}, {}
     for debug in (False, True):
         target = tmp_path / f"unit_{int(debug)}.o"
         subprocess.run(
@@ -536,15 +574,15 @@ def test_a_static_runtime_link_strips_debug_information_only_when_the_object_has
             check=True,
         )
         found[debug] = utils._elf_object_has_debug_info(str(target))
+        listed[debug] = _objdump_lists_debug_info(target)
+    if None not in listed.values():
+        assert found == listed, (found, listed)
+        if listed[False]:
+            pytest.skip(
+                f"{build.cxx_compiler_path} adds debug information to an object "
+                "compiled without -g, so the object without it cannot be built here"
+            )
     assert found == {False: False, True: True}
-    (tmp_path / "text.o").write_text("not an object\n")
-    assert not utils._elf_object_has_debug_info(str(tmp_path / "text.o"))
-    assert not utils._elf_object_has_debug_info(str(tmp_path / "absent.o"))
-
-    for debug in (False, True):
-        flags = utils._kernel_link_flags(build, object_has_debug_info=debug)
-        strips = build.kernel_cxx_runtime is KernelCxxRuntime.STATIC and not debug
-        assert (utils._KERNEL_STRIP_DEBUG_FLAG in flags) == strips, flags
 
 
 def test_a_static_cxx_runtime_is_chosen_only_when_a_trial_library_links(
