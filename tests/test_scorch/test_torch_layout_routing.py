@@ -307,14 +307,7 @@ KEYWORDS = [
     {"output_mode_order": [1, 0]},
     {"format": "ds", "output_mode_order": [1, 0]},
     {"use_cache": False},
-    {"time_dict": None},  # a fresh dict per call
 ]
-
-
-def _with_fresh_dict(kwargs):
-    if "time_dict" in kwargs:
-        return dict(kwargs, time_dict={})
-    return dict(kwargs)
 
 
 @pytest.mark.parametrize("keywords", KEYWORDS, ids=lambda k: ",".join(k))
@@ -343,7 +336,7 @@ def test_keywords_on_those_pairs_do_what_they_do_for_dense_operands(
     refused by that code still."""
     calls, real = matmul_calls
     a, b, a64, b64 = _operands(left, right, torch.float64, 31)
-    got = _outcome(lambda: scorch.matmul(a, b, **_with_fresh_dict(keywords)))
+    got = _outcome(lambda: scorch.matmul(a, b, **keywords))
     generated = keywords.get("format") == "ds" and "output_mode_order" in keywords
     block = {left, right} & {"bsr", "bsc"}
     if generated and block:
@@ -356,7 +349,7 @@ def test_keywords_on_those_pairs_do_what_they_do_for_dense_operands(
             return
         assert torch_calls and torch_calls[0][0] is a and torch_calls[0][1] is b
     want = _outcome(
-        lambda: scorch.matmul(_to_dense(a), _to_dense(b), **_with_fresh_dict(keywords))
+        lambda: scorch.matmul(_to_dense(a), _to_dense(b), **keywords)
     )
     assert got[0] == want[0] == "value"
     out, ref = got[1], want[1]

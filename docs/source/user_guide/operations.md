@@ -145,10 +145,8 @@ batching and broadcasting rules.
 : Loop order and tiling for the generated kernel. A call with a schedule always runs
   the generated kernel.
 
-`time_dict` (dict)
-: Receives `"eval_time"`, the kernel's wall-clock time in seconds, and
-  `"kernel_path"`, the path of the generated kernel library that ran, or `None`
-  when none ran (a hand-written kernel or PyTorch's product).
+To time the kernels a call runs, open {func}`~scorch.timing` around it (see
+[Timing kernels](#timing-kernels)); no keyword argument does this.
 
 ```python
 A_dense = (torch.rand(256, 256) * (torch.rand(256, 256) < 0.1)).float()
@@ -206,8 +204,8 @@ or `output_mode_order`, and a dense `STensor` otherwise.
   describing the result. Operands can then be `TensorSpec`s.
 
 Keyword arguments
-: `format` (or `output_format`), `output_mode_order`, `use_cache`, `schedule` and
-  `time_dict`, as for `matmul`. `einsum` takes no `out`. With `use_cache=False`,
+: `format` (or `output_format`), `output_mode_order`, `use_cache` and `schedule`,
+  as for `matmul`. `einsum` takes no `out`. With `use_cache=False`,
   `einsum` skips its hand-written SDDMM kernel.
 
 ```python
@@ -368,6 +366,37 @@ a COO tensor.
 The kernels sit below PyTorch's autograd, so PyTorch records each call and computes its
 gradient as it does for its own kernel. To keep PyTorch's kernels, set
 `SCORCH_TORCH_OPERATORS=0` in the environment before importing Scorch.
+
+## Timing kernels
+
+{func}`scorch.timing` records each kernel that the Scorch calls inside a `with`
+block run, with the time each took:
+
+```python
+with scorch.timing() as t:
+    y = scorch.matmul(A, X)
+print(t.seconds)   # the kernels' time, in seconds
+for record in t.records:
+    print(record.kind, record.name, record.path, record.seconds, record.candidate)
+```
+
+A timed call takes the same route and returns the same result as the same call
+outside the block, so the time is that of the call you make. Each
+{class}`~scorch.KernelTime` names what ran:
+
+| `kind` | What ran | `name` | `path` |
+|---|---|---|---|
+| `"prebuilt"` | a kernel compiled into Scorch's native extension | its name, e.g. `spmm_csr_float_v2` | `None` |
+| `"generated"` | a kernel Scorch's compiler generated | the kernel function's name | the library it was loaded from |
+| `"torch"` | a product Scorch handed to PyTorch (two dense operands, for one) | `torch.matmul` or `torch.einsum` | `None` |
+
+The time is read inside the native entry, before and after the kernel function and
+after the call's arguments are checked, so it leaves out Python dispatch and result
+wrapping; compare it with a wall-clock time of the whole call to see how much of the
+call is the kernel. The first call of a new shape may run the tiling selector, whose
+trial runs are recorded with `candidate=True` and left out of `t.seconds`.
+
+Records are per thread, and blocks nest. A kernel that raises is not recorded.
 
 ## Reference table
 

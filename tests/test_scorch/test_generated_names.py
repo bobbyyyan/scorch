@@ -92,6 +92,19 @@ _WORKSPACE_NAMES = (
 )
 
 
+def _kernel_library(timing: scorch.KernelTiming) -> pathlib.Path:
+    """The library of the last generated kernel a timed block ran: the call's own, after
+    any kernel that converted its operands."""
+
+    paths = [record.path for record in timing.records if record.kind == "generated"]
+    assert paths, timing.records
+    return pathlib.Path(paths[-1])
+
+
+def _kernel_source(timing: scorch.KernelTiming) -> str:
+    return (_kernel_library(timing).parent / "main.cpp").read_text()
+
+
 def _vector_copy(name: str):
     i = IndexVar("i")
     source = TensorVar(name, fmt="d", dtype=torch.float32)
@@ -796,15 +809,14 @@ def _run_direct(statement, shape, operands, options: CompileOptions):
         received.append(arguments[3])
         return compile_direct_cin(*arguments)
 
-    times: dict = {}
-    with pytest.MonkeyPatch.context() as patch:
+    with pytest.MonkeyPatch.context() as patch, scorch.timing() as times:
         patch.setattr(stensor_module, "_GENERATED_KERNELS", {})
         patch.setattr(ops_module, "_compile_direct_cin", recording)
         result = lower_and_exec_cin(
-            statement, shape, *operands, _compile_options=options, time_dict=times
+            statement, shape, *operands, _compile_options=options
         ).to_torch()
     assert len(received) == 1 and received[0] is options
-    return result, (pathlib.Path(times["kernel_path"]).parent / "main.cpp").read_text()
+    return result, _kernel_source(times)
 
 
 def _run_scatter(row: str, column: str, options: CompileOptions, workspace: str = "w"):
@@ -975,11 +987,10 @@ def test_a_row_sparse_matrix_times_a_dense_matrix_builds(width: int) -> None:
     a = STensor.from_torch(dense).to_sparse("sd")
     x = torch.randn(33, width, generator=generator, dtype=torch.float64)
     for _ in range(3):
-        times: dict = {}
-        result = scorch.matmul(a, x, time_dict=times)
+        with scorch.timing() as times:
+            result = scorch.matmul(a, x)
         torch.testing.assert_close(result, dense @ x, rtol=1e-12, atol=1e-12)
-    source = (pathlib.Path(times["kernel_path"]).parent / "main.cpp").read_text()
-    assert "pA0_end_1" in source
+    assert "pA0_end_1" in _kernel_source(times)
 
 
 def test_a_raw_statements_declarations_are_checked() -> None:
@@ -1410,15 +1421,14 @@ def test_an_index_renamed_past_every_name_the_program_uses(inputs) -> None:
     program contains: the inputs' names took the markers ``i_`` to ``i3_``."""
 
     values = [torch.tensor([1.0, -2.0, 4.0]) * (k + 1) for k in range(4)]
-    times: dict = {}
-    result = lower_and_exec_cin(
-        _four_input_sum("out0_size", inputs),
-        [3],
-        *[STensor.from_torch(value) for value in values],
-        time_dict=times,
-    ).to_torch()
+    with scorch.timing() as times:
+        result = lower_and_exec_cin(
+            _four_input_sum("out0_size", inputs),
+            [3],
+            *[STensor.from_torch(value) for value in values],
+        ).to_torch()
     assert torch.equal(result, torch.tensor([10.0, -20.0, 40.0]))
-    source = (pathlib.Path(times["kernel_path"]).parent / "main.cpp").read_text()
+    source = _kernel_source(times)
     marker = "i4_" if inputs[-1] == "i3_out0_size" else "i3_"
     assert re.search(rf"\b{marker}0_out0_size\b", source), source
 
@@ -1946,12 +1956,10 @@ def test_an_index_named_like_a_type_is_copied(name: str, renamed: bool) -> None:
     ``uint8_t``, so an index of either name keeps it, as C++ allows."""
 
     sizes, operands, expected = _copy_operands()
-    times: dict = {}
-    result = lower_and_exec_cin(
-        _copy_2d("src", name, "j"), sizes, *operands, time_dict=times
-    )
+    with scorch.timing() as times:
+        result = lower_and_exec_cin(_copy_2d("src", name, "j"), sizes, *operands)
     torch.testing.assert_close(result.to_torch(), expected)
-    source = (pathlib.Path(times["kernel_path"]).parent / "main.cpp").read_text()
+    source = _kernel_source(times)
     function = source[source.index("SCORCH_KERNEL_BODY void evaluate(") :]
     function = function[: function.index(KERNEL_INTERFACE_HEADING)]
     assert bool(re.search(rf"\b{name}_1\b", function)) is renamed, function
@@ -2997,17 +3005,16 @@ def test_a_tuning_header_macro_leaves_the_kernel_s_interface_whole(
     _install_tuning_header(f"#define {definition}\n", tmp_path, monkeypatch)
     a = torch.tensor([0, 1.5, 0, 2, 0.5], dtype=torch.float32)
     b = torch.arange(1, 6, dtype=torch.float32)
-    timing: dict = {}
     try:
-        value = scorch.einsum(
-            "i,i->",
-            STensor.from_torch(a).to_sparse("s"),
-            STensor.from_torch(b).to_sparse("s"),
-            time_dict=timing,
-        )
+        with scorch.timing() as timing:
+            value = scorch.einsum(
+                "i,i->",
+                STensor.from_torch(a).to_sparse("s"),
+                STensor.from_torch(b).to_sparse("s"),
+            )
     finally:
         compile_options.clear_build_snapshot_cache()
-    assert timing["kernel_path"]
+    assert _kernel_library(timing).is_file()
     assert value.to_torch().item() == torch.dot(a, b).item() == 13.5
 
 
@@ -3311,8 +3318,6 @@ def test_a_compiler_command_macro_leaves_the_kernel_s_interface_whole(
     length too, and the public dot product of two compressed float32 vectors gives
     13.5 through a generated kernel."""
 
-    import os
-
     from scorch._core import utils
     from scorch._core.compiler import compile_options
 
@@ -3325,18 +3330,17 @@ def test_a_compiler_command_macro_leaves_the_kernel_s_interface_whole(
     compile_options.clear_build_snapshot_cache()
     a = torch.tensor([0, 1.5, 0, 2, 0.5], dtype=torch.float32)
     b = torch.arange(1, 6, dtype=torch.float32)
-    timing: dict = {}
     try:
-        value = scorch.einsum(
-            "i,i->",
-            STensor.from_torch(a).to_sparse("s"),
-            STensor.from_torch(b).to_sparse("s"),
-            time_dict=timing,
-        )
+        with scorch.timing() as timing:
+            value = scorch.einsum(
+                "i,i->",
+                STensor.from_torch(a).to_sparse("s"),
+                STensor.from_torch(b).to_sparse("s"),
+            )
     finally:
         monkeypatch.undo()
         compile_options.clear_build_snapshot_cache()
-    assert os.path.basename(str(timing["kernel_path"]))
+    assert _kernel_library(timing).is_file()
     assert value.to_torch().item() == 13.5
 
 

@@ -384,9 +384,9 @@ def test_a_call_without_keywords_gets_the_holder_one_with_them_gets(
     forced = Schedule(loop_order=("j", "i"))
     for context in (None, forced):
         with schedule_force(context):
-            # ``time_dict`` changes nothing the options are made from; it only sends
+            # ``use_cache`` changes nothing the options are made from; it only sends
             # the holder down its general path.
-            general = ops._DeferredOptions({"time_dict": {}})
+            general = ops._DeferredOptions({"use_cache": False})
             plain = ops._DeferredOptions({})
             assert plain._options is None
             assert plain.reuse_key is general.reuse_key

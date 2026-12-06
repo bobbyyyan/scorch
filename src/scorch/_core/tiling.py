@@ -88,6 +88,7 @@ import scorch_ops as _ops
 
 from .compiler.scheduler import RelayoutSpec, Schedule, TileSpec
 from .plan import invalidate_all as _plan_invalidate_all
+from .kernel_timing import candidate_runs as _candidate_runs
 
 # ---------------------------------------------------------------------------
 # Autotune level state (thread-local override over a process-global default).
@@ -1579,7 +1580,10 @@ def _time_candidates(cands: list) -> Tuple[list, dict]:
     for kind, param, fn in cands:
         if fn not in wrapped:
             wrapped[fn] = guarded(kind, param, fn)
-    return _interleaved_times([wrapped[fn] for _, _, fn in cands]), raised
+    # Recorded, under a timing context (scorch.timing), as candidate runs: they choose
+    # the kernel, and the call's own result comes from the run after the verdict.
+    with _candidate_runs():
+        return _interleaved_times([wrapped[fn] for _, _, fn in cands]), raised
 
 
 # The directories whose frames a selector warning skips to reach the user's call:
@@ -1700,7 +1704,6 @@ def maybe_dispatch(
     result_shape,
     baseline_fn,
     nthreads: Optional[int],
-    time_dict: Optional[dict] = None,
     level: Optional[str] = None,
     epilogue: Optional[Callable] = None,
     baseline_tag: str = "v2",
@@ -1746,11 +1749,8 @@ def maybe_dispatch(
     is memoized for the process but not written to max's file. A baseline that
     raises is the caller's own path and is not caught.
 
-    When a tiled kernel is returned and `time_dict` is supplied, its "eval_time" is
-    populated (the winning kernel's measured/timed duration) so the tiled route
-    honors the same timing contract as the caller's v2 fallthrough
-    (execute_prebuilt_binary_kernel). When this returns None the caller runs v2 and
-    populates time_dict itself."""
+    Under a timing context (``scorch.timing``) the candidates' runs are recorded as
+    candidate runs, and the kernel that makes this call's result as the call's own."""
     if not _HAS_TILEJ:
         return None
     if level is None:
@@ -1788,13 +1788,9 @@ def maybe_dispatch(
     # different baseline is a different question (see the docstring).
     memo_key = (sig, level, baseline_tag)
 
-    def _timed_dispatch(kind, param):
-        """Run the memoized winner, recording its wall time into time_dict."""
-        t0 = time.perf_counter()
-        out = _dispatch_decision(a, b, result_shape, kind, param, nt, epilogue)
-        if time_dict is not None:
-            time_dict["eval_time"] = time.perf_counter() - t0
-        return out
+    def _dispatch_verdict(kind, param):
+        """Run the memoized winner."""
+        return _dispatch_decision(a, b, result_shape, kind, param, nt, epilogue)
 
     def _adopt(kind, param, raised, run=None):
         """Memoize the verdict this call has just made, and serve the call from it.
@@ -1810,7 +1806,7 @@ def maybe_dispatch(
         served = None
         if kind != "v2":
             try:
-                served = run() if run is not None else _timed_dispatch(kind, param)
+                served = run() if run is not None else _dispatch_verdict(kind, param)
             except Exception as error:
                 raised[(kind, param)] = error
                 kind, param = "v2", None
@@ -1824,14 +1820,14 @@ def maybe_dispatch(
 
     cached = _decision.get(memo_key)
     if cached is not None:
-        return _timed_dispatch(cached[0], cached[1])
+        return _dispatch_verdict(cached[0], cached[1])
 
     # "max": a prior run may have already measured the winner for this machine.
     if level == "max":
         pc = _persist_get(sig, baseline_tag)
         if pc is not None:
             _decision[memo_key] = pc
-            return _timed_dispatch(pc[0], pc[1])
+            return _dispatch_verdict(pc[0], pc[1])
 
     # "learned" (model present): predict every candidate's runtime in O(1) and argmin
     # with a predicted v2 floor, then confirm that pick against v2 by measurement once.
@@ -2005,10 +2001,7 @@ def maybe_dispatch(
         # dimension. One call on a budget of three per candidate, and only on the
         # tiled branch -- when the baseline wins, the caller runs it anyway.
         out = cands[best_i][2]()
-        if time_dict is not None:
-            time_dict["eval_time"] = best_t  # the winning kernel's measured time
         return out, True
 
-    # None when the verdict is v2: the caller runs its own baseline and populates
-    # time_dict itself.
+    # None when the verdict is v2: the caller runs its own baseline.
     return _adopt(best_kind, best_param, raised, _winner)

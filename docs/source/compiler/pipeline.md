@@ -74,14 +74,14 @@ dense = torch.where(torch.rand(1024, 1024) < 0.01, torch.rand(1024, 1024), 0.0)
 A = scorch.from_torch(dense, "A").to_sparse("ds")      # CSR
 B = torch.rand(1024, 64)
 
-td = {}
-C = scorch.einsum("ik,kj->ij", A, B, format="dd", time_dict=td)
+with scorch.timing() as t:
+    C = scorch.einsum("ik,kj->ij", A, B, format="dd")
 print(C.format)                                          # d,d
 assert torch.allclose(C.to_torch(), dense @ B, atol=1e-3, rtol=1e-3)
 ```
 
-`time_dict["eval_time"]` is the kernel's run time in seconds and
-`time_dict["kernel_path"]` is the path of the library that ran.
+`t.seconds` is the kernel's run time in seconds, and `t.records[0].path` is the path
+of the library that ran (see {func}`~scorch.timing`).
 
 ## Concrete index notation
 
@@ -188,9 +188,9 @@ compiling:
 
 ```python
 A2 = scorch.from_torch(dense[:512], "A").to_sparse("ds")
-td2 = {}
-C2 = scorch.einsum("ik,kj->ij", A2, B, format="dd", time_dict=td2)
-print(td2["kernel_path"] == td["kernel_path"])          # True
+with scorch.timing() as t2:
+    C2 = scorch.einsum("ik,kj->ij", A2, B, format="dd")
+print(t2.records[0].path == t.records[0].path)          # True
 ```
 
 The extents still steer some of the lowering's choices, such as the scheduler's

@@ -84,16 +84,15 @@ def _run_compiler_path(
             a_scorch, b_scorch, format="dd", use_cache=False, output_mode_order=[0, 1]
         )
     for _ in range(repeats):
-        time_dict: Dict[str, float] = {}
-        result = scorch.matmul(
-            a_scorch,
-            b_scorch,
-            format="dd",
-            use_cache=False,
-            output_mode_order=[0, 1],
-            time_dict=time_dict,
-        )
-        timings.append(time_dict["eval_time"])
+        with scorch.timing() as kernels:
+            result = scorch.matmul(
+                a_scorch,
+                b_scorch,
+                format="dd",
+                use_cache=False,
+                output_mode_order=[0, 1],
+            )
+        timings.append(kernels.seconds)
     assert isinstance(result, torch.Tensor)
     return result, timings
 

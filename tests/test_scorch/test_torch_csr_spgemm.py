@@ -428,27 +428,24 @@ def test_every_matmul_keyword_has_a_result_type_for_torch_csr_operands():
     stensor, torch_type = ops._STENSOR_RESULT_KEYWORDS, ops._TORCH_RESULT_KEYWORDS
     assert not stensor & torch_type
     assert stensor | torch_type | {"out"} == ops._MATMUL_KEYWORDS
-    assert ops._SPGEMM_SERVED_KEYWORDS <= torch_type
-    assert {name for call in TORCH_TYPE_CALLS.values() for name in call()} == torch_type - {
-        "time_dict"
-    }
+    assert {name for call in TORCH_TYPE_CALLS.values() for name in call()} == torch_type
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("route", sorted(ROUTES))
-def test_time_dict_is_the_same_product_timed(dtype, route):
-    """time_dict= is served by the function the plain call takes: the same arrays, bit for
-    bit, and the native call's time under eval_time."""
+def test_a_timed_call_is_the_same_product(dtype, route):
+    """A call under a timing context is served by the function the plain call takes: the
+    same arrays, bit for bit, and that function's kernel recorded once."""
     a, b = keyword_operands(dtype)
     plain = ops.matmul(a, b)
-    times = {}
     entry = ops.matmul if route == "c_entry" else ops._matmul_python
-    timed = entry(a, b, time_dict=times)
+    with scorch.timing() as times:
+        timed = entry(a, b)
     check(timed, a, b)
     assert torch.equal(timed.crow_indices(), plain.crow_indices())
     assert torch.equal(timed.col_indices(), plain.col_indices())
     assert torch.equal(timed.values(), plain.values())
-    assert isinstance(times["eval_time"], float) and times["eval_time"] >= 0.0
+    assert [r.kind for r in times.records] == ["prebuilt"], times.records
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -544,7 +541,7 @@ def test_a_schedule_asks_for_scorchs_form():
     schedule = scorch.Schedule(loop_order=("i", "j", "k"))
     results = [ops.matmul(a, b, schedule=schedule)]
     with scorch.schedule_force(schedule):
-        results += [ops.matmul(a, b), ops.matmul(a, b, time_dict={})]
+        results += [ops.matmul(a, b), ops.matmul(a, b, use_cache=False)]
     for result in results:
         assert type(result) is STensor
         got = result.to_torch(False).double().numpy()

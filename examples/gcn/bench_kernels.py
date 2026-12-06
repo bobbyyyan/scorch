@@ -48,7 +48,7 @@ spmspm = load_inline(
 )
 
 
-def scorch_spmspm_custom(a: Tensor, b: Tensor, **kwargs):
+def scorch_spmspm_custom(a: Tensor, b: Tensor):
     result_shape = (a.shape[0], b.shape[1])
     args = [result_shape]
 
@@ -57,12 +57,7 @@ def scorch_spmspm_custom(a: Tensor, b: Tensor, **kwargs):
         args.append(tensor.index.mode_indices)  # type: ignore
         args.append(tensor.values)  # type: ignore
 
-    start_time = time.time()
     result_cpp = spmspm.evaluate(*args)
-    end_time = time.time()
-    eval_time = end_time - start_time
-    if "time_dict" in kwargs:
-        kwargs["time_dict"]["eval_time"] = eval_time
 
     result = Tensor(
         shape=result_shape,
@@ -76,7 +71,7 @@ def scorch_spmspm_custom(a: Tensor, b: Tensor, **kwargs):
     return result
 
 
-def scorch_spmm_custom(a: Tensor, b: Tensor, **kwargs):
+def scorch_spmm_custom(a: Tensor, b: Tensor):
     """
     Sparse matrix multiplication with Scorch
     """
@@ -88,12 +83,7 @@ def scorch_spmm_custom(a: Tensor, b: Tensor, **kwargs):
         args.append(tensor.index.mode_indices)  # type: ignore
         args.append(tensor.values)  # type: ignore
 
-    start_time = time.time()
     result_cpp = spmm.evaluate(*args)
-    end_time = time.time()
-    eval_time = end_time - start_time
-    if "time_dict" in kwargs:
-        kwargs["time_dict"]["eval_time"] = eval_time
 
     result = Tensor(
         shape=result_shape,
@@ -107,9 +97,9 @@ def scorch_spmm_custom(a: Tensor, b: Tensor, **kwargs):
     return result
 
 
-def scorch_spmm(A, B, **kwargs):
+def scorch_spmm(A, B):
     """Sparse matrix multiplication with Scorch"""
-    return scorch.matmul(A, B, **kwargs)
+    return scorch.matmul(A, B)
 
 
 def torch_spmm(A, B):
@@ -118,10 +108,10 @@ def torch_spmm(A, B):
     return torch.matmul(A, B)
 
 
-def scorch_spmv(A, B, **kwargs):
+def scorch_spmv(A, B):
     """Sparse matrix-vector multiplication with Scorch"""
     # return scorch.einsum("ij,j->i", A, B)
-    return scorch.matmul(A, B, **kwargs)
+    return scorch.matmul(A, B)
 
 
 def torch_spmv(a, b):
@@ -372,12 +362,14 @@ def bench_spmm(
             for _ in range(num_warmup_runs):
                 scorch_spmm_func(A, B)
 
-            time_dict = {}
-            start = time.perf_counter()
-            scorch_result = scorch_spmm_func(A, B, time_dict=time_dict)
-            end = time.perf_counter()
-            # scorch_time = end - start
-            scorch_time = time_dict["eval_time"]
+            with scorch.timing() as kernels:
+                start = time.perf_counter()
+                scorch_result = scorch_spmm_func(A, B)
+                end = time.perf_counter()
+            # The kernel's own time when Scorch ran it. A custom kernel built in this
+            # file with load_inline is not one of Scorch's, so it records nothing and
+            # gets the whole call's time.
+            scorch_time = kernels.seconds if kernels.kernels else end - start
             scorch_time_run.append(scorch_time)
 
             # Warm up for torch benchmark.
@@ -427,12 +419,9 @@ def bench_spmv(dimensions, num_runs=5, sparsity=0.99):
             for _ in range(1):
                 scorch_spmv(A, B)
 
-            time_dict = {}
-            start = time.perf_counter()
-            scorch_spmv(A, B, time_dict=time_dict)
-            end = time.perf_counter()
-            # scorch_time = end - start
-            scorch_time = time_dict["eval_time"]
+            with scorch.timing() as kernels:
+                scorch_spmv(A, B)
+            scorch_time = kernels.seconds
             scorch_time_run.append(scorch_time)
 
             # Warm up

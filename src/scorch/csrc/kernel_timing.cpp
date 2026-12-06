@@ -1,0 +1,94 @@
+// kernel_timing.cpp: the functions scorch.timing (src/scorch/_core/kernel_timing.py) opens
+// and closes a timing context with, over the thread state of kernel_timing.h.
+#include "kernel_timing.h"
+
+#include <pybind11/pybind11.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+namespace py = pybind11;
+
+namespace scorch {
+
+void bind_kernel_timing(py::module_& m) {
+  using scorch_timing::Kind;
+  using scorch_timing::thread_state;
+
+  m.def(
+      "timing_enter",
+      []() {
+        scorch_timing::ThreadState& state = thread_state();
+        ++state.open;
+        scorch_timing::open_contexts.fetch_add(1, std::memory_order_relaxed);
+        return state.records.size();
+      },
+      "Open a timing context on this thread; returns the index its records start at");
+  m.def(
+      "timing_exit",
+      [](std::size_t start) {
+        scorch_timing::ThreadState& state = thread_state();
+        if (state.open == 0) {
+          throw std::logic_error("timing_exit: no timing context is open on this thread");
+        }
+        // The context closes whether or not its records can be handed over.
+        --state.open;
+        scorch_timing::open_contexts.fetch_sub(1, std::memory_order_relaxed);
+        auto release = [&state] {
+          if (state.open == 0) {
+            // The outermost context has its records: nothing is kept between contexts.
+            std::vector<scorch_timing::Record>().swap(state.records);
+            state.candidate = false;
+          }
+        };
+        py::list records;
+        try {
+          for (std::size_t i = start; i < state.records.size(); ++i) {
+            const scorch_timing::Record& r = state.records[i];
+            records.append(py::make_tuple(static_cast<int>(r.kind), r.name,
+                                          r.path.empty() ? py::object(py::none())
+                                                         : py::object(py::str(r.path)),
+                                          r.nanoseconds, r.candidate));
+          }
+        } catch (...) {
+          release();
+          throw;
+        }
+        release();
+        return records;
+      },
+      "Close this thread's innermost timing context; returns its records as "
+      "(kind, name, path, nanoseconds, candidate) tuples",
+      py::arg("start"));
+  m.def(
+      "timing_record",
+      [](int kind, std::string name, int64_t nanoseconds) {
+        scorch_timing::ThreadState& state = thread_state();
+        if (state.open == 0 || state.scopes != 0) return;
+        if (kind != static_cast<int>(Kind::Torch)) {
+          throw std::invalid_argument("timing_record: only torch's products are timed in Python");
+        }
+        scorch_timing::append(state, Kind::Torch, std::move(name), std::string(), nanoseconds);
+      },
+      "Record a product Scorch handed to PyTorch, timed in Python, when a context is open here",
+      py::arg("kind"), py::arg("name"), py::arg("nanoseconds"));
+  m.def(
+      "timing_set_candidate",
+      [](bool candidate) {
+        scorch_timing::ThreadState& state = thread_state();
+        const bool previous = state.candidate;
+        state.candidate = candidate;
+        return previous;
+      },
+      "Mark the records that follow as the tiling selector's candidate runs (or not); returns "
+      "the previous mark",
+      py::arg("candidate"));
+  m.def(
+      "timing_open", []() { return thread_state().open; },
+      "The timing contexts open on this thread");
+}
+
+}  // namespace scorch

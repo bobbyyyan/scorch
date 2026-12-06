@@ -215,9 +215,9 @@ dense = torch.where(torch.rand(256, 512) < 0.05, torch.rand(256, 512), 0.0)
 A = scorch.from_torch(dense, "A").to_sparse("ds")
 B = torch.rand(512, 32)
 
-td = {}
-C = scorch.einsum("ik,kj->ij", A, B, format="dd", time_dict=td)
-build_dir = os.path.dirname(td["kernel_path"])
+with scorch.timing() as t:
+    C = scorch.einsum("ik,kj->ij", A, B, format="dd")
+build_dir = os.path.dirname(t.records[0].path)
 print(sorted(f for f in os.listdir(build_dir) if not f.startswith(".")))
 source = open(os.path.join(build_dir, "main.cpp")).read()
 print("void evaluate(const ScorchKernelCall* scorch_call)" in source)   # True

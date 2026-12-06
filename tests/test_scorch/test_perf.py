@@ -2,7 +2,7 @@ import time
 
 import torch
 
-from scorch import STensor, matmul, einsum
+from scorch import STensor, einsum, matmul, timing
 from scorch._core.compiler.scheduler import Schedule, TileSpec
 
 
@@ -40,17 +40,16 @@ def test_spmm_dd_ds_dd_tiled_time():
         tag="spmm-full-width-k-tile",
     )
 
-    time_dict = {}
-    start_time = time.time()
-    scorch_result = matmul(
-        tensor_a_scorch,
-        tensor_b_scorch,
-        format="dd",
-        schedule=schedule,
-        time_dict=time_dict,
-    )
-    scorch_total_time = time.time() - start_time
-    scorch_eval_time = time_dict["eval_time"]
+    with timing() as kernels:
+        start_time = time.time()
+        scorch_result = matmul(
+            tensor_a_scorch,
+            tensor_b_scorch,
+            format="dd",
+            schedule=schedule,
+        )
+        scorch_total_time = time.time() - start_time
+    scorch_eval_time = kernels.seconds
 
     # Assert that the results are the same
     assert torch.allclose(torch_result, scorch_result)
@@ -81,13 +80,13 @@ def test_spmm_dd_ds_dd_time():
     tensor_a_scorch = STensor.from_torch(random_tensor_a, "A").to_sparse("ds")
     tensor_b_scorch = STensor.from_torch(random_tensor_b, "B")
 
-    time_dict = {}
-    start_time = time.time()
-    scorch_result = matmul(
-        tensor_a_scorch, tensor_b_scorch, format="dd", time_dict=time_dict
-    )
-    scorch_total_time = time.time() - start_time
-    scorch_eval_time = time_dict["eval_time"]
+    with timing() as kernels:
+        start_time = time.time()
+        scorch_result = matmul(
+            tensor_a_scorch, tensor_b_scorch, format="dd"
+        )
+        scorch_total_time = time.time() - start_time
+    scorch_eval_time = kernels.seconds
 
     print(f"torch time: {torch_time}")
     print(f"scorch total time: {scorch_total_time}")
@@ -125,14 +124,13 @@ def test_spmv_d_oo_d_time():
     tensor_a_scorch = STensor.from_torch(random_tensor_a, "A").to_sparse("oo")
     tensor_x_scorch = STensor.from_torch(random_tensor_x, "x")
 
-    time_dict = {}
-    start_time = time.time()
-    # scorch_result = einsum(
-    #     "ij,j->i", tensor_a_scorch, tensor_x_scorch, time_dict=time_dict
-    # )
-    scorch_result = matmul(tensor_a_scorch, tensor_x_scorch, time_dict=time_dict)
-    scorch_total_time = time.time() - start_time
-    scorch_eval_time = time_dict["eval_time"]
+    with timing() as kernels:
+        start_time = time.time()
+        # scorch_result = einsum(
+        # )
+        scorch_result = matmul(tensor_a_scorch, tensor_x_scorch)
+        scorch_total_time = time.time() - start_time
+    scorch_eval_time = kernels.seconds
 
     assert type(scorch_result) is torch.Tensor
     assert torch.allclose(torch_result, scorch_result)
@@ -170,18 +168,17 @@ def test_sddmm_dd_ds_dd_dd_time():
     tensor_c_scorch = STensor.from_torch(random_tensor_c, "C")
     tensor_d_scorch = STensor.from_torch(random_tensor_d, "D")
 
-    time_dict = {}
-    start_time = time.time()
-    scorch_result = einsum(
-        "ij,ik,kj->ij",
-        tensor_b_scorch,
-        tensor_c_scorch,
-        tensor_d_scorch,
-        time_dict=time_dict,
-        format="dd",
-    )
-    scorch_total_time = time.time() - start_time
-    scorch_eval_time = time_dict["eval_time"]
+    with timing() as kernels:
+        start_time = time.time()
+        scorch_result = einsum(
+            "ij,ik,kj->ij",
+            tensor_b_scorch,
+            tensor_c_scorch,
+            tensor_d_scorch,
+            format="dd",
+        )
+        scorch_total_time = time.time() - start_time
+    scorch_eval_time = kernels.seconds
 
     assert torch.allclose(torch_result, scorch_result.to_torch())
 

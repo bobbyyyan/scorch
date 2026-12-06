@@ -315,15 +315,15 @@ def _kernel_identity(path: str) -> tuple:
 def _ordinary_matmul(spec, inputs) -> str:
     """The kernel library production's own call runs, nothing forced."""
 
-    time_dict: dict = {}
-    scorch.matmul(
-        *inputs,
-        format=spec.fmt_out,
-        output_mode_order=list(spec.output_mode_order),
-        use_cache=False,
-        time_dict=time_dict,
-    )
-    return str(time_dict["kernel_path"])
+    with scorch.timing() as kernels:
+        scorch.matmul(
+            *inputs,
+            format=spec.fmt_out,
+            output_mode_order=list(spec.output_mode_order),
+            use_cache=False,
+        )
+    (record,) = kernels.records
+    return str(record.path)
 
 
 def test_tuning_leaves_ordinary_calls_and_the_scheduler_as_they_were(
@@ -1906,18 +1906,18 @@ def _production_order(spec, inputs, costs) -> str:
         options, scheduler=dataclasses.replace(options.scheduler, cost_model=costs)
     )
     a, b = inputs
-    time_dict = {}
     scorch_ops._einsum_dispatch_cache.clear()
-    scorch.matmul(
-        a,
-        b,
-        format=spec.fmt_out,
-        output_mode_order=list(spec.output_mode_order),
-        use_cache=False,
-        time_dict=time_dict,
-        _compile_options=options,
-    )
-    return time_dict["kernel_path"]
+    with scorch.timing() as kernels:
+        scorch.matmul(
+            a,
+            b,
+            format=spec.fmt_out,
+            output_mode_order=list(spec.output_mode_order),
+            use_cache=False,
+            _compile_options=options,
+        )
+    (record,) = kernels.records
+    return record.path
 
 
 @pytest.mark.parametrize(

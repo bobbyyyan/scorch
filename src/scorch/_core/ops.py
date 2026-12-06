@@ -135,6 +135,8 @@ from .prebuilt_kernels import (
     execute_prebuilt_binary_kernel,
     resolve_prebuilt_matmul,
 )
+from .kernel_timing import _OPEN as _TIMING_OPEN
+from .kernel_timing import torch_product as _timed_torch_product
 from .tiling import maybe_dispatch as _tiling_maybe_dispatch
 from .tiling import is_candidate as _tiling_is_candidate
 from .tiling import shape_is_candidate as _tiling_shape_is_candidate
@@ -1377,24 +1379,6 @@ _SPARSE_CSC = torch.sparse_csc
 # print(f"Pybind load time: {compile_time:.5f} seconds")
 
 
-def _clear_kernel_path(kwargs: Dict[str, Any]) -> None:
-    """Set ``time_dict["kernel_path"]`` to None and remove ``time_dict["eval_time"]``
-    before the call's route runs.
-
-    A route that runs a generated kernel sets ``kernel_path`` to that kernel's library;
-    every other route (a prebuilt kernel of ``scorch_ops``, torch's own product) leaves
-    it None. Every route that runs a kernel sets ``eval_time`` to that kernel's time. A
-    dictionary reused from an earlier call so never names that call's library or
-    reports its time, and a call that runs no kernel (``compile_only``, a refusal)
-    leaves no time in it.
-    """
-
-    time_dict = kwargs.get("time_dict")
-    if time_dict is not None:
-        time_dict["kernel_path"] = None
-        time_dict.pop("eval_time", None)
-
-
 def spmv(
     a: STensor,
     b: STensor,
@@ -1423,10 +1407,6 @@ def spmv(
     format : str, list of str or TensorFormat, optional
         Another name for ``output_format``; if both are given they must name the
         same format.
-    time_dict : dict, optional
-        If given, ``time_dict["eval_time"]`` is set to the kernel's wall-clock time
-        in seconds and ``time_dict["kernel_path"]`` to the path of the generated
-        kernel library that ran.
     use_cache : bool, optional
         Accepted for symmetry with :func:`matmul`. It has no effect: this function
         has no hand-written kernel to skip.
@@ -1460,9 +1440,6 @@ def spmv(
     """
     # The product entries' keyword rule; format= is output_format= by another name here.
     if kwargs:
-        # A reused time_dict first, so that a refused call leaves no earlier call's
-        # time or library in it.
-        _clear_kernel_path(kwargs)
         _entry_keywords(kwargs, _SPMV_KEYWORDS, "spmv")
         if "format" in kwargs:
             output_format = _format_alias("spmv", kwargs.pop("format"), output_format)
@@ -1631,19 +1608,11 @@ def _spmv_owned(
         # The detached values: native code never reads autograd's tensor (stensor_grad).
         args.append(tensor._raw_values)  # type: ignore
 
-    start_time = time.time()
     try:
         result_cpp = module.evaluate(*args)
     except RuntimeError as error:
         raise_if_native_coded(error)
         raise
-    end_time = time.time()
-    eval_time = end_time - start_time
-    if "time_dict" in kwargs:
-        time_dict = kwargs["time_dict"]
-        time_dict["eval_time"] = eval_time
-        time_dict["kernel_path"] = module.path
-    # m
 
     result = _wrap_generated_result(
         shape=result_shape,
@@ -1706,7 +1675,6 @@ def _dispatch_tiled(
     resolved,
     nthreads,
     atparallel,
-    time_dict,
     baseline_fn=None,
     baseline_tag="v2",
     epilogue=None,
@@ -1759,7 +1727,6 @@ def _dispatch_tiled(
         result_shape,
         baseline_fn,
         nthreads,
-        time_dict=time_dict,
         level=level,
         epilogue=epilogue,
         baseline_tag=baseline_tag,
@@ -1807,7 +1774,6 @@ def dispatch_tiled_fused(
         resolved_spmm,
         nthreads,
         atparallel,
-        None,
         baseline_fn=baseline_fn,
         baseline_tag=baseline_tag,
         epilogue=epilogue,
@@ -1933,12 +1899,9 @@ def _torch_csr_spgemm_serves(a: torch.Tensor, b: torch.Tensor) -> bool:
     )
 
 
-def _torch_csr_spgemm(
-    a: torch.Tensor, b: torch.Tensor, time_dict: Optional[dict] = None
-) -> Optional[torch.Tensor]:
+def _torch_csr_spgemm(a: torch.Tensor, b: torch.Tensor) -> Optional[torch.Tensor]:
     """``a @ b`` for two operands ``_torch_csr_spgemm_serves`` accepts, as the torch sparse CSR
-    tensor torch returns for the same product; ``time_dict["eval_time"]``, when given, the
-    native call's wall-clock time, as the prebuilt kernels report theirs.
+    tensor torch returns for the same product.
 
     The native function is the one the C entry point calls for the same pair (planned_matmul.h,
     planned_matmul_torch_spgemm), so both routes return the same tensor. Before it, the pair was
@@ -1958,7 +1921,6 @@ def _torch_csr_spgemm(
     """
     a_positions, a_coordinates = _scorch_ops.torch_sparse_index_members(a)
     b_positions, b_coordinates = _scorch_ops.torch_sparse_index_members(b)
-    start_time = time.time() if time_dict is not None else 0.0
     try:
         result = _scorch_ops.spgemm_csr_torch_result(
             a_positions,
@@ -1975,8 +1937,6 @@ def _torch_csr_spgemm(
     except RuntimeError as error:
         raise_if_native_coded(error)
         return None
-    if time_dict is not None:
-        time_dict["eval_time"] = time.time() - start_time
     return result
 
 
@@ -2064,6 +2024,17 @@ def _require_product_operands(a: object, b: object) -> None:
         )
 
 
+def _torch_matmul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """``torch.matmul(a, b)``: a product Scorch hands to PyTorch, recorded as one when a
+    timing context is open (``scorch.timing``)."""
+
+    if _TIMING_OPEN[0]:
+        return cast(
+            torch.Tensor, _timed_torch_product("torch.matmul", torch.matmul, a, b)
+        )
+    return torch.matmul(a, b)
+
+
 def _dense_layouts_product(a: STensor, b: STensor) -> torch.Tensor:
     """``torch.matmul`` of two dense STensors, its refusal of operands that cannot be
     multiplied raised under the class every other route raises.  A separate function so
@@ -2071,7 +2042,7 @@ def _dense_layouts_product(a: STensor, b: STensor) -> torch.Tensor:
     """
 
     try:
-        return torch.matmul(a.to_torch(in_place=False), b.to_torch(in_place=False))
+        return _torch_matmul(a.to_torch(in_place=False), b.to_torch(in_place=False))
     except RuntimeError:
         _require_product_operands(a, b)
         raise
@@ -2087,7 +2058,6 @@ _PRODUCT_KEYWORDS = frozenset(
         "use_cache",
         "schedule",
         "_schedule",
-        "time_dict",
         "output_mode_order",
         "_compile_options",
         "_compilation_context",
@@ -2109,9 +2079,9 @@ _SPMV_KEYWORDS = (_PRODUCT_KEYWORDS - {"output_format", "output_mode_order"}) | 
 # which without keywords is torch's (_torch_compressed_product, _torch_csr_spgemm). A result format (format=, and
 # output_format=, read as it) or a schedule (schedule=, _schedule=) asks for the product in
 # scorch's form, an STensor, as it does on every other route; so does a forced schedule given
-# by _compile_options= or by the context. Every other keyword leaves torch's type: time_dict=
-# is served by the same function, timed; use_cache=, output_mode_order=, _compile_options= and
-# _compilation_context= by the route they choose, whose product is returned as the torch sparse
+# by _compile_options= or by the context. Every other keyword leaves torch's type: use_cache=,
+# output_mode_order=, _compile_options= and _compilation_context= are served by the route they
+# choose, whose product is returned as the torch sparse
 # tensor holding its arrays (_as_torch_compressed): CSR, or CSC for output_mode_order=[1, 0].
 # out= is neither: out= is the result (_matmul_into), which must be dense. The two sets and out=
 # are every keyword matmul takes (a test checks it), so a keyword added to matmul is placed in
@@ -2121,17 +2091,15 @@ _STENSOR_RESULT_KEYWORDS = frozenset(
 )
 _TORCH_RESULT_KEYWORDS = frozenset(
     {
-        "time_dict",
         "use_cache",
         "output_mode_order",
         "_compile_options",
         "_compilation_context",
     }
 )
-_SPGEMM_SERVED_KEYWORDS = frozenset({"time_dict"})
 # The keyword arguments lower_and_exec_cin takes; any other name is refused, as above.
 _LOWER_AND_EXEC_CIN_KEYWORDS = frozenset(
-    {"time_dict", "schedule", "_schedule", "_compile_options", "_compilation_context"}
+    {"schedule", "_schedule", "_compile_options", "_compilation_context"}
 )
 
 # A keyword given this value is dropped at the entry, compared by identity: every reader
@@ -2143,7 +2111,6 @@ _KEYWORD_DEFAULTS: Dict[str, Any] = {
     "use_cache": True,
     "schedule": None,
     "_schedule": None,
-    "time_dict": None,
     "output_mode_order": None,
     "_compile_options": None,
     "_compilation_context": None,
@@ -2300,8 +2267,8 @@ def _plain_dense_result_format(a: Any, b: Any) -> Optional[str]:
     A keyword or a schedule chooses the route or what the call reports, never the result's
     type, layout or format.  The plain call computes x @ A for a dense x and a sparse A on
     autograd.py, which returns a dense tensor.  autograd.py serves no call with a keyword
-    left (``autograd.serve``) or under a forced schedule, so time_dict=, use_cache=False, a
-    non-identity output_mode_order, _compile_options=, _compilation_context= and a
+    left (``autograd.serve``) or under a forced schedule, so use_cache=False, a non-identity
+    output_mode_order, _compile_options=, _compilation_context= and a
     schedule all send x @ A to the generated kernel, and that kernel infers "ds" from A's
     compressed level.  Named, the dense format gives the plain call's dense result, which
     matmul returns as a torch.Tensor (``_dense_result_as_tensor``); a schedule the dense
@@ -2459,12 +2426,12 @@ def _matmul_into(a: Any, b: Any, out: Any, kwargs: Dict[str, Any]) -> torch.Tens
         and a.layout is torch.strided
         and b.layout is torch.strided
     )
-    if dense_tensors and set(kwargs) <= {"time_dict"}:
-        start_time = time.time()
-        torch.matmul(a, b, out=out)
-        if "time_dict" in kwargs:
-            kwargs["time_dict"]["eval_time"] = time.time() - start_time
-        return out
+    if dense_tensors and not kwargs:
+        if _TIMING_OPEN[0]:
+            return _timed_torch_product(
+                "torch.matmul", lambda x, y: torch.matmul(x, y, out=out), a, b
+            )
+        return torch.matmul(a, b, out=out)
     result = matmul(a, b, **kwargs)
     if not isinstance(result, torch.Tensor) or result.layout is not torch.strided:
         raise KeywordArgumentError(
@@ -2527,8 +2494,7 @@ def _dense_product(
     """``matmul`` of two dense operands, torch tensors or dense STensors, called with
     keywords: torch's product, with the keywords honoured as on every other route.
 
-    ``time_dict`` is filled; a sparse ``format`` converts the result; an
-    ``output_mode_order`` stores a dense result in that order (``_in_storage_order``).
+    A sparse ``format`` converts the result; an ``output_mode_order`` stores a dense result in that order (``_in_storage_order``).
     A sparse result in another mode order is the generated kernel's, which stores it so.
     A separate function so ``matmul`` stays within the project's complexity bound.
     """
@@ -2541,14 +2507,10 @@ def _dense_product(
         return _dense_result_as_tensor(
             _generated_matmul(_as_stensor(a), _as_stensor(b), dict(kwargs), None)
         )
-    start_time = time.time()
     if isinstance(a, STensor):
         result_torch = _dense_layouts_product(a, cast(STensor, b))
     else:
-        result_torch = torch.matmul(a, cast(torch.Tensor, b))
-    time_dict = kwargs.get("time_dict")
-    if time_dict is not None:
-        time_dict["eval_time"] = time.time() - start_time
+        result_torch = _torch_matmul(a, cast(torch.Tensor, b))
     if sparse_result:
         options = _matmul_options(None, kwargs, compilation_context)
         return STensor.from_torch(result_torch).to_sparse(
@@ -2760,12 +2722,6 @@ def _not_a_view(t: torch.Tensor) -> torch.Tensor:
     return t if t._base is None or t.requires_grad else t.detach()
 
 
-#: The keyword arguments a batched product may carry and still take one of the matrix
-#: routes below (``_batched_by_matrix_products``): any other names a result or a kernel
-#: the batched einsum honours, so it goes there.
-_BATCHED_ROUTE_KEYWORDS = frozenset({"time_dict"})
-
-
 def _stacked_matrix(x: Any) -> Optional[STensor]:
     """``x``, a sparse STensor of rank three or more stored in logical order, as the CSR
     matrix of all its rows: batch modes and row mode stacked into one row mode of their
@@ -2830,9 +2786,7 @@ def _dense_torch(x: Any) -> Optional[torch.Tensor]:
     return None
 
 
-def _batched_by_matrix_products(
-    a: Any, b: Any, time_dict: Optional[dict]
-) -> Optional[torch.Tensor]:
+def _batched_by_matrix_products(a: Any, b: Any) -> Optional[torch.Tensor]:
     """A batched product computed by the rank-two products it is made of, when the
     operands' storage lets it be, else None (the batched einsum computes it).  Each route
     returns what the batched einsum returns for the call (``matmul_rules``): a dense
@@ -2852,8 +2806,8 @@ def _batched_by_matrix_products(
       nonzeros into a new index array) times the dense operand's batches stacked, one
       rank-two product.
 
-    ``time_dict`` is the rank-two product's.  Gradients are recorded by autograd.py as the
-    batched einsum's (``einsum_grad``), whose forward calls ``matmul`` on the operands
+    Taken only by a call with no keywords: a keyword names a result or a kernel the batched
+    einsum honours.  Gradients are recorded by autograd.py as the batched einsum's (``einsum_grad``), whose forward calls ``matmul`` on the operands
     without history and so may come here.
 
     A route's result is its rank-two product reshaped, which can be a view of that
@@ -2870,7 +2824,7 @@ def _batched_by_matrix_products(
     p, q = len(a_shape), len(b_shape)
     if a_shape[-1] != (b_shape[0] if q == 1 else b_shape[-2]):
         return None  # the batched einsum refuses it by code
-    kwargs = {} if time_dict is None else {"time_dict": time_dict}
+    kwargs: Dict[str, Any] = {}
     stacked = _stacked_matrix(a) if p >= 3 else None
     if stacked is not None and q <= 2:
         product = _sparse_dense_product(stacked, dense_b, kwargs)
@@ -2991,10 +2945,10 @@ def _generated_matmul(
     if (
         (a.dim() > 2 or b.dim() > 2)
         and options is None
-        and einsum_kwargs.keys() <= _BATCHED_ROUTE_KEYWORDS
+        and not einsum_kwargs
         and get_forced_schedule() is None
     ):
-        served = _batched_by_matrix_products(a, b, einsum_kwargs.get("time_dict"))
+        served = _batched_by_matrix_products(a, b)
         if served is not None:
             return _not_a_view(served)
     if options is not None:
@@ -3123,11 +3077,6 @@ def matmul(
     schedule : Schedule, optional
         Loop order and tiling for the generated kernel. Giving one skips the
         hand-written kernels.
-    time_dict : dict, optional
-        If given, ``time_dict["eval_time"]`` is set to the kernel's wall-clock time
-        in seconds and ``time_dict["kernel_path"]`` to the path of the generated
-        kernel library that ran, or to ``None`` when none ran (a hand-written kernel
-        or ``torch.matmul``).
 
     Returns
     -------
@@ -3135,8 +3084,8 @@ def matmul(
         A dense result is a ``torch.Tensor``. For two 2-D CSR or CSC
         ``torch.Tensor`` operands, called without ``format`` or ``schedule``, a
         sparse result is a CSR ``torch.Tensor``, as ``torch.matmul`` returns. Any
-        other sparse result is an ``STensor``. ``use_cache`` and ``time_dict`` do not
-        change the result's type or format.
+        other sparse result is an ``STensor``. ``use_cache`` does not change the
+        result's type or format.
 
     Raises
     ------
@@ -3211,8 +3160,8 @@ def matmul(
     # STensor right-hand operand, a dense left-hand operand and a sparse-sparse
     # product all fail them and fall through unchanged. The keyword arguments left
     # once _matmul_keyword_call has dropped those that change nothing are excluded
-    # wholesale -- a sparse format, use_cache=False, a schedule, output_mode_order and
-    # time_dict all change what the call means or what it must report.
+    # wholesale -- a sparse format, use_cache=False, a schedule and output_mode_order all
+    # change what the call means.
     # The same test decides whether a plan may serve this call and whether one may
     # be installed for it at the end of the prebuilt branch, so it is made once.
     # plan_a/plan_b are the caller's own objects: a plan is keyed on what the
@@ -3234,7 +3183,6 @@ def matmul(
         # not take and drops what does not change the call, so a call left with no
         # keywords is the plain call from here on: autograd.py, plans, the same value.
         probed = _c_probed(a, b, kwargs)
-        _clear_kernel_path(kwargs)
         if kwargs and (done := _matmul_keyword_call(a, b, kwargs)) is not _PLAIN_CALL:
             return done
     plan_a, plan_b, plan_key = probed
@@ -3260,6 +3208,10 @@ def matmul(
             return _dense_tensors_product(a, b, kwargs)
         if get_forced_schedule() is not None:
             raise ScheduleWithoutSparseOperandError()
+        # Read inline, as the schedule above is: a timing context costs every dense
+        # product one list index, not a call (_torch_matmul).
+        if _TIMING_OPEN[0]:
+            return _timed_torch_product("torch.matmul", torch.matmul, a, b)
         return torch.matmul(a, b)
     # ``scorch.fuse`` traces user functions with torch.fx.  Keep the leaf
     # behavior on the function itself so tracing never has to replace the
@@ -3378,10 +3330,10 @@ def matmul(
     options: Optional[_DeferredOptions] = None
 
     # Whether the product is two torch compressed operands' whose result is torch's type
-    # (_torch_compressed_product, _TORCH_RESULT_KEYWORDS): for two CSR operands with at most
-    # time_dict= asked of the call, the torch sparse CSR tensor from the function the C entry
-    # point calls for it; for any other such keyword or a CSC operand, the product of the
-    # route it chooses, returned in torch's type (_matmul_result).
+    # (_torch_compressed_product, _TORCH_RESULT_KEYWORDS): for two CSR operands and no
+    # keyword, the torch sparse CSR tensor from the function the C entry point calls for it;
+    # for such a keyword or a CSC operand, the product of the route it chooses, returned in
+    # torch's type (_matmul_result).
     torch_result = False
     if isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor):
         torch_result = (
@@ -3391,10 +3343,10 @@ def matmul(
         )
         if (
             torch_result
-            and kwargs.keys() <= _SPGEMM_SERVED_KEYWORDS
+            and not kwargs
             and a.layout is _SPARSE_CSR
             and b.layout is _SPARSE_CSR
-            and (served := _torch_csr_spgemm(a, b, kwargs.get("time_dict"))) is not None
+            and (served := _torch_csr_spgemm(a, b)) is not None
         ):
             return served
         # Two COO matrices go over as CSR, the format chosen for them (a schedule choice
@@ -3446,7 +3398,6 @@ def matmul(
         and effective_schedule is None
         and "output_mode_order" not in kwargs
     )
-    time_dict = kwargs.get("time_dict", None)
     # output_format= arrived as format= (_entry_keywords).
     requested_output_format = kwargs.get("format")
     # A forced schedule's kernel makes the unforced result's format
@@ -3479,7 +3430,7 @@ def matmul(
             )
             if resolved is not None:
                 result_cpp, result_shape = execute_prebuilt_binary_kernel(
-                    resolved.fn, a, b, time_dict=time_dict
+                    resolved.fn, a, b
                 )
                 result: Union[torch.Tensor, STensor] = _wrap_generated_result(
                     shape=result_shape,
@@ -3535,14 +3486,13 @@ def matmul(
         if resolved is not None:
             nthreads, atparallel = _composition_hints(resolved)
             result_cpp, result_shape, _plan_kind, _plan_param = _dispatch_tiled(
-                a, b, resolved, nthreads, atparallel, time_dict
+                a, b, resolved, nthreads, atparallel
             )
             if result_cpp is None:
                 result_cpp, result_shape = execute_prebuilt_binary_kernel(
                     resolved.fn,
                     a,
                     b,
-                    time_dict=time_dict,
                     nthreads=nthreads,
                     atparallel=atparallel,
                 )
@@ -4861,11 +4811,6 @@ def _einsum_owned(
     use_cache : bool, default True
         ``False`` skips the hand-written SDDMM kernel, so the call runs a generated
         kernel. A kernel compiled earlier for the same call is still reused.
-    time_dict : dict, optional
-        If given, ``time_dict["eval_time"]`` is set to the kernel's wall-clock time
-        in seconds and ``time_dict["kernel_path"]`` to the path of the generated
-        kernel library that ran, or to ``None`` when none ran (the hand-written
-        kernel or ``torch.einsum``).
 
     Returns
     -------
@@ -4979,8 +4924,6 @@ def _einsum_owned(
             compilation.cancel_frontend()
             S, A, B = tensors
             result_shape = S.shape
-            time_dict = kwargs.get("time_dict")
-            start_time = time.time() if time_dict is not None else 0.0
             result_cpp = _evaluate_native(
                 _sddmm_fn,
                 result_shape,
@@ -4994,8 +4937,6 @@ def _einsum_owned(
                 B._native_mode_indices(),
                 cast(STensor, B)._raw_values,
             )
-            if time_dict is not None:
-                time_dict["eval_time"] = time.time() - start_time
             return _wrap_generated_result(
                 shape=result_shape,
                 tensor_format=S.format,
@@ -5095,13 +5036,11 @@ def _einsum_owned(
 
             # ``_evaluate_native`` without its call.  A try block costs nothing until
             # it raises (CPython 3.11 and later).
-            _t0 = time.time()
             try:
                 _result_cpp = _module.evaluate(*_args)
             except RuntimeError as error:
                 raise_if_native_coded(error)
                 raise
-            _eval_time = time.time() - _t0
 
             _result = _wrap_generated_result(
                 shape=_physical_result_shape,
@@ -5109,10 +5048,6 @@ def _einsum_owned(
                 result_cpp=_result_cpp,
                 mode_order=_temp_mo if _temp_mo else _final_mo,
             )
-
-            if "time_dict" in kwargs:
-                kwargs["time_dict"]["eval_time"] = _eval_time
-                kwargs["time_dict"]["kernel_path"] = _module.path
 
             # Both orders are constants of this cache entry, so compare them here rather
             # than calling a method that has to re-derive the same answer: it validates
@@ -5585,11 +5520,7 @@ def _einsum_owned(
             )
             args.append(ordered)  # type: ignore
 
-    start_time = time.time()
     result_cpp = _evaluate_native(module.evaluate, *args)
-    end_time = time.time()
-    eval_time = end_time - start_time
-    # print("Time taken for evaluate:", eval_time)
 
     result = _wrap_generated_result(
         shape=physical_result_shape,
@@ -5597,11 +5528,6 @@ def _einsum_owned(
         result_cpp=result_cpp,
         mode_order=temp_mode_order if temp_mode_order else final_mode_order,
     )
-
-    if "time_dict" in kwargs:
-        time_dict = kwargs["time_dict"]
-        time_dict["eval_time"] = eval_time
-        time_dict["kernel_path"] = module.path
 
     # Convert to final mode order if it differs from temporary mode order
     if temp_mode_order:
@@ -5709,8 +5635,7 @@ def _dense_einsum(
     returns for the same call.
 
     A call naming a scorch keyword is checked by ``_validated_einsum_request`` first, so a
-    mistake gets the code the compiler path gives it; ``time_dict`` gets ``eval_time``.
-    Two kinds of call never arrive here: one that requests a schedule
+    mistake gets the code the compiler path gives it.  Two kinds of call never arrive here: one that requests a schedule
     (``_requests_schedule``) and one whose ``format`` has a sparse level
     (``_requests_sparse_result``).  The compiler builds both.
     """
@@ -5722,7 +5647,11 @@ def _dense_einsum(
         or any(type(operand) is STensor for operand in operands)
     )
     if not kwargs:
-        result = torch.einsum(*arguments)
+        result = (
+            _timed_torch_product("torch.einsum", torch.einsum, *arguments)
+            if _TIMING_OPEN[0]
+            else torch.einsum(*arguments)
+        )
         return _dense_as_stensor(result) if stensor_result else result
     # Read for their descriptors only, so under no_grad: a converted operand that
     # requires grad would otherwise record a copy of its values nothing reads.
@@ -5757,10 +5686,11 @@ def _dense_einsum(
         output_mode_order,
         _logical_index_sizes,
     ) = checked
-    start_time = time.time()
-    result = torch.einsum(*arguments)
-    if "time_dict" in kwargs:
-        kwargs["time_dict"]["eval_time"] = time.time() - start_time
+    result = (
+        _timed_torch_product("torch.einsum", torch.einsum, *arguments)
+        if _TIMING_OPEN[0]
+        else torch.einsum(*arguments)
+    )
     if not stensor_result:
         return result
     return _dense_as_stensor(result, output_mode_order)
@@ -5815,9 +5745,6 @@ def einsum(
     # and output_format= is read as format=.  A call with no keywords pays the test
     # alone.
     if kwargs:
-        # A reused time_dict first, so that a refused call leaves no earlier call's
-        # time or library in it.
-        _clear_kernel_path(kwargs)
         _entry_keywords(kwargs, _EINSUM_KEYWORDS, "einsum")
     # Operands and a result that are all dense are torch's computation:
     # ``_dense_einsum``.  Tested before anything else is built, so a dense model pays
@@ -7025,9 +6952,6 @@ def lower_and_exec_cin(
     *args : STensor
         Input tensors, matched left-to-right against the RHS tensor accesses.
     **kwargs
-        ``time_dict`` : dict, optional -- if given, ``time_dict["eval_time"]`` is
-        set to the kernel wall-clock time in seconds, and ``time_dict["kernel_path"]``
-        to the path of the generated kernel library that ran.
         ``schedule`` / ``_schedule``, ``_compile_options`` and
         ``_compilation_context``, as the product entries take them. Any other name
         is refused (``KeywordArgumentError``, ``unknown_keyword_argument``): a
@@ -7042,9 +6966,6 @@ def lower_and_exec_cin(
         promoted dtype (``layout.common_value_dtype``, PyTorch's rule): the
         dtype of the statement's result ``TensorVar`` is ignored and replaced.
     """
-    # A reused time_dict first, so that a refused call leaves no earlier call's time or
-    # library in it.
-    _clear_kernel_path(kwargs)
     for name in kwargs:
         if name not in _LOWER_AND_EXEC_CIN_KEYWORDS:
             raise KeywordArgumentError(
@@ -7092,17 +7013,11 @@ def lower_and_exec_cin(
         module_args.append(snapshot.native_mode_indices)
         module_args.append(snapshot.values)
 
-    start_time = time.time()
     try:
         result_cpp = entry.module.evaluate(*module_args)
     except RuntimeError as error:
         raise_if_native_coded(error)
         raise
-    end_time = time.time()
-    eval_time = end_time - start_time
-    if "time_dict" in kwargs:
-        kwargs["time_dict"]["eval_time"] = eval_time
-        kwargs["time_dict"]["kernel_path"] = entry.module.path
 
     result = _wrap_generated_result(
         shape=tuple(result_shape),

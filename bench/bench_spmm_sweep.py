@@ -16,8 +16,8 @@ Arms, all in one process against one binary:
          torch.sparse_csr_tensor without thinking about it.
   sc     scorch.matmul: the whole production path, dispatch and selector included.
          That is the honest comparison for the question "is the library slower",
-         and time_dict["eval_time"] separates the kernel from the Python on top
-         of it so a loss can be attributed rather than guessed at.
+         and the kernel time scorch.timing() records separates the kernel from the
+         Python on top of it so a loss can be attributed rather than guessed at.
   aa     a second entry of `sc`, identical code. It is the control: any cell whose
          sc/aa ratio departs from 1 by more than the margin under test has not
          measured anything, and the analyzer screens on it before pooling.
@@ -469,7 +469,6 @@ def main():
             try:
                 B = torch.rand(J, k, generator=gen, dtype=TDT) + 0.5
                 B_st = scorch.STensor.from_torch(B)
-                td = {}
 
                 def f_mkl32():
                     return torch.sparse.mm(A32, B)
@@ -478,7 +477,7 @@ def main():
                     return torch.sparse.mm(A64, B)
 
                 def f_sc():
-                    return scorch.matmul(A_st, B_st, time_dict=td)
+                    return scorch.matmul(A_st, B_st)
 
                 arms = {"mkl32": f_mkl32, "mkl64": f_mkl64, "sc": f_sc, "aa": f_sc}
 
@@ -526,7 +525,6 @@ def main():
                         max(a.min_reps, a.target_ms * len(arms) / per_rep_ms),
                     )
                 )
-                td.clear()
                 kern = []
                 names = list(arms)
                 rng = random.Random(a.seed + k)
@@ -544,14 +542,18 @@ def main():
                         # and it costs 1/batch of a sample.
                         for _ in range(a.settle):
                             fn()
-                        t0 = time.perf_counter()
-                        for _ in range(batch):
-                            o = fn()
-                        dt = (time.perf_counter() - t0) / batch
+                        # Every arm runs inside a timing context opened outside its
+                        # timed region, so each holds the same cost: the kernel
+                        # entry's two clock reads per call.
+                        with scorch.timing() as kernels:
+                            t0 = time.perf_counter()
+                            for _ in range(batch):
+                                o = fn()
+                            dt = (time.perf_counter() - t0) / batch
                         del o
                         samples[n].append(dt)
-                        if n == "sc" and "eval_time" in td:
-                            kern.append(td["eval_time"])
+                        if n == "sc" and kernels.kernels:
+                            kern.append(kernels.seconds / batch)
                 res = {n: (statistics.median(v), min(v)) for n, v in samples.items()}
 
                 # Correctness against a float64 scipy reference, not against the

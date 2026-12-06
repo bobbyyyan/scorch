@@ -3,7 +3,7 @@
 The three used to ignore any keyword they did not read, and several routes ignored ones
 they did read elsewhere: ``einsum`` read only ``format=``, so ``output_format="ds"`` with a
 sparse operand returned the inferred format; two dense torch tensors dropped every
-keyword (``format="ds"`` returned a dense tensor, ``time_dict`` stayed empty); a dense
+keyword (``format="ds"`` returned a dense tensor); a dense
 STensor pair read only ``format=``; ``format=`` silently won over a different
 ``output_format=``; ``out=`` was ignored on every route, leaving ``out`` unchanged; and
 ``output_mode_order`` was dropped by every route but the generated kernel's.  A dense
@@ -23,9 +23,8 @@ which has no derivative and is never served by a plan.  Now, on every route:
    kernel refuses the order by code, the product in the default order is relaid out.
 6. ``out=`` is torch's: filled and returned, with torch's refusals (dtype, gradient); a
    sparse result has no ``out=``.
-7. A keyword that chooses the route or reports on it -- ``time_dict=``,
-   ``use_cache=False``, ``_compile_options=``, ``_compilation_context=`` -- leaves the
-   result type the plain call's.  The plain x @ A for a dense x is computed by
+7. A keyword that chooses the route -- ``use_cache=False``, ``_compile_options=``,
+   ``_compilation_context=`` -- leaves the result type the plain call's.  The plain x @ A for a dense x is computed by
    autograd.py, which serves no call with a keyword left; each such keyword sends x @ A
    to the generated kernel, which inferred "ds" from A's compressed level, so the call
    returned an STensor (a sparse vector for a vector x), refused ``out=``, and lost the
@@ -300,16 +299,16 @@ def test_two_different_formats_are_refused(entry, builds):
 
 
 @pytest.mark.parametrize("pair", ["two dense tensors", "dense STensor pair"])
-def test_two_dense_operands_take_a_sparse_format_and_report_time(pair):
+def test_two_dense_operands_take_a_sparse_format_and_are_timed_as_torch_products(pair):
     a, b = _route(pair)
     result = scorch.matmul(a, b, format="ds")
     assert isinstance(result, STensor) and result.format == parse_format("ds")
     torch.testing.assert_close(
         _as_tensor(result).double(), _reference(a, b), atol=1e-5, rtol=1e-5
     )
-    times = {}
-    scorch.matmul(a, b, time_dict=times)
-    assert "eval_time" in times
+    with scorch.timing() as t:
+        scorch.matmul(a, b)
+    assert [(r.kind, r.name) for r in t.records] == [("torch", "torch.matmul")]
 
 
 # 3 and 4. The plain call.
@@ -324,7 +323,6 @@ PLAIN_SPELLINGS = [
     {"format": None},
     {"use_cache": True},
     {"schedule": None},
-    {"time_dict": None},
     {"out": None},
     {"format": "dd", "use_cache": True},
 ]
@@ -410,12 +408,10 @@ def test_a_keyword_that_changes_the_result_still_bypasses_the_plan():
         scorch.matmul(a, X)
     (plan,) = plans_of(a).values()
     before = plan.served
-    times = {}
-    scorch.matmul(a, X, time_dict=times)
+    scorch.matmul(a, X, use_cache=False)
     scorch.matmul(a, X, format="ds")
     scorch.matmul(a, X, output_mode_order=[1, 0])
     assert plan.served == before
-    assert "eval_time" in times
 
 
 # 5. output_mode_order.
@@ -799,12 +795,14 @@ def _no_schedule_context():
 # default (a default is dropped at the entry, and the call is then the plain one), alone
 # and after a dense format= that names the plain result.
 ROUTE_KEYWORD_CALLS = {
-    "time_dict": lambda: {"time_dict": {}},
     "use_cache": lambda: {"use_cache": False},
     "_compile_options": lambda: {"_compile_options": _no_schedule_options()},
     "_compilation_context": _no_schedule_context,
-    "format+time_dict": lambda: {"format": "dd", "time_dict": {}},
     "format+use_cache": lambda: {"format": "dd", "use_cache": False},
+    "format+_compile_options": lambda: {
+        "format": "dd",
+        "_compile_options": _no_schedule_options(),
+    },
 }
 X_AT_A_KINDS = ["stensor_ds", "stensor_ss", "stensor_oo", "torch_csr", "torch_coo"]
 
@@ -832,8 +830,7 @@ def _route_keywords(call: str, rank: int = 2):
 @pytest.mark.parametrize("x_rank", [2, 1])
 @pytest.mark.parametrize("kind", X_AT_A_KINDS)
 def test_a_route_keyword_keeps_x_at_A_a_dense_tensor(kind, x_rank, call, dtype):
-    """The plain call's type, shape, dtype and strides, equal to the float64 reference;
-    time_dict= is filled by the generated kernel that ran."""
+    """The plain call's type, shape, dtype and strides, equal to the float64 reference."""
     x, A = _x_at_a(kind, x_rank, dtype)
     kwargs = _route_keywords(call, x_rank)
     plain = scorch.matmul(x, A)
@@ -842,10 +839,6 @@ def test_a_route_keyword_keeps_x_at_A_a_dense_tensor(kind, x_rank, call, dtype):
     assert result.shape == plain.shape and result.dtype is plain.dtype
     assert result.stride() == plain.stride()
     torch.testing.assert_close(result.double(), _reference(x, A), atol=1e-5, rtol=1e-5)
-    if "time_dict" in kwargs:
-        times = kwargs["time_dict"]
-        assert isinstance(times["eval_time"], float) and times["eval_time"] >= 0.0
-        assert isinstance(times["kernel_path"], str)
 
 
 @pytest.mark.parametrize("call", sorted(ROUTE_KEYWORD_CALLS))
@@ -869,11 +862,11 @@ def test_out_takes_x_at_A_with_a_route_keyword(call):
     torch.testing.assert_close(out.double(), _reference(x, A), atol=1e-5, rtol=1e-5)
 
 
-@pytest.mark.parametrize("call", ["time_dict", "use_cache"])
+@pytest.mark.parametrize("call", ["use_cache", "_compile_options"])
 @pytest.mark.parametrize("route", ROUTE_NAMES)
 def test_a_route_keyword_keeps_the_plain_result_type_on_every_route(route, call):
-    """matmul's docstring: use_cache= and time_dict= change neither the result's type nor
-    its format."""
+    """matmul's docstring: use_cache= changes neither the result's type nor its format,
+    and nor does a _compile_options= that forces no schedule."""
     a, b = _route(route)
     plain = scorch.matmul(a, b)
     result = scorch.matmul(a, b, **_route_keywords(call))

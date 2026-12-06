@@ -86,23 +86,24 @@ def test_fuse_observes_mutated_captured_tensor(matmul_inputs):
     assert torch.allclose(second, hidden * scale, atol=1e-4, rtol=1e-4)
 
 
-def test_fuse_preserves_captured_matmul_time_dict(matmul_inputs):
-    """Effectful matmul kwargs must eagerly update the original stats dict."""
+def test_a_timing_context_records_the_kernels_of_a_fused_function(matmul_inputs):
+    """The kernels a fused function dispatches to are recorded by a timing context
+    open around its call, as an eager call's are."""
     adj, adj_dense, x, bias = matmul_inputs
-    stats = {}
 
     @scorch.fuse
     def fused(adj, x, bias):
-        hidden = scorch.matmul(adj, x, format="dd", time_dict=stats)
+        hidden = scorch.matmul(adj, x, format="dd")
         return hidden + bias
 
-    actual = fused(adj, x, bias)
+    fused(adj, x, bias)  # traced and dispatched once
+    with scorch.timing() as t:
+        actual = fused(adj, x, bias)
     expected = adj_dense @ x + bias
 
     assert torch.allclose(actual, expected, atol=1e-4, rtol=1e-4)
-    assert "eval_time" in stats
-    assert isinstance(stats["eval_time"], float)
-    assert stats["eval_time"] >= 0.0
+    assert t.kernels, t.records
+    assert all(r.seconds >= 0.0 for r in t.records)
 
 
 def test_fuse_preserves_matrix_bias_broadcast(matmul_inputs):

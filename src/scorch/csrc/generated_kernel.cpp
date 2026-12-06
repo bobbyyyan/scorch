@@ -11,6 +11,7 @@
 
 #include "header.h"
 #include "kernel_abi.h"
+#include "kernel_timing.h"
 
 #include <dlfcn.h>
 
@@ -429,8 +430,14 @@ py::object GeneratedKernel::evaluate(const py::args& args) const {
                                     &adopt_array, &assign_result, &report_failure};
   const ScorchKernelCall call{result_shape.data(), operands.data(), extra_arrays.data(),
                               &runtime};
-  // With the GIL held, as the extension module's evaluate() ran.
-  const int32_t status = entry_(&call);
+  // With the GIL held, as the extension module's evaluate() ran. Timed, when a timing context
+  // is open on this thread, from here: after the arguments are converted and validated.
+  int32_t status;
+  {
+    scorch_timing::Scope timed(scorch_timing::Kind::Generated, op_.c_str(), path_.c_str());
+    status = entry_(&call);
+    if (status != 0 || state.failure != 0) timed.discard();
+  }
   if (status != 0 || state.failure != 0) raise_failure(state, op_);
   if (state.pending) std::rethrow_exception(state.pending);
   if (!state.assigned) {

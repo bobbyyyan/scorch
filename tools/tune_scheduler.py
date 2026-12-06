@@ -9,11 +9,11 @@ constraints.
 Every candidate loop order runs through the path a user's call takes: ``spmm`` and
 ``spgemm`` through ``scorch.matmul``, the other templates through
 ``scorch._core.ops.lower_and_exec_cin`` (the production kernel builder, loader and argument
-binding). Each runtime is the kernel's own (``time_dict["eval_time"]``). Every call's
-result, each warmup and each timed call, is checked against a float64 reference after
-the call returns, outside the kernel's timed interval, within the float32 rounding
-bound of ``_require_close``; one wrong result stops the run, so no time of a wrong
-result enters a median.
+binding). Each runtime is the kernel's own (its record in ``scorch.timing()``). Every
+call's result, each warmup and each timed call, is checked against a float64
+reference after the call returns, outside the kernel's timed interval, within the
+float32 rounding bound of ``_require_close``; one wrong result stops the run, so no
+time of a wrong result enters a median.
 
 Every kernel call runs in a worker process (``TuningWorker``), started for the run with
 the caller's thread setting: forcing the selector and emptying the dispatch cache
@@ -41,8 +41,8 @@ the compiler then tiles nothing, where it tiles ``k`` of a CSR times dense produ
 schedules itself.) The einsum dispatch cache keys on the call, not on the selector's
 answer, so in the worker it is emptied before each candidate's first call, which must
 schedule, and the entries it held before the candidate are put back after it, and only
-those. Every timed call reports the kernel library it ran
-(``time_dict["kernel_path"]``), and all of a candidate's calls must name the one its
+those. Every timed call reports the kernel library it ran (its record's ``path``), and
+all of a candidate's calls must name the one its
 first call built. The order recorded for a candidate is the loop order of the statement
 sent to lowering, which must be the candidate's. Two orders that build one kernel are
 recorded as equivalent. Production's own call, with no order forced, must run the kernel
@@ -795,16 +795,11 @@ def _require_working_toolchain() -> str:
     statement = ForAll(
         i, ForAll(j, TensorAssign(y[i], a[i, j] * x[j], op=Operation.ADD))
     )
-    time_dict: Dict[str, object] = {}
+    operands = (STensor.from_torch(matrix).to_sparse("ds"), STensor.from_torch(vector))
     started = time.time()
     try:
-        result = lower_and_exec_cin(
-            statement,
-            (n,),
-            STensor.from_torch(matrix).to_sparse("ds"),
-            STensor.from_torch(vector),
-            time_dict=time_dict,
-        )
+        with scorch.timing() as kernels:
+            result = lower_and_exec_cin(statement, (n,), *operands)
     except Exception as error:
         raise TuningError(
             f"{what} did not build or run, so no candidate can be measured: "
@@ -814,7 +809,7 @@ def _require_working_toolchain() -> str:
     matrix64, vector64 = matrix.double(), vector.double()
     reference = Reference(matrix64 @ vector64, matrix64.abs() @ vector64.abs())
     _require_close(result.to_torch(), reference, n + 1, what)
-    library = str(time_dict.get("kernel_path"))
+    library = _generated_kernel_run(kernels, what).path
     # Written by this call: no earlier build could have published it.
     if not (os.path.isfile(library) and os.path.getmtime(library) >= started - 1.0):
         raise TuningError(f"{what} ran {library!r}, which this run did not build")
@@ -922,12 +917,22 @@ def _as_torch(result: object) -> torch.Tensor:
     raise TuningError(f"a candidate returned {type(result).__name__}")
 
 
+def _generated_kernel_run(kernels: "scorch.KernelTiming", what: str) -> "scorch.KernelTime":
+    """The record of the generated kernel a call ran: the last one in ``kernels``, after
+    any kernel that converted an operand. A call that ran none is refused."""
+
+    runs = [record for record in kernels.records if record.kind == "generated"]
+    if not runs:
+        raise TuningError(f"{what}: the call ran no generated kernel")
+    return runs[-1]
+
+
 @contextlib.contextmanager
 def _in_candidate_call() -> Iterator[None]:
     """Record the phase ``CANDIDATE_CALL`` for the block, the candidate's call through
     the production path and nothing else, and ``AFTER_CANDIDATE_CALL`` once it returns
     or raises. Both records are outside the kernel's timed interval, which the
-    production path takes inside the call (``time_dict["eval_time"]``)."""
+    production path takes inside the call (``scorch.timing()``)."""
 
     _record_phase(_WorkerPhase.CANDIDATE_CALL)
     try:
@@ -943,8 +948,8 @@ def _run_candidate_once(
     first_call: bool,
 ) -> Tuple[torch.Tensor, float, str, Optional[Tuple[Tuple[str, ...], ...]]]:
     """One call of the candidate through the production path: its result, the kernel's
-    runtime in seconds (``time_dict["eval_time"]``), the kernel library it ran
-    (``time_dict["kernel_path"]``), and on a first call the loop nest of each statement
+    runtime in seconds and the kernel library it ran (``_generated_kernel_run``), and on a
+    first call the loop nest of each statement
     sent to lowering (``_loop_nest``).
 
     For ``matmul`` the selector returns ``loop_order`` (``_force_select_loop_order``),
@@ -958,7 +963,6 @@ def _run_candidate_once(
     """
 
     what = f"{spec.name} loop order {tuple(loop_order)}"
-    time_dict: Dict[str, object] = {}
     lowered: Optional[Tuple[Tuple[str, ...], ...]] = None
     if spec.template in MATMUL_TEMPLATES:
         a, b = inputs
@@ -970,14 +974,13 @@ def _run_candidate_once(
                 scorch_ops._einsum_dispatch_cache.clear()
             if _candidate_call_hook is not None:
                 _candidate_call_hook(spec, tuple(loop_order), first_call)
-            with _in_candidate_call():
+            with _in_candidate_call(), scorch.timing() as kernels:
                 result = scorch.matmul(
                     a,
                     b,
                     format=spec.fmt_out,
                     output_mode_order=list(spec.output_mode_order),
                     use_cache=False,
-                    time_dict=time_dict,
                 )
         if first_call:
             if not selections or not scheduled:
@@ -992,14 +995,10 @@ def _run_candidate_once(
             lowered = (_loop_nest(statement),)
         if _candidate_call_hook is not None:
             _candidate_call_hook(spec, tuple(loop_order), first_call)
-        with _in_candidate_call():
-            result = lower_and_exec_cin(
-                statement, (spec.n, spec.n), *inputs, time_dict=time_dict
-            )
-    kernel_path = time_dict.get("kernel_path")
-    if not isinstance(kernel_path, str):
-        raise TuningError(f"{what}: the call ran no generated kernel")
-    return _as_torch(result), float(time_dict["eval_time"]), kernel_path, lowered
+        with _in_candidate_call(), scorch.timing() as kernels:
+            result = lower_and_exec_cin(statement, (spec.n, spec.n), *inputs)
+    run = _generated_kernel_run(kernels, what)
+    return _as_torch(result), run.seconds, run.path, lowered
 
 
 def _library_sha256(path: str) -> str:
@@ -1078,7 +1077,7 @@ def _measure_candidate_calls(
                 f"built ({kernel.path if kernel else None})"
             )
         # Every call's result, the warmup calls' too, after the call has returned: the
-        # runtime is the kernel's own (time_dict["eval_time"]), so the check is outside
+        # runtime is the kernel's own (scorch.timing()), so the check is outside
         # the timed interval, and no time of a wrong result can enter the median.
         _require_close(result, reference, spec.n + 1, what)
         if call >= warmup:
@@ -1256,7 +1255,7 @@ def _production_scheduling(
 
     For ``matmul`` that is production's call with nothing forced: the statement its
     selector is first given (operand shapes and mode orders as its call declares them),
-    the order it returns, and the library ``time_dict`` names. The other templates have
+    the order it returns, and the library its generated kernel record names. The other templates have
     no selector on their path: the statement is the workload's with its operands'
     shapes, and the order the selector returns for it.
     """
@@ -1268,15 +1267,17 @@ def _production_scheduling(
 
     what = f"{spec.name} production's own call"
     a, b = inputs
-    time_dict: Dict[str, object] = {}
-    with _isolated_dispatch_cache(), _observe_select_loop_order() as seen:
+    with (
+        _isolated_dispatch_cache(),
+        _observe_select_loop_order() as seen,
+        scorch.timing() as kernels,
+    ):
         result = scorch.matmul(
             a,
             b,
             format=spec.fmt_out,
             output_mode_order=list(spec.output_mode_order),
             use_cache=False,
-            time_dict=time_dict,
         )
     if not seen:
         raise TuningError(f"{what} did not select a loop order")
@@ -1284,11 +1285,8 @@ def _production_scheduling(
     if len(orders) != 1:
         raise TuningError(f"{what} selected more than one loop order: {sorted(orders)}")
     _require_close(_as_torch(result), reference, spec.n + 1, what)
-    kernel_path = time_dict.get("kernel_path")
-    if not isinstance(kernel_path, str):
-        raise TuningError(f"{what} ran no generated kernel")
     statement, order = seen[0]
-    return statement, order, kernel_path
+    return statement, order, _generated_kernel_run(kernels, what).path
 
 
 @dataclass

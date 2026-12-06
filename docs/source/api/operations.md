@@ -48,6 +48,18 @@ of dtype float32, float64, int32 or int64, and calls `spmv` otherwise.
 .. autofunction:: scorch.fast_transpose
 ```
 
+## Kernel timing
+
+```{eval-rst}
+.. autofunction:: scorch.timing
+
+.. autoclass:: scorch.KernelTiming
+   :members: records, kernels, seconds
+
+.. autoclass:: scorch.KernelTime
+   :members: kind, name, path, seconds, candidate
+```
+
 ## Ahead-of-time compilation
 
 ```{eval-rst}

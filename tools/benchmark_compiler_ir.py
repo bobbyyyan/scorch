@@ -531,11 +531,11 @@ def _build_csr(
 def _generated_spmm(
     sparse_left: torch.Tensor, dense_right: torch.Tensor
 ) -> tuple[torch.Tensor, float]:
-    timing: Dict[str, float] = {}
-    output = ops.matmul(sparse_left, dense_right, use_cache=False, time_dict=timing)
+    with scorch.timing() as kernels:
+        output = ops.matmul(sparse_left, dense_right, use_cache=False)
     if not isinstance(output, torch.Tensor):
         raise RuntimeError("generated dense SpMM did not return a torch.Tensor")
-    return output, timing["eval_time"] * 1_000.0
+    return output, kernels.seconds * 1_000.0
 
 
 def _lane_median(

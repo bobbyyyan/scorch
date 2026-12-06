@@ -31,6 +31,7 @@ from ._core.storage import SparseStorage, TensorIndex
 from ._core.compiler.scheduler import RelayoutSpec, Schedule, TileSpec, schedule_force
 from ._core.trace import fuse
 from ._core.threads import set_num_threads
+from ._core.kernel_timing import KernelTime, KernelTiming, timing
 from ._core.tiling import (
     autotune,
     clear_autotune_cache,
@@ -138,6 +139,9 @@ __all__ = [
     "schedule_from_tuner_choice",
     "set_autotune",
     "set_num_threads",
+    "timing",
+    "KernelTime",
+    "KernelTiming",
     "sparse_attention",
     "sparse_linear",
     "sparse_linear_fm",

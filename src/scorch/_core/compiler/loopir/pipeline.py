@@ -45,7 +45,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import math
-import time
 from collections import deque
 from functools import reduce
 from dataclasses import dataclass, replace
@@ -1411,7 +1410,6 @@ def execute_cin_via_loopir(
     result_shape: Sequence[int],
     *args,
     compile_options: Optional[CompileOptions] = None,
-    time_dict: Optional[dict] = None,
     _compilation_context: Optional[CompilationContext] = None,
 ):
     """Compile through LoopIR and execute on ``args`` (STensor inputs).
@@ -1538,14 +1536,11 @@ def execute_cin_via_loopir(
     module = _load_validated_prepared_kernel(prepared_build)
 
     if kernel.conversions:
-        start_time = time.time()
         runtime_args, sources_run = _run_conversions(
             kernel, normalized, runtime_args, options
         )
         if sources_run != kernel.conversion_generated_sources:
             kernel = replace(kernel, conversion_generated_sources=sources_run)
-        if time_dict is not None:
-            time_dict["conversion_time"] = time.time() - start_time
 
     module_args: List[object] = [result_shape]
     for snapshot in runtime_args:
@@ -1553,16 +1548,11 @@ def execute_cin_via_loopir(
         module_args.append(snapshot.native_mode_indices)
         module_args.append(snapshot.values)
 
-    start_time = time.time()
     try:
         result_cpp = module.evaluate(*module_args)
     except RuntimeError as error:
         raise_if_native_coded(error)
         raise
-    end_time = time.time()
-    if time_dict is not None:
-        time_dict["eval_time"] = end_time - start_time
-        time_dict["kernel_path"] = module.path
 
     result_decl = next(
         decl

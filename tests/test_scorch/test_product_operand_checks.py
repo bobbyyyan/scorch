@@ -47,6 +47,7 @@ from scorch._core.compiler.diagnostics import (
     ScheduleNotThreadedThroughSpMVError,
     VerificationError,
 )
+from scorch._core.compiler.compile_options import CompileOptions
 from scorch._core.compiler.scheduler import Schedule, schedule_force
 import scorch_ops
 from scorch.exceptions import (
@@ -198,7 +199,9 @@ def test_matmul_refuses_operands_that_cannot_be_multiplied(kind, mistake, route,
         "fresh": lambda: _product(mistake, a, bad),
         "warm": lambda: _product(mistake, a, bad),
         "grad": lambda: _product(mistake, a, bad),
-        "keyword": lambda: _product(mistake, a, bad, time_dict={}),
+        "keyword": lambda: _product(
+            mistake, a, bad, _compile_options=CompileOptions.from_environment()
+        ),
         "no_cache": lambda: _product(mistake, a, bad, use_cache=False),
         "python": lambda: _product(mistake, a, bad, fn=ops._matmul_python),
     }[route]

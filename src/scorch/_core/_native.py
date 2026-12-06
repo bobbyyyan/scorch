@@ -59,6 +59,7 @@ SOURCES: Tuple[str, ...] = (
     "sealed_values.cpp",
     "schedule_key.cpp",
     "generated_kernel.cpp",
+    "kernel_timing.cpp",
 )
 
 # Flags for every translation unit, after the ones setuptools and PyTorch add.

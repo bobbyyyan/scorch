@@ -328,9 +328,9 @@ def test_keywords_behave_as_at_rank_two():
     torch.testing.assert_close(_as_dense(sparse), want)
     ordered = scorch.matmul(a, b, output_mode_order=[1, 0, 2])
     torch.testing.assert_close(_as_dense(ordered), want)
-    times = {}
-    scorch.matmul(a, b, time_dict=times)
-    assert times["eval_time"] >= 0.0
+    with scorch.timing() as times:
+        scorch.matmul(a, b)
+    assert times.kernels and times.seconds >= 0.0
 
 
 def test_a_format_of_another_rank_is_refused_by_code():

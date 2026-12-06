@@ -156,19 +156,19 @@ def test_disabled_installs_nothing():
     assert plans_of(a) == {}
 
 
-def test_a_keyword_that_must_report_bypasses_the_plan():
-    """time_dict asks for the kernel's time, which a plan does not measure, so a call
-    with it takes the ordinary path."""
+def test_a_timed_call_is_served_by_the_plan():
+    """A timing context is read by the kernel's native entry only, so the plan serves a
+    timed call and records its kernel."""
     a, dense = random_csr(64, 64, 0.05)
     b = dense_rhs(64, 8)
     for _ in range(3):
         scorch.matmul(a, b)
     (plan,) = plans_of(a).values()
     before = plan.served
-    times: dict = {}
-    out = scorch.matmul(a, b, time_dict=times)
-    assert plan.served == before, "a time_dict call was served by the plan"
-    assert "eval_time" in times, "timing contract broken"
+    with scorch.timing() as times:
+        out = scorch.matmul(a, b)
+    assert plan.served == before + 1, "a timed call was not served by the plan"
+    assert [r.kind for r in times.records] == ["prebuilt"]
     reference = torch.matmul(dense.double(), b.double()).float()
     torch.testing.assert_close(as_tensor(out), reference, atol=1e-3, rtol=1e-3)
 

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import time
 from typing import (
     Any,
     Callable,
@@ -307,7 +306,6 @@ def execute_prebuilt_binary_kernel(
     kernel_fn: KernelFn,
     a: "STensor",
     b: "STensor",
-    time_dict: Optional[dict] = None,
     nthreads: Optional[int] = None,
     atparallel: bool = False,
 ) -> Tuple[Any, Tuple[int, ...]]:
@@ -332,31 +330,16 @@ def execute_prebuilt_binary_kernel(
     # nthreads_override/atparallel; the caller gates on symbol_name. atparallel launches the SpMM on torch's intra-op pool so it
     # shares one warm team with the pipeline's torch epilogue.
     #
-    # The clock is read only when someone asked for the timing. Two time.time() calls
-    # per matmul are not free next to a kernel that can finish in a couple of
-    # microseconds, and every caller that does not pass time_dict was paying them.
-    #
     # The native checks refuse a repeated COO coordinate, an index past the 32-bit
     # position bound and operands that give one index two extents as coded text; each
     # leaves here as its structured error (exceptions.raise_if_native_coded).
     try:
-        if time_dict is None:
-            if nthreads is not None:
-                return (
-                    kernel_fn(*args, nthreads_override=nthreads, atparallel=atparallel),
-                    result_shape,
-                )
-            return kernel_fn(*args), result_shape
-
-        start_time = time.time()
         if nthreads is not None:
-            result_cpp = kernel_fn(
-                *args, nthreads_override=nthreads, atparallel=atparallel
+            return (
+                kernel_fn(*args, nthreads_override=nthreads, atparallel=atparallel),
+                result_shape,
             )
-        else:
-            result_cpp = kernel_fn(*args)
+        return kernel_fn(*args), result_shape
     except RuntimeError as error:
         raise_if_native_coded(error)
         raise
-    time_dict["eval_time"] = time.time() - start_time
-    return result_cpp, result_shape

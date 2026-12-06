@@ -33,8 +33,10 @@ Methodology (the parts that matter on a shared box):
     any lazy allocation are paid outside the timed region.
   * Median over --reps rounds.
   * Two numbers per scorch arm: END-TO-END (what a user's call costs, including
-    Python dispatch) and KERNEL-ONLY (the native kernel's own time, from matmul's
-    time_dict), so kernel quality and dispatch overhead can be told apart.
+    Python dispatch) and KERNEL-ONLY (the native kernel's own time, recorded by
+    scorch.timing()), so kernel quality and dispatch overhead can be told apart.
+    Every arm's call runs inside a timing context opened outside its timed region,
+    so each end-to-end time holds the same cost: the kernel entry's two clock reads.
   * Correctness: every arm's result is compared against a float64 scipy reference.
 
 It also records what the selector DECIDED at each level (route + tile params) and the
@@ -343,27 +345,25 @@ def build_arms(csr, B, A_st, B_st, args):
     if not args.no_coo and csr.nnz <= args.coo_nnz_cap:
         arms["torch_coo"] = (_noop, lambda: torch.sparse.mm(A_coo, B))
 
-    def sc_arm(level, td):
+    def sc_arm(level):
         def prep(level=level):
             tiling.set_autotune(level)
 
         def run():
-            return scorch.matmul(A_st, B_st, time_dict=td)
+            return scorch.matmul(A_st, B_st)
 
         return prep, run
 
-    kernel_td = {}
+    kernel_arms = set()
     for lvl in args.levels:
-        td = {}
-        kernel_td["sc_" + lvl] = td
-        arms["sc_" + lvl] = sc_arm(lvl, td)
-    td_aa = {}
-    kernel_td["aa_control"] = td_aa
-    arms["aa_control"] = sc_arm("off", td_aa)
-    return arms, kernel_td
+        kernel_arms.add("sc_" + lvl)
+        arms["sc_" + lvl] = sc_arm(lvl)
+    kernel_arms.add("aa_control")
+    arms["aa_control"] = sc_arm("off")
+    return arms, kernel_arms
 
 
-def permuted_interleave(arms, reps, warmup, seed, kernel_td):
+def permuted_interleave(arms, reps, warmup, seed, kernel_arms):
     """Random-permutation interleaved timing. Returns (median_s, median_kernel_s)."""
     names = list(arms)
     for n in names:
@@ -380,14 +380,14 @@ def permuted_interleave(arms, reps, warmup, seed, kernel_td):
         for n in order:
             prep, run = arms[n]
             prep()
-            t0 = time.perf_counter()
-            out = run()
-            dt = time.perf_counter() - t0
+            with scorch.timing() as kernels:
+                t0 = time.perf_counter()
+                out = run()
+                dt = time.perf_counter() - t0
             del out
             samples[n].append(dt)
-            td = kernel_td.get(n)
-            if td and "eval_time" in td:
-                ksamples[n].append(td["eval_time"])
+            if n in kernel_arms and kernels.kernels:
+                ksamples[n].append(kernels.seconds)
     med = {n: statistics.median(v) for n, v in samples.items()}
     kmed = {
         n: (statistics.median(v) if v else float("nan")) for n, v in ksamples.items()
@@ -554,7 +554,7 @@ def main():
                     routes[lvl] = (f"ERR:{type(ex).__name__}", None)
             tiling._decision.clear()
 
-            arms, kernel_td = build_arms(csr, B, A_st, B_st, args)
+            arms, kernel_arms = build_arms(csr, B, A_st, B_st, args)
 
             # correctness pre-pass (also re-primes each arm's memo)
             errs = {}
@@ -576,7 +576,9 @@ def main():
                     print(f"  [{an}] FAILED: {type(ex).__name__}: {ex}")
             gc.collect()
 
-            t, tk = permuted_interleave(arms, args.reps, args.warmup, args.seed, kernel_td)
+            t, tk = permuted_interleave(
+                arms, args.reps, args.warmup, args.seed, kernel_arms
+            )
             base_mkl = min(
                 x for k, x in t.items() if k.startswith("mkl_") and math.isfinite(x)
             )

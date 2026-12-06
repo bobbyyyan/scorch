@@ -46,15 +46,16 @@ _ = scorch.einsum("ij,jk->ik", A, B, format="dd")    # compiles, or loads from d
 # ... time later calls
 ```
 
-`time_dict` reports what a call ran. `kernel_path` is the path of the generated
-library, or `None` when a hand-written kernel or PyTorch computed the result:
+{func}`~scorch.timing` reports what a call ran. A generated kernel's record has
+`kind` `"generated"` and the library's `path`; a hand-written kernel's has
+`"prebuilt"` and PyTorch's product `"torch"`, both with no path:
 
 ```python
 A_csr = scorch.from_torch(dense, "A").to_sparse("ds")    # CSR
 
-t = {}
-Y = scorch.matmul(A_csr, B, time_dict=t)
-print(t["kernel_path"])                               # None
+with scorch.timing() as t:
+    Y = scorch.matmul(A_csr, B)
+print([(r.kind, r.path) for r in t.records])         # [('prebuilt', None)]
 ```
 
 {func}`~scorch.precompile_kernels` compiles five common `einsum` kernels ahead of

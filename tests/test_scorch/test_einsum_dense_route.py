@@ -16,7 +16,7 @@ Drop-in note, section 0.1 step 1: under ``import scorch as torch`` a dense model
 * torch's kernel computes it (the profiler sees ``aten::einsum``) and nothing is built;
 * a scorch keyword gets the compiler path's checks and codes, a non-identity
   ``output_mode_order`` gives a dense STensor in that order, holding every position, and
-  ``time_dict`` is filled;
+  a timing context records torch's product;
 * a ``format`` with a sparse level, spelt ``format=`` or ``output_format=``, keeps the
   compiler path even when every operand is dense (scorch-merge, 2026-10-14: a sparse
   result is sparse work).  It is the route einsum ships, kept until the measurement in
@@ -144,11 +144,11 @@ def test_dense_format_returns_a_dense_stensor(no_build: None) -> None:
     """A ``format`` is a scorch keyword, so the result is an STensor even with torch
     operands; torch computes it."""
     a, b = _operands()
-    time_dict: dict = {}
-    got = scorch.einsum("ij,jk->ik", a, b, format="dd", time_dict=time_dict)
+    with scorch.timing() as times:
+        got = scorch.einsum("ij,jk->ik", a, b, format="dd")
     assert type(got) is STensor and got.format.is_dense()
     assert torch.equal(got.to_torch(), torch.einsum("ij,jk->ik", a, b))
-    assert "eval_time" in time_dict
+    assert [(r.kind, r.name) for r in times.records] == [("torch", "torch.einsum")]
 
 
 @pytest.mark.parametrize(

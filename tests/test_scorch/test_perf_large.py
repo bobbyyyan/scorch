@@ -83,16 +83,15 @@ def test_spmm_variants_and_compiler_large_tensor():
             output_mode_order=[0, 1],
         )
     for _ in range(3):
-        time_dict = {}
-        compiler_result = scorch.matmul(
-            a_scorch,
-            b_scorch,
-            format="dd",
-            use_cache=False,
-            output_mode_order=[0, 1],
-            time_dict=time_dict,
-        )
-        compiler_eval_times.append(time_dict["eval_time"])
+        with scorch.timing() as kernels:
+            compiler_result = scorch.matmul(
+                a_scorch,
+                b_scorch,
+                format="dd",
+                use_cache=False,
+                output_mode_order=[0, 1],
+            )
+        compiler_eval_times.append(kernels.seconds)
 
     assert isinstance(compiler_result, torch.Tensor)
     assert torch.allclose(compiler_result, reference, atol=1e-3, rtol=1e-3)
@@ -126,16 +125,15 @@ def test_compiler_spmm_large_correct_and_nontrivial_runtime(n: int, sparsity: fl
             a_scorch, b_scorch, format="dd", use_cache=False, output_mode_order=[0, 1]
         )
     for _ in range(3):
-        time_dict = {}
-        result = scorch.matmul(
-            a_scorch,
-            b_scorch,
-            format="dd",
-            use_cache=False,
-            output_mode_order=[0, 1],
-            time_dict=time_dict,
-        )
-        eval_times.append(time_dict["eval_time"])
+        with scorch.timing() as kernels:
+            result = scorch.matmul(
+                a_scorch,
+                b_scorch,
+                format="dd",
+                use_cache=False,
+                output_mode_order=[0, 1],
+            )
+        eval_times.append(kernels.seconds)
 
     assert isinstance(result, torch.Tensor)
     assert torch.allclose(result, reference, atol=1e-3, rtol=1e-3)

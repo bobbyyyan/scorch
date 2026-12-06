@@ -187,13 +187,14 @@ def test_a_torch_sparse_matrix_and_a_torch_vector_give_a_torch_tensor(
 
 def test_the_kernel_time_is_still_reported(generated):
     a, x, expected = _operands(SHAPES["large"])
-    time_dict = {}
+    operand = stored(a, "oo", "A")
 
-    result = scorch.matmul(stored(a, "oo", "A"), x, time_dict=time_dict)
+    with scorch.timing() as times:
+        result = scorch.matmul(operand, x)
 
     assert len(generated) == 1
     assert type(result) is torch.Tensor
-    assert time_dict["eval_time"] >= 0.0
+    assert [r.kind for r in times.records] == ["generated"]
     assert_matches(result, expected, torch.float64)
 
 

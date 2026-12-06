@@ -10,7 +10,7 @@ objects.
 
 | Page | Names |
 | --- | --- |
-| {doc}`Operations <operations>` | `matmul`, `einsum`, `sparse_linear`, `sparse_linear_fm`, `sparse_attention`, `sparse_softmax_csr`, `fast_transpose`, `precompile_kernels`, `set_num_threads` |
+| {doc}`Operations <operations>` | `matmul`, `einsum`, `sparse_linear`, `sparse_linear_fm`, `sparse_attention`, `sparse_softmax_csr`, `fast_transpose`, `precompile_kernels`, `set_num_threads`, `timing`, `KernelTiming`, `KernelTime` |
 | {doc}`Tensors <tensors>` | `STensor`, `from_torch`, `from_coo`, `from_csr`, `from_components` |
 | {doc}`Formats <formats>` | `TensorFormat`, `LevelType`, `LevelFormat` |
 | {doc}`Autotuning <autotune>` | `autotune`, `set_autotune`, `get_autotune`, `clear_autotune_cache`, `compiler_schedule_search_space`, `schedule_from_tuner_choice` |

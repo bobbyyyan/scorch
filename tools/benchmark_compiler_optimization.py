@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import statistics
 import time
-from typing import Dict, List, Tuple
+from typing import List, Tuple
 
 import torch
 
@@ -57,12 +57,12 @@ def _time_compiler_spmm(
     timings: List[float] = []
     result = None
     for _ in range(repeats):
-        td: Dict[str, float] = {}
-        result = scorch.matmul(
-            a_s, b_s, format="dd", use_cache=False,
-            output_mode_order=[0, 1], time_dict=td,
-        )
-        timings.append(td["eval_time"])
+        with scorch.timing() as kernels:
+            result = scorch.matmul(
+                a_s, b_s, format="dd", use_cache=False,
+                output_mode_order=[0, 1],
+            )
+        timings.append(kernels.seconds)
     assert isinstance(result, torch.Tensor)
     return result, timings
 
@@ -101,11 +101,11 @@ def _time_compiler_elementwise(
     timings: List[float] = []
     result = None
     for _ in range(repeats):
-        td: Dict[str, float] = {}
-        result = einsum(
-            "ij,ij->ij", a_s, b_s, format="dd", use_cache=False, time_dict=td,
-        )
-        timings.append(td["eval_time"])
+        with scorch.timing() as kernels:
+            result = einsum(
+                "ij,ij->ij", a_s, b_s, format="dd", use_cache=False,
+            )
+        timings.append(kernels.seconds)
     if isinstance(result, STensor):
         return result.values.view(n, n), timings
     return result, timings

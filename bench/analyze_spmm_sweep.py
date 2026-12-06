@@ -302,7 +302,7 @@ def main():
         print(describe(str(b), sub))
 
     print("\n" + "=" * 78)
-    print("KERNEL ONLY (scorch's eval_time vs the same best-MKL whole call)")
+    print("KERNEL ONLY (scorch's recorded kernel time vs the same best-MKL whole call)")
     print("=" * 78)
     print("  MKL's number includes its own dispatch, so this comparison is generous")
     print("  to scorch by exactly the cost MKL pays and scorch's kernel does not.")

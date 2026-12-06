@@ -614,9 +614,7 @@ def test_the_gate_shuts_when_the_drop_in_spmm_symbol_is_absent():
         # The shape itself is eligible -- it is the symbol that shuts the gate.
         assert tiling.is_candidate(a, b, level=g.level)
         assert ops.tiling_gate(a, b, Resolved()) == (None, False)
-        served, shape, kind, param = ops._dispatch_tiled(
-            a, b, Resolved(), None, False, None
-        )
+        served, shape, kind, param = ops._dispatch_tiled(a, b, Resolved(), None, False)
     assert (served, shape, kind, param) == (None, None, "v2", None)
 
 

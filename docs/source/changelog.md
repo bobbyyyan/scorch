@@ -25,6 +25,14 @@ Scorch is at version **0.1.0**. The API can change between releases.
   PyTorch refuses (operands that broadcast, CSR minus CSR, a sparse tensor plus a
   number) are computed. `SCORCH_TORCH_OPERATORS=0` keeps PyTorch's kernels. The first
   `import scorch` compiles this second native module too.
+- **`scorch.timing()`** replaces the `time_dict=` keyword of `matmul`, `einsum`,
+  `spmv` and `lower_and_exec_cin`, which is removed: a call that passes it is
+  refused with `unknown_keyword_argument`. `time_dict=` changed the call it timed: it
+  skipped call plans and autograd's route, and could change the result's type. A
+  `with scorch.timing() as t:` block changes nothing about the calls inside it, and
+  records every kernel they run, prebuilt, generated or PyTorch's, with its time;
+  `t.seconds` replaces `time_dict["eval_time"]`, and a generated kernel's
+  `record.path` replaces `time_dict["kernel_path"]`.
 
 ## 0.1.0
 

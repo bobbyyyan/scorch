@@ -192,10 +192,9 @@ def main():
             )
         )
         scorch.set_autotune(lvl)
-        td = {}
 
         def run():
-            return scorch.matmul(A, B, time_dict=td)
+            return scorch.matmul(A, B)
     else:
         it = np.int32 if args.arm == "mkl32" else np.int64
         A = torch.sparse_csr_tensor(
@@ -204,8 +203,6 @@ def main():
             torch.from_numpy(csr.data.astype(npdt)),
             size=csr.shape,
         )
-
-        td = None
 
         def run():
             return torch.sparse.mm(A, B)
@@ -221,21 +218,28 @@ def main():
     ctl = PerfCtl()
     times, ktimes = [], []
     keep = []
-    ctl.enable()
-    t_region0 = time.perf_counter()
-    for _ in range(args.reps):
-        t0 = time.perf_counter()
-        out = run()
-        t1 = time.perf_counter()
-        times.append(t1 - t0)
-        if td is not None and "eval_time" in td:
-            ktimes.append(td["eval_time"])
-        keep.append(out)
-        if len(keep) > max(0, args.hold_window):
-            keep.pop(0)
-    t_region = time.perf_counter() - t_region0
-    ctl.disable()
+    # One timing context for the whole counted region, opened and closed outside it, so
+    # the region holds no Python of its own: scorch's kernel entries add two clock reads
+    # per call, and an MKL arm's calls record nothing.
+    with scorch.timing() as kernels:
+        ctl.enable()
+        t_region0 = time.perf_counter()
+        for _ in range(args.reps):
+            t0 = time.perf_counter()
+            out = run()
+            t1 = time.perf_counter()
+            times.append(t1 - t0)
+            keep.append(out)
+            if len(keep) > max(0, args.hold_window):
+                keep.pop(0)
+        t_region = time.perf_counter() - t_region0
+        ctl.disable()
     del keep
+    calls = kernels.kernels
+    if len(calls) == args.reps:  # one kernel per call: each call's own time
+        ktimes = [record.seconds for record in calls]
+    elif calls:  # some call ran several kernels: their total per call, on average
+        ktimes = [sum(record.seconds for record in calls) / args.reps]
 
     # Compulsory DRAM traffic for this cell: A read once (4B index + 4B value per
     # nonzero, plus the row pointer), B read once, C written once (a write costs a
