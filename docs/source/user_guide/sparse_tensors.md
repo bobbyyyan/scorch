@@ -275,7 +275,8 @@ softmax, `relu`) raise `ComplexValuesUnsupportedError`.
 ```python
 A = scorch.from_torch(torch.rand(64, 64) * (torch.rand(64, 64) < 0.1), "A").to_sparse("ds")
 H = A.half()                              # float16 values, same structure
-y = scorch.matmul(H, torch.rand(64, dtype=torch.float16))   # float16 result
+x = torch.rand(64, dtype=torch.float16)
+y = scorch.matmul(H, x)                   # float16 result
 
 Z = A.cfloat() * (1 + 2j)                 # complex64 values
 assert torch.equal(Z.conj().imag.to_torch(), -Z.imag.to_torch())

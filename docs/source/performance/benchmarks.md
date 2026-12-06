@@ -109,7 +109,7 @@ Scorch is slower.
 level ({doc}`/user_guide/autotuning`) for the machine it runs on:
 
 ```bash
-pip install -r bench/autotune/requirements.txt  # scikit-learn
+pip install -r bench/autotune/requirements.txt   # scikit-learn
 python bench/autotune/autotune.py download       # nine SuiteSparse matrices
 python bench/autotune/autotune.py collect        # time the candidate kernels
 python bench/autotune/autotune.py train          # fit the model

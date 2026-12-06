@@ -45,7 +45,7 @@ from data import load_graph, normalized_adjacency
 from model import GCN, PRESETS, fused_inference
 
 graph = load_graph("cora")
-adj = normalized_adjacency(graph.edge_index, graph.num_nodes)   # torch sparse CSR
+adj = normalized_adjacency(graph.edge_index, graph.num_nodes)    # torch sparse CSR
 model = GCN.from_preset(PRESETS["cora"], graph.num_features, graph.num_classes)
 log_probs = model(graph.x, adj)                                  # scorch.matmul inside
 ```
