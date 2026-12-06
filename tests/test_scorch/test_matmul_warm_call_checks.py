@@ -136,13 +136,20 @@ def test_no_schedule_runs_a_dense_product_without_the_policy(monkeypatch, pair):
 
 
 @pytest.mark.parametrize(
-    "keywords", [{"format": "ds"}, {"use_cache": False}], ids=["format_ds", "use_cache"]
+    "keywords, resolved",
+    [
+        ({"format": "ds"}, {"format": "ds"}),
+        ({"use_cache": False}, {"use_cache": False, "format": "dd"}),
+    ],
+    ids=["format_ds", "use_cache"],
 )
-def test_keyword_arguments_still_resolve_the_policy(monkeypatch, keywords):
+def test_keyword_arguments_still_resolve_the_policy(monkeypatch, keywords, resolved):
     """A keyword that changes the computation makes the call a keyword call, which
-    resolves the policy with it.  (format="dd" on this product used to be the case here;
-    it names the plain result's own layout, so it is computed as the plain call: the
-    next test.)"""
+    resolves the policy with it.  A call that names no format also carries the plain
+    result's dense format, which matmul names for every keyword call
+    (ops._plain_dense_result_format); the policy reads neither.  (format="dd" on this
+    product used to be the case here; it names the plain result's own layout, so it is
+    computed as the plain call: the next test.)"""
     a = stored(_matrix(torch.float64), "ds", "A")
     b = _dense((5, 3), torch.float64)
     calls = []
@@ -153,7 +160,7 @@ def test_keyword_arguments_still_resolve_the_policy(monkeypatch, keywords):
         lambda kwargs: calls.append(dict(kwargs)) or policy(kwargs),
     )
     scorch.matmul(a, b, **keywords)
-    assert calls == [keywords]
+    assert calls == [resolved]
 
 
 @pytest.mark.parametrize(

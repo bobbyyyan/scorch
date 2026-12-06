@@ -23,6 +23,13 @@ which has no derivative and is never served by a plan.  Now, on every route:
    kernel refuses the order by code, the product in the default order is relaid out.
 6. ``out=`` is torch's: filled and returned, with torch's refusals (dtype, gradient); a
    sparse result has no ``out=``.
+7. A keyword that chooses the route or reports on it -- ``time_dict=``,
+   ``use_cache=False``, ``_compile_options=``, ``_compilation_context=`` -- leaves the
+   result type the plain call's.  The plain x @ A for a dense x is computed by
+   autograd.py, which serves no call with a keyword left; each such keyword sends x @ A
+   to the generated kernel, which inferred "ds" from A's compressed level, so the call
+   returned an STensor (a sparse vector for a vector x), refused ``out=``, and lost the
+   derivative, with or without a dense ``format=``.
 """
 
 from __future__ import annotations
@@ -765,6 +772,119 @@ def test_out_may_overlap_an_operand_on_a_sparse_route():
     expected = scorch.matmul(a, X)
     scorch.matmul(a, X, out=X)
     torch.testing.assert_close(X, expected, rtol=0, atol=0)
+
+
+# 7. A keyword that chooses the route keeps the plain call's result type.
+
+
+def _no_schedule_options():
+    from scorch.compiler.compile_options import CompileOptions
+
+    options = CompileOptions.from_environment()
+    assert options.requested_schedule is None
+    return options
+
+
+def _no_schedule_context():
+    from scorch.compiler.compilation_context import CompilationContext
+
+    options = _no_schedule_options()
+    return {
+        "_compile_options": options,
+        "_compilation_context": CompilationContext(options),
+    }
+
+
+# Each keyword that sends x @ A off autograd.py's route, with a value that is not its
+# default (a default is dropped at the entry, and the call is then the plain one), alone
+# and after a dense format= that names the plain result.
+ROUTE_KEYWORD_CALLS = {
+    "time_dict": lambda: {"time_dict": {}},
+    "use_cache": lambda: {"use_cache": False},
+    "_compile_options": lambda: {"_compile_options": _no_schedule_options()},
+    "_compilation_context": _no_schedule_context,
+    "format+time_dict": lambda: {"format": "dd", "time_dict": {}},
+    "format+use_cache": lambda: {"format": "dd", "use_cache": False},
+}
+X_AT_A_KINDS = ["stensor_ds", "stensor_ss", "stensor_oo", "torch_csr", "torch_coo"]
+
+
+def _x_at_a(kind: str, x_rank: int, dtype=torch.float32):
+    """A dense x of rank ``x_rank`` and a sparse A of ``kind``, whose product autograd.py
+    computes when the call has no keywords."""
+    A = _sparse(kind, _dense(ROWS, COLS, dtype))
+    x = _dense(WIDTH, ROWS, dtype, seed=11)
+    if x_rank == 1:
+        x = x[0].contiguous()
+    assert ops._autograd.computes(x, A)
+    return x, A
+
+
+def _route_keywords(call: str, rank: int = 2):
+    kwargs = ROUTE_KEYWORD_CALLS[call]()
+    if "format" in kwargs:
+        kwargs["format"] = "d" * rank
+    return kwargs
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("call", sorted(ROUTE_KEYWORD_CALLS))
+@pytest.mark.parametrize("x_rank", [2, 1])
+@pytest.mark.parametrize("kind", X_AT_A_KINDS)
+def test_a_route_keyword_keeps_x_at_A_a_dense_tensor(kind, x_rank, call, dtype):
+    """The plain call's type, shape, dtype and strides, equal to the float64 reference;
+    time_dict= is filled by the generated kernel that ran."""
+    x, A = _x_at_a(kind, x_rank, dtype)
+    kwargs = _route_keywords(call, x_rank)
+    plain = scorch.matmul(x, A)
+    result = scorch.matmul(x, A, **kwargs)
+    assert type(result) is torch.Tensor and result.layout is torch.strided
+    assert result.shape == plain.shape and result.dtype is plain.dtype
+    assert result.stride() == plain.stride()
+    torch.testing.assert_close(result.double(), _reference(x, A), atol=1e-5, rtol=1e-5)
+    if "time_dict" in kwargs:
+        times = kwargs["time_dict"]
+        assert isinstance(times["eval_time"], float) and times["eval_time"] >= 0.0
+        assert isinstance(times["kernel_path"], str)
+
+
+@pytest.mark.parametrize("call", sorted(ROUTE_KEYWORD_CALLS))
+def test_a_route_keyword_on_x_at_A_keeps_the_derivative(call):
+    x, A = _x_at_a("stensor_ds", 2, torch.float64)
+    x1, x2 = x.clone().requires_grad_(True), x.clone().requires_grad_(True)
+    y1 = scorch.matmul(x1, A, **_route_keywords(call))
+    y2 = scorch.matmul(x2, A)
+    assert type(y1) is torch.Tensor and y1.layout is torch.strided
+    g = _dense(WIDTH, COLS, torch.float64, seed=17) + 0.25
+    (y1 * g).sum().backward()
+    (y2 * g).sum().backward()
+    torch.testing.assert_close(x1.grad, x2.grad)
+
+
+@pytest.mark.parametrize("call", sorted(ROUTE_KEYWORD_CALLS))
+def test_out_takes_x_at_A_with_a_route_keyword(call):
+    x, A = _x_at_a("stensor_ds", 2)
+    out = torch.empty(0)
+    assert scorch.matmul(x, A, out=out, **_route_keywords(call)) is out
+    torch.testing.assert_close(out.double(), _reference(x, A), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("call", ["time_dict", "use_cache"])
+@pytest.mark.parametrize("route", ROUTE_NAMES)
+def test_a_route_keyword_keeps_the_plain_result_type_on_every_route(route, call):
+    """matmul's docstring: use_cache= and time_dict= change neither the result's type nor
+    its format."""
+    a, b = _route(route)
+    plain = scorch.matmul(a, b)
+    result = scorch.matmul(a, b, **_route_keywords(call))
+    assert type(result) is type(plain)
+    if isinstance(plain, STensor):
+        assert result.format == plain.format
+    else:
+        assert result.layout is plain.layout
+    torch.testing.assert_close(
+        _logical(result).double(), _reference(a, b), atol=1e-5, rtol=1e-5
+    )
 
 
 # scorch.compile's fused path forwards matmul's keywords as the traced call made them.

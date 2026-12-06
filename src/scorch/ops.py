@@ -2272,9 +2272,12 @@ def _plain_dense_result_rank(a: Any, b: Any) -> Optional[int]:
     route, else ``None``.  That holds for a sparse matrix times a dense matrix or vector
     (einsum infers the dense last index from the dense operand, spmv's default is dense,
     and the prebuilt kernels and autograd.py return dense), and for a dense operand times
-    a sparse matrix where autograd.py computes the product (``autograd.computes``).  Any
-    other dense x sparse product can have a sparse plain result (an integer x @ A is an
-    STensor: einsum infers "ds" from A's compressed level)."""
+    a sparse matrix where autograd.py computes the product (``autograd.computes``).  The
+    plain call computes that x @ A on autograd.py; a call that leaves autograd.py's route
+    is given the dense format by name (``_plain_dense_result_format``), which makes the
+    result dense on its route too.  Any other dense x sparse product can have a sparse
+    plain result (an integer x @ A is an STensor: einsum infers "ds" from A's compressed
+    level)."""
 
     if _is_sparse_matrix(a) and _is_dense_operand(b) and b.dim() in (1, 2):
         return int(b.dim())
@@ -2288,20 +2291,27 @@ def _plain_dense_result_rank(a: Any, b: Any) -> Optional[int]:
     return None
 
 
-def _forced_result_format(a: Any, b: Any, kwargs: Dict[str, Any]) -> Optional[str]:
-    """The result format a forced schedule's generated kernel is given for ``a @ b``: the
-    one the product has without the schedule, so a schedule changes the kernel, never the
-    result's type, layout or format.  A product whose plain result is dense on every route
-    (``_plain_dense_result_rank``) gets the dense layout of its rank, which matmul returns
-    as a torch.Tensor (``_dense_result_as_tensor``), as the unforced routes do; a schedule
-    the dense result cannot take is refused by the scheduler with its code.  Otherwise
-    None: einsum's default, which is the unforced result (the prebuilt kernels' formats are
-    einsum's for every pair they serve), or the ``format=`` the call names.  Read on the
-    caller's operands, before matmul converts them, by every forced call: the C entry
-    point hands one to matmul, and autograd.py's forced forward calls matmul."""
+def _plain_dense_result_format(a: Any, b: Any) -> Optional[str]:
+    """The result format named for ``a @ b`` on a call that names none and does not take
+    the plain call's route: the dense layout of the result's rank when the plain result is
+    dense on every route (``_plain_dense_result_rank``), else None (einsum's default).
 
-    if "format" in kwargs:
-        return None
+    A keyword or a schedule chooses the route or what the call reports, never the result's
+    type, layout or format.  The plain call computes x @ A for a dense x and a sparse A on
+    autograd.py, which returns a dense tensor.  autograd.py serves no call with a keyword
+    left (``autograd.serve``) or under a forced schedule, so time_dict=, use_cache=False, a
+    non-identity output_mode_order, _compile_options=, _compilation_context= and a
+    schedule all send x @ A to the generated kernel, and that kernel infers "ds" from A's
+    compressed level.  Named, the dense format gives the plain call's dense result, which
+    matmul returns as a torch.Tensor (``_dense_result_as_tensor``); a schedule the dense
+    result cannot take is refused by the scheduler with its code.  For a sparse matrix
+    times a dense operand the name is einsum's default and the prebuilt kernels' format.
+
+    Read on the caller's operands, before matmul converts them: by
+    ``_matmul_keyword_call`` for a call with keywords, so that autograd.py's recorded
+    forward, ``out=`` and the generated kernel all see the format, and by ``matmul`` for
+    a call under a schedule the context forces, which has none."""
+
     rank = _plain_dense_result_rank(a, b)
     return None if rank is None else "d" * rank
 
@@ -2325,13 +2335,11 @@ def _matmul_keyword_call(a: Any, b: Any, kwargs: Dict[str, Any]) -> Any:
     a keyword which changes nothing about the computation leave it the plain call's:
     an identity ``output_mode_order`` is taken out of the computation (any other order
     is checked, by einsum's codes, against the result's rank); so is a ``format=``
-    naming the plain result's own dense layout (``_names_plain_dense_result``).  Any
-    other order changes the result's storage order and nothing else, so with no
-    ``format=`` a product whose plain result is dense (``_plain_dense_result_rank``)
-    asks for a dense result: the generated kernel the order goes to infers "ds" for
-    x @ A from A's compressed level, where the plain call returns a dense tensor.
-    ``out=`` is filled here (``_matmul_into``), except for an fx Proxy operand, whose
-    call is recorded as it was made.
+    naming the plain result's own dense layout (``_names_plain_dense_result``).  A call
+    left with any keyword and no ``format=`` is given the plain result's dense format
+    by name (``_plain_dense_result_format``), since the keyword sends it off the plain
+    call's route.  ``out=`` is filled here (``_matmul_into``), except for an fx Proxy
+    operand, whose call is recorded as it was made.
 
     A keyword taken out of the computation is still one the caller passed, which is
     not the same as one left at its default (``_entry_keywords`` drops those, by
@@ -2356,12 +2364,11 @@ def _matmul_keyword_call(a: Any, b: Any, kwargs: Dict[str, Any]) -> Any:
             else:
                 kwargs["output_mode_order"] = order
     requested = kwargs.get("format")
-    if "output_mode_order" in kwargs:
-        if requested is None:
-            dense_rank = _plain_dense_result_rank(a, b)
-            if dense_rank is not None:
-                kwargs["format"] = "d" * dense_rank
-    elif requested is not None and _names_plain_dense_result(a, b, requested):
+    if (
+        requested is not None
+        and "output_mode_order" not in kwargs
+        and _names_plain_dense_result(a, b, requested)
+    ):
         del kwargs["format"]
         taken_out["format"] = parse_format(requested)
     if "out" in kwargs and not (isinstance(a, Proxy) or isinstance(b, Proxy)):
@@ -2369,6 +2376,10 @@ def _matmul_keyword_call(a: Any, b: Any, kwargs: Dict[str, Any]) -> Any:
         return _matmul_into(a, b, kwargs.pop("out"), kwargs)
     if taken_out:
         return _result_as_requested(matmul(a, b, **kwargs), taken_out)
+    if kwargs and "format" not in kwargs:
+        plain_format = _plain_dense_result_format(a, b)
+        if plain_format is not None:
+            kwargs["format"] = plain_format
     return _PLAIN_CALL
 
 
@@ -3140,7 +3151,8 @@ def matmul(
         A dense ``torch.Tensor`` when the result format is dense (the common SpMM
         case, e.g. ``ds @ dd -> dd``, a matrix times a vector in any layout, and
         every dense-dense product), otherwise an ``STensor`` (e.g. the SpGEMM
-        ``ds @ ds -> ds``).
+        ``ds @ ds -> ds``). ``use_cache``, ``schedule`` and ``time_dict`` do not
+        change the result's type or format.
 
     Other Parameters
     ----------------
@@ -3346,8 +3358,12 @@ def matmul(
         _matmul_compile_policy(kwargs)[1] if kwargs else get_forced_schedule()
     )
     compilation_context = _matmul_compilation_context(kwargs) if kwargs else None
+    # A call with keywords was given its format by _matmul_keyword_call; a call under a
+    # schedule the context forces has none, so it is given one here.
     forced_format = (
-        None if effective_schedule is None else _forced_result_format(a, b, kwargs)
+        None
+        if effective_schedule is None or "format" in kwargs
+        else _plain_dense_result_format(a, b)
     )
     # The call's options holder, made by the first step that needs options
     # (``_matmul_options``) and handed to every later one.
@@ -3425,7 +3441,8 @@ def matmul(
     time_dict = kwargs.get("time_dict", None)
     # output_format= arrived as format= (_entry_keywords).
     requested_output_format = kwargs.get("format")
-    # A forced schedule's kernel makes the unforced result's format (_forced_result_format).
+    # A forced schedule's kernel makes the unforced result's format
+    # (_plain_dense_result_format).
     einsum_kwargs = (
         dict(kwargs) if forced_format is None else dict(kwargs, format=forced_format)
     )
