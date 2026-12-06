@@ -142,6 +142,25 @@ def _created_keeping_directory_times(path: pathlib.Path, text: str) -> None:
     os.utime(path.parent, ns=(before.st_atime_ns, before.st_mtime_ns))
 
 
+def _skip_unless_no_break_space_is_white_space(build: object) -> None:
+    """Skip a case that spells a directive with a no-break space (U+00A0) after ``#``
+    unless the kernels' compiler reads that space as white space. Clang does; GCC
+    rejects the line ("invalid preprocessing directive"), so there the text is no
+    directive and a translation unit holding it does not compile."""
+
+    shown = subprocess.run(
+        [build.cxx_compiler_path, "-std=c++17", "-x", "c++", "-E", "-dM", "-"],
+        input="# define SCORCH_TEST_SPACE 1\n",
+        capture_output=True,
+        text=True,
+    )
+    if shown.returncode != 0 or "SCORCH_TEST_SPACE" not in shown.stdout:
+        pytest.skip(
+            f"{build.cxx_compiler_path} does not read a no-break space after # as "
+            "white space, so the text is not a directive"
+        )
+
+
 def _cold_macros(build: object, extensions: pathlib.Path) -> List[str]:
     for entry in _entries(extensions):
         os.remove(entry)
@@ -490,6 +509,8 @@ def test_the_inventory_after_a_change_is_what_a_cold_probe_gives(
     preamble, make_change, include_directories = CHANGES[change](tmp_path)
     _searching(monkeypatch, include_directories)
     build = _build(preamble)
+    if "no-break space" in change:
+        _skip_unless_no_break_space_is_white_space(build)
     compile_options.clear_build_snapshot_cache()
     before = _test_macros(utils.kernel_macro_names(build))
     assert _entries(extensions)  # the case is one a disk entry follows
@@ -1243,6 +1264,8 @@ def test_a_lookup_a_paste_forms_in_any_spelling_sees_a_header_installed_later(
     text = _SPELLED_PASTES[case].replace("(F)", f"({_FEATURE})")
     preamble = _probe(tmp_path, text + "#undef FEATURE\n#define SCORCH_TEST_PROBE 1\n")
     build = _build(preamble)
+    if "\u00a0" in text:
+        _skip_unless_no_break_space_is_white_space(build)
     compile_options.clear_build_snapshot_cache()
     assert _test_macros(utils.kernel_macro_names(build)) == ["SCORCH_TEST_PROBE"]
 

@@ -1148,15 +1148,13 @@ def test_a_lambda_may_bind_the_names_of_the_function_it_is_in() -> None:
 
 
 def _cxx() -> str:
-    """A C++ compiler to build hand-written test programs with, or skip."""
+    """The compiler Scorch builds kernels with, to build hand-written test programs.
 
-    import shutil
+    The programs check how that compiler reads the text Scorch generates, so they must
+    not use another one found on ``PATH``: compilers differ in what they read as an
+    identifier (GCC before 10 reads a character outside ASCII as a stray byte)."""
 
-    for name in ("clang++", "c++", "g++"):
-        path = shutil.which(name)
-        if path is not None:
-            return path
-    pytest.skip("no C++ compiler on PATH")
+    return CompileOptions.from_environment().build.cxx_compiler_path
 
 
 def _run_program(source: str, tmp_path: pathlib.Path) -> str:
