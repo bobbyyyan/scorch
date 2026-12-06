@@ -12,7 +12,7 @@ import math
 # route isinstance through __subclasscheck__ at 153 ns against 73 ns for the
 # abc. `from __future__ import annotations` above means the annotations that
 # also use these names are never evaluated at runtime.
-from collections.abc import Container, Iterator, Mapping, Sequence
+from collections.abc import Container, Iterable, Iterator, Mapping, Sequence
 from typing import Any, List, Optional, Tuple
 
 import torch
@@ -908,11 +908,13 @@ def _validate_index_storage(
     # COO list of blocks, one coordinate tuple per stored block, each block's positions
     # below it. The run's levels then hold one coordinate per stored block, which must
     # strictly ascend; an unblocked format's coordinate levels hold one per value.
+    levels: Iterable[Tuple[int, Tuple[LevelType, Tuple[torch.Tensor, ...], int]]]
+    levels = enumerate(zip(level_types, mode_indices, extents))
     run = 0
     if blocked_map is not None:
         while run < len(level_types) and level_types[run] == LevelType.COORDINATE:
             run += 1
-    if 0 < run < len(level_types):
+    if blocked_map is not None and 0 < run < len(level_types):
         run_arrays = [mode_indices[level][0] for level in range(run)]
         run_count = run_arrays[0].numel()
         for level, coordinate in enumerate(run_arrays):
@@ -931,11 +933,12 @@ def _validate_index_storage(
                 code="coo_coordinates_unordered",
             )
         parent_positions = run_count
-    for mode, (level_type, arrays, extent) in enumerate(
-        zip(level_types, mode_indices, extents)
-    ):
-        if mode < run:
-            continue
+        # The levels below the run, at their own level numbers.
+        levels = zip(
+            range(run, len(level_types)),
+            zip(level_types[run:], mode_indices[run:], extents[run:]),
+        )
+    for mode, (level_type, arrays, extent) in levels:
         if level_type == LevelType.DENSE:
             parent_positions *= extent
             continue
