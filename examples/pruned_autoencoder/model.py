@@ -204,8 +204,11 @@ class SparseAutoencoder:
     kernel."""
 
     def __init__(self, model: Autoencoder) -> None:
+        # CSR STensors built once: sparse_linear_fm converts a torch.Tensor weight to
+        # one on every call.
         self.weights = [
-            layer.weight.detach().to_sparse_csr() for layer in model.layers()
+            scorch.from_csr(layer.weight.detach().to_sparse_csr(), name)
+            for name, layer in zip(LAYERS, model.layers())
         ]
         self.biases = [layer.bias.detach().clone() for layer in model.layers()]
 
@@ -217,4 +220,4 @@ class SparseAutoencoder:
         return h.T
 
     def nnz(self) -> int:
-        return sum(int(w.values().numel()) for w in self.weights)
+        return sum(w._nnz() for w in self.weights)
