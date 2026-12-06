@@ -260,6 +260,29 @@ def test_the_sublist_and_list_forms_reach_the_compiler():
     )
 
 
+@pytest.mark.parametrize("kind", ["d,d", "d,s"])
+def test_the_tuple_forms_take_stensor_operands(kind: str) -> None:
+    """``torch.einsum`` takes the operands as one tuple as it takes them as one list, and
+    a sublist as a tuple.  A dense STensor operand ("d,d") sends the call to
+    ``torch.einsum``, which must get the STensor inside the tuple as a torch tensor; a
+    sparse one ("d,s") sends it to the compiler."""
+
+    a, b = _random((5, 6)), _random((6, 4), 1.0, 1)
+    operand = _as_kind(a, kind)
+    torch.testing.assert_close(
+        _dense(scorch.einsum("ij,jk->ik", (operand, b), format="d,d")),
+        a @ b,
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    torch.testing.assert_close(
+        _dense(scorch.einsum(operand, (0, 1), b, (1, 2), (0, 2), format="d,d")),
+        a @ b,
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+
 def test_dense_operands_with_a_result_keyword_broadcast_as_torch_does():
     a, row = _random((5, 6), 1.0), _random((1, 6), 1.0, 1)
     result = scorch.einsum("ij,ij->ij", a, row, format="d,d")

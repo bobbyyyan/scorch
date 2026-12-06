@@ -9,6 +9,7 @@ import time
 import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from types import EllipsisType
 from typing import (
     Any,
     Callable,
@@ -23,6 +24,7 @@ from typing import (
     Tuple,
     Union,
     cast,
+    overload,
 )
 
 import scorch_ops as _scorch_ops
@@ -5764,6 +5766,20 @@ def _einsum_owned(
     return result
 
 
+#: An ``einsum`` operand: a torch tensor, an STensor, or the ``TensorSpec`` that a
+#: compile-only call takes in place of a tensor.
+_EinsumOperand = Optional[Union[torch.Tensor, STensor, TensorSpec]]
+#: A subscript list of the sublist form, ``einsum(a, [0, 1], b, [1, 2], [0, 2])``:
+#: integers in ``[0, 52)`` and ``Ellipsis``, in a list or a tuple
+#: (``broadcasting._sublist_term`` reads it).
+_EinsumSublist = Sequence[Union[int, EllipsisType]]
+#: Any argument after an ``einsum`` call's first, in the three forms
+#: ``_einsum_operands`` reads: an operand, a sublist, or all the operands in one list or
+#: tuple.
+_EinsumArgument = Union[_EinsumOperand, _EinsumSublist, Sequence[_EinsumOperand]]
+_EinsumResult = Union[torch.Tensor, STensor, TensorSpec]
+
+
 def _einsum_operands(expression: Any, tensors: Tuple[Any, ...]) -> Tuple[Any, ...]:
     """The operands of an einsum call, in each form ``torch.einsum`` accepts.
 
@@ -5783,12 +5799,13 @@ def _einsum_operands(expression: Any, tensors: Tuple[Any, ...]) -> Tuple[Any, ..
 
 def _torch_argument(argument: Any) -> Any:
     """An einsum argument as ``torch.einsum`` takes it: a dense STensor as its tensor,
-    a list of operands element by element, anything else (a sublist, a torch tensor)
-    as it is."""
+    a list or tuple element by element (the operands in one list, or a sublist, whose
+    integers and ``Ellipsis`` stay as they are), anything else (a torch tensor) as it
+    is.  A tuple comes back as a list, which ``torch.einsum`` reads the same way."""
 
     if type(argument) is STensor:
         return argument.to_torch(in_place=False)
-    if isinstance(argument, list):
+    if isinstance(argument, (list, tuple)):
         return [_torch_argument(item) for item in argument]
     return argument
 
@@ -5947,13 +5964,56 @@ def _dense_as_stensor(
     return STensor.from_torch(result, mode_order=None if order == identity else order)
 
 
+# The three forms ``torch.einsum`` documents, one overload each:
+# ``einsum("ij,jk->ik", a, b)``, ``einsum("ij,jk->ik", [a, b])`` and
+# ``einsum(a, [0, 1], b, [1, 2], [0, 2])``.  The first argument is positional only, as
+# in ``torch.einsum(*args)``: the second form's operand list must be, and a keyword
+# named ``expression`` is then refused as any unknown keyword is (``_entry_keywords``).
+@overload
 def einsum(
-    expression: Any,
-    *tensors: Optional[Union[torch.Tensor, STensor, TensorSpec]],
+    expression: str,
+    /,
+    *tensors: _EinsumOperand,
     compile_only: Optional[bool] = False,
     **kwargs: Any,
-) -> Union[torch.Tensor, STensor, TensorSpec]:
+) -> _EinsumResult: ...
+
+
+@overload
+def einsum(
+    expression: str,
+    tensors: Sequence[_EinsumOperand],
+    /,
+    *,
+    compile_only: Optional[bool] = False,
+    **kwargs: Any,
+) -> _EinsumResult: ...
+
+
+@overload
+def einsum(
+    expression: Union[torch.Tensor, STensor, TensorSpec],
+    /,
+    *tensors: Union[_EinsumOperand, _EinsumSublist],
+    compile_only: Optional[bool] = False,
+    **kwargs: Any,
+) -> _EinsumResult: ...
+
+
+def einsum(
+    expression: Any,
+    /,
+    *tensors: _EinsumArgument,
+    compile_only: Optional[bool] = False,
+    **kwargs: Any,
+) -> _EinsumResult:
     """Compile and evaluate a validated numpy-style sparse/dense einsum.
+
+    The operands come in each form ``torch.einsum`` accepts: after the expression
+    (``einsum("ij,jk->ik", a, b)``), as one list or tuple after it
+    (``einsum("ij,jk->ik", [a, b])``), or in the sublist form, each operand followed by
+    its subscripts as integers in ``[0, 52)`` and ``Ellipsis``, then optionally the
+    result's (``einsum(a, [0, 1], b, [1, 2], [0, 2])``).
 
     ``use_cache`` (default ``True``) means what it means for ``matmul``: ``False`` skips
     the prebuilt kernel this entry has (SDDMM, ``"ij,ik,jk->ij"`` with a float32 COO
@@ -6001,10 +6061,10 @@ def einsum(
 
 def _einsum_via_compiler(
     expression: Any,
-    *tensors: Optional[Union[torch.Tensor, STensor, TensorSpec]],
+    *tensors: _EinsumArgument,
     compile_only: Optional[bool] = False,
     **kwargs: Any,
-) -> Union[torch.Tensor, STensor, TensorSpec]:
+) -> _EinsumResult:
     """``einsum`` computed by scorch's compiler, whatever the operands are.
 
     ``einsum`` sends an all-dense call with no schedule request to ``torch.einsum``
@@ -6023,10 +6083,10 @@ def _einsum_via_compiler(
 
 def _einsum_compiler_path(
     expression: Any,
-    *tensors: Optional[Union[torch.Tensor, STensor, TensorSpec]],
+    *tensors: _EinsumArgument,
     compile_only: Optional[bool] = False,
     **kwargs: Any,
-) -> Union[torch.Tensor, STensor, TensorSpec]:
+) -> _EinsumResult:
     """The compiler's einsum, after the entry's argument checks (``einsum``,
     ``_einsum_via_compiler``): the options holder, the compilation owner and
     ``_einsum_owned``.

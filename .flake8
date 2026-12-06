@@ -1,5 +1,8 @@
 [flake8]
-ignore = E501,E203,W503
+# E704 (a statement on the same line as def) is off in pycodestyle's default list,
+# which this setting replaces; black writes a body of only `...`, as an @overload
+# stub has, on the def's line.
+ignore = E501,E203,W503,E704
 
 max-line-length = 88
 # 2026-10-11: raised 39 -> 43 for the foundation merge. `matmul` measured exactly
