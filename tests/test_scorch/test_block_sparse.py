@@ -948,14 +948,17 @@ def _block_operand(form, dense, block, index_dtype=torch.int64):
 
 @pytest.fixture
 def kernel_calls(monkeypatch):
+    """Every call of scorch_blocked's two products (blocked.block_product, A @ dense,
+    and blocked.dense_block_product, dense @ A) during the test, in order."""
     calls = []
-    product = blocked.block_product
+    for name in ("block_product", "dense_block_product"):
+        product = getattr(blocked, name)
 
-    def counted(*args, **kwargs):
-        calls.append(args)
-        return product(*args, **kwargs)
+        def counted(*args, _product=product, _name=name, **kwargs):
+            calls.append(_name)
+            return _product(*args, **kwargs)
 
-    monkeypatch.setattr(blocked, "block_product", counted)
+        monkeypatch.setattr(blocked, name, counted)
     return calls
 
 
@@ -985,6 +988,38 @@ class TestBlockKernel:
         assert torch.allclose(
             result.to(torch.float64), reference, rtol=tolerance, atol=tolerance
         )
+
+    @pytest.mark.parametrize("rows", [None, 1, 7, 33])
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=str)
+    @pytest.mark.parametrize("form", KERNEL_FORMS)
+    @pytest.mark.parametrize("block", KERNEL_BLOCKS, ids=str)
+    def test_dense_times_block_matches_the_reference(
+        self, block, form, dtype, rows, kernel_calls
+    ):
+        dense = _block_matrix(block, 6, 5, dtype, seed=sum(block) + 1)
+        operand = _block_operand(form, dense, block)
+        inner = dense.shape[0]
+        generator = torch.Generator().manual_seed(4)
+        shape = (inner,) if rows is None else (rows, inner)
+        lhs = torch.randn(shape, generator=generator, dtype=torch.float64).to(dtype)
+        result = scorch.matmul(lhs, operand)
+        plain = block == (1, 1) and not form.startswith("torch")
+        assert kernel_calls == ([] if plain else ["dense_block_product"])
+        assert isinstance(result, torch.Tensor) and result.layout is torch.strided
+        assert result.dtype is dtype and result.shape == (*shape[:-1], dense.shape[1])
+        tolerance = 1e-4 if dtype is torch.float32 else 1e-12
+        reference = lhs.to(torch.float64) @ dense.to(torch.float64)
+        assert torch.allclose(
+            result.to(torch.float64), reference, rtol=tolerance, atol=tolerance
+        )
+
+    def test_the_transpose_of_a_block_matrix(self, kernel_calls):
+        # x @ W.t(), the product F.linear makes: W.t() of a BSR matrix is a BSC one.
+        weight = _block_matrix((4, 2), 6, 9, torch.float64, seed=11)
+        x = torch.randn(5, 18, dtype=torch.float64)
+        result = scorch.matmul(x, weight.to_sparse_bsr((4, 2)).t())
+        assert torch.allclose(result, x @ weight.t())
+        assert kernel_calls == ["dense_block_product"]
 
     @pytest.mark.parametrize("form", ["torch bsr", "torch bsc"])
     def test_int32_indices(self, form, kernel_calls):

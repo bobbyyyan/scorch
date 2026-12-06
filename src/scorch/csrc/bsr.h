@@ -27,6 +27,7 @@
 
 #include <omp.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
@@ -93,12 +94,15 @@ static inline long stored_block(const I* perm, long p) {
 
 // One MR x width tile of C (rows r0 .. r0 + MR of block row i, columns n0 .. n0 + width),
 // accumulated over the blocks p0 .. p1 of the block row. Width is NW, or less in the last
-// strip (Tail).
-template <typename T, typename I, int MR, int BC, bool ColumnInner, bool Permuted, bool Tail>
+// strip (Tail). C_block is where block row i's results start: entry (r, n) of the block row
+// is C_block[r * ldc + n], or C_block[n * ldc + r] when C is stored transposed
+// (TransposedC: the caller wants C's transpose, row-major).
+template <typename T, typename I, int MR, int BC, bool ColumnInner, bool Permuted, bool Tail,
+          bool TransposedC>
 static inline void tile(const I* SCORCH_BSR_RESTRICT col, const I* perm, long p0, long p1,
                         const T* SCORCH_BSR_RESTRICT values, int br, int bc_runtime, int r0,
                         const T* SCORCH_BSR_RESTRICT B, long ldb, long n0, int width,
-                        T* SCORCH_BSR_RESTRICT C_rows, long ldc) {
+                        T* SCORCH_BSR_RESTRICT C_block, long ldc) {
   constexpr int NW = strip_width<T>();
   const int bc = BC ? BC : bc_runtime;
   const long block_values = (long)br * bc;
@@ -122,33 +126,45 @@ static inline void tile(const I* SCORCH_BSR_RESTRICT col, const I* perm, long p0
       }
     }
   }
-  for (int r = 0; r < MR; ++r) {
-    T* out = C_rows + (long)(r0 + r) * ldc + n0;
-    for (int n = 0; n < w; ++n) out[n] = acc[r][n];
+  if constexpr (TransposedC) {
+    for (int n = 0; n < w; ++n) {
+      T* out = C_block + (long)(n0 + n) * ldc + r0;
+      for (int r = 0; r < MR; ++r) out[r] = acc[r][n];
+    }
+  } else {
+    for (int r = 0; r < MR; ++r) {
+      T* out = C_block + (long)(r0 + r) * ldc + n0;
+      for (int n = 0; n < w; ++n) out[n] = acc[r][n];
+    }
   }
 }
 
-// Block rows [i0, i1) of C = A @ B.
-template <typename T, typename I, int MR, int BC, bool ColumnInner, bool Permuted>
+// Block rows [i0, i1) of C = A @ B (of C's transpose when TransposedC).
+template <typename T, typename I, int MR, int BC, bool ColumnInner, bool Permuted,
+          bool TransposedC>
 static void matmul_rows(const I* crow, const I* col, const I* perm, const T* values, int br,
                         int bc, const T* B, long ldb, long k, T* C, long ldc, long i0, long i1) {
   constexpr int NW = strip_width<T>();
   const long full = k / NW * NW;
   for (long i = i0; i < i1; ++i) {
     const long p0 = (long)crow[i], p1 = (long)crow[i + 1];
-    T* C_rows = C + i * br * ldc;
+    T* C_block = TransposedC ? C + i * br : C + i * br * ldc;
     if (p0 == p1) {
-      for (int r = 0; r < br; ++r) std::memset(C_rows + (long)r * ldc, 0, sizeof(T) * k);
+      if constexpr (TransposedC) {
+        for (long n = 0; n < k; ++n) std::memset(C_block + n * ldc, 0, sizeof(T) * br);
+      } else {
+        for (int r = 0; r < br; ++r) std::memset(C_block + (long)r * ldc, 0, sizeof(T) * k);
+      }
       continue;
     }
     for (int r0 = 0; r0 < br; r0 += MR) {
       long n0 = 0;
       for (; n0 < full; n0 += NW)
-        tile<T, I, MR, BC, ColumnInner, Permuted, false>(col, perm, p0, p1, values, br, bc, r0,
-                                                          B, ldb, n0, NW, C_rows, ldc);
+        tile<T, I, MR, BC, ColumnInner, Permuted, false, TransposedC>(
+            col, perm, p0, p1, values, br, bc, r0, B, ldb, n0, NW, C_block, ldc);
       if (n0 < k)
-        tile<T, I, MR, BC, ColumnInner, Permuted, true>(col, perm, p0, p1, values, br, bc, r0,
-                                                         B, ldb, n0, (int)(k - n0), C_rows, ldc);
+        tile<T, I, MR, BC, ColumnInner, Permuted, true, TransposedC>(
+            col, perm, p0, p1, values, br, bc, r0, B, ldb, n0, (int)(k - n0), C_block, ldc);
     }
   }
 }
@@ -210,7 +226,7 @@ static void over_block_rows(const I* crow, long block_rows, long bc, int nthread
 }
 
 // Picks the compile-time block width (0: run time) and row group for matmul_rows.
-template <typename T, typename I, bool ColumnInner, bool Permuted>
+template <typename T, typename I, bool ColumnInner, bool Permuted, bool TransposedC>
 static void matmul_dispatch(const I* crow, const I* col, const I* perm, const T* values,
                             long block_rows, int br, int bc, const T* B, long ldb, long k, T* C,
                             long ldc, int nthreads) {
@@ -218,8 +234,8 @@ static void matmul_dispatch(const I* crow, const I* col, const I* perm, const T*
     constexpr int MR = decltype(mr)::value;
     constexpr int BCC = decltype(bcc)::value;
     over_block_rows(crow, block_rows, bc, nthreads, [&](long i0, long i1) {
-      matmul_rows<T, I, MR, BCC, ColumnInner, Permuted>(crow, col, perm, values, br, bc, B, ldb,
-                                                        k, C, ldc, i0, i1);
+      matmul_rows<T, I, MR, BCC, ColumnInner, Permuted, TransposedC>(
+          crow, col, perm, values, br, bc, B, ldb, k, C, ldc, i0, i1);
     });
   };
   auto with_mr = [&](auto bcc) {
@@ -272,47 +288,114 @@ static void matvec_dispatch(const I* crow, const I* col, const I* perm, const T*
 // The block-row order of a BSC operand's blocks: for block columns ccol (block_cols + 1
 // entries) and block-row indices row, the block-row pointers crow (block_rows + 1), each
 // block's block-column index col and its stored position perm, in block-row order and,
-// within a block row, ascending block column. A counting sort: O(blocks + block rows).
+// within a block row, ascending block column. A stable counting sort, O(blocks + block
+// rows): with nthreads > 1 each thread counts the block rows of a contiguous range of the
+// stored blocks, the per-thread offsets come from one prefix pass over block rows, and each
+// thread then places its own range, so the order within a block row is the stored order.
 template <typename I>
 inline void bsc_block_rows(const I* ccol, const I* row, long block_cols, long block_rows,
-                           std::vector<I>& crow, std::vector<I>& col, std::vector<I>& perm) {
-  const long blocks = (long)ccol[block_cols] - (long)ccol[0];
+                           std::vector<I>& crow, std::vector<I>& col, std::vector<I>& perm,
+                           int nthreads = 1) {
   const long base = (long)ccol[0];
+  const long blocks = (long)ccol[block_cols] - base;
   crow.assign((size_t)block_rows + 1, 0);
-  for (long p = 0; p < blocks; ++p) ++crow[(size_t)row[p] + 1];
-  for (long i = 0; i < block_rows; ++i) crow[i + 1] += crow[i];
-  std::vector<I> next(crow.begin(), crow.end() - 1);
   col.resize((size_t)blocks);
   perm.resize((size_t)blocks);
-  for (long j = 0; j < block_cols; ++j)
-    for (long p = (long)ccol[j] - base; p < (long)ccol[j + 1] - base; ++p) {
+  // One count array per thread; the threads stop at what one cache can hold well.
+  const long per_thread = block_rows + 1;
+  int parts = nthreads;
+  if (parts > 1 && blocks / parts < 4096) parts = (int)(blocks / 4096);
+  if (parts > 1 && (long)parts * per_thread > (1L << 24)) parts = (int)((1L << 24) / per_thread);
+  if (parts < 1) parts = 1;
+  // The block column of stored position p: the j with ccol[j] - base <= p < ccol[j + 1] - base.
+  auto column_of = [&](long p) {
+    long lo = 0, hi = block_cols - 1;
+    while (lo < hi) {
+      const long mid = lo + (hi - lo + 1) / 2;
+      if ((long)ccol[mid] - base <= p)
+        lo = mid;
+      else
+        hi = mid - 1;
+    }
+    return lo;
+  };
+  auto place = [&](long p0, long p1, I* next) {
+    if (p0 >= p1) return;
+    long j = column_of(p0);
+    for (long p = p0; p < p1; ++p) {
+      while ((long)ccol[j + 1] - base <= p) ++j;
       const I at = next[(size_t)row[p]]++;
       col[(size_t)at] = (I)j;
       perm[(size_t)at] = (I)p;
     }
+  };
+  if (parts == 1) {
+    for (long p = 0; p < blocks; ++p) ++crow[(size_t)row[p] + 1];
+    for (long i = 0; i < block_rows; ++i) crow[i + 1] += crow[i];
+    std::vector<I> next(crow.begin(), crow.end() - 1);
+    place(0, blocks, next.data());
+    return;
+  }
+  std::vector<I> counts((size_t)parts * per_thread, 0);
+  auto range = [&](int t, long& p0, long& p1) {
+    p0 = blocks / parts * t + std::min<long>(t, blocks % parts);
+    p1 = p0 + blocks / parts + (t < blocks % parts ? 1 : 0);
+  };
+#pragma omp parallel num_threads(parts)
+  {
+    const int t = omp_get_thread_num();
+    long p0, p1;
+    range(t, p0, p1);
+    I* count = counts.data() + (size_t)t * per_thread;
+    for (long p = p0; p < p1; ++p) ++count[(size_t)row[p]];
+#pragma omp barrier
+#pragma omp single
+    {
+      // Block row i's start, then each thread's first slot in it, in thread order.
+      long start = 0;
+      for (long i = 0; i < block_rows; ++i) {
+        crow[(size_t)i] = (I)start;
+        for (int u = 0; u < parts; ++u) {
+          I& c = counts[(size_t)u * per_thread + (size_t)i];
+          const I n = c;
+          c = (I)start;
+          start += (long)n;
+        }
+      }
+      crow[(size_t)block_rows] = (I)start;
+    }
+    place(p0, p1, count);
+  }
 }
 
 // C = A @ B for A in BSR (Permuted = false) or read through bsc_block_rows (Permuted =
-// true). B: cols x k row-major (ldb), C: rows x k row-major (ldc), overwritten.
+// true). B: cols x k row-major (ldb). C: rows x k row-major (ldc), or, with transposed_c,
+// C's transpose, k x rows row-major (ldc). Overwritten.
 template <typename T, typename I>
 void bsr_matmul(const I* crow, const I* col, const I* perm, const T* values, long block_rows,
                 int br, int bc, bool column_inner, const T* B, long ldb, long k, T* C, long ldc,
-                int nthreads) {
-  if (perm == nullptr) {
-    if (column_inner)
-      matmul_dispatch<T, I, true, false>(crow, col, perm, values, block_rows, br, bc, B, ldb, k,
-                                         C, ldc, nthreads);
+                bool transposed_c, int nthreads) {
+  auto run = [&](auto column, auto permuted, auto transposed) {
+    matmul_dispatch<T, I, decltype(column)::value, decltype(permuted)::value,
+                    decltype(transposed)::value>(crow, col, perm, values, block_rows, br, bc, B,
+                                                 ldb, k, C, ldc, nthreads);
+  };
+  auto with_transposed = [&](auto column, auto permuted) {
+    if (transposed_c)
+      run(column, permuted, std::true_type{});
     else
-      matmul_dispatch<T, I, false, false>(crow, col, perm, values, block_rows, br, bc, B, ldb, k,
-                                          C, ldc, nthreads);
-  } else {
-    if (column_inner)
-      matmul_dispatch<T, I, true, true>(crow, col, perm, values, block_rows, br, bc, B, ldb, k,
-                                        C, ldc, nthreads);
+      run(column, permuted, std::false_type{});
+  };
+  auto with_permuted = [&](auto column) {
+    if (perm != nullptr)
+      with_transposed(column, std::true_type{});
     else
-      matmul_dispatch<T, I, false, true>(crow, col, perm, values, block_rows, br, bc, B, ldb, k,
-                                         C, ldc, nthreads);
-  }
+      with_transposed(column, std::false_type{});
+  };
+  if (column_inner)
+    with_permuted(std::true_type{});
+  else
+    with_permuted(std::false_type{});
 }
 
 // y = A @ x, as bsr_matmul with one column.

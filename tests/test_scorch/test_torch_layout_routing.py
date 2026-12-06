@@ -273,13 +273,13 @@ def test_csc_of_another_rank_is_refused_by_code(kind):
 
 
 # --------------------------------------------------------------------------- #
-# Pairs with no COO or CSR operand: torch's product, except a block matrix times a
-# strided vector or matrix, which scorch_blocked computes
+# Pairs with no COO or CSR operand: torch's product, except a block matrix and a
+# strided vector or matrix, in either order, which scorch_blocked computes
 # --------------------------------------------------------------------------- #
 
 SCORCH_BLOCK_PAIRS = [
     (left, right) for left in ("bsr", "bsc") for right in ("dense", "vector")
-]
+] + [(left, right) for left in ("dense", "vector") for right in ("bsr", "bsc")]
 TORCH_PAIRS = [
     (left, right)
     for left in ("dense", "vector", "csc", "csc32", "bsr", "bsc")
@@ -292,7 +292,7 @@ TORCH_PAIRS = [
 
 @pytest.mark.parametrize("left,right", SCORCH_BLOCK_PAIRS, ids=lambda p: str(p))
 @pytest.mark.parametrize("dtype", DTYPES)
-def test_a_block_matrix_times_a_strided_operand_is_scorchs(
+def test_a_block_matrix_and_a_strided_operand_are_scorchs(
     left, right, dtype, matmul_calls
 ):
     """scorch_blocked computes it from the operands' arrays, where torch without MKL

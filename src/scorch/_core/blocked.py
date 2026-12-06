@@ -553,20 +553,25 @@ def to_torch_block(
 # The value dtypes scorch_blocked's kernels compute in.
 KERNEL_DTYPES = (torch.float32, torch.float64)
 
-# scorch_blocked's block_matmul and scorch_ops's thread_ceiling, once block_product
-# has loaded them.
+# scorch_blocked's block_matmul and dense_block_matmul and scorch_ops's thread_ceiling,
+# once a product has loaded them.
 _block_matmul: Optional[Callable[..., torch.Tensor]] = None
+_dense_block_matmul: Optional[Callable[..., torch.Tensor]] = None
 _thread_ceiling: Optional[Callable[[], int]] = None
 
 
-def _kernels() -> Tuple[Callable[..., torch.Tensor], Callable[[], int]]:
-    global _block_matmul, _thread_ceiling
-    if _block_matmul is None or _thread_ceiling is None:
+def _kernels() -> (
+    Tuple[Callable[..., torch.Tensor], Callable[..., torch.Tensor], Callable[[], int]]
+):
+    global _block_matmul, _dense_block_matmul, _thread_ceiling
+    if _block_matmul is None or _dense_block_matmul is None or _thread_ceiling is None:
         from . import _native
 
-        _block_matmul = _native.load_blocked().block_matmul
+        module = _native.load_blocked()
+        _block_matmul = module.block_matmul
+        _dense_block_matmul = module.dense_block_matmul
         _thread_ceiling = _native.load().thread_ceiling
-    return _block_matmul, _thread_ceiling
+    return _block_matmul, _dense_block_matmul, _thread_ceiling
 
 
 def block_product(
@@ -584,7 +589,7 @@ def block_product(
     by scorch_blocked's kernel (bsr.h), reading the arrays where they are; ``dense`` is a
     strided vector or matrix of A's dtype (KERNEL_DTYPES) with ``shape[1]`` rows. Returns
     a new strided tensor."""
-    block_matmul, thread_ceiling = _kernels()
+    block_matmul, _, thread_ceiling = _kernels()
     if compressed.dtype != indices.dtype:
         compressed, indices = compressed.long(), indices.long()
     return block_matmul(
@@ -599,31 +604,81 @@ def block_product(
     )
 
 
-def torch_block_product(a: torch.Tensor, b: torch.Tensor) -> Optional[torch.Tensor]:
-    """``a @ b`` for a torch BSR or BSC matrix ``a`` (no batch or dense dimensions) and a
-    strided vector or matrix ``b`` of its dtype, by :func:`block_product`; ``None`` when
-    the kernel does not take the call (another layout, dtype or device, a shape torch
-    refuses, or a gradient to record), for the caller's other routes to answer."""
-    layout = a.layout
+def dense_block_product(
+    dense: torch.Tensor,
+    compressed: torch.Tensor,
+    indices: torch.Tensor,
+    blocks: torch.Tensor,
+    shape: Tuple[int, int],
+    by_columns: bool,
+) -> torch.Tensor:
+    """``dense @ A`` for A as :func:`block_product` takes it and a strided vector or
+    matrix ``dense`` of A's dtype with ``shape[0]`` entries in its last dimension.
+    Computed by scorch_blocked as ``(A^T @ dense^T)^T`` from A's own arrays. Returns a
+    new strided tensor."""
+    _, dense_block_matmul, thread_ceiling = _kernels()
+    if compressed.dtype != indices.dtype:
+        compressed, indices = compressed.long(), indices.long()
+    return dense_block_matmul(
+        dense,
+        compressed,
+        indices,
+        blocks,
+        int(shape[0]),
+        int(shape[1]),
+        by_columns,
+        thread_ceiling(),
+    )
+
+
+def _torch_block_arrays_of(
+    x: torch.Tensor,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor, bool]]:
+    """(compressed, indices, by_columns) of a torch BSR or BSC matrix with no batch or
+    dense dimensions on the CPU, of a dtype the kernels compute in; None otherwise."""
+    layout = x.layout
     if layout is torch.sparse_bsr:
-        compressed, indices, by_columns = a.crow_indices(), a.col_indices(), False
+        arrays = (x.crow_indices(), x.col_indices(), False)
     elif layout is torch.sparse_bsc:
-        compressed, indices, by_columns = a.ccol_indices(), a.row_indices(), True
+        arrays = (x.ccol_indices(), x.row_indices(), True)
     else:
         return None
     if (
-        b.layout is not torch.strided
-        or b.dim() not in (1, 2)
-        or a.dim() != 2
-        or a.dense_dim() != 0
-        or a.dtype is not b.dtype
-        or a.dtype not in KERNEL_DTYPES
-        or a.device.type != "cpu"
-        or b.device.type != "cpu"
-        or b.shape[0] != a.shape[1]
-        or (torch.is_grad_enabled() and (a.requires_grad or b.requires_grad))
+        x.dim() != 2
+        or x.dense_dim() != 0
+        or x.dtype not in KERNEL_DTYPES
+        or x.device.type != "cpu"
     ):
         return None
-    return block_product(
-        compressed, indices, a.values(), (a.shape[0], a.shape[1]), by_columns, b
-    )
+    return arrays
+
+
+def torch_block_product(a: torch.Tensor, b: torch.Tensor) -> Optional[torch.Tensor]:
+    """``a @ b`` for a torch BSR or BSC matrix (no batch or dense dimensions) and a
+    strided vector or matrix of its dtype, in either order, by :func:`block_product` or
+    :func:`dense_block_product`; ``None`` when the kernels do not take the call (another
+    layout, dtype or device, a shape torch refuses, or a gradient to record), for the
+    caller's other routes to answer."""
+    if torch.is_grad_enabled() and (a.requires_grad or b.requires_grad):
+        return None
+    if b.layout is torch.strided and b.dim() in (1, 2):
+        arrays = _torch_block_arrays_of(a)
+        if arrays is None or a.dtype is not b.dtype or b.shape[0] != a.shape[1]:
+            return None
+        if b.device.type != "cpu":
+            return None
+        compressed, indices, by_columns = arrays
+        return block_product(
+            compressed, indices, a.values(), (a.shape[0], a.shape[1]), by_columns, b
+        )
+    if a.layout is torch.strided and a.dim() in (1, 2):
+        arrays = _torch_block_arrays_of(b)
+        if arrays is None or a.dtype is not b.dtype or a.shape[-1] != b.shape[0]:
+            return None
+        if a.device.type != "cpu":
+            return None
+        compressed, indices, by_columns = arrays
+        return dense_block_product(
+            a, compressed, indices, b.values(), (b.shape[0], b.shape[1]), by_columns
+        )
+    return None

@@ -3298,25 +3298,27 @@ def _torch_tensors_product(
     return torch.matmul(a, b)
 
 
-def _blocked_kernel_product(
-    a: Any, b: Any, kwargs: Dict[str, Any]
-) -> Optional[torch.Tensor]:
-    """``a @ b`` by scorch_blocked's kernel (``blocked.block_product``) for the plain
-    call (no keywords) when ``a`` is a blocked STensor stored in one of PyTorch's block
-    layouts with no batch or dense dimensions (``blocked.torch_block_arrays``) and ``b``
-    a dense vector or matrix of its dtype (a strided torch tensor, or an unblocked dense
-    STensor); a strided torch tensor, as the route through the unblocked counterpart
-    returns. ``None`` for every other call, and for one with a gradient to record, which
-    that route answers."""
-    if kwargs or type(a) is not STensor:
-        return None
-    if type(b) is STensor:
-        if b._metadata.layout.format._level_map is not None or not b.format.is_dense():
+def _dense_operand(x: Any) -> Optional[torch.Tensor]:
+    """A strided torch tensor for a strided tensor or an unblocked dense STensor; None
+    for anything else."""
+    if type(x) is STensor:
+        if x._metadata.layout.format._level_map is not None or not x.format.is_dense():
             return None
-        b = b.to_torch(layout=torch.strided)
-    elif not isinstance(b, torch.Tensor) or b.layout is not _STRIDED:
+        return x.to_torch(layout=torch.strided)
+    if isinstance(x, torch.Tensor) and x.layout is _STRIDED:
+        return x
+    return None
+
+
+def _kernel_block_arrays(
+    x: Any,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Tuple[int, int], bool]]:
+    """(compressed, indices, blocks, shape, by_columns) of a blocked STensor stored in one
+    of PyTorch's block layouts with no batch or dense dimensions, of a dtype
+    scorch_blocked computes in (``blocked.torch_block_arrays``); None otherwise."""
+    if type(x) is not STensor:
         return None
-    storage = a._storage
+    storage = x._storage
     arrays = _blocked.torch_block_arrays(storage.layout, storage._mode_indices)
     if arrays is None:
         return None
@@ -3327,32 +3329,65 @@ def _blocked_kernel_product(
         count,
     ) = arrays
     values = storage._value
-    dtype = values.dtype
     if (
         batch_dim
         or dense_dim
-        or b.dim() not in (1, 2)
-        or dtype is not b.dtype
-        or a.dtype is not dtype
-        or dtype not in _blocked.KERNEL_DTYPES
-        or b.device.type != "cpu"
-        or (torch.is_grad_enabled() and (a.requires_grad or b.requires_grad))
+        or x.dtype is not values.dtype
+        or values.dtype not in _blocked.KERNEL_DTYPES
     ):
-        return None
-    rows, cols = (int(n) for n in a.logical_shape)
-    if b.shape[0] != cols:
         return None
     if inner == "row":
         blocks = values.view(count, br, bc)
     else:
         blocks = values.view(count, bc, br).transpose(1, 2)
-    return _blocked.block_product(
+    rows, cols = (int(n) for n in x.logical_shape)
+    return (
         positions,
         coordinates,
         blocks,
         (rows, cols),
         torch_layout is torch.sparse_bsc,
-        b,
+    )
+
+
+def _blocked_kernel_product(
+    a: Any, b: Any, kwargs: Dict[str, Any]
+) -> Optional[torch.Tensor]:
+    """``a @ b`` by scorch_blocked's kernels for the plain call (no keywords) of a
+    blocked STensor stored in one of PyTorch's block layouts with no batch or dense
+    dimensions (``_kernel_block_arrays``) and a dense vector or matrix of its dtype (a
+    strided torch tensor, or an unblocked dense STensor), in either order; a strided
+    torch tensor, as the route through the unblocked counterpart returns. ``None`` for
+    every other call, and for one with a gradient to record, which that route
+    answers."""
+    if kwargs:
+        return None
+    if torch.is_grad_enabled() and (
+        _operand_requires_grad(a) or _operand_requires_grad(b)
+    ):
+        return None
+    blocked_left = _kernel_block_arrays(a)
+    if blocked_left is not None:
+        dense = _dense_operand(b)
+        if dense is None or dense.dim() not in (1, 2) or dense.device.type != "cpu":
+            return None
+        compressed, indices, blocks, shape, by_columns = blocked_left
+        if dense.dtype is not blocks.dtype or dense.shape[0] != shape[1]:
+            return None
+        return _blocked.block_product(
+            compressed, indices, blocks, shape, by_columns, dense
+        )
+    blocked_right = _kernel_block_arrays(b)
+    if blocked_right is None:
+        return None
+    dense = _dense_operand(a)
+    if dense is None or dense.dim() not in (1, 2) or dense.device.type != "cpu":
+        return None
+    compressed, indices, blocks, shape, by_columns = blocked_right
+    if dense.dtype is not blocks.dtype or dense.shape[-1] != shape[0]:
+        return None
+    return _blocked.dense_block_product(
+        dense, compressed, indices, blocks, shape, by_columns
     )
 
 
