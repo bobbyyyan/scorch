@@ -250,11 +250,18 @@ def test_a_compiled_scorch_ops_from_elsewhere_is_refused(
     assert stale.__file__ in str(raised.value)
 
 
-def test_sphinx_stand_in_is_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_stand_in_without_a_file_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A module with no file is not the build either, Sphinx's stand-in for a module it
+    was told not to import included: the documentation build compiles scorch_ops."""
+
     stand_in = types.ModuleType("scorch_ops")
     stand_in.__sphinx_mock__ = True  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "scorch_ops", stand_in)
-    _native.ensure_loaded()
+    with pytest.raises(ScorchImportError) as raised:
+        _native.ensure_loaded()
+    assert defect_code(raised.value) == "native_extension_shadowed"
     assert sys.modules["scorch_ops"] is stand_in
 
 

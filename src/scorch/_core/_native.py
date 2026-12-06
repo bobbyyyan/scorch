@@ -900,8 +900,6 @@ def ensure_loaded() -> None:
       ``load`` and puts the compiled module in its own place;
     * the same file still running, when ``import scorch_ops`` came before
       ``import scorch``: ``load`` is called here;
-    * Sphinx's stand-in for a module it was told not to import (``autodoc_mock_imports``),
-      which is kept, so documentation builds without a compiler;
     * the module ``load`` returns, loaded by an earlier run of this module (after
       ``importlib.reload`` or a fresh ``import scorch``), which is taken over;
     * anything else, a compiled scorch_ops left over from an install that compiled it
@@ -916,7 +914,7 @@ def ensure_loaded() -> None:
             raise
         load()  # the scorch package was copied without scorch_ops.py
         return
-    if module is _module or getattr(module, "__sphinx_mock__", False):
+    if module is _module:
         return
     if getattr(module, "_SCORCH_OPS_SHIM", False):
         load()
