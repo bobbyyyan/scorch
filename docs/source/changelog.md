@@ -60,6 +60,12 @@ Scorch is at version **0.1.0**. The API can change between releases.
   `scorch::<kernel>` in the profiler's trace; before, only the PyTorch operations
   around it appeared. With no profiler running, they cost a kernel call one flag
   read.
+- **`scorch.timing()` and `torch.profiler` see PyTorch's sparse `+`, `-` and
+  `to_dense()`.** The kernels Scorch serves them with live in a second native module,
+  which recorded nothing: they are now recorded by name (`coo_sum`, `compressed_sum`,
+  `dense_sparse_sum`, `accumulate`, `coo_to_dense`) and are `scorch::<kernel>` profiler
+  events, and a call Scorch hands to PyTorch's own kernel is recorded with kind
+  `"torch"`.
 - **`scorch.sparse_attention` and `scorch.sparse_softmax_csr` are differentiable.**
   Their float32 kernels used to return a tensor with no gradient function, so a model
   trained through them got no gradient for any layer below them, and no error.

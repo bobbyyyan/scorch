@@ -10,6 +10,10 @@ keeps its derivative.  Contexts nest, are per thread, and close when their block
 
 The same kernel entries put an event named ``scorch::<kernel>`` in ``torch.profiler``'s trace
 while it records, with or without a timing context, and change nothing about the call.
+
+PyTorch's own ``+``, ``-`` and COO ``to_dense()`` of sparse tensors, which Scorch serves from a
+second extension module (``scorch_torch_sparse``), record and give events the same way, through
+the timing state of ``scorch_ops``.
 """
 
 from __future__ import annotations
@@ -591,7 +595,192 @@ def test_the_attention_kernels_and_their_gradients_are_profiler_events() -> None
         assert f"scorch::{name}" in events, events
 
 
-# 6. time_dict= is gone.
+# 6. torch's own + and - of sparse tensors, and COO to_dense, served by Scorch
+#    (scorch_torch_sparse, a second extension module, through scorch_ops.timing_api).
+
+
+def _coo(seed: int) -> torch.Tensor:
+    return _csr(seed=seed).to_torch().to_sparse()
+
+
+def _coo_with_strided_values(seed: int) -> torch.Tensor:
+    """A COO tensor whose values are not contiguous: torch's kernel concatenates such
+    operands instead of merging them, so Scorch hands the sum to it."""
+
+    a = _coo(seed)
+    values = torch.stack([a._values(), a._values()], dim=1)[:, 0]
+    assert not values.is_contiguous()
+    return torch.sparse_coo_tensor(a._indices(), values, a.shape)
+
+
+def _in_place(target: torch.Tensor, other: torch.Tensor, negate: bool = False):
+    """``target += other`` (``-=``) on a copy made before the call, which returns it."""
+
+    copy = target.clone()
+    return lambda: copy.sub_(other) if negate else copy.add_(other)
+
+
+# Each case: the call, built from operands made before it, and the records it makes.
+TORCH_SPARSE_CALLS: Dict[str, Callable[[], tuple]] = {
+    "coo + coo": lambda: (
+        lambda a=_coo(3), b=_coo(4): a + b,
+        [("prebuilt", "coo_sum")],
+    ),
+    "coo - coo": lambda: (
+        lambda a=_coo(3), b=_coo(4): a - b,
+        [("prebuilt", "coo_sum")],
+    ),
+    "coo += coo": lambda: (_in_place(_coo(3), _coo(4)), [("prebuilt", "coo_sum")]),
+    "csr + csr": lambda: (
+        lambda a=_torch_csr(9, 7, 3), b=_torch_csr(9, 7, 4): a + b,
+        [("prebuilt", "compressed_sum")],
+    ),
+    "csc -= csc": lambda: (
+        _in_place(_coo(3).to_sparse_csc(), _coo(4).to_sparse_csc(), negate=True),
+        [("prebuilt", "compressed_sum")],
+    ),
+    "strided + coo": lambda: (
+        lambda a=_dense(9, 7), b=_coo(4): a + b,
+        [("prebuilt", "dense_sparse_sum")],
+    ),
+    "coo + strided": lambda: (
+        lambda a=_coo(3), b=_dense(9, 7): a + b,
+        [("prebuilt", "dense_sparse_sum")],
+    ),
+    "strided += coo": lambda: (
+        _in_place(_dense(9, 7), _coo(4)),
+        [("prebuilt", "accumulate")],
+    ),
+    "coo to_dense": lambda: (
+        lambda a=_coo(3): a.to_dense(),
+        [("prebuilt", "coo_to_dense")],
+    ),
+    "csr + itself": lambda: (
+        lambda a=_torch_csr(9, 7, 3): a + a,
+        [("torch", "at::native::add_sparse_csr")],
+    ),
+    "coo + coo, values not contiguous": lambda: (
+        lambda a=_coo_with_strided_values(3), b=_coo(4): a + b,
+        [("torch", "at::native::add_sparse")],
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(TORCH_SPARSE_CALLS))
+def test_torch_sparse_sums_record_the_kernel_that_ran(case: str) -> None:
+    """Scorch's kernel by its name (``prebuilt``), or the torch kernel Scorch handed the
+    call to (``torch``): one record a call."""
+
+    call, expected = TORCH_SPARSE_CALLS[case]()
+    t = _timed(call)
+    _check_records(t.records)
+    assert [(r.kind, r.name) for r in t.records] == expected
+
+
+@pytest.mark.parametrize("case", sorted(TORCH_SPARSE_CALLS))
+def test_torch_sparse_sums_are_profiler_events(case: str) -> None:
+    """Scorch's kernels are ``scorch::<kernel>`` events; a call handed to torch's own
+    kernel is torch's event alone."""
+
+    call, expected = TORCH_SPARSE_CALLS[case]()
+    _, events = _profiled(call)
+    assert events == [
+        f"scorch::{name}" for kind, name in expected if kind == "prebuilt"
+    ]
+
+
+@pytest.mark.parametrize("case", sorted(TORCH_SPARSE_CALLS))
+def test_a_timed_torch_sparse_sum_returns_the_untimed_result(case: str) -> None:
+    plain = TORCH_SPARSE_CALLS[case]()[0]()
+    call = TORCH_SPARSE_CALLS[case]()[0]
+    with scorch.timing():
+        timed = call()
+    _same(timed, plain)
+
+
+def test_a_sum_torch_refuses_records_what_scorch_ran_for_it() -> None:
+    """A sparse tensor plus a number: torch's kernel refuses it, so it is not recorded,
+    and Scorch's element-wise sum computes it, recording its own kernels."""
+
+    a = _coo(3)
+    t = _timed(lambda: a + 1.5)
+    _check_records(t.records)
+    assert all(r.kind != "torch" for r in t.records), t.records
+
+
+def test_a_refused_call_through_torchs_kernel_leaves_the_thread_recording() -> None:
+    """torch's COO to_dense of complex32 values adds them into zeros, which reaches
+    Scorch's add_ and torch's kernel below it, and raises: neither records, and the next
+    call on the thread records as before."""
+
+    a = _coo(3)
+    half_complex = torch.sparse_coo_tensor(
+        a._indices(), a._values().to(torch.complex32), a.shape
+    )
+    with scorch.timing() as t:
+        with pytest.raises(Exception):
+            half_complex.to_dense()
+        a.to_dense()
+    assert [(r.kind, r.name) for r in t.records] == [("prebuilt", "coo_to_dense")]
+
+
+def test_a_context_sees_only_its_own_threads_torch_sparse_sums() -> None:
+    """The records go to the thread state of scorch_ops, by the thread that runs the
+    kernel."""
+
+    a, b = _coo(3), _coo(4)
+    ready, done = threading.Event(), threading.Event()
+    seen: List[list] = []
+
+    def other_thread() -> None:
+        with scorch.timing() as mine:
+            ready.set()
+            done.wait()
+            a + b
+        seen.append([(r.kind, r.name) for r in mine.records])
+
+    worker = threading.Thread(target=other_thread)
+    worker.start()
+    ready.wait()
+    with scorch.timing() as t:
+        a - b
+    done.set()
+    worker.join()
+    assert [(r.kind, r.name) for r in t.records] == [("prebuilt", "coo_sum")]
+    assert seen == [[("prebuilt", "coo_sum")]]
+
+
+def test_install_refuses_a_timing_api_of_other_sources(monkeypatch) -> None:
+    """scorch_torch_sparse reads scorch_ops's timing state through the capsule's
+    pointers, so it takes only a capsule of the version and Scope layout it was compiled
+    with; a refusal leaves Scorch's kernels installed."""
+
+    import ctypes
+    from types import SimpleNamespace
+
+    from scorch._core import _native, torch_operators
+    from scorch.exceptions import ScorchImportError
+
+    module = _native.load_torch_sparse()
+    assert torch_operators.installed()
+    name = b"scorch_ops.timing_api"
+    zeros = (ctypes.c_uint64 * 8)()  # version 0
+    new_capsule = ctypes.pythonapi.PyCapsule_New
+    new_capsule.restype = ctypes.py_object
+    new_capsule.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
+    for refused in (None, object(), new_capsule(ctypes.addressof(zeros), name, None)):
+        with pytest.raises(ValueError, match="timing_api"):
+            module.install(torch_operators._route, refused)
+    monkeypatch.setattr(torch_operators, "_compiled", SimpleNamespace())
+    with pytest.raises(ScorchImportError) as raised:
+        torch_operators.install()
+    assert defect_code(raised.value) == "native_timing_api_mismatch"
+    assert torch_operators.installed()
+    t = _timed(lambda: _coo(3) + _coo(4))
+    assert [(r.kind, r.name) for r in t.records][-1] == ("prebuilt", "coo_sum")
+
+
+# 7. time_dict= is gone.
 
 
 def _matmul_with(**kwargs):

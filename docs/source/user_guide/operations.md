@@ -389,9 +389,9 @@ outside the block, so the time is that of the call you make. Each
 
 | `kind` | What ran | `name` | `path` |
 |---|---|---|---|
-| `"prebuilt"` | a kernel compiled into Scorch's native extension | its name, e.g. `spmm_csr_float_v2` | `None` |
+| `"prebuilt"` | a kernel compiled into one of Scorch's native extensions | its name, e.g. `spmm_csr_float_v2` | `None` |
 | `"generated"` | a kernel Scorch's compiler generated | the kernel function's name | the library it was loaded from |
-| `"torch"` | a product Scorch handed to PyTorch (two dense operands, for one) | `torch.matmul` or `torch.einsum` | `None` |
+| `"torch"` | a call Scorch handed to PyTorch (two dense operands, for one) | `torch.matmul`, `torch.einsum`, or a PyTorch kernel such as `at::native::add_sparse` | `None` |
 
 The time is read inside the native entry, before and after the kernel function and
 after the call's arguments are checked, so it leaves out Python dispatch and result
@@ -400,6 +400,13 @@ call is the kernel. The first call of a new shape may run the tiling selector, w
 trial runs are recorded with `candidate=True` and left out of `t.seconds`.
 
 Records are per thread, and blocks nest. A kernel that raises is not recorded.
+
+PyTorch's own `+`, `-` and COO `to_dense()` of sparse tensors, which Scorch serves
+(see [the section above](#pytorchs-sparse-addition-and-subtraction)), are recorded too: Scorch's
+kernel by its name (`coo_sum`, `compressed_sum`, `dense_sparse_sum`, `accumulate`,
+`coo_to_dense`), or, for a call Scorch leaves to PyTorch's kernel, that kernel, with kind
+`"torch"` (`at::native::add_sparse`, for one). A call PyTorch's kernel refuses and Scorch
+computes is recorded by the kernels Scorch runs for it.
 
 The same kernels appear in `torch.profiler`'s trace, with or without a
 `scorch.timing()` block: each is an event named `scorch::<kernel>`, for example

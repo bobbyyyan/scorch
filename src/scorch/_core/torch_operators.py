@@ -45,6 +45,8 @@ from typing import Any, Dict, Iterator, Optional
 
 import torch
 
+import scorch_ops as _compiled  # type: ignore[import-not-found]
+
 from . import elementwise as _elementwise
 from ..exceptions import (
     BroadcastShapeError,
@@ -52,6 +54,7 @@ from ..exceptions import (
     ElementwiseDeviceError,
     ElementwiseLayoutError,
     ElementwiseOperandTypeError,
+    ScorchImportError,
     UnsupportedDtypePromotionError,
 )
 from ._native import load_torch_sparse as _load_module
@@ -106,9 +109,22 @@ def _route(
 
 
 def install() -> None:
-    """Serve torch's ``+`` and ``-`` of sparse tensors with Scorch's kernels."""
+    """Serve torch's ``+`` and ``-`` of sparse tensors with Scorch's kernels.
 
-    _load_module().install(_route)
+    The module records its kernels in ``scorch.timing()`` and gives ``torch.profiler``
+    an event for each through scorch_ops's timing state, which it receives as the capsule
+    ``scorch_ops.timing_api`` (``csrc/kernel_timing_api.h``); it refuses a capsule from a
+    scorch_ops compiled from other sources."""
+
+    module = _load_module()
+    try:
+        module.install(_route, getattr(_compiled, "timing_api", None))
+    except ValueError as refused:
+        raise ScorchImportError(
+            "scorch_torch_sparse and scorch_ops were not compiled from the same sources: "
+            f"{refused}",
+            code="native_timing_api_mismatch",
+        ) from refused
 
 
 def uninstall() -> None:

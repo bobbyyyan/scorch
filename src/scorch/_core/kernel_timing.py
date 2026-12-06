@@ -30,11 +30,12 @@ _TORCH_KIND = KIND_NAMES.index("torch")
 class KernelTime(NamedTuple):
     """One kernel a timed call ran."""
 
-    #: ``"prebuilt"`` (compiled into scorch_ops), ``"generated"`` (by Scorch's compiler)
-    #: or ``"torch"`` (a product Scorch handed to PyTorch).
+    #: ``"prebuilt"`` (compiled into one of Scorch's native extensions),
+    #: ``"generated"`` (by Scorch's compiler) or ``"torch"`` (a call Scorch handed to
+    #: PyTorch).
     kind: str
-    #: The kernel: a prebuilt kernel's name in scorch_ops, a generated kernel's function
-    #: name, or the PyTorch function.
+    #: The kernel: a prebuilt kernel's name, a generated kernel's function name, or the
+    #: PyTorch function.
     name: str
     #: A generated kernel's library, else None.
     path: Optional[str]
@@ -127,6 +128,10 @@ def timing() -> KernelTiming:
       after the call's arguments are converted and validated.
     - A product Scorch hands to PyTorch, such as the product of two dense tensors (kind
       ``"torch"``), timed with ``time.perf_counter_ns``.
+    - PyTorch's own ``+``, ``-`` and COO ``to_dense()`` of sparse tensors, which Scorch
+      serves (:mod:`scorch._core.torch_operators`): Scorch's kernel (kind
+      ``"prebuilt"``, such as ``coo_sum``), or the PyTorch kernel it calls (kind
+      ``"torch"``, such as ``at::native::add_sparse``), timed in native code as above.
     - The kernels the tiling selector runs to compare candidates for a shape it has not
       seen, with ``candidate=True``.  ``seconds`` and ``kernels`` leave them out: the
       call's own kernel is the one that made its result.

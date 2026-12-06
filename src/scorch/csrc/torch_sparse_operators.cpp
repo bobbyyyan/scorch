@@ -39,6 +39,12 @@
 // This is its own extension module, not part of scorch_ops: adding code to scorch_ops would
 // move its kernels in memory, and code placement alone has changed kernel times on one of
 // the timing hosts.
+//
+// scorch.timing() records each kernel this file runs (kind "prebuilt") and each call it hands
+// to torch's own kernel (kind "torch"), and torch's profiler gets a "scorch::<kernel>" event
+// for each of the kernels: through scorch_ops's timing state, which install receives as the
+// capsule scorch_ops.timing_api (kernel_timing_api.h), since this module's own copy of that
+// state is never opened.
 
 #include <torch/extension.h>
 
@@ -70,6 +76,8 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+#include "kernel_timing_api.h"
 
 #if defined(__GNUC__) || defined(__clang__)
 #define SCORCH_TS_INLINE inline __attribute__((always_inline))
@@ -103,6 +111,24 @@ PyObject* route_function = nullptr;
 // Set while the route runs on this thread: a call it makes that torch refuses is not routed
 // again, so the route cannot recurse.
 thread_local bool in_route = false;
+
+// scorch_ops's timing state (kernel_timing_api.h), set by install before any kernel here is
+// registered and never cleared: scorch.timing() records each kernel this file runs, and each
+// call it hands to torch's own kernel, and torch's profiler gets an event for each of the
+// kernels. A call the route serves is recorded by the Scorch functions the route calls.
+std::atomic<const scorch_timing::TimingApi*> timing_api{nullptr};
+
+const scorch_timing::TimingApi& timing() { return *timing_api.load(std::memory_order_relaxed); }
+
+// The scope around one of this file's kernels, and around a call to one of torch's.
+struct Timed : scorch_timing::SharedKernelScope {
+  explicit Timed(const char* kernel)
+      : SharedKernelScope(timing(), scorch_timing::Kind::Prebuilt, kernel) {}
+};
+struct TimedTorch : scorch_timing::SharedScope {
+  explicit TimedTorch(const char* kernel)
+      : SharedScope(timing(), scorch_timing::Kind::Torch, kernel) {}
+};
 
 // --------------------------------------------------------------------------------------------
 // Parallel loops
@@ -1255,9 +1281,14 @@ at::Tensor routed(const char* name, const at::Tensor& self, const at::Tensor& ot
 // Scorch does not compute the call either.
 template <typename Torch>
 at::Tensor torch_or_routed(const char* name, const at::Tensor& self, const at::Tensor& other,
-                           const c10::Scalar& alpha, Torch&& torch_kernel) {
+                           const c10::Scalar& alpha, const char* torch_name,
+                           Torch&& torch_kernel) {
   try {
-    at::Tensor result = torch_kernel();
+    at::Tensor result;
+    {
+      const TimedTorch timed(torch_name);
+      result = torch_kernel();
+    }
     counts.torch_kernel.fetch_add(1, std::memory_order_relaxed);
     return result;
   } catch (const c10::Error&) {
@@ -1325,16 +1356,20 @@ at::Tensor native_sum(const at::Tensor& self, const at::Tensor& other, const c10
   at::Tensor result;
   if (coo_merge_applies(self, other)) {
     if (coo_merge_left_to_torch(self, other, alpha)) return result;
+    const Timed timed("coo_sum");
     result = coo_sum(self, other, alpha);
   } else if (compressed_merge_applies(self, other)) {
     if (compressed_add && compressed_add_left_to_torch(self, other, alpha)) return result;
+    const Timed timed("compressed_sum");
     result = compressed_sum(self, other, alpha);
   } else if (dense_sparse_applies(self, other)) {
     if (strided_sum_left_to_torch(other, at::result_type(self, other), alpha)) return result;
+    const Timed timed("dense_sparse_sum");
     result = dense_sparse_sum(self, other, alpha);
   } else if (dense_sparse_applies(other, self)) {
     // torch's kernel refuses a COO operand first, and multiplies the wrong operand by alpha
     // when a CSR or CSC one is first: Scorch's result, whatever torch's rounding.
+    const Timed timed("dense_sparse_sum");
     result = dense_sparse_sum(self, other, alpha);
   } else {
     return result;
@@ -1346,7 +1381,7 @@ at::Tensor native_sum(const at::Tensor& self, const at::Tensor& other, const c10
 at::Tensor coo_add(const at::Tensor& self, const at::Tensor& other, const c10::Scalar& alpha) {
   at::Tensor result = native_sum(self, other, alpha);
   if (result.defined()) return result;
-  return torch_or_routed("add", self, other, alpha,
+  return torch_or_routed("add", self, other, alpha, "at::native::add_sparse",
                          [&] { return at::native::add_sparse(self, other, alpha); });
 }
 
@@ -1354,7 +1389,7 @@ at::Tensor coo_sub(const at::Tensor& self, const at::Tensor& other, const c10::S
   at::native::sub_check(self, other);
   at::Tensor result = native_sum(self, other, -alpha);
   if (result.defined()) return result;
-  return torch_or_routed("sub", self, other, alpha,
+  return torch_or_routed("sub", self, other, alpha, "at::native::sub_sparse",
                          [&] { return at::native::sub_sparse(self, other, alpha); });
 }
 
@@ -1362,7 +1397,7 @@ at::Tensor compressed_add(const at::Tensor& self, const at::Tensor& other,
                           const c10::Scalar& alpha) {
   at::Tensor result = native_sum(self, other, alpha, /*compressed_add=*/true);
   if (result.defined()) return result;
-  return torch_or_routed("add", self, other, alpha,
+  return torch_or_routed("add", self, other, alpha, "at::native::add_sparse_csr",
                          [&] { return at::native::add_sparse_csr(self, other, alpha); });
 }
 
@@ -1373,9 +1408,11 @@ at::Tensor compressed_sub(const at::Tensor& self, const at::Tensor& other,
   if (result.defined()) return result;
   // torch's kernel for this key is its composite one (a strided TensorIterator, which refuses
   // a compressed operand).
-  return torch_or_routed("sub", self, other, alpha, [&] {
-    return at::compositeexplicitautogradnonfunctional::sub(self, other, alpha);
-  });
+  return torch_or_routed("sub", self, other, alpha,
+                         "at::compositeexplicitautogradnonfunctional::sub", [&] {
+                           return at::compositeexplicitautogradnonfunctional::sub(self, other,
+                                                                                  alpha);
+                         });
 }
 
 // A COO tensor as a strided one. torch's kernel (sparse_to_dense, TensorConversions.cpp, 2.13)
@@ -1389,14 +1426,19 @@ at::Tensor coo_to_dense(const at::Tensor& self, std::optional<at::ScalarType> dt
                         std::optional<bool> masked_grad) {
   if (dtype.has_value() || !self.device().is_cpu() || !native_dtype(self.scalar_type())) {
     counts.torch_kernel.fetch_add(1, std::memory_order_relaxed);
+    const TimedTorch timed("at::native::sparse_to_dense");
     return at::native::sparse_to_dense(self, dtype, masked_grad);
   }
-  at::Tensor result = at::empty(self.sizes(), self.options().layout(c10::kStrided));
-  if (fills_by_blocks(self, result)) {
-    fill_and_accumulate(result, nullptr, self, std::nullopt, c10::Scalar(1));
-  } else {
-    result.zero_();
-    accumulate(result, self, c10::Scalar(1));
+  at::Tensor result;
+  {
+    const Timed timed("coo_to_dense");
+    result = at::empty(self.sizes(), self.options().layout(c10::kStrided));
+    if (fills_by_blocks(self, result)) {
+      fill_and_accumulate(result, nullptr, self, std::nullopt, c10::Scalar(1));
+    } else {
+      result.zero_();
+      accumulate(result, self, c10::Scalar(1));
+    }
   }
   counts.native.fetch_add(1, std::memory_order_relaxed);
   return result;
@@ -1435,7 +1477,7 @@ bool adoptable(const at::Tensor& self, const at::Tensor& result) {
 // result when that has self's shape, layout and dtype.
 template <typename Torch>
 at::Tensor& inplace(at::Tensor& self, const at::Tensor& other, const c10::Scalar& alpha,
-                    bool negate, Torch&& torch_kernel) {
+                    bool negate, const char* torch_name, Torch&& torch_kernel) {
   const c10::Scalar scale = negate ? -alpha : alpha;
   const bool merge =
       (coo_merge_applies(self, other) && !coo_merge_left_to_torch(self, other, scale)) ||
@@ -1447,20 +1489,26 @@ at::Tensor& inplace(at::Tensor& self, const at::Tensor& other, const c10::Scalar
       at::native::alpha_check(self.scalar_type(), alpha);
       return self;
     }
-    return adopt(self, self.layout() == c10::kSparse ? coo_sum(self, other, scale)
-                                                     : compressed_sum(self, other, scale));
+    const bool coo = self.layout() == c10::kSparse;
+    const Timed timed(coo ? "coo_sum" : "compressed_sum");
+    return adopt(self, coo ? coo_sum(self, other, scale) : compressed_sum(self, other, scale));
   }
   if (dense_accumulate_applies(self, other) &&
       !strided_sum_left_to_torch(other, self.scalar_type(), scale)) {
     at::native::alpha_check(self.scalar_type(), alpha);
     counts.native.fetch_add(1, std::memory_order_relaxed);
+    const Timed timed("accumulate");
     accumulate(self, other, scale);
     return self;
   }
   try {
-    at::Tensor& result = torch_kernel();
+    at::Tensor* result;
+    {
+      const TimedTorch timed(torch_name);
+      result = &torch_kernel();
+    }
     counts.torch_kernel.fetch_add(1, std::memory_order_relaxed);
-    return result;
+    return *result;
   } catch (const c10::Error&) {
     const at::Tensor result = routed(negate ? "sub" : "add", self, other, alpha);
     if (!adoptable(self, result)) throw;
@@ -1470,24 +1518,24 @@ at::Tensor& inplace(at::Tensor& self, const at::Tensor& other, const c10::Scalar
 }
 
 at::Tensor& coo_add_(at::Tensor& self, const at::Tensor& other, const c10::Scalar& alpha) {
-  return inplace(self, other, alpha, false,
+  return inplace(self, other, alpha, false, "at::native::add_sparse_",
                  [&]() -> at::Tensor& { return at::native::add_sparse_(self, other, alpha); });
 }
 
 at::Tensor& coo_sub_(at::Tensor& self, const at::Tensor& other, const c10::Scalar& alpha) {
   at::native::sub_check(self, other);
-  return inplace(self, other, alpha, true,
+  return inplace(self, other, alpha, true, "at::native::sub_sparse_",
                  [&]() -> at::Tensor& { return at::native::sub_sparse_(self, other, alpha); });
 }
 
 at::Tensor& compressed_add_(at::Tensor& self, const at::Tensor& other, const c10::Scalar& alpha) {
-  return inplace(self, other, alpha, false,
+  return inplace(self, other, alpha, false, "at::native::add_sparse_csr_",
                  [&]() -> at::Tensor& { return at::native::add_sparse_csr_(self, other, alpha); });
 }
 
 at::Tensor& compressed_sub_(at::Tensor& self, const at::Tensor& other, const c10::Scalar& alpha) {
   at::native::sub_check(self, other);
-  return inplace(self, other, alpha, true,
+  return inplace(self, other, alpha, true, "at::compositeexplicitautogradnonfunctional::sub_",
                  [&]() -> at::Tensor& {
                    return at::compositeexplicitautogradnonfunctional::sub_(self, other, alpha);
                  });
@@ -1502,8 +1550,19 @@ struct Silent : c10::WarningHandler {
   void process(const c10::Warning&) override {}
 };
 
-void install(py::object route) {
+void install(py::object route, py::object timing_capsule) {
   if (!PyCallable_Check(route.ptr())) throw py::type_error("route must be callable");
+  const scorch_timing::TimingApi* api = nullptr;
+  if (PyCapsule_IsValid(timing_capsule.ptr(), scorch_timing::kTimingApiCapsule)) {
+    api = static_cast<const scorch_timing::TimingApi*>(
+        PyCapsule_GetPointer(timing_capsule.ptr(), scorch_timing::kTimingApiCapsule));
+  }
+  if (!scorch_timing::timing_api_matches(api)) {
+    throw py::value_error(
+        "timing_api must be the scorch_ops.timing_api capsule of a scorch_ops compiled from "
+        "the sources this module was compiled from");
+  }
+  timing_api.store(api, std::memory_order_relaxed);
   Py_XSETREF(route_function, route.inc_ref().ptr());
   if (sparse_library != nullptr) return;
   Silent silent;
@@ -1537,10 +1596,11 @@ void uninstall() {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.doc() = "Scorch's kernels for torch's + and - of sparse tensors (scorch._core.torch_operators)";
-  m.def("install", &install, py::arg("route"),
+  m.def("install", &install, py::arg("route"), py::arg("timing_api"),
         "Serve aten::add/sub(_).Tensor for torch's SparseCPU and SparseCsrCPU keys, and "
         "aten::_to_dense for SparseCPU; route is "
-        "called as route(name, self, other, alpha) for a call torch's kernel refuses");
+        "called as route(name, self, other, alpha) for a call torch's kernel refuses, and "
+        "timing_api is scorch_ops.timing_api, through which scorch.timing() records the kernels");
   m.def("uninstall", &uninstall, "Give torch its own kernels back");
   m.def("installed", [] { return sparse_library != nullptr; });
   m.def("counts", [] {

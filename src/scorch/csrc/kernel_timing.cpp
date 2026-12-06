@@ -1,19 +1,44 @@
 // kernel_timing.cpp: the functions scorch.timing (src/scorch/_core/kernel_timing.py) opens
-// and closes a timing context with, over the thread state of kernel_timing.h, and the
-// flag that lets kernel entries ask PyTorch for a profiler event (kernel_profiling.h).
+// and closes a timing context with, over the thread state of kernel_timing.h; the
+// flag that lets kernel entries ask PyTorch for a profiler event (kernel_profiling.h); and
+// the capsule that gives Scorch's other extension modules both (kernel_timing_api.h).
 #include "kernel_timing.h"
 
 #include <pybind11/pybind11.h>
 
 #include "kernel_profiling.h"
+#include "kernel_timing_api.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
 namespace py = pybind11;
+
+namespace {
+
+void shared_scope_open(void* storage, int kind, const char* name, const char* path) noexcept {
+  new (storage) scorch_timing::Scope(static_cast<scorch_timing::Kind>(kind), name, path);
+}
+
+void shared_scope_close(void* storage) noexcept {
+  static_cast<scorch_timing::Scope*>(storage)->~Scope();
+}
+
+const scorch_timing::TimingApi shared_timing_api{
+    scorch_timing::kTimingApiVersion,
+    static_cast<uint32_t>(sizeof(scorch_timing::Scope)),
+    static_cast<uint32_t>(alignof(scorch_timing::Scope)),
+    &scorch_timing::open_contexts,
+    &scorch_timing::profiler_running,
+    &shared_scope_open,
+    &shared_scope_close,
+};
+
+}  // namespace
 
 namespace scorch {
 
@@ -104,6 +129,7 @@ void bind_kernel_timing(py::module_& m) {
       "profiler_running",
       []() { return scorch_timing::profiler_running.load(std::memory_order_relaxed); },
       "Whether kernel entries ask PyTorch for a profiler event");
+  m.attr("timing_api") = py::capsule(&shared_timing_api, scorch_timing::kTimingApiCapsule);
 }
 
 }  // namespace scorch

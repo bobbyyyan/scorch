@@ -42,6 +42,11 @@ class ProfilerEvent {
   ProfilerEvent(const char* name, const char* path) {
     if (C10_UNLIKELY(profiler_running.load(std::memory_order_relaxed))) begin(name, path);
   }
+  // Gated by `running` instead: another extension module passes scorch_ops's flag
+  // (kernel_timing_api.h), since its own copy of profiler_running is never set.
+  ProfilerEvent(const std::atomic<bool>& running, const char* name, const char* path) {
+    if (C10_UNLIKELY(running.load(std::memory_order_relaxed))) begin(name, path);
+  }
   ProfilerEvent(const ProfilerEvent&) = delete;
   ProfilerEvent& operator=(const ProfilerEvent&) = delete;
 
