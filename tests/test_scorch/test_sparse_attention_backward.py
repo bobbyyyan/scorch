@@ -199,6 +199,7 @@ def test_only_requested_gradients_are_computed(
     for name, want in zip("QKV", (ref_dQ, ref_dK, ref_dV)):
         got = tensors[name].grad
         if name in wanted:
+            assert got is not None, name
             torch.testing.assert_close(got.double(), want, atol=1e-3, rtol=1e-3)
         else:
             assert got is None
