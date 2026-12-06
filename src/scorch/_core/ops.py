@@ -4106,7 +4106,11 @@ def sparse_linear_fm(
     weight : STensor or torch.Tensor
         Weight of shape ``(out, in)``, as in ``torch.nn.functional.linear``. A
         ``torch.Tensor`` (dense or CSR) is converted to a CSR ``STensor`` on every
-        call; build the ``STensor`` once to keep the conversion out of a loop.
+        call; build the ``STensor`` once to keep the conversion out of a loop. A
+        ``torch.Tensor`` weight that requires grad gets ``F.linear``'s gradient: a
+        dense ``(out, in)`` tensor with an entry for every position, the zeros the
+        conversion drops included. A CSR ``STensor`` weight gets a CSR ``STensor``
+        gradient over its stored entries.
     bias : torch.Tensor, optional
         Dense bias of shape ``(out,)``, added to each output feature.
     activation : str, optional
@@ -4132,8 +4136,8 @@ def sparse_linear_fm(
     The fused kernel, ``spmm_csr_linear_fused_float``, takes float32 operands. Other
     dtypes, or a build without the kernel, are computed with PyTorch operations.
     :func:`matmul` never calls this kernel. When an operand requires grad, autograd
-    records the call for a CSR weight in row-major order; for any other weight,
-    asking for a gradient raises an error.
+    records the call for a torch weight and for a CSR ``STensor`` weight in row-major
+    order; for any other weight, asking for a gradient raises an error.
 
     Examples
     --------
@@ -4152,8 +4156,13 @@ def sparse_linear_fm(
     """
     import scorch_ops as _native
 
+    # A torch weight is converted detached: the layer is linear in every entry of it,
+    # so its derivative is F.linear's dense one (autograd.linear_fm), not the
+    # conversion's, which reaches only the entries the conversion stores.
+    torch_weight: Optional[torch.Tensor] = None
     if isinstance(weight, torch.Tensor) and not isinstance(weight, STensor):
-        weight = STensor.from_csr(weight.to_sparse_csr(), "weight")
+        torch_weight = weight
+        weight = STensor.from_csr(weight.detach().to_sparse_csr(), "weight")
     act = _ACT_CODES.get(activation, None)
     if act is None:
         raise ValueError(f"unsupported activation {activation!r}")
@@ -4183,10 +4192,13 @@ def sparse_linear_fm(
         # Fallback (kernel unavailable / unsupported dtype): dense reference in
         # feature-major layout so the op still produces the right result.  Torch
         # operations throughout, so torch records its gradient: ``to_torch`` and
-        # ``values`` read the tensor autograd tracks for an STensor's values.
-        w_dense = weight.to_torch()
+        # ``values`` read the tensor autograd tracks for an STensor's values, and a
+        # torch weight enters as F.linear takes it, with F.linear's gradient.
         x_dense = x_vals.reshape(in_dim, batch)
-        y = torch.matmul(w_dense, x_dense)
+        if torch_weight is not None:
+            y = torch.nn.functional.linear(x_dense.t(), torch_weight).t()
+        else:
+            y = torch.matmul(weight.to_torch(), x_dense)
         if bias is not None:
             # In the product's dtype, so the result keeps the operands' dtype (float64;
             # float16 and bfloat16 weights are refused earlier), as F.linear's does.
@@ -4218,16 +4230,17 @@ def sparse_linear_fm(
 
     # autograd.wanted_by_any written out, as _einsum_compiler_path has it: a call through
     # which no gradient is wanted makes no call into autograd.py.
+    grad_operands = (x_fm, weight if torch_weight is None else torch_weight, bias)
     grad_wanted = False
     if torch.is_grad_enabled():
-        for operand in (x_fm, weight, bias):
+        for operand in grad_operands:
             if (isinstance(operand, torch.Tensor) and operand.requires_grad) or (
                 type(operand) is STensor and operand._metadata.requires_grad
             ):
                 grad_wanted = True
                 break
     if not grad_wanted and _fwad._current_level >= 0:
-        grad_wanted = _autograd.wanted_by_any((x_fm, weight, bias))
+        grad_wanted = _autograd.wanted_by_any(grad_operands)
     if grad_wanted:
 
         def kernel(
@@ -4254,7 +4267,7 @@ def sparse_linear_fm(
         # Recorded by autograd.linear_fm on the same kernel, so the layer returns the
         # same values whether or not a gradient is wanted through it.
         return _autograd.linear_fm(
-            weight, x_vals.reshape(in_dim, batch), bias_t, act, kernel
+            weight, x_vals.reshape(in_dim, batch), bias_t, act, kernel, torch_weight
         )
 
     result_cpp = fn(

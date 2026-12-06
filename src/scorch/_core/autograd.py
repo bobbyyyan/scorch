@@ -1675,6 +1675,87 @@ class _SparseLinearFM(torch.autograd.Function):
         return (dz if slope is None else dz * slope).contiguous()
 
 
+class _TorchWeightLinearFM(torch.autograd.Function):
+    """``act(W @ x + bias[:, None])`` for a torch tensor ``W``, dense or sparse, computed
+    by the fused kernel on ``W``'s nonzero entries (``values``, the CSR values of ``W``
+    detached) and recorded with ``torch.nn.functional.linear``'s derivative.
+
+    The layer is linear in every entry of ``W``, the zeros the conversion to CSR drops
+    included, so ``W``'s gradient is the dense ``dz @ x^T`` that ``F.linear`` gives a
+    dense or a sparse weight: a strided ``[out, in]`` tensor. ``x``'s gradient is the
+    sparse product ``W^T @ dz`` and the bias's is ``dz`` summed over the batch, as in
+    :class:`_SparseLinearFM`. Under grad mode (a backward building its own graph) every
+    piece is a torch operation on ``W`` itself: ``x``'s gradient depends on every entry
+    of ``W``, zeros included, which the stored values do not carry. So the layer is
+    closed under differentiation with ``F.linear``'s derivatives."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        op: _Operand,
+        weight: torch.Tensor,
+        x: torch.Tensor,
+        bias: torch.Tensor,
+        act: int,
+        kernel: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
+        values: torch.Tensor,
+    ) -> torch.Tensor:
+        # Never a view, and the tensor saved is the one returned: see the note above
+        # _in_layout.
+        y = kernel(
+            values.detach(), _plain(x.detach()).reshape(-1), bias.detach()
+        ).detach()
+        ctx.op = op
+        ctx.act = act
+        ctx.x_transposed = _transposed_layout(x)
+        need = ctx.needs_input_grad
+        ctx.save_for_backward(
+            values if need[2] else None,
+            x if need[1] else None,
+            y if act != 0 else None,
+            weight if need[2] else None,
+        )
+        ctx.save_for_forward(values, x, y)
+        return y
+
+    @staticmethod
+    def backward(ctx: Any, g: torch.Tensor):  # type: ignore[override]
+        values, x, y, weight = ctx.saved_tensors
+        slope = None if y is None else _activation_slope(ctx.act, y)
+        dz = g if slope is None else g * slope
+        need = ctx.needs_input_grad
+        gx = None
+        if need[2] and torch.is_grad_enabled():
+            gx = torch.mm(dz.t(), weight).t()
+        elif need[2]:
+            _, gx = _mm_backward(ctx.op, values, x, dz, False, True, ctx.x_transposed)
+        gw = torch.mm(dz, x.t()) if need[1] else None
+        gb = dz.sum(1) if need[3] else None
+        return None, gw, gx, gb, None, None, None
+
+    @staticmethod
+    def jvp(  # type: ignore[override]
+        ctx: Any,
+        _op: Any,
+        dw: Optional[torch.Tensor],
+        dx: Optional[torch.Tensor],
+        db: Optional[torch.Tensor],
+        _act: Any,
+        _kernel: Any,
+        _values: Any,
+    ):
+        values, x, y = ctx.saved_tensors
+        dz = _add(
+            torch.mm(dw, x) if dw is not None else None,
+            ctx.op.mm(values, dx) if dx is not None else None,
+        )
+        if db is not None:
+            dz = db[:, None].expand_as(y) if dz is None else dz + db[:, None]
+        assert dz is not None  # forward AD asks for this only with some tangent
+        slope = _activation_slope(ctx.act, y)
+        return (dz if slope is None else dz * slope).contiguous()
+
+
 _LINEAR_FM_DIFFERENTIABLE = (
     "its derivative is recorded for a CSR weight (an STensor stored dense-compressed "
     "in mode order [0, 1], or a torch tensor, which sparse_linear_fm converts to one)"
@@ -1687,6 +1768,7 @@ def linear_fm(
     bias: torch.Tensor,
     act: int,
     kernel: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
+    torch_weight: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """``ops.sparse_linear_fm`` recorded for autograd: ``kernel(values, x, bias)`` -- the
     layer's own fused call -- as :class:`_SparseLinearFM`, with ``weight``'s values
@@ -1697,10 +1779,21 @@ def linear_fm(
     operand ``direct`` products run on -- the product's derivative is that matrix's.
     Any other weight is computed by the same call without autograd and given a node
     that raises ``sparse_linear_derivative_unsupported`` when a gradient is asked of
-    it, so the layer returns the same values in every grad mode."""
+    it, so the layer returns the same values in every grad mode.
+
+    ``torch_weight`` is the torch tensor the caller passed when ``weight`` is its CSR
+    conversion: its derivative is ``F.linear``'s, recorded by
+    :class:`_TorchWeightLinearFM`."""
     held = _stensor_operand(weight)
     if held is not None and held[0].direct:
         op, values = held
+        if torch_weight is not None:
+            return cast(
+                torch.Tensor,
+                _TorchWeightLinearFM.apply(
+                    op, torch_weight, x, bias, act, kernel, values
+                ),
+            )
         # As _differentiable reads it.
         if weight._metadata.requires_grad:
             values = weight.__dict__.get(AUTOGRAD_VALUES, values)

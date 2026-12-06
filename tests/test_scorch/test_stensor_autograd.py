@@ -653,6 +653,9 @@ def test_sparse_linear_fm_float64_gradcheck(activation):
 
 
 def test_sparse_linear_with_a_dense_parameter_weight():
+    """A torch weight gets F.linear's gradient, every entry included: the layer is
+    linear in the zeros the conversion to CSR drops too (torch's semantics, as for a
+    torch sparse operand of matmul). An STensor weight keeps the stored-entries one."""
     dense = _dense((6, 5), seed=62, dtype=torch.float32)
     w = torch.nn.Parameter(dense.clone())
     x = torch.rand(4, 5, dtype=torch.float32, requires_grad=True)
@@ -660,11 +663,10 @@ def test_sparse_linear_with_a_dense_parameter_weight():
     out.sum().backward()
     w64 = dense.to(F64).requires_grad_()
     x64 = x.detach().to(F64).requires_grad_()
-    torch.relu(x64 @ (w64 * (dense != 0).to(F64)).T).sum().backward()
+    torch.relu(torch.nn.functional.linear(x64, w64)).sum().backward()
+    assert bool((w64.grad[dense == 0] != 0).any())
     torch.testing.assert_close(x.grad.to(F64), x64.grad, rtol=1e-4, atol=1e-5)
-    torch.testing.assert_close(
-        w.grad.to(F64), w64.grad * (dense != 0).to(F64), rtol=1e-4, atol=1e-5
-    )
+    torch.testing.assert_close(w.grad.to(F64), w64.grad, rtol=1e-4, atol=1e-5)
 
 
 def test_sparse_linear_fm_refuses_the_derivative_of_a_csc_weight():

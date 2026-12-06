@@ -14,6 +14,13 @@ Scorch is at version **0.1.0**. The API can change between releases.
   `scorch.sparse_attention` raise `ScorchValueError` (code `scale_invalid`) for a NaN
   or infinite `scale`, or one outside float32's range. The native check was compiled
   away by `-ffast-math`, so a NaN `scale` returned NaN everywhere.
+- **A `torch.Tensor` weight of `scorch.sparse_linear` and `scorch.sparse_linear_fm`
+  gets `F.linear`'s gradient.** The weight is converted to CSR on every call, and the
+  conversion's derivative reached only the entries it stores: every zero of a dense
+  weight got a zero gradient, and a CSR weight got a CSR gradient. The layer is linear
+  in every entry, so its gradient is now the dense `[out, in]` one `F.linear` gives
+  (PyTorch's semantics, as for a PyTorch sparse operand of `scorch.matmul`). An
+  `STensor` weight keeps its gradient over its stored entries.
 - **Element-wise arithmetic on `STensor`s with PyTorch's broadcasting.** `+`, `-`, `*`,
   `/`, `//`, unary `-`, and the methods `add`, `sub`, `mul`, `div` and their in-place
   forms take an `STensor`, a dense or sparse `torch.Tensor` or a number, with PyTorch's

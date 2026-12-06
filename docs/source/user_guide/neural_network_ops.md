@@ -104,8 +104,12 @@ With `activation=None` the result matches `x @ W_dense.T + b`, and with
 `"sigmoid"` it matches `torch.sigmoid(x @ W_dense.T + b)`, at the same
 tolerance.
 
-Gradients flow to `x`, to `bias`, and to a CSR weight that requires grad, whose
-gradient is a CSR `STensor` with the same stored entries:
+Gradients flow to `x`, to `bias`, and to a weight that requires grad. A CSR
+`STensor` weight gets a CSR `STensor` gradient with the same stored entries. A
+`torch.Tensor` weight, dense or CSR, gets the gradient `F.linear` gives it: a dense
+`[out, in]` tensor with an entry for every position, including the zeros the
+conversion to CSR drops, since the layer is linear in those too. To train only the
+stored entries of a pruned weight, pass it as an `STensor`.
 
 ```python
 x = torch.rand(batch, in_f, requires_grad=True)
