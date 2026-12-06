@@ -130,8 +130,8 @@ loss.backward()                           # X.grad = 2 Aᵀ(A X), computed with 
     <div class="sec-head">
       <h2 class="display" id="cov-title">What PyTorch and Scorch compute on sparse tensors</h2>
       <div>
-        <p>We ran 14 sparse operations in every storage format each library offers and in nine dtypes, through PyTorch’s own functions and through Scorch, and checked each result against the same operation on dense float64 tensors. Of the <span data-cmp="torch-nomkl-total">522</span> combinations PyTorch has a format for, it computes <span data-cmp="torch-nomkl-ok">144</span> when built without MKL (its macOS ARM64 wheel) and <span data-cmp="torch-mkl-ok">168</span> when built with MKL (its Linux x86-64 wheel). Scorch computes <span data-cmp="scorch-ok">384</span> of <span data-cmp="scorch-total">576</span> on both machines: every operation in every format, in each of its six dtypes.</p>
-        <p>Scorch has no float16, bfloat16 or complex values and no blocked formats (BSR, BSC); PyTorch has no DCSR or DCSC.</p>
+        <p>We ran 14 sparse operations in every storage format each library offers and in nine dtypes, through PyTorch’s own functions and through Scorch, and checked each result against the same operation on dense float64 tensors. Of the <span data-cmp="torch-nomkl-total">522</span> combinations PyTorch has a format for, it computes <span data-cmp="torch-nomkl-ok">144</span> when built without MKL (its macOS ARM64 wheel) and <span data-cmp="torch-mkl-ok">168</span> when built with MKL (its Linux x86-64 wheel). Scorch computes <span data-cmp="scorch-ok">576</span> of <span data-cmp="scorch-total">576</span> on both machines: every operation in every format and dtype.</p>
+        <p>Scorch has no blocked formats (BSR, BSC), and PyTorch has no DCSR or DCSC. Scorch computes float16 and bfloat16 in float32 and rounds each result value once.</p>
       </div>
     </div>
     <figure class="cmp" id="cmp">
