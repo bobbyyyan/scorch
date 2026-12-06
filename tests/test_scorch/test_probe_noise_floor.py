@@ -589,7 +589,7 @@ def test_through_scorch_matmul_the_warning_names_the_callers_line():
     a, bst, _baseline_fn = _direct_operands()
     # in_place=False: to_torch's default densifies the STensor itself, and a dense `a`
     # takes ops.matmul's dense x dense route, which never reaches the selector.
-    want = a.to_torch(in_place=False) @ bst.to_torch(in_place=False)
+    want = a.to_torch(layout=torch.strided) @ bst.to_torch(layout=torch.strided)
     assert not a.format.is_dense(), "the operand is dense, so no SpMM reaches the gate"
     with gate_open(level="analytic"), tilej_raises() as raises:
         with runs_each_once(lambda n: [1.0, 0.5, 1.0]):
@@ -603,7 +603,7 @@ def test_through_scorch_matmul_the_warning_names_the_callers_line():
         assert "PlantedFailure" in str(warning.message)
         assert (warning.filename, warning.lineno) == (__file__, line)
         assert set(tiling._decision.values()) == {("v2", None)}
-    got = got if isinstance(got, torch.Tensor) else got.to_torch(in_place=False)
+    got = got if isinstance(got, torch.Tensor) else got.to_torch(layout=torch.strided)
     torch.testing.assert_close(got, want, atol=1e-3, rtol=1e-3)
 
 

@@ -53,14 +53,14 @@ def test_csr_plus_dense_matrix_is_exact():
     left = torch.tensor([[1.0, 0.0], [0.0, 0.0]])
     right = torch.tensor([[0.0, 0.0], [0.0, 5.0]])
     result = operand(left, "A", "ds") + operand(right, "B", "dd")
-    assert result.to_torch().tolist() == [[1.0, 0.0], [0.0, 5.0]]
+    assert result.to_torch(layout=torch.strided).tolist() == [[1.0, 0.0], [0.0, 5.0]]
 
 
 def test_doubly_compressed_plus_dense_matrix_is_exact():
     left = torch.tensor([[1.0, 0.0], [0.0, 0.0]])
     right = torch.tensor([[0.0, 0.0], [0.0, 5.0]])
     result = operand(left, "A", "ss") + operand(right, "B", "dd")
-    assert result.to_torch().tolist() == [[1.0, 0.0], [0.0, 5.0]]
+    assert result.to_torch(layout=torch.strided).tolist() == [[1.0, 0.0], [0.0, 5.0]]
 
 
 @pytest.mark.parametrize("seed", [13])
@@ -90,7 +90,7 @@ def test_every_supported_rank2_addition_matches_torch(seed, shape):
             continue
         checked += 1
         assert torch.allclose(
-            total.to_torch(), expected, atol=1e-5, rtol=1e-5
+            total.to_torch(layout=torch.strided), expected, atol=1e-5, rtol=1e-5
         ), f"{left_fmt} + {right_fmt}"
     assert checked >= 12
 
@@ -118,7 +118,7 @@ def test_ragged_supports_add_exactly(left_fmt, right_fmt):
     right[3, 0] = 4.0
     expected = left + right
     total = operand(left, "A", left_fmt) + operand(right, "B", right_fmt)
-    assert torch.allclose(total.to_torch(), expected, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(total.to_torch(layout=torch.strided), expected, atol=1e-6, rtol=1e-6)
 
 
 def test_empty_and_full_operands_add_exactly():
@@ -126,12 +126,12 @@ def test_empty_and_full_operands_add_exactly():
     full = torch.randn(3, 4)
     for left_fmt, right_fmt in (("ss", "dd"), ("ds", "dd"), ("dd", "ss")):
         assert torch.allclose(
-            (operand(empty, "A", left_fmt) + operand(full, "B", right_fmt)).to_torch(),
+            (operand(empty, "A", left_fmt) + operand(full, "B", right_fmt)).to_torch(layout=torch.strided),
             full,
             atol=1e-6,
         )
         assert torch.allclose(
-            (operand(full, "A", left_fmt) + operand(empty, "B", right_fmt)).to_torch(),
+            (operand(full, "A", left_fmt) + operand(empty, "B", right_fmt)).to_torch(layout=torch.strided),
             full,
             atol=1e-6,
         )
@@ -142,7 +142,7 @@ def test_float64_addition_matches_torch():
     left = ((torch.rand(4, 5) < 0.5) * torch.randn(4, 5)).to(torch.float64)
     right = ((torch.rand(4, 5) < 0.5) * torch.randn(4, 5)).to(torch.float64)
     total = operand(left, "A", "ds") + operand(right, "B", "dd")
-    assert torch.allclose(total.to_torch(), left + right, atol=1e-12, rtol=1e-12)
+    assert torch.allclose(total.to_torch(layout=torch.strided), left + right, atol=1e-12, rtol=1e-12)
 
 
 def test_rank3_addition_matches_torch():
@@ -150,7 +150,7 @@ def test_rank3_addition_matches_torch():
     left = (torch.rand(3, 4, 5) < 0.5) * torch.randn(3, 4, 5)
     right = (torch.rand(3, 4, 5) < 0.5) * torch.randn(3, 4, 5)
     total = operand(left, "A", "dss") + operand(right, "B", "ddd")
-    assert torch.allclose(total.to_torch(), left + right, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(total.to_torch(layout=torch.strided), left + right, atol=1e-6, rtol=1e-6)
 
 
 def _add_cin(left_fmt, right_fmt, result_fmt="dd"):
@@ -282,4 +282,4 @@ def test_public_matmul_is_unaffected():
     left = (torch.rand(4, 5) < 0.5) * torch.randn(4, 5)
     right = (torch.rand(5, 6) < 0.5) * torch.randn(5, 6)
     product = scorch.matmul(operand(left, "A", "ds"), operand(right, "B", "ds"))
-    assert torch.allclose(product.to_torch(), left @ right, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(product.to_torch(layout=torch.strided), left @ right, atol=1e-4, rtol=1e-4)

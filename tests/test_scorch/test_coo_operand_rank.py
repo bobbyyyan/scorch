@@ -42,7 +42,7 @@ def _vector(n, dtype, seed):
 
 def _to_dense(x):
     if isinstance(x, scorch.STensor):
-        return x.to_torch(in_place=False)
+        return x.to_torch(layout=torch.strided)
     if x.layout is not torch.strided:
         return x.to_dense()
     return x

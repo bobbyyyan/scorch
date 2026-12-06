@@ -1917,7 +1917,7 @@ def test_two_overlapping_cold_compilations_return_their_results(
             [len(values[name])],
             STensor.from_torch(values[name]),
             _compile_options=options[name],
-        ).to_torch()
+        ).to_torch(layout=torch.strided)
 
     first = _in_thread("first", lambda: copy("first"), results)
     assert paused.wait(120)
@@ -2053,7 +2053,7 @@ def test_a_preamble_that_looks_beside_the_translation_unit_sees_what_the_build_s
         [3],
         STensor.from_torch(value),
         _compile_options=options,
-    ).to_torch()
+    ).to_torch(layout=torch.strided)
     assert torch.equal(result, value)
     # The build directory keeps the files the build wrote.
     written = any(extensions.rglob(name))
@@ -2122,7 +2122,7 @@ def test_the_probe_runs_the_compiler_as_the_build_does(
         [2],
         STensor.from_torch(value),
         _compile_options=options,
-    ).to_torch()
+    ).to_torch(layout=torch.strided)
     monkeypatch.setattr(utils.subprocess, "run", _RUN)
     assert torch.equal(result, value)
 
@@ -2284,7 +2284,7 @@ result = lower_and_exec_cin(
     STensor.from_torch(values),
     _compile_options=dataclasses.replace(options, build=build),
 )
-print(result.to_torch().item())
+print(result.to_torch(layout=torch.strided).item())
 """
 
 
@@ -2387,7 +2387,7 @@ def test_a_vector_copy_after_a_header_an_alias_outside_ascii_finds_is_installed(
         [3],
         STensor.from_torch(value),
         _compile_options=options,
-    ).to_torch()
+    ).to_torch(layout=torch.strided)
     assert torch.equal(result, value)
     compile_options.clear_build_snapshot_cache()
 

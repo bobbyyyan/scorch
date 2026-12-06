@@ -327,7 +327,7 @@ def _implied(program: H.Program, result, structure) -> Tuple[set, list]:
 
 
 def _values_match(result, reference) -> bool:
-    got = result.to_torch(in_place=False).to(H.DTYPE)
+    got = result.to_torch(layout=torch.strided).to(H.DTYPE)
     scale = max(1.0, float(reference.abs().max())) if reference.numel() else 1.0
     error = float((got - reference).abs().max()) if reference.numel() else 0.0
     return error <= RTOL * scale

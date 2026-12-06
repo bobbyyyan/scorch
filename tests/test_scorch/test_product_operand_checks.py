@@ -147,7 +147,7 @@ def _reference(mistake: str, dense: torch.Tensor, x: torch.Tensor) -> torch.Tens
 
 
 def _as_tensor(result):
-    return result if isinstance(result, torch.Tensor) else result.to_torch(False)
+    return result if isinstance(result, torch.Tensor) else result.to_torch(layout=torch.strided)
 
 
 def _chain(error: BaseException) -> List[BaseException]:
@@ -433,7 +433,7 @@ def test_each_prebuilt_product_refuses_a_mismatch_in_its_kernel(
     # The same operands, made to agree, still multiply correctly.
     good = _prebuilt_pair(product, VALUE_DTYPES[dtype], INDEX_DTYPES[index], COLS, COLS)
     y = _as_tensor(scorch.matmul(*good))
-    expected = good[0].to_torch(False).double() @ _as_tensor(good[1]).double()
+    expected = good[0].to_torch(layout=torch.strided).double() @ _as_tensor(good[1]).double()
     assert torch.equal(y.double(), expected)
 
 

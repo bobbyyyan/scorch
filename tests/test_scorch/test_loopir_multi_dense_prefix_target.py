@@ -339,7 +339,7 @@ def test_compiled_execution_matches_pytorch_and_the_oracle(
     )
     result = out[0] if isinstance(out, tuple) else out
     assert_storage_is_honest(result, result_fmt, shape)
-    assert torch.allclose(result.to_torch(), reference, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(result.to_torch(layout=torch.strided), reference, atol=1e-3, rtol=1e-3)
     oracle_result(kernel, denses, operand_fmts, shape)
 
 
@@ -360,7 +360,7 @@ def test_ragged_and_empty_streams_assemble(result_fmt, shape, kind, arm):
     )
     result = out[0] if isinstance(out, tuple) else out
     assert_storage_is_honest(result, result_fmt, shape)
-    assert torch.allclose(result.to_torch(), denses[0] + denses[1], atol=1e-3)
+    assert torch.allclose(result.to_torch(layout=torch.strided), denses[0] + denses[1], atol=1e-3)
 
 
 @pytest.mark.parametrize("arm", [False, True])
@@ -377,7 +377,7 @@ def test_zero_extents_and_singleton_prefixes(shape, arm):
     )
     result = out[0] if isinstance(out, tuple) else out
     assert_storage_is_honest(result, "dds", shape)
-    assert torch.allclose(result.to_torch(), denses[0] * denses[1], atol=1e-3)
+    assert torch.allclose(result.to_torch(layout=torch.strided), denses[0] * denses[1], atol=1e-3)
 
 
 @pytest.mark.parametrize("arm", [False, True])
@@ -398,7 +398,7 @@ def test_cancellation_keeps_explicit_stored_zeros(arm):
     values = result.storage.value.tolist()
     assert values, "the union must keep the cancelled entries as stored zeros"
     assert all(value == 0.0 for value in values)
-    assert torch.allclose(result.to_torch(), torch.zeros(shape), atol=1e-6)
+    assert torch.allclose(result.to_torch(layout=torch.strided), torch.zeros(shape), atol=1e-6)
 
 
 @pytest.mark.parametrize("arm", [False, True])
@@ -425,7 +425,7 @@ def test_commuted_operands_agree(result_fmt, shape, arm):
     right = commuted[0] if isinstance(commuted, tuple) else commuted
     assert_storage_is_honest(left, result_fmt, shape)
     assert_storage_is_honest(right, result_fmt, shape)
-    assert torch.allclose(left.to_torch(), right.to_torch(), atol=1e-3)
+    assert torch.allclose(left.to_torch(layout=torch.strided), right.to_torch(layout=torch.strided), atol=1e-3)
 
 
 # -- route identity ----------------------------------------------------------
@@ -566,7 +566,7 @@ def test_interleaved_sds_sum_reads_its_dense_level_below_the_union(
         atol=1e-6,
         rtol=1e-6,
     )
-    assert torch.allclose(result.to_torch(), reference, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(result.to_torch(layout=torch.strided), reference, atol=1e-6, rtol=1e-6)
 
 
 def build_copy_into_a_permuted_result():

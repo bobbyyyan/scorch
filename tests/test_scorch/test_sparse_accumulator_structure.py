@@ -709,7 +709,7 @@ def test_keeping_the_declared_structure_reproduces_the_single_pass_bit_for_bit(
     for key in baseline_arrays:
         assert baseline_arrays[key] == kept_arrays[key], key
     assert (
-        kept.to_torch(in_place=False).to(torch.float64) - reference
+        kept.to_torch(layout=torch.strided).to(torch.float64) - reference
     ).abs().max() < 1e-5
 
 

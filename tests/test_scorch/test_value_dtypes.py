@@ -104,7 +104,7 @@ def stored(x, fmt):
 
 def as_torch(result):
     if isinstance(result, STensor):
-        result = result.to_torch()
+        result = result.to_torch(layout=torch.strided)
     if result.layout != torch.strided:
         result = result.to_dense()
     return result

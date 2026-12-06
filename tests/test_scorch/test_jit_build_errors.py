@@ -301,7 +301,7 @@ def test_a_kernel_that_uses_no_packaged_header_builds_whatever_one_holds(
             scorch.from_torch(b, "B").to_sparse("s"),
         )
     assert len(built) == 1 and built[0].packaged_header_lines == ()
-    assert float(result.to_torch()) == pytest.approx(float(a @ b))
+    assert float(result.to_torch(layout=torch.strided)) == pytest.approx(float(a @ b))
 
 
 @pytest.mark.parametrize(

@@ -139,12 +139,12 @@ def test_unsqueeze_and_squeeze_keep_the_values_history():
     tensor = _leaf(stored(dense, "ds", "T"))
     weights = _random((3, 1, 4), 1.0, 3)
     out = tensor.unsqueeze(1)
-    (out.to_torch(in_place=False) * weights).sum().backward()
+    (out.to_torch(layout=torch.strided) * weights).sum().backward()
     torch.testing.assert_close(
         _dense(tensor.grad), weights.squeeze(1) * (dense != 0), **EXACT
     )
     tensor.grad = None
-    (out.squeeze().to_torch(in_place=False) * weights.squeeze(1)).sum().backward()
+    (out.squeeze().to_torch(layout=torch.strided) * weights.squeeze(1)).sum().backward()
     torch.testing.assert_close(
         _dense(tensor.grad), weights.squeeze(1) * (dense != 0), **EXACT
     )
@@ -242,7 +242,7 @@ def test_broadcast_to_takes_the_result_format_and_its_gradient_is_a_sum(result_f
     if result_format is not None:
         assert str(out.format) == result_format
     weights = _random((2, 3, 4), 1.0, 9)
-    (out.to_torch(in_place=False) * weights).sum().backward()
+    (out.to_torch(layout=torch.strided) * weights).sum().backward()
     expected = weights.sum((0, 2)).reshape(3, 1) * (dense != 0)
     torch.testing.assert_close(_dense(tensor.grad), expected, **EXACT)
 

@@ -233,7 +233,7 @@ def test_jit_abi_rejects_noncanonical_coo_order_on_cached_entry():
     left = STensor.from_torch(torch.eye(2)).to_sparse("oo")
     right = STensor.from_torch(torch.diag(torch.tensor([3.0, 4.0]))).to_sparse("oo")
     expected = ops.einsum("ij,ij->ij", left, right, format="oo")
-    assert torch.equal(expected.to_torch(), torch.diag(torch.tensor([3.0, 4.0])))
+    assert torch.equal(expected.to_torch(layout=torch.strided), torch.diag(torch.tensor([3.0, 4.0])))
 
     for coordinate in right.storage._mode_indices:
         coordinate[0].copy_(coordinate[0].flip(0))
@@ -389,4 +389,4 @@ def test_jit_abi_uses_physical_extents_for_rectangular_mode_order():
     # would incorrectly validate level 0 against extent 2.
     sparse = tensor.to_sparse("ds")
 
-    assert torch.equal(sparse.to_torch(), source)
+    assert torch.equal(sparse.to_torch(layout=torch.strided), source)

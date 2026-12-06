@@ -147,7 +147,7 @@ def _forbid_builds(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _dense(result: Any) -> torch.Tensor:
-    return result.to_torch() if isinstance(result, STensor) else result
+    return result.to_torch(layout=torch.strided) if isinstance(result, STensor) else result
 
 
 REFUSED: Dict[str, Tuple[str, str, str, Optional[str], str]] = {

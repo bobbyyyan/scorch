@@ -323,7 +323,7 @@ def test_three_factor_reduction_matches_float64_einsum(
         compile_options=_options(regblock_enabled),
     )
 
-    actual = result.to_torch(in_place=False).double()
+    actual = result.to_torch(layout=torch.strided).double()
     assert actual.shape == expected.shape
     assert float(((actual - expected).abs() / expected.abs()).max()) <= tolerance
 

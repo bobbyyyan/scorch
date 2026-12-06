@@ -161,7 +161,7 @@ def run(name, expr, formats, result, chain, extents, dtype=torch.float64, path=F
     except Exception as error:
         print(name, "|", type(error).__name__, defect_code(error))
         return
-    got = got.to_torch().double() if isinstance(got, STensor) else got.double()
+    got = got.to_torch(layout=torch.strided).double() if isinstance(got, STensor) else got.double()
     tol = 1e-10 if dtype == torch.float64 else 1e-5
     error = ((got - want).abs() / want.abs().clamp_min(1)).max().item()
     verdict = "OK" if error <= tol else f"WRONG {error:.3e}"

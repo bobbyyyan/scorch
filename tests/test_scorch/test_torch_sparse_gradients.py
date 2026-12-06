@@ -186,7 +186,7 @@ def test_a_keyword_product_gives_torch_s_gradient(keyword, layout, dtype):
     x = _positive(K, M, seed=2).to(dtype).requires_grad_(True)
     g = _positive(N, M, seed=3).to(dtype)
     out = scorch.matmul(a, x, **KEYWORDS[keyword])
-    dense = out.to_torch() if isinstance(out, scorch.STensor) else out
+    dense = out.to_torch(layout=torch.strided) if isinstance(out, scorch.STensor) else out
     ga, gx = torch.autograd.grad(dense, (a, x), g)
     a64, x64, g64 = VALUES.to(dtype).double(), x.detach().double(), g.double()
     tol = _tolerance(dtype)
@@ -274,7 +274,7 @@ def _dense_of(out: Any) -> torch.Tensor:
     sparse tensor's to_dense (whose backward keeps the result's stored coordinates, as
     the gradient of an STensor's stored values does), a dense tensor itself."""
     if isinstance(out, scorch.STensor):
-        return out.to_torch()
+        return out.to_torch(layout=torch.strided)
     return out.to_dense() if out.layout is not torch.strided else out
 
 
@@ -382,7 +382,7 @@ def test_a_product_of_two_sparse_operands_gives_each_its_layout(pair, entry, dty
         dense = out.to_dense()
     else:
         assert isinstance(out, scorch.STensor)
-        dense = out.to_torch()
+        dense = out.to_torch(layout=torch.strided)
     g = _positive(N, M, seed=3).to(dtype)
     ga, gb = torch.autograd.grad((dense * g).sum(), (a, b))
     g64 = g.double() * _implied(a_dense, b_dense)
@@ -413,14 +413,14 @@ def test_an_stensor_operand_keeps_its_stored_entries_gradient(layout):
     s = scorch.STensor.from_torch(SECOND.to_sparse_csr()).requires_grad_(True)
     out = scorch.matmul(a, s)
     g = _positive(N, M, seed=3)
-    (out.to_torch() * g).sum().backward()
+    (out.to_torch(layout=torch.strided) * g).sum().backward()
     g64 = g * _implied(VALUES, SECOND)
     assert a.grad.layout is a.layout
     torch.testing.assert_close(
         a.grad.to_dense(), g64 @ SECOND.t(), rtol=1e-12, atol=1e-12
     )
     want_s = (VALUES.t() @ g64) * (SECOND != 0)
-    torch.testing.assert_close(s.grad.to_torch(), want_s, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(s.grad.to_torch(layout=torch.strided), want_s, rtol=1e-12, atol=1e-12)
 
 
 @pytest.mark.perf

@@ -222,7 +222,7 @@ def test_sparse_result_reduction_is_correct_on_both_compilers(cell):
     )
     assert str(shipped.format) == ",".join(result_fmt)
     torch.testing.assert_close(
-        shipped.to_torch(in_place=False).to(torch.float64),
+        shipped.to_torch(layout=torch.strided).to(torch.float64),
         expected,
         atol=ATOL,
         rtol=RTOL,
@@ -250,7 +250,7 @@ def test_sparse_result_reduction_is_correct_on_both_compilers(cell):
         assert type(refusal.defect.code) is str and refusal.defect.code
         return
     torch.testing.assert_close(
-        loopir.to_torch(in_place=False).to(torch.float64),
+        loopir.to_torch(layout=torch.strided).to(torch.float64),
         expected,
         atol=ATOL,
         rtol=RTOL,

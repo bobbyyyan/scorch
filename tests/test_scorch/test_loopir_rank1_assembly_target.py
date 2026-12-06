@@ -202,7 +202,7 @@ def test_compiled_execution_matches_the_dense_reference(name, operand_fmts, op, 
     )
     result = out[0] if isinstance(out, tuple) else out
     expected = dense_reference(operand_fmts, dense_pair, op)
-    assert torch.allclose(result.to_torch(), expected, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(result.to_torch(layout=torch.strided), expected, atol=1e-4, rtol=1e-4)
 
 
 @pytest.mark.parametrize("name,operand_fmts,op", ADMITTED, ids=[c[0] for c in ADMITTED])
@@ -216,7 +216,7 @@ def test_float64_execution_matches_the_dense_reference(name, operand_fmts, op):
     )
     result = out[0] if isinstance(out, tuple) else out
     expected = dense_reference(operand_fmts, dense_pair, op)
-    assert torch.allclose(result.to_torch(), expected, atol=1e-6, rtol=1e-6)
+    assert torch.allclose(result.to_torch(layout=torch.strided), expected, atol=1e-6, rtol=1e-6)
 
 
 @pytest.mark.parametrize("name,operand_fmts,op", ADMITTED, ids=[c[0] for c in ADMITTED])
@@ -464,9 +464,8 @@ def test_three_operand_union_matches_the_dense_reference(kind, dtype, regblock_e
     expected = dense_reference(operand_fmts, dense_operands, "add")
     tolerance = 1e-12 if dtype is torch.float64 else 1e-5
     assert torch.allclose(
-        # ``to_torch()`` replaces the result's storage with dense storage; the
-        # level arrays are read below.
-        result.to_torch(in_place=False).to(torch.float64),
+        # Densified into new memory: the level arrays are read below.
+        result.to_torch(layout=torch.strided).to(torch.float64),
         expected.to(torch.float64),
         atol=tolerance,
         rtol=tolerance,

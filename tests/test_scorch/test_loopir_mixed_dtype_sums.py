@@ -223,7 +223,7 @@ def _judge(result, reference, structure, result_fmt: str, exact: bool) -> None:
                 pos, crd = (t.reshape(-1).tolist() for t in arrays)
                 actual.append((pos, crd))
         assert actual == expected, "stored coordinates differ from the operands'"
-    got = result.to_torch(in_place=False)
+    got = result.to_torch(layout=torch.strided)
     assert got.dtype is dtype
     if exact or not dtype.is_floating_point:
         assert torch.equal(
@@ -302,7 +302,7 @@ def test_int64_values_past_two_to_the_31_are_kept_in_float64(compiler, arm):
     statement = _statement("ij,ij->ij", ("ss", "ds"), "ss", (i64, f64), f64)
     result = _run(compiler, statement, (4, 5), operands, arm)
     assert result.dtype is f64
-    assert torch.equal(result.to_torch(in_place=False), wide.to(f64) + fraction)
+    assert torch.equal(result.to_torch(layout=torch.strided), wide.to(f64) + fraction)
 
 
 @pytest.mark.parametrize("arm", (False, True), ids=("plain", "blocked"))
@@ -343,8 +343,8 @@ def test_a_float32_by_float64_reduction_accumulates_in_float64(compiler, arm):
     assert result.dtype is f64
     expected = (narrow.to(f64) * precise).sum(dim=1)
     assert torch.allclose(
-        result.to_torch(in_place=False), expected, rtol=1e-15, atol=0
-    ), (result.to_torch(in_place=False) - expected)
+        result.to_torch(layout=torch.strided), expected, rtol=1e-15, atol=0
+    ), (result.to_torch(layout=torch.strided) - expected)
 
 
 def test_the_promotion_rule_is_torchs():

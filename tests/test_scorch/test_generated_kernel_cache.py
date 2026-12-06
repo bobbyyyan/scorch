@@ -776,7 +776,7 @@ def test_an_identical_second_call_hits(entry: str, seen: _Seen) -> None:
 def test_to_torch_hits_through_to_dense(seen: _Seen) -> None:
     def case() -> Tuple[Any, Any]:
         tensor, logical = _tensor()
-        return tensor.to_torch(in_place=False), logical
+        return tensor.to_torch(layout=torch.strided), logical
 
     _hit_pair(case, seen)
 
@@ -795,7 +795,7 @@ def _in_place_to_dense(tensor: STensor) -> STensor:
 
 
 def _in_place_to_torch(tensor: STensor) -> STensor:
-    tensor.to_torch()
+    tensor.to_torch(in_place=True, layout=torch.strided)
     return tensor
 
 

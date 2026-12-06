@@ -693,7 +693,7 @@ class fuse:
     ...     h = h + bias
     ...     return torch.relu(h)
     >>> out = gcn_layer(adj, x, bias)
-    >>> expected = torch.relu(adj.to_torch(in_place=False) @ x + bias)
+    >>> expected = torch.relu(adj.to_torch(layout=torch.strided) @ x + bias)
     >>> torch.allclose(out, expected, atol=1e-4)
     True
 

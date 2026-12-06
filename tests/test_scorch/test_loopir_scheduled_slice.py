@@ -959,7 +959,7 @@ def test_scheduled_relayout_prerequisite_uses_schedule_free_options(monkeypatch)
         compile_options=options,
         _compilation_context=context,
     )
-    assert torch.allclose(result.to_torch(), a @ b, atol=1e-12, rtol=1e-12)
+    assert torch.allclose(result.to_torch(layout=torch.strided), a @ b, atol=1e-12, rtol=1e-12)
     assert CompilerStageId.FRONTEND_VALIDATED_OPERATION_CONSTRUCTION in tuple(
         record.stage_id for record in context.stage_run_records
     )
@@ -1186,7 +1186,7 @@ def test_scheduled_entry_runs_dense_operands_stored_in_another_mode_order(
     assert relaid == [(0, 1, 2), (0, 1, 2)]
     assert tuple(a_st.mode_order) == (1, 0, 2)
     assert tuple(b_st.mode_order) == (1, 0, 2)
-    computed = result.to_torch()
+    computed = result.to_torch(layout=torch.strided)
     assert computed.dtype == dtype
     tolerance = 1e-12 if dtype == F64 else 1e-6
     assert torch.allclose(
@@ -1213,7 +1213,7 @@ def test_scheduled_entry_copies_no_dense_operand_stored_as_declared(
         )
     tolerance = 1e-12 if dtype == F64 else 1e-6
     assert torch.allclose(
-        result.to_torch().double(),
+        result.to_torch(layout=torch.strided).double(),
         a.double() + b.double(),
         atol=tolerance,
         rtol=tolerance,
@@ -1253,7 +1253,7 @@ def test_scheduled_entry_runs_a_dense_operand_declared_in_another_mode_order(
     assert relaid == ([] if stored == (1, 0) else [(1, 0)])
     assert tuple(b_st.mode_order) == stored
     assert torch.allclose(
-        result.to_torch(), sparse @ dense_logical.T, atol=1e-12, rtol=1e-12
+        result.to_torch(layout=torch.strided), sparse @ dense_logical.T, atol=1e-12, rtol=1e-12
     )
 
 
@@ -1273,9 +1273,9 @@ def test_scheduled_shadow_aligns_nonidentity_runtime_layouts(shape):
     )
     expected = a + b
     assert comparison.identical
-    assert torch.equal(loopir.to_torch(), expected)
-    assert torch.equal(legacy.to_torch(), expected)
-    assert torch.equal(loopir.to_torch(), legacy.to_torch())
+    assert torch.equal(loopir.to_torch(layout=torch.strided), expected)
+    assert torch.equal(legacy.to_torch(layout=torch.strided), expected)
+    assert torch.equal(loopir.to_torch(layout=torch.strided), legacy.to_torch(layout=torch.strided))
 
 
 def test_scheduled_shadow_wraps_dense_result_rank_from_cin():
@@ -1291,8 +1291,8 @@ def test_scheduled_shadow_wraps_dense_result_rank_from_cin():
     assert comparison.identical
     assert str(loopir.format) == "d"
     assert str(legacy.format) == "d"
-    assert torch.equal(loopir.to_torch(), a + b)
-    assert torch.equal(legacy.to_torch(), a + b)
+    assert torch.equal(loopir.to_torch(layout=torch.strided), a + b)
+    assert torch.equal(legacy.to_torch(layout=torch.strided), a + b)
 
 
 # -- stack accumulation (workspace) slice -------------------------------------
@@ -1552,7 +1552,7 @@ def test_spmm_stack_k_permuted_result_shadow_execution():
     assert tuple(legacy_result.mode_order) == (1, 0)
     assert torch.equal(loopir_result.values, legacy_result.values)
     assert torch.allclose(
-        loopir_result.to_torch(),
+        loopir_result.to_torch(layout=torch.strided),
         (sparse @ dense).T,
         atol=1e-3,
         rtol=1e-3,
@@ -1587,7 +1587,7 @@ def test_public_stack_schedule_writes_permuted_result_by_physical_level():
 
     assert isinstance(result, STensor)
     assert tuple(result.mode_order) == (1, 0)
-    assert torch.allclose(result.to_torch(), (sparse @ dense).T)
+    assert torch.allclose(result.to_torch(layout=torch.strided), (sparse @ dense).T)
 
 
 def test_matmul_stack_shadow_execution_with_unroll():
@@ -2854,7 +2854,7 @@ def test_permuted_result_matmul_heap_shadow_execution():
     assert tuple(loopir_result.mode_order) == (1, 0)
     assert tuple(legacy_result.mode_order) == (1, 0)
     assert torch.equal(loopir_result.values, legacy_result.values)
-    assert torch.allclose(loopir_result.to_torch(), a @ b, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(loopir_result.to_torch(layout=torch.strided), a @ b, atol=1e-3, rtol=1e-3)
 
 
 def ttm_stensor(tensor, name):

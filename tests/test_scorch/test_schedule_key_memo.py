@@ -727,7 +727,7 @@ def _call(matrix: STensor, vector: STensor, **kwargs: Any) -> Any:
 
 
 def _check(result: Any, expected: torch.Tensor) -> None:
-    got = result.to_torch() if isinstance(result, STensor) else result
+    got = result.to_torch(layout=torch.strided) if isinstance(result, STensor) else result
     assert bool(torch.isfinite(got).all())
     assert torch.allclose(got, expected, rtol=1e-12, atol=1e-12)
 

@@ -34,8 +34,8 @@ print(A.shape)                      # (2, 3)
 print(A.format)                     # d,s
 print(A.values.tolist())            # [2.0, 1.0, 3.0]
 
-back = A.to_torch()                 # a dense torch.Tensor
-assert torch.equal(back, dense)
+back = A.to_torch()                 # a torch.sparse_csr tensor
+assert torch.equal(back.to_dense(), dense)
 ```
 
 The examples on this page write `import torch` and `import scorch` so that the
@@ -111,7 +111,7 @@ a = scorch.from_coo(torch.sparse_coo_tensor(i, v, (2, 3)), name="S")
 b = scorch.from_coo(indices=i, values=v, shape=(2, 3), name="S")
 
 assert str(a.format) == "o,o"
-assert torch.equal(a.to_torch(), b.to_torch())
+assert torch.equal(a.to_torch().to_dense(), b.to_torch().to_dense())
 ```
 
 A PyTorch COO tensor's repeated coordinates are summed, as PyTorch defines them. Raw
@@ -127,7 +127,7 @@ result as `from_torch` on it:
 dense = torch.tensor([[0., 2., 0.], [1., 0., 3.]])
 W = scorch.from_csr(dense.to_sparse_csr(), "W")
 assert str(W.format) == "d,s"
-assert torch.equal(W.to_torch(), dense)
+assert torch.equal(W.to_torch().to_dense(), dense)
 ```
 
 ### `from_components`
@@ -144,7 +144,7 @@ D = scorch.from_components(
     [[torch.tensor([0, 2]), torch.tensor([0, 1])],          # rows: pos, crd
      [torch.tensor([0, 1, 3]), torch.tensor([1, 0, 2])]],   # columns: pos, crd
     torch.tensor([2., 1., 3.]), name="D")
-assert torch.equal(D.to_torch(), dense)
+assert torch.equal(D.to_torch().to_dense(), dense)   # DCSR: torch.sparse_coo
 ```
 
 :::{note}
@@ -198,21 +198,23 @@ sparse structure, build a new tensor.
 
 ```python
 A = scorch.from_csr(torch.tensor([[0., 2.], [1., 0.]]).to_sparse_csr(), "A")
-back = A.to_torch(in_place=False)   # dense torch.Tensor, in the logical mode order
-assert isinstance(back, torch.Tensor)
-assert str(A.format) == "d,s"       # A is still CSR
+back = A.to_torch()                         # torch.sparse_csr, over A's arrays
+assert back.layout == torch.sparse_csr
+dense = A.to_torch(layout=torch.strided)    # a dense copy
+assert str(A.format) == "d,s"               # A is unchanged
 ```
 
-`to_torch` always returns a dense tensor, in the original mode order when the tensor
-has a `mode_order`. To get a PyTorch sparse tensor back, call `to_sparse_csr()` or
-`to_sparse()` on the result.
+`to_torch` returns the PyTorch tensor that stores what the format stores: a strided
+tensor for a dense format, `torch.sparse_csr` for CSR, `torch.sparse_csc` for CSC, and
+`torch.sparse_coo` for every other sparse format (COO, DCSR, CSF, or any format in a
+permuted mode order), with every stored entry, explicitly stored zeros included. The
+result is in the original mode order. A dense, CSR or CSC result, and the values of a
+COO result, share memory with the `STensor`, as `from_torch` shares a PyTorch
+tensor's arrays.
 
-:::{warning}
-`in_place=True` is the default, and it replaces the `STensor`'s storage with the
-dense copy: after `A.to_torch()`, `A.format` is all dense and `A.values` holds every
-entry. Read `.values` and `.index` before calling `to_torch()`, or pass
-`in_place=False`.
-:::
+`layout=` asks for another layout: `torch.strided` for a dense copy, or
+`torch.sparse_coo`, `torch.sparse_csr` or `torch.sparse_csc`. `to_torch` leaves the
+`STensor` as it is; `to_dense()` and `to_sparse()` convert it.
 
 ### `to_dense` and `to_sparse`
 
@@ -279,7 +281,8 @@ x = torch.rand(64, dtype=torch.float16)
 y = scorch.matmul(H, x)                   # float16 result
 
 Z = A.cfloat() * (1 + 2j)                 # complex64 values
-assert torch.equal(Z.conj().imag.to_torch(), -Z.imag.to_torch())
+assert torch.equal(Z.conj().imag.to_torch(layout=torch.strided),
+                   -Z.imag.to_torch(layout=torch.strided))
 ```
 
 ## Inspection
@@ -364,7 +367,8 @@ A = scorch.from_torch(torch.rand(4, 4), "A").to_sparse("ds")
 b = torch.rand(4)                    # broadcast along A's rows
 
 C = A + b
-assert torch.allclose(C.to_torch(), A.to_torch(in_place=False) + b,
+assert torch.allclose(C.to_torch(layout=torch.strided),
+                      A.to_torch(layout=torch.strided) + b,
                       atol=1e-3, rtol=1e-3)
 D = A.add(A, alpha=2.0)              # A + 2 A
 E = A * 3.0                          # scales the stored values
@@ -473,7 +477,7 @@ loss = dense_C.sum()
 :::{tip}
 Scorch's tests compare each result with a dense PyTorch reference using
 `torch.allclose(result, reference, atol=1e-3, rtol=1e-3)`. Do the same to check a
-sparse computation: convert with `.to_torch()` and compare.
+sparse computation: convert with `.to_torch(layout=torch.strided)` and compare.
 :::
 
 ## See also

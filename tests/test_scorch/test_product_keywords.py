@@ -96,12 +96,12 @@ def _sparse(kind: str, dense: torch.Tensor):
 
 
 def _as_tensor(result):
-    return result if isinstance(result, torch.Tensor) else result.to_torch(False)
+    return result if isinstance(result, torch.Tensor) else result.to_torch(layout=torch.strided)
 
 
 def _logical(x):
     if isinstance(x, STensor):
-        return x.to_torch(False)
+        return x.to_torch(layout=torch.strided)
     if isinstance(x, torch.Tensor) and x.layout is not torch.strided:
         return x.to_dense()
     return x
@@ -398,7 +398,7 @@ def test_a_dense_format_on_integer_x_at_A_keeps_its_meaning():
     assert not ops._autograd.computes(L, A)
     result = scorch.matmul(L, A, format="dd")
     assert isinstance(result, torch.Tensor) and result.layout == torch.strided
-    torch.testing.assert_close(result, L @ A.to_torch(False))
+    torch.testing.assert_close(result, L @ A.to_torch(layout=torch.strided))
 
 
 def test_a_keyword_that_changes_the_result_still_bypasses_the_plan():

@@ -42,7 +42,7 @@ def _operand(csr, kind, requires_grad):
 
 def _dense_of(y):
     if isinstance(y, STensor):
-        y = y.to_torch()
+        y = y.to_torch(layout=torch.strided)
     return y.to_dense() if y.layout != torch.strided else y
 
 

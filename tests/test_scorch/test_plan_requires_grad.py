@@ -38,7 +38,7 @@ def dense_rhs(cols, n, dtype=torch.float32, seed=1):
 
 
 def as_tensor(result):
-    out = result if isinstance(result, torch.Tensor) else result.to_torch(False)
+    out = result if isinstance(result, torch.Tensor) else result.to_torch(layout=torch.strided)
     return out.detach()
 
 

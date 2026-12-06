@@ -447,7 +447,7 @@ def test_execution_matches_dense_pytorch(cell, dtype, fill):
     )
     want = reference(cell, dense)
     assert bool((want != 0).any())
-    got = result.to_torch(in_place=False).to(torch.float64)
+    got = result.to_torch(layout=torch.strided).to(torch.float64)
     tolerance = 1e-12 if dtype == torch.float64 else 1e-5
     assert torch.equal(got == 0, want == 0)
     assert torch.allclose(got, want, rtol=tolerance, atol=0)

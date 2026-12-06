@@ -52,8 +52,6 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union, 
 import torch
 import torch.autograd.forward_ad as _fwad
 
-import scorch_ops as _native  # type: ignore[import-not-found]
-
 from .compiler.scheduler import call_without_forced_schedule
 from ..exceptions import (
     EinsumDerivativeError,
@@ -62,7 +60,6 @@ from ..exceptions import (
     STensorForwardTangentError,
     TorchSparseForwardTangentError,
 )
-from .format import LevelType
 from .stensor import STensor
 from .stensor_grad import AUTOGRAD_VALUES, _gather, _positions, _Structure, attach
 
@@ -90,7 +87,7 @@ def _as_torch(operand: Any) -> torch.Tensor:
     """A dense operand as a torch tensor in its logical layout, with its history."""
 
     if type(operand) is STensor:
-        return cast(torch.Tensor, operand.to_torch(in_place=False))
+        return cast(torch.Tensor, operand.to_torch(layout=torch.strided))
     return cast(torch.Tensor, operand)
 
 
@@ -134,41 +131,18 @@ def _sparse_keywords(layout: torch.layout, term: str) -> Dict[str, Any]:
 
 def _to_torch_layout(gradient: STensor, layout: torch.layout) -> torch.Tensor:
     """A gradient the compiler stored (:func:`_sparse_keywords`) as a torch tensor of
-    ``layout`` over the same index arrays and values -- the tensor autograd tracks for
-    them when the gradient was recorded, so a torch constructor's own backward carries it
-    on (it gives a values gradient)."""
+    ``layout`` over the same index arrays and values: ``STensor.to_torch``, which builds
+    it from the tensor autograd tracks for the values when the gradient was recorded, so
+    a torch constructor's own backward carries it on (it gives a values gradient).
 
-    values = gradient.__dict__.get(AUTOGRAD_VALUES, gradient._storage._value)
-    if values.dtype != gradient.dtype:
-        values = values.to(gradient.dtype)
-    shape = tuple(int(n) for n in gradient.logical_shape)
-    levels = gradient.format.level_types
-    order = list(gradient.storage.index.mode_order or range(gradient.dim()))
-    indices = gradient._native_mode_indices()
-    if levels == (LevelType.DENSE, LevelType.COMPRESSED):
-        positions, coordinates = indices[1]
-        if order == [0, 1]:
-            if layout is torch.sparse_csr:
-                return torch.sparse_csr_tensor(positions, coordinates, values, shape)
-            if layout is torch.sparse_coo:
-                # CSR's coordinates in its order are COO's, coalesced.
-                pairs = torch._convert_indices_from_csr_to_coo(
-                    positions.long(), coordinates.long()
-                )
-                return torch.sparse_coo_tensor(pairs, values, shape, is_coalesced=True)
-    elif layout is torch.sparse_coo and order == list(range(len(levels))):
-        if all(
-            level in (LevelType.COORDINATE, LevelType.SINGLETON) for level in levels
-        ):
-            per_mode = [level[0] for level in indices]
-            coalesced = not _native.abi_screen_lex_levels(per_mode, values.numel())
-            built = torch.sparse_coo_tensor(
-                torch.stack([c.long() for c in per_mode]),
-                values,
-                shape,
-                is_coalesced=coalesced,
-            )
-            return built if coalesced else built.coalesce()
+    COO lists the stored entries of any sparse format. CSR is built only from what
+    stores CSR's arrays; a gradient stored otherwise (``"ds"`` in mode order ``[1, 0]``,
+    for example) is refused by code rather than converted."""
+
+    natural = gradient._torch_layout()
+    if natural is not torch.strided and (layout is natural or layout is torch.sparse_coo):
+        return gradient.to_torch(layout=layout)
+    order = list(gradient.mode_order)
     raise ScorchAssertionError(
         f"a {layout} gradient stored as {gradient.format} in mode order {order}",
         code="einsum_grad_torch_layout_unexpected",
@@ -502,7 +476,9 @@ class _Program:
             if self.result_structure is None:
                 # A torch result: the tangent in its logical layout.
                 part_values = (
-                    part.to_torch(in_place=False) if type(part) is STensor else part
+                    part.to_torch(layout=torch.strided)
+                    if type(part) is STensor
+                    else part
                 )
             else:
                 if type(part) is not STensor:

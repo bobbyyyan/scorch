@@ -374,7 +374,7 @@ def _stored(
 
 def _logical(result: Any) -> torch.Tensor:
     return (
-        result if isinstance(result, torch.Tensor) else result.to_torch(in_place=False)
+        result if isinstance(result, torch.Tensor) else result.to_torch(layout=torch.strided)
     )
 
 

@@ -66,7 +66,7 @@ assert torch.allclose(Y2.to_torch(), dense @ X, atol=1e-3, rtol=1e-3)
 ```
 
 - `einsum` returns an `STensor`, also for a dense output format. `to_torch()`
-  returns a dense `torch.Tensor`.
+  returns it as a `torch.Tensor` in the format's layout, here dense.
 - The expression takes every form `torch.einsum` takes: without `->`, `"ij,jk"`
   is `"ij,jk->ik"`.
 - A format string has one letter per mode, so a dense matrix is `"dd"`. Without
@@ -100,15 +100,17 @@ assert torch.allclose(X.grad, 2 * Ad.T @ (Ad @ X.detach()), atol=1e-3, rtol=1e-3
 
 ## Return to PyTorch
 
-`to_torch()` returns a dense `torch.Tensor`. By default it also converts the
-`STensor` itself to a dense format; pass `in_place=False` to keep its format.
+`to_torch()` returns the `torch.Tensor` in the layout of the `STensor`'s format:
+strided for a dense format, CSR or CSC for those formats, and COO for the other sparse
+formats. It never changes the `STensor`; `layout=torch.strided` returns a dense copy.
 
 ```python
 import torch
 
-out = Y2.to_torch()                       # a dense torch.Tensor
-S_dense = S.to_torch(in_place=False)      # S stays CSR
-print(S.format)                           # d,s
+out = Y2.to_torch()                          # a dense torch.Tensor
+S_csr = S.to_torch()                         # a torch.sparse_csr tensor
+S_dense = S.to_torch(layout=torch.strided)   # a dense copy
+print(S.format)                              # d,s
 ```
 
 ## Next steps

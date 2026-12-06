@@ -477,7 +477,7 @@ def _as_torch_layout(
     have one, so a torch constructor's own backward carries the history on."""
 
     if layout is torch.strided:
-        dense = cast(torch.Tensor, result.to_torch(in_place=False))
+        dense = cast(torch.Tensor, result.to_torch(layout=torch.strided))
         return _ops._not_a_view(dense)
     values = _values_of(result)
     if values.dtype != result.dtype:
@@ -1055,7 +1055,7 @@ class _SumProgram:
                 )
             part = _sum_kernel([term], self.shape, self.format, self.order, self.dtype)
             if self.result_structure is None:
-                values = cast(torch.Tensor, part.to_torch(in_place=False))
+                values = cast(torch.Tensor, part.to_torch(layout=torch.strided))
             else:
                 found, at = _positions(_Structure.of(part), self.result_structure)
                 values = _gather(part._storage._value, found, at)
@@ -1231,7 +1231,7 @@ def _summed(
         inputs = [_recorded_input(op) for op in operands]
         if layout is torch.strided:
             program = _SumProgram(records, None, shape, tensor_format, order, dtype)
-            dense = cast(torch.Tensor, result.to_torch(in_place=False))
+            dense = cast(torch.Tensor, result.to_torch(layout=torch.strided))
             return cast(
                 torch.Tensor, _SumValues.apply(dense, program, operands, *inputs)
             )

@@ -83,7 +83,7 @@ import scorch
 A = scorch.from_torch((torch.rand(128, 128) < 0.1).float(), "A").to_sparse("ds")
 x = torch.rand(128)
 y = scorch.matmul(A, x)          # SpMV, a dense vector
-assert torch.allclose(y, A.to_torch(in_place=False) @ x, atol=1e-3, rtol=1e-3)
+assert torch.allclose(y, A.to_torch(layout=torch.strided) @ x, atol=1e-3, rtol=1e-3)
 ```
 
 See the {doc}`SpMV tutorial </tutorials/spmv>`.
@@ -98,7 +98,7 @@ the result has the indices that appear exactly once, in alphabetical order, so
 A = scorch.from_torch((torch.rand(64, 32) < 0.2).float(), "A").to_sparse("ds")
 B = torch.rand(32, 48)
 C = scorch.einsum("ik,kj", A, B, format="dd")
-assert torch.allclose(C.to_torch(), A.to_torch(in_place=False) @ B, atol=1e-3, rtol=1e-3)
+assert torch.allclose(C.to_torch(), A.to_torch(layout=torch.strided) @ B, atol=1e-3, rtol=1e-3)
 ```
 
 Without `format=`, Scorch chooses the output format. See the

@@ -87,7 +87,7 @@ def _run_forced_loop_matmul(
         result = scorch.matmul(
             a, b, format="dd", schedule=scorch.Schedule(loop_order=forced_loop_order)
         )
-    result_torch = result if isinstance(result, torch.Tensor) else result.to_torch()
+    result_torch = result if isinstance(result, torch.Tensor) else result.to_torch(layout=torch.strided)
 
     expected = torch.matmul(a_torch, b_torch)
     assert torch.allclose(result_torch, expected, atol=1e-3, rtol=1e-3)

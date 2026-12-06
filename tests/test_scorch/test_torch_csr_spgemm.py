@@ -527,7 +527,7 @@ def test_a_result_format_asks_for_scorchs_form(fmt):
             got = result.double().numpy()
         else:
             assert type(result) is STensor and result.format == parse_format(fmt)
-            got = result.to_torch(False).double().numpy()
+            got = result.to_torch(layout=torch.strided).double().numpy()
         assert np.abs(got - want).max() <= 1e-12 * np.abs(want).max()
 
 
@@ -544,7 +544,7 @@ def test_a_schedule_asks_for_scorchs_form():
         results += [ops.matmul(a, b), ops.matmul(a, b, use_cache=False)]
     for result in results:
         assert type(result) is STensor
-        got = result.to_torch(False).double().numpy()
+        got = result.to_torch(layout=torch.strided).double().numpy()
         assert np.abs(got - want).max() <= 1e-12 * np.abs(want).max()
 
 

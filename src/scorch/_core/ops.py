@@ -1438,7 +1438,7 @@ def spmv(
     >>> A = scorch.from_torch((torch.rand(128, 128) < 0.1).float(), "A").to_sparse("ss")
     >>> x = scorch.from_torch(torch.rand(128), "x")
     >>> y = scorch._core.ops.spmv(A, x)                       # DCSR x dense, generated kernel
-    >>> expected = A.to_torch() @ x.to_torch()
+    >>> expected = A.to_torch(layout=torch.strided) @ x.to_torch()
     >>> torch.allclose(y.to_torch(), expected, atol=1e-3, rtol=1e-3)
     True
     """
@@ -2050,7 +2050,9 @@ def _dense_layouts_product(a: STensor, b: STensor) -> torch.Tensor:
     """
 
     try:
-        return _torch_matmul(a.to_torch(in_place=False), b.to_torch(in_place=False))
+        return _torch_matmul(
+            a.to_torch(layout=torch.strided), b.to_torch(layout=torch.strided)
+        )
     except RuntimeError:
         _require_product_operands(a, b)
         raise
@@ -2651,7 +2653,7 @@ def _dense_result_as_tensor(
     """
 
     if isinstance(result, STensor) and result.format.is_dense():
-        return _not_a_view(result.to_torch())
+        return _not_a_view(result.to_torch(layout=torch.strided))
     return result
 
 
@@ -2694,14 +2696,8 @@ def _as_torch_compressed(result: STensor) -> torch.Tensor:
             "layout here",
             code="torch_result_layout_unsupported",
         )
-    positions, coordinates = result.storage._native_mode_indices()[1]
-    stored = int(positions[-1])
-    index = torch.int64 if _SPGEMM_INT64_INDICES else torch.int32
-    return _TORCH_COMPRESSED_LAYOUTS[order](
-        positions.to(index),
-        coordinates[:stored].to(index),
-        result.storage.value[:stored].to(result.dtype),
-        size=tuple(result.logical_shape),
+    return result._to_torch_compressed(
+        torch.int64 if _SPGEMM_INT64_INDICES else torch.int32
     )
 
 
@@ -2790,7 +2786,7 @@ def _dense_torch(x: Any) -> Optional[torch.Tensor]:
     if isinstance(x, torch.Tensor) and x.layout is torch.strided:
         return x
     if type(x) is STensor and x.format.is_dense():
-        return x.to_torch(in_place=False)
+        return x.to_torch(layout=torch.strided)
     return None
 
 
@@ -3146,7 +3142,7 @@ def matmul(
 
     >>> B = scorch.from_torch(A_dense, "B").to_sparse("ds")
     >>> C = scorch.matmul(A, B, format="ds")                   # STensor, format d,s
-    >>> torch.allclose(C.to_torch(), A_dense @ A_dense, atol=1e-3, rtol=1e-3)
+    >>> torch.allclose(C.to_torch().to_dense(), A_dense @ A_dense, atol=1e-3, rtol=1e-3)
     True
 
     Two PyTorch CSR tensors give a PyTorch CSR tensor:
@@ -4224,6 +4220,8 @@ def sparse_linear_fm(
         # A sparse torch weight is Scorch's product, which gives it the same dense
         # gradient (autograd.py) in every dtype, where torch's sparse product refuses
         # float16 and bfloat16.
+        # An STensor weight is densified into new memory (``layout=torch.strided``):
+        # the caller's weight stays sparse.
         x_dense = x_vals.reshape(in_dim, batch)
         if torch_weight is not None and torch_weight.layout is torch.strided:
             y = torch.nn.functional.linear(x_dense.t(), torch_weight).t()
@@ -4231,7 +4229,7 @@ def sparse_linear_fm(
             # A torch sparse matrix times a dense one: a dense torch.Tensor.
             y = cast(torch.Tensor, matmul(torch_weight, x_dense))
         else:
-            y = torch.matmul(weight.to_torch(), x_dense)
+            y = torch.matmul(weight.to_torch(layout=torch.strided), x_dense)
         if bias is not None:
             # In the product's dtype, so the result keeps the operands' dtype, as
             # F.linear's does.
@@ -5072,7 +5070,7 @@ def _einsum_owned(
     >>> A = scorch.from_torch((torch.rand(64, 32) < 0.2).float(), "A").to_sparse("ds")
     >>> B = torch.rand(32, 48)
     >>> C = scorch.einsum("ik,kj->ij", A, B, format="dd")   # STensor, format d,d
-    >>> torch.allclose(C.to_torch(), A.to_torch() @ B, atol=1e-3, rtol=1e-3)
+    >>> torch.allclose(C.to_torch(), A.to_torch(layout=torch.strided) @ B, atol=1e-3, rtol=1e-3)
     True
 
     SDDMM, ``A @ B.T`` sampled at the nonzeros of a COO matrix ``S``:
@@ -5084,7 +5082,7 @@ def _einsum_owned(
     >>> R = scorch.einsum("ij,ik,jk->ij", S, Ad, Bd)          # inferred format o,o
     >>> print(R.format)
     o,o
-    >>> torch.allclose(R.to_torch(), S_dense * (Ad @ Bd.T), atol=1e-3, rtol=1e-3)
+    >>> torch.allclose(R.to_torch().to_dense(), S_dense * (Ad @ Bd.T), atol=1e-3, rtol=1e-3)
     True
     """
     # e.g. expression might be e.g. "i,i->i" and "ij,ij->ij" for
@@ -5804,7 +5802,7 @@ def _torch_argument(argument: Any) -> Any:
     is.  A tuple comes back as a list, which ``torch.einsum`` reads the same way."""
 
     if type(argument) is STensor:
-        return argument.to_torch(in_place=False)
+        return argument.to_torch(layout=torch.strided)
     if isinstance(argument, (list, tuple)):
         return [_torch_argument(item) for item in argument]
     return argument

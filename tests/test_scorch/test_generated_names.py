@@ -118,7 +118,7 @@ def test_an_input_named_like_generated_code_is_copied_by_the_shipped_compiler(
 ) -> None:
     values = torch.tensor([1.0, -2.0, 3.5])
     result = lower_and_exec_cin(_vector_copy(name), [3], STensor.from_torch(values))
-    assert torch.equal(result.to_torch(), values)
+    assert torch.equal(result.to_torch(layout=torch.strided), values)
 
 
 @pytest.mark.parametrize("regblock_enabled", (False, True))
@@ -131,7 +131,7 @@ def test_an_input_named_like_generated_code_is_copied_by_loopir(
     result, _ = execute_cin_via_loopir(
         _vector_copy(name), [3], STensor.from_torch(values), compile_options=options
     )
-    assert torch.equal(result.to_torch(), values)
+    assert torch.equal(result.to_torch(layout=torch.strided), values)
 
 
 def test_the_caller_names_the_tensor_in_the_interface_and_in_messages() -> None:
@@ -232,7 +232,7 @@ def test_a_workspace_named_like_generated_code_is_lowered_by_the_shipped_compile
 ) -> None:
     operands, reference = _spgemm_operands(b_mode_order)
     result = lower_and_exec_cin(program(name), [5, 4], *operands)
-    dense = result.to_torch()
+    dense = result.to_torch(layout=torch.strided)
     dense = dense.to_dense() if dense.is_sparse else dense
     torch.testing.assert_close(dense.double(), reference, rtol=1e-6, atol=1e-7)
 
@@ -461,7 +461,7 @@ def _every_lowering(statement, shape, operands):
 
     results = {}
     try:
-        results["shipped"] = lower_and_exec_cin(statement, shape, *operands).to_torch()
+        results["shipped"] = lower_and_exec_cin(statement, shape, *operands).to_torch(layout=torch.strided)
     except Exception as error:
         results["shipped"] = defect_code(error) or repr(error)
     for regblock_enabled in (False, True):
@@ -472,7 +472,7 @@ def _every_lowering(statement, shape, operands):
             result, _ = execute_cin_via_loopir(
                 statement, shape, *operands, compile_options=options
             )
-            results[f"loopir_regblock_{regblock_enabled}"] = result.to_torch()
+            results[f"loopir_regblock_{regblock_enabled}"] = result.to_torch(layout=torch.strided)
         except Exception as error:
             results[f"loopir_regblock_{regblock_enabled}"] = defect_code(error) or repr(
                 error
@@ -814,7 +814,7 @@ def _run_direct(statement, shape, operands, options: CompileOptions):
         patch.setattr(ops_module, "_compile_direct_cin", recording)
         result = lower_and_exec_cin(
             statement, shape, *operands, _compile_options=options
-        ).to_torch()
+        ).to_torch(layout=torch.strided)
     assert len(received) == 1 and received[0] is options
     return result, _kernel_source(times)
 
@@ -1426,7 +1426,7 @@ def test_an_index_renamed_past_every_name_the_program_uses(inputs) -> None:
             _four_input_sum("out0_size", inputs),
             [3],
             *[STensor.from_torch(value) for value in values],
-        ).to_torch()
+        ).to_torch(layout=torch.strided)
     assert torch.equal(result, torch.tensor([10.0, -20.0, 40.0]))
     source = _kernel_source(times)
     marker = "i4_" if inputs[-1] == "i3_out0_size" else "i3_"
@@ -1443,7 +1443,7 @@ def test_an_index_named_like_a_keyword_or_a_predefined_macro_is_copied(
     out = TensorVar("out", shape=(3,), fmt="d", dtype=torch.float32)
     result = lower_and_exec_cin(
         ForAll(i, TensorAssign(out[i], data[i])), [3], STensor.from_torch(values)
-    ).to_torch()
+    ).to_torch(layout=torch.strided)
     assert torch.equal(result, values)
 
 
@@ -1959,7 +1959,7 @@ def test_an_index_named_like_a_type_is_copied(name: str, renamed: bool) -> None:
     sizes, operands, expected = _copy_operands()
     with scorch.timing() as times:
         result = lower_and_exec_cin(_copy_2d("src", name, "j"), sizes, *operands)
-    torch.testing.assert_close(result.to_torch(), expected)
+    torch.testing.assert_close(result.to_torch(layout=torch.strided), expected)
     source = _kernel_source(times)
     function = source[source.index("SCORCH_KERNEL_BODY void evaluate(") :]
     function = function[: function.index(KERNEL_INTERFACE_HEADING)]
@@ -3016,7 +3016,7 @@ def test_a_tuning_header_macro_leaves_the_kernel_s_interface_whole(
     finally:
         compile_options.clear_build_snapshot_cache()
     assert _kernel_library(timing).is_file()
-    assert value.to_torch().item() == torch.dot(a, b).item() == 13.5
+    assert value.to_torch(layout=torch.strided).item() == torch.dot(a, b).item() == 13.5
 
 
 def test_the_runtime_header_undefines_every_name_generated_code_spells() -> None:
@@ -3111,7 +3111,7 @@ def test_a_macro_the_inventory_misses_leaves_the_kernel_its_names(
         read = source[c, r] if transposed else source[r, c]
         statement = ForAll(r, ForAll(c, TensorAssign(result[r, c], read)))
         computed = lower_and_exec_cin(statement, [3, 3], STensor.from_torch(x))
-        assert torch.equal(computed.to_torch(), x.T if transposed else x)
+        assert torch.equal(computed.to_torch(layout=torch.strided), x.T if transposed else x)
 
 
 @pytest.mark.parametrize("macro", ("inner_col pout0", "inner_col(x) pout0"))
@@ -3131,7 +3131,7 @@ def test_a_macro_defined_beside_the_real_build_directory_never_changes_the_resul
     (tmp_path / "extensions" / "site_marker.h").write_text("\n")
     x, statement = _copy_3x3("outer_row", "inner_col")
     result = lower_and_exec_cin(statement, [3, 3], STensor.from_torch(x))
-    assert torch.equal(result.to_torch(), x)
+    assert torch.equal(result.to_torch(layout=torch.strided), x)
 
 
 @pytest.mark.parametrize(
@@ -3342,7 +3342,7 @@ def test_a_compiler_command_macro_leaves_the_kernel_s_interface_whole(
         monkeypatch.undo()
         compile_options.clear_build_snapshot_cache()
     assert _kernel_library(timing).is_file()
-    assert value.to_torch().item() == 13.5
+    assert value.to_torch(layout=torch.strided).item() == 13.5
 
 
 def test_the_abi_header_undefines_every_name_it_declares() -> None:

@@ -414,7 +414,7 @@ def test_execution_matches_the_oracle_and_pytorch(cell, arm, dtype):
         if name not in result_indices
     )
     reference = dense.to(torch.float64).sum(dim=axes)
-    got_dense = result.to_torch(in_place=False).to(torch.float64)
+    got_dense = result.to_torch(layout=torch.strided).to(torch.float64)
     assert torch.allclose(got_dense, reference, atol=1e-3, rtol=1e-3)
 
 
@@ -430,7 +430,7 @@ def test_degenerate_extents_keep_the_family_correct(shape):
         compile_options=auto_options(False, jit=True),
     )
     reference = dense.to(torch.float64).sum(dim=(1, 2))
-    got = result.to_torch(in_place=False).to(torch.float64)
+    got = result.to_torch(layout=torch.strided).to(torch.float64)
     assert torch.allclose(got, reference, atol=1e-3, rtol=1e-3)
 
 
@@ -458,7 +458,7 @@ def test_exact_cancellation_still_stores_its_entry():
     assert [int(x) for x in stored[1].tolist()] == [0, 2]
     assert result.values.tolist() == pytest.approx([0.0, 2.0])
     assert torch.allclose(
-        result.to_torch(in_place=False).to(dtype),
+        result.to_torch(layout=torch.strided).to(dtype),
         dense.sum(dim=1),
         atol=1e-9,
         rtol=1e-9,

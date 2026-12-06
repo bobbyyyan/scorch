@@ -47,7 +47,7 @@ RTOL = 1e-3
 def assert_close(scorch_result, expected):
     """Compare an STensor result against a torch.Tensor reference."""
     if isinstance(scorch_result, STensor):
-        actual = scorch_result.to_torch()
+        actual = scorch_result.to_torch(layout=torch.strided)
     else:
         actual = scorch_result
     assert torch.allclose(actual, expected, atol=ATOL, rtol=RTOL), (
@@ -363,8 +363,7 @@ class TestSDDMM:
         # No explicit format — should auto-infer COO for SDDMM
         result = einsum("ij,ik,kj->ij", b_st, c_st, d_st)
 
-        # Check format BEFORE assert_close, because to_torch() densifies
-        # the STensor in-place.
+        # The result's format, as the call made it.
         level_types = result.index.format.get_level_types()
         assert all(lt == LevelType.COORDINATE for lt in level_types), (
             f"Expected all-COO output for SDDMM auto-format, got {level_types}"

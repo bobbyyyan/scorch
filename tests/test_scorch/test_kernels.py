@@ -78,8 +78,8 @@ def test_sparse_to_dense():
     a_sparse = STensor.from_torch(tensor_a_torch, "A").to_sparse("oo")
     b_sparse = STensor.from_torch(tensor_b_torch, "B").to_sparse("oo")
 
-    a_sparse_to_torch = a_sparse.to_torch()
-    b_sparse_to_torch = b_sparse.to_torch()
+    a_sparse_to_torch = a_sparse.to_torch(layout=torch.strided)
+    b_sparse_to_torch = b_sparse.to_torch(layout=torch.strided)
 
     assert a_sparse_to_torch.tolist() == tensor_a_torch.tolist()
     assert b_sparse_to_torch.tolist() == tensor_b_torch.tolist()
@@ -116,7 +116,7 @@ def test_unary_sparse_copy_uses_fixed_dense_parent_positions(
     assert result.index.mode_indices[1][0].tolist() == expected_positions
     assert result.index.mode_indices[1][1].tolist() == expected_coordinates
     assert result.values.tolist() == expected_values
-    assert result.to_torch().tolist() == dense.tolist()
+    assert result.to_torch(layout=torch.strided).tolist() == dense.tolist()
 
 
 def test_to_torch():
@@ -126,8 +126,8 @@ def test_to_torch():
     sp_vector_a = STensor.from_torch(tensor_a_torch).to_sparse("s")
     sp_vector_b = STensor.from_torch(tensor_b_torch).to_sparse("s")
 
-    sp_vector_a_to_torch = sp_vector_a.to_torch()
-    sp_vector_b_to_torch = sp_vector_b.to_torch()
+    sp_vector_a_to_torch = sp_vector_a.to_torch(layout=torch.strided)
+    sp_vector_b_to_torch = sp_vector_b.to_torch(layout=torch.strided)
 
     assert sp_vector_a_to_torch.tolist() == [1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 8, 4]
     assert sp_vector_b_to_torch.tolist() == [2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 1, 2.5]
@@ -490,7 +490,7 @@ def test_elemwise_mul_4d_dddd_oooo_dddd():
     assert len(result.index.mode_indices) == 4
 
     result_torch = tensor_a_torch * tensor_b_torch
-    assert torch.allclose(result.to_torch(), result_torch)
+    assert torch.allclose(result.to_torch(layout=torch.strided), result_torch)
 
 
 def test_ij_i_j_ss_s_s():
@@ -769,7 +769,7 @@ def test_dense_matmul():
     if isinstance(scorch_result, torch.Tensor):
         assert torch.allclose(scorch_result, torch_result)
     elif isinstance(scorch_result, STensor):
-        assert torch.allclose(scorch_result.to_torch(), torch_result)
+        assert torch.allclose(scorch_result.to_torch(layout=torch.strided), torch_result)
     else:
         raise ValueError(f"Unexpected result type: {type(scorch_result)}")
 
@@ -785,7 +785,7 @@ def test_matmul_ds_dd_dd():
     torch_result = torch.matmul(tensor_a_torch, tensor_b_torch)
 
     scorch_result = einsum("ik,kj->ij", a_scorch, b_scorch, format="ds")
-    scorch_result_torch = scorch_result.to_torch()
+    scorch_result_torch = scorch_result.to_torch(layout=torch.strided)
 
     assert torch_result.allclose(scorch_result_torch)
 
@@ -801,7 +801,7 @@ def todo_test_matmul_ds_dd_dd_large():
     torch_result = torch.matmul(tensor_a_torch, tensor_b_torch)
 
     scorch_result = einsum("ik,kj->ij", a_scorch, b_scorch, format="ds")
-    scorch_result_torch = scorch_result.to_torch()
+    scorch_result_torch = scorch_result.to_torch(layout=torch.strided)
 
     assert torch_result.allclose(scorch_result_torch)
 
@@ -829,7 +829,7 @@ def test_compiled_spmm_sparse_output():
     )
 
     assert scorch_result.format == parse_format("ds")
-    assert torch.allclose(torch_result, scorch_result.to_torch())
+    assert torch.allclose(torch_result, scorch_result.to_torch(layout=torch.strided))
 
 
 def test_spmm_dd_oo_dd_time():
@@ -866,7 +866,7 @@ def test_spmm_dd_oo_dd_time():
     if isinstance(scorch_result, torch.Tensor):
         assert torch.allclose(scorch_result, torch_result)
     elif isinstance(scorch_result, STensor):
-        assert torch.allclose(scorch_result.to_torch(), torch_result)
+        assert torch.allclose(scorch_result.to_torch(layout=torch.strided), torch_result)
     else:
         raise ValueError(f"Unexpected result type: {type(scorch_result)}")
 
@@ -924,7 +924,7 @@ def test_matmul_dd_dd_dd():
     )
 
     result_torch = torch.matmul(tensor_a_torch, tensor_b_torch)
-    scorch_result_torch = scorch_result.to_torch()
+    scorch_result_torch = scorch_result.to_torch(layout=torch.strided)
 
     assert result_torch.allclose(scorch_result_torch)
 
@@ -941,7 +941,7 @@ def test_matmul_ds_ds_ds(use_cache):
     result = matmul(a_sparse, b_sparse, output_format="ds", use_cache=use_cache)
     result_torch = torch.matmul(tensor_a_torch, tensor_b_torch)
 
-    assert torch.allclose(result.to_torch(), result_torch)
+    assert torch.allclose(result.to_torch(layout=torch.strided), result_torch)
 
 
 def test_matmul_ds_ds_ds_float64():
@@ -959,7 +959,7 @@ def test_matmul_ds_ds_ds_float64():
     result = matmul(left, right, output_format="ds", use_cache=False)
 
     assert result.values.dtype is torch.float64
-    assert torch.allclose(result.to_torch(in_place=False), left_torch @ right_torch)
+    assert torch.allclose(result.to_torch(layout=torch.strided), left_torch @ right_torch)
 
 
 def test_matmul_ds_ds_ds_zero_output_columns():
@@ -972,7 +972,7 @@ def test_matmul_ds_ds_ds_zero_output_columns():
 
     assert tuple(result.shape) == (3, 0)
     assert result.values.numel() == 0
-    assert torch.equal(result.to_torch(in_place=False), left_torch @ right_torch)
+    assert torch.equal(result.to_torch(layout=torch.strided), left_torch @ right_torch)
 
 
 def test_matmul_ds_ds_ds_float64_zero_output_rows():
@@ -988,7 +988,7 @@ def test_matmul_ds_ds_ds_float64_zero_output_rows():
     assert result.values.dtype is torch.float64
     assert positions.tolist() == [0]
     assert coordinates.numel() == result.values.numel() == 0
-    assert torch.equal(result.to_torch(in_place=False), left_torch @ right_torch)
+    assert torch.equal(result.to_torch(layout=torch.strided), left_torch @ right_torch)
 
 
 def test_spmm_ss_dd_dd_ikj_gustavson():
@@ -1098,7 +1098,7 @@ def test_spmm_ss_dd_dd_ikj_gustavson():
 
     result_torch = torch.matmul(tensor_a_torch, tensor_b_torch)
     # print(result.index.mode_indices)
-    assert result.to_torch().tolist() == result_torch.tolist()
+    assert result.to_torch(layout=torch.strided).tolist() == result_torch.tolist()
 
 
 def test_spmm_ds_dd_dd_ikj_gustavson():
@@ -1207,7 +1207,7 @@ def test_spmm_ds_dd_dd_ikj_gustavson():
     assert len(result.index.mode_indices) == 2
 
     result_torch = torch.matmul(tensor_a_torch, tensor_b_torch)
-    assert result.to_torch().tolist() == result_torch.tolist()
+    assert result.to_torch(layout=torch.strided).tolist() == result_torch.tolist()
 
 
 def test_spmm_ds_ds_ds_ikj_gustavson_random():
@@ -1302,7 +1302,7 @@ def test_spmm_ds_ds_ds_ikj_gustavson_random():
     assert len(result.index.mode_indices) == 2
 
     result_torch = torch.matmul(tensor_a_torch, tensor_b_torch)
-    assert result_torch.flatten().allclose(result.to_torch().flatten())
+    assert result_torch.flatten().allclose(result.to_torch(layout=torch.strided).flatten())
 
 
 def test_spmm_ss_ds_ds_ikj_gustavson():
@@ -1462,7 +1462,7 @@ def test_matmul_dd_ds_dd(use_cache):
     if isinstance(result, torch.Tensor):
         assert torch.allclose(result, result_torch)
     elif isinstance(result, STensor):
-        assert torch.allclose(result.to_torch(), result_torch)
+        assert torch.allclose(result.to_torch(layout=torch.strided), result_torch)
     else:
         raise ValueError(f"Unexpected result type: {type(result)}")
 
@@ -1787,7 +1787,7 @@ def test_sddmm_ds_ds_dd_dd():
         scorch_total_time = time.time() - start_time
     scorch_eval_time = kernels.seconds
 
-    assert torch.allclose(torch_result, scorch_result.to_torch())
+    assert torch.allclose(torch_result, scorch_result.to_torch(layout=torch.strided))
 
     print(f"torch time: {torch_time}")
     print(f"scorch total time: {scorch_total_time}")

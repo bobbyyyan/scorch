@@ -625,7 +625,7 @@ def test_compiled_execution_matches_every_reference(regblock_enabled, dtype):
     import scorch
 
     public = scorch.matmul(sparse_ds(dense_a, "A"), sparse_ds(dense_b, "B"))
-    public_dense = public.to_torch().to(dtype)
+    public_dense = public.to_torch(layout=torch.strided).to(dtype)
     assert torch.allclose(public_dense, expected, atol=tolerance, rtol=tolerance)
 
 

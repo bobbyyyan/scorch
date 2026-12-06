@@ -372,7 +372,7 @@ def test_two_threads_calling_kernels_get_their_own_results():
             scorch.einsum("ij,jk->ik", stored, other, format="dd") for _ in range(20)
         ]
         assert all(isinstance(product, STensor) for product in products)
-        results[slot] = [cast(STensor, product).to_torch() for product in products]
+        results[slot] = [cast(STensor, product).to_torch(layout=torch.strided) for product in products]
 
     threads = [threading.Thread(target=run, args=(slot,)) for slot in range(2)]
     for thread in threads:

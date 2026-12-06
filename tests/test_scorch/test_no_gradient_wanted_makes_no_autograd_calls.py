@@ -150,7 +150,7 @@ def test_an_einsum_operand_asking_a_gradient_is_seen_in_every_call_form(
         assert error.value.code == refused, (form, position)
     else:
         out = call(p, q)
-        out = out.to_torch(in_place=False) if type(out) is STensor else out
+        out = out.to_torch(layout=torch.strided) if type(out) is STensor else out
         assert out.grad_fn is not None, (form, position)
         g = torch.rand(out.shape, dtype=torch.float64)
         (out * g).sum().backward()

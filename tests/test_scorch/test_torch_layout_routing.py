@@ -80,7 +80,7 @@ def _as_layout(dense, layout):
 
 def _to_dense(x):
     if isinstance(x, scorch.STensor):
-        return x.to_torch(in_place=False)
+        return x.to_torch(layout=torch.strided)
     if x.layout is not torch.strided:
         return x.to_dense()
     return x
@@ -220,7 +220,7 @@ def test_csc_is_adopted_as_the_transposes_csr_with_no_copy(layout, dtype):
     assert stored[0].data_ptr() == ccol.data_ptr()
     assert stored[1].data_ptr() == row.data_ptr()
     assert s._raw_values.data_ptr() == a.values().data_ptr()
-    torch.testing.assert_close(s.to_torch(in_place=False), dense, rtol=0, atol=0)
+    torch.testing.assert_close(s.to_torch(layout=torch.strided), dense, rtol=0, atol=0)
 
 
 def test_csc_members_are_the_caller_arrays():
@@ -251,7 +251,7 @@ def test_csc_natural_order_and_explicit_orders():
     assert list(row_major.storage.index.mode_order or [0, 1]) == [0, 1]
     assert tuple(row_major.shape) == (ROWS, INNER)
     for s in (natural, explicit, row_major):
-        torch.testing.assert_close(s.to_torch(in_place=False), dense, rtol=0, atol=0)
+        torch.testing.assert_close(s.to_torch(layout=torch.strided), dense, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("kind", ["batched", "hybrid"])
@@ -536,7 +536,7 @@ def test_einsum_gives_a_csc_operand_a_dense_gradient(result, csc_side):
     a, b, a64, b64 = _operands(left, right, torch.float64, 14)
     a.requires_grad_()
     b.requires_grad_()
-    out = scorch.einsum(result, a, b, format="d" * len(result.split("->")[1])).to_torch()
+    out = scorch.einsum(result, a, b, format="d" * len(result.split("->")[1])).to_torch(layout=torch.strided)
     upstream = torch.ones_like(out)
     out.backward(upstream)
     full = upstream

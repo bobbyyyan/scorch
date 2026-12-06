@@ -323,7 +323,7 @@ def test_dense_result_matches_dense_semantics(cell, arm):
             compile_options=auto_options(arm, jit=True),
         )
         torch.testing.assert_close(
-            result.to_torch(in_place=False).double(),
+            result.to_torch(layout=torch.strided).double(),
             reference,
             atol=1e-5,
             rtol=1e-5,

@@ -36,7 +36,7 @@ def test_2d_ds_oo_random():
     scorch_tensor = STensor.from_torch(torch_tensor).to_sparse("oo")
     scorch_tensor = scorch_tensor.to_sparse("ds")
 
-    assert torch.allclose(torch_tensor, scorch_tensor.to_torch())
+    assert torch.allclose(torch_tensor, scorch_tensor.to_torch(layout=torch.strided))
 
 
 def test_2d_ds_oo_2():
@@ -143,11 +143,11 @@ def test_2d_dd_ds():
         value=torch.tensor([1, 2, 3, 4, 0, 5]),
     )
 
-    dense_from_coo = coo_matrix.to_torch(in_place=False)
+    dense_from_coo = coo_matrix.to_torch(layout=torch.strided)
 
     csr_matrix = coo_matrix.to_sparse("ds")
 
-    dense_from_csr = csr_matrix.to_torch(in_place=False)
+    dense_from_csr = csr_matrix.to_torch(layout=torch.strided)
 
     assert torch.allclose(dense_from_coo, dense_from_csr)
 
@@ -233,5 +233,5 @@ def test_rectangular_transposed_sparse_to_dense() -> None:
 
     dense = sparse.to_dense()
 
-    assert torch.allclose(dense.to_torch(), source)
+    assert torch.allclose(dense.to_torch(layout=torch.strided), source)
     assert sparse.mode_order == sparse_mode_order

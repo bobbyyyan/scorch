@@ -141,7 +141,7 @@ def test_every_other_call_reaches_the_python_function_once_and_agrees(case):
         if restore is not None:
             plan.set_enabled(restore)
     assert frames.calls == 1, case
-    out = out.to_torch() if isinstance(out, STensor) else out
+    out = out.to_torch(layout=torch.strided) if isinstance(out, STensor) else out
     torch.testing.assert_close(out, expect, rtol=1e-5, atol=1e-5)
 
 

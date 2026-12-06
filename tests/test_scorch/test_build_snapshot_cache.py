@@ -548,7 +548,7 @@ def test_repeated_public_calls_resolve_the_host_once(
 
     for _ in range(3):
         result = scorch.einsum("ij,j->i", matrix, vector, format="d")
-        got = result.to_torch() if isinstance(result, STensor) else result
+        got = result.to_torch(layout=torch.strided) if isinstance(result, STensor) else result
         assert torch.allclose(got, expected, rtol=1e-12, atol=1e-12)
 
     assert len(resolutions) == 1

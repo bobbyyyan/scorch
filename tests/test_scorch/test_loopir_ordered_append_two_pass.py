@@ -348,7 +348,7 @@ def test_each_strategy_stores_what_the_serial_single_pass_stores(case, density):
 
     serial = run(SERIAL)
     assert torch.allclose(
-        serial.to_torch(in_place=False), reference, rtol=1e-12, atol=1e-12
+        serial.to_torch(layout=torch.strided), reference, rtol=1e-12, atol=1e-12
     )
     stored_rows = serial.storage.index.mode_indices[1][0]
     assert int(stored_rows[-1]) > 0
@@ -363,7 +363,7 @@ def test_each_strategy_stores_what_the_serial_single_pass_stores(case, density):
         result = run(assembly)
         same_arrays(storage(result), expected)
         assert torch.allclose(
-            result.to_torch(in_place=False), reference, rtol=1e-12, atol=1e-12
+            result.to_torch(layout=torch.strided), reference, rtol=1e-12, atol=1e-12
         )
 
 

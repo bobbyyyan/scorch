@@ -1152,7 +1152,7 @@ def test_sum_of_dense_matrices_into_csr(arm):
         assert positions.tolist() == [columns * row for row in range(rows + 1)]
         assert coordinates.tolist() == list(range(columns)) * rows
         torch.testing.assert_close(
-            result.to_torch(in_place=False), left + right, atol=0.0, rtol=0.0
+            result.to_torch(layout=torch.strided), left + right, atol=0.0, rtol=0.0
         )
 
 
@@ -1207,7 +1207,7 @@ def _united_csr_reduction(reduced, arm):
         )
         expected = (left.double() + right.double()).sum(1 if reduced == "j" else 0)
         torch.testing.assert_close(
-            result.to_torch(in_place=False).double(), expected, atol=1e-6, rtol=1e-6
+            result.to_torch(layout=torch.strided).double(), expected, atol=1e-6, rtol=1e-6
         )
 
 

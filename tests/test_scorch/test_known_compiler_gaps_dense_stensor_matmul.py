@@ -15,7 +15,7 @@ def _run_dense_stensor_matmul(mode_order_a, mode_order_b, use_cache: bool):
     b = STensor.from_torch(b_torch, "B", mode_order=mode_order_b)
 
     out = scorch.matmul(a, b, format="dd", use_cache=use_cache)
-    out_torch = out if isinstance(out, torch.Tensor) else out.to_torch()
+    out_torch = out if isinstance(out, torch.Tensor) else out.to_torch(layout=torch.strided)
 
     expected = torch.matmul(a_torch, b_torch)
     assert torch.allclose(out_torch, expected, atol=1e-3, rtol=1e-3)

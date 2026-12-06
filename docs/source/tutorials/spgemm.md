@@ -43,9 +43,9 @@ runs the hand-written CSR × CSR kernel in the `scorch_ops` extension. The resul
 is an {class}`~scorch.STensor` in CSR format (`d,s`).
 
 `C.to_dense()` returns a dense `STensor`, and `to_torch()` turns that into a
-`torch.Tensor`. Calling `C.to_torch()` directly also works, but by default
-(`in_place=True`) it replaces `C`'s own storage with the dense one; pass
-`in_place=False` to keep `C` sparse.
+`torch.Tensor`. `C.to_torch()` alone returns `C` as a `torch.sparse_csr` tensor over
+its arrays, and `C.to_torch(layout=torch.strided)` returns a dense copy; neither
+changes `C`.
 
 ## Result type and format
 

@@ -122,8 +122,8 @@ def test_matmul_shadow_execution_agrees_everywhere():
         dense_stensor(b_t, "B"),
     )
     assert comparison.identical
-    loopir_torch = loopir_result.to_torch()
-    legacy_torch = legacy_result.to_torch()
+    loopir_torch = loopir_result.to_torch(layout=torch.strided)
+    legacy_torch = legacy_result.to_torch(layout=torch.strided)
     assert torch.equal(loopir_torch, legacy_torch)
     assert_close(loopir_torch, a_t @ b_t)
 
@@ -140,8 +140,8 @@ def test_elementwise_shadow_execution_agrees_everywhere():
         dense_stensor(b_t, "B"),
     )
     assert comparison.identical
-    assert torch.equal(loopir_result.to_torch(), legacy_result.to_torch())
-    assert_close(loopir_result.to_torch(), a_t + b_t)
+    assert torch.equal(loopir_result.to_torch(layout=torch.strided), legacy_result.to_torch(layout=torch.strided))
+    assert_close(loopir_result.to_torch(layout=torch.strided), a_t + b_t)
 
 
 @torch.no_grad()
@@ -152,7 +152,7 @@ def test_runtime_binding_relayouts_nonidentity_dense_inputs():
     a = STensor.from_torch(a_t, "A", mode_order=[1, 0]).to_dense()
     b = STensor.from_torch(b_t, "B", mode_order=[1, 0]).to_dense()
     result, _ = execute_cin_via_loopir(cin, torch.Size((2, 3)), a, b)
-    assert torch.equal(result.to_torch(), a_t + b_t)
+    assert torch.equal(result.to_torch(layout=torch.strided), a_t + b_t)
 
 
 def test_runtime_binding_rejects_format_mismatch_before_native_execution():
@@ -617,9 +617,9 @@ def test_sub_executes_correctly_without_a_legacy_comparand():
     result, kernel = execute_cin_via_loopir(
         cin, (3, 5), dense_stensor(a_t, "A"), dense_stensor(b_t, "B")
     )
-    assert_close(result.to_torch(), a_t - b_t)
+    assert_close(result.to_torch(layout=torch.strided), a_t - b_t)
     oracle = oracle_reference(kernel, (a_t, b_t), (3, 5))
-    assert_close(result.to_torch(), oracle.to(torch.float32))
+    assert_close(result.to_torch(layout=torch.strided), oracle.to(torch.float32))
 
 
 @torch.no_grad()
@@ -630,9 +630,9 @@ def test_matvec_executes_and_matches_oracle():
     result, kernel = execute_cin_via_loopir(
         cin, (6,), dense_stensor(a_t, "A"), dense_stensor(x_t, "x")
     )
-    assert_close(result.to_torch(), a_t @ x_t)
+    assert_close(result.to_torch(layout=torch.strided), a_t @ x_t)
     oracle = oracle_reference(kernel, (a_t, x_t), (6,))
-    assert_close(result.to_torch(), oracle.to(torch.float32))
+    assert_close(result.to_torch(layout=torch.strided), oracle.to(torch.float32))
 
 
 @torch.no_grad()
@@ -644,9 +644,9 @@ def test_matmul_float64_executes_and_matches_oracle():
     result, kernel = execute_cin_via_loopir(
         cin, (4, 5), dense_stensor(a_t, "A"), dense_stensor(b_t, "B")
     )
-    assert_close(result.to_torch(), a_t @ b_t)
+    assert_close(result.to_torch(layout=torch.strided), a_t @ b_t)
     oracle = oracle_reference(kernel, (a_t, b_t), (4, 5))
-    assert_close(result.to_torch(), oracle)
+    assert_close(result.to_torch(layout=torch.strided), oracle)
 
 
 def _reduce_out_options(regblock_enabled):
@@ -708,8 +708,8 @@ def test_reduce_out_matmul_matches_legacy_bytes_and_execution(regblock_enabled):
             regblock_enabled
         ),
     )
-    assert torch.equal(loopir_result.to_torch(), legacy_result.to_torch())
-    assert_close(loopir_result.to_torch(), a_t @ b_t)
+    assert torch.equal(loopir_result.to_torch(layout=torch.strided), legacy_result.to_torch(layout=torch.strided))
+    assert_close(loopir_result.to_torch(layout=torch.strided), a_t @ b_t)
 
 
 @pytest.mark.parametrize("regblock_enabled", [False, True])
@@ -855,7 +855,7 @@ def test_a_rank_six_dense_reduce_out_matches_pytorch_on_both_compilers(
     )
     for result in (new, shipped):
         assert torch.allclose(
-            result.to_torch().to(torch.float64), reference, rtol=1e-12, atol=1e-12
+            result.to_torch(layout=torch.strided).to(torch.float64), reference, rtol=1e-12, atol=1e-12
         )
 
 
@@ -1752,10 +1752,10 @@ def test_spmv_csr_executes_and_matches_oracle_and_torch():
     result, kernel = execute_cin_via_loopir(
         copy.deepcopy(cin), (6,), sparse_stensor(a_t, "A"), dense_stensor(x_t, "x")
     )
-    assert_close(result.to_torch(), a_t @ x_t)
+    assert_close(result.to_torch(layout=torch.strided), a_t @ x_t)
     oracle = sparse_oracle_reference(kernel, (a_t, x_t), ("ds", "d"), (6,))
     assert_close(
-        result.to_torch(),
+        result.to_torch(layout=torch.strided),
         torch.tensor(oracle[kernel.lowering.result_symbol]).to(torch.float32),
     )
 
@@ -1769,7 +1769,7 @@ def test_spmv_csr_float64_executes():
     result, _ = execute_cin_via_loopir(
         copy.deepcopy(cin), (5,), sparse_stensor(a_t, "A"), dense_stensor(x_t, "x")
     )
-    assert_close(result.to_torch(), a_t @ x_t)
+    assert_close(result.to_torch(layout=torch.strided), a_t @ x_t)
 
 
 @torch.no_grad()
@@ -1785,8 +1785,8 @@ def test_spmm_csr_dense_shadow_execution_agrees_everywhere():
         dense_stensor(b_t, "B"),
     )
     assert comparison.identical
-    assert torch.equal(loopir_result.to_torch(), legacy_result.to_torch())
-    assert_close(loopir_result.to_torch(), a_t @ b_t)
+    assert torch.equal(loopir_result.to_torch(layout=torch.strided), legacy_result.to_torch(layout=torch.strided))
+    assert_close(loopir_result.to_torch(layout=torch.strided), a_t @ b_t)
     kernel = compile_cin_via_loopir(
         copy.deepcopy(cin),
         (6, 4),
@@ -1794,7 +1794,7 @@ def test_spmm_csr_dense_shadow_execution_agrees_everywhere():
     )
     oracle = sparse_oracle_reference(kernel, (a_t, b_t), ("ds", "dd"), (6, 4))
     assert_close(
-        loopir_result.to_torch(),
+        loopir_result.to_torch(layout=torch.strided),
         torch.tensor(oracle[kernel.lowering.result_symbol]).to(torch.float32),
     )
 
@@ -1827,8 +1827,8 @@ def test_public_implicit_spmm_bridges_and_agrees_everywhere():
         dense_stensor(b_t, "B"),
     )
     assert comparison.identical
-    assert torch.equal(loopir_result.to_torch(), legacy_result.to_torch())
-    assert_close(loopir_result.to_torch(), a_t @ b_t)
+    assert torch.equal(loopir_result.to_torch(layout=torch.strided), legacy_result.to_torch(layout=torch.strided))
+    assert_close(loopir_result.to_torch(layout=torch.strided), a_t @ b_t)
 
 
 @torch.no_grad()
@@ -1903,8 +1903,8 @@ def test_sparse_elementwise_to_dense_shadow_agrees_everywhere(operation, referen
         sparse_stensor(b_t, "B"),
     )
     assert comparison.identical
-    assert torch.equal(loopir_result.to_torch(), legacy_result.to_torch())
-    assert_close(loopir_result.to_torch(), reference(a_t, b_t))
+    assert torch.equal(loopir_result.to_torch(layout=torch.strided), legacy_result.to_torch(layout=torch.strided))
+    assert_close(loopir_result.to_torch(layout=torch.strided), reference(a_t, b_t))
 
 
 @torch.no_grad()
@@ -1936,7 +1936,7 @@ def test_sparse_elementwise_to_csr_matches_oracle_structure(operation, reference
     assert positions == list(produced.indptr)
     assert coordinates == list(produced.indices)
     assert_close(values, torch.tensor(produced.values).to(torch.float32))
-    assert_close(result.to_torch(), reference(a_t, b_t))
+    assert_close(result.to_torch(layout=torch.strided), reference(a_t, b_t))
 
 
 def test_shadow_execution_rejects_sparse_outputs_at_its_public_boundary():
@@ -1986,7 +1986,7 @@ def test_sparse_families_execute_on_empty_and_zero_extent_inputs():
         sparse_stensor(zero_rows, "A"),
         dense_stensor(torch.rand(4), "x"),
     )
-    assert result.to_torch().numel() == 0
+    assert result.to_torch(layout=torch.strided).numel() == 0
 
 
 @torch.no_grad()
@@ -2003,14 +2003,14 @@ def test_sparse_families_match_torch_on_random_grids():
             sparse_stensor(a_t, "A"),
             sparse_stensor(b_t, "B"),
         )
-        assert_close(added.to_torch(), a_t + b_t)
+        assert_close(added.to_torch(layout=torch.strided), a_t + b_t)
         multiplied, _ = execute_cin_via_loopir(
             copy.deepcopy(mul_cin),
             (rows, cols),
             sparse_stensor(a_t, "A"),
             sparse_stensor(b_t, "B"),
         )
-        assert_close(multiplied.to_torch(), a_t * b_t)
+        assert_close(multiplied.to_torch(layout=torch.strided), a_t * b_t)
 
 
 @torch.no_grad()
@@ -2327,7 +2327,7 @@ def test_transposed_spmm_execution_matches_reference_both_marshalings():
                 sparse,
                 variant_input,
             )
-            assert_close(result.to_torch(), reference)
+            assert_close(result.to_torch(layout=torch.strided), reference)
 
 
 @torch.no_grad()
@@ -2359,7 +2359,7 @@ def test_permuted_layout_execution_and_oracle_agree():
         dense_stensor(a_t, "A"),
         dense_stensor(b_t, "B"),
     )
-    assert_close(result.to_torch(), torch.einsum("lij,lkj->lik", a_t, b_t))
+    assert_close(result.to_torch(layout=torch.strided), torch.einsum("lij,lkj->lik", a_t, b_t))
 
     a3_t = torch.rand(rows, reduction, free)
     b3_t = torch.rand(free, rows, reduction)
@@ -2375,7 +2375,7 @@ def test_permuted_layout_execution_and_oracle_agree():
         dense_stensor(a3_t, "A"),
         dense_stensor(b3_t, "B"),
     )
-    assert_close(result.to_torch(), a3_t * b3_t.permute(1, 2, 0))
+    assert_close(result.to_torch(layout=torch.strided), a3_t * b3_t.permute(1, 2, 0))
 
     # The public all-dense matmul frontend uses this temporary result layout:
     # every tensor follows the common j,k,i storage order, while the returned
@@ -2396,7 +2396,7 @@ def test_permuted_layout_execution_and_oracle_agree():
     )
     assert tuple(result.mode_order) == (1, 0)
     assert result.shape == (free, rows)
-    assert_close(result.to_torch(), a2_t @ b2_t)
+    assert_close(result.to_torch(layout=torch.strided), a2_t @ b2_t)
     assert_close(
         oracle_reference(kernel, (a2_t, b2_t), (free, rows)),
         (a2_t @ b2_t).to(torch.float64),
@@ -2416,7 +2416,7 @@ def test_permuted_layout_execution_and_oracle_agree():
     )
     assert tuple(result.mode_order) == (1, 2, 0)
     assert result.shape == (reduction, free, rows)
-    assert_close(result.to_torch(), a3_result_t)
+    assert_close(result.to_torch(layout=torch.strided), a3_result_t)
     assert_close(
         oracle_reference(
             kernel,
@@ -2440,7 +2440,7 @@ def test_permuted_layout_execution_and_oracle_agree():
     )
     assert tuple(result.mode_order) == (1, 2, 0)
     assert result.shape == (reduction, free, 0)
-    assert_close(result.to_torch(), empty_result_t)
+    assert_close(result.to_torch(layout=torch.strided), empty_result_t)
 
     a_dense = torch.rand(rows, reduction)
     b_dense = torch.rand(free, reduction)
@@ -2492,5 +2492,5 @@ def test_unscheduled_shadow_preserves_permuted_dense_result_layout():
     assert tuple(legacy_result.mode_order) == (1, 0)
     assert loopir_result.shape == (3, 2)
     assert legacy_result.shape == (3, 2)
-    assert torch.equal(loopir_result.to_torch(), logical)
-    assert torch.equal(legacy_result.to_torch(), logical)
+    assert torch.equal(loopir_result.to_torch(layout=torch.strided), logical)
+    assert torch.equal(legacy_result.to_torch(layout=torch.strided), logical)

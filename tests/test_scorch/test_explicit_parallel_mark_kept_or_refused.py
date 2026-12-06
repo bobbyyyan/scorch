@@ -301,7 +301,7 @@ def test_a_scheduled_parallel_loop_over_csr_rows_stays_marked(
     got = matmul(
         a.to_sparse_csr(), b, use_cache=False, schedule=Schedule(parallel_loop="i")
     )
-    got = got.to_torch() if isinstance(got, STensor) else got
+    got = got.to_torch(layout=torch.strided) if isinstance(got, STensor) else got
     assert torch.allclose(got, a @ b, rtol=1e-12, atol=0.0)
 
 

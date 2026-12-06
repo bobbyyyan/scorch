@@ -105,5 +105,5 @@ def test_the_widened_count_computes_the_right_product():
     A = STensor.from_csr(dense.to_sparse_csr(), "A")
     B = torch.rand(3000, 8, generator=g)
     got = scorch.matmul(A, B)
-    got = got if isinstance(got, torch.Tensor) else got.to_torch()
+    got = got if isinstance(got, torch.Tensor) else got.to_torch(layout=torch.strided)
     assert torch.allclose(got, dense @ B, atol=1e-3, rtol=1e-3)

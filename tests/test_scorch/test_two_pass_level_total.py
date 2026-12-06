@@ -554,7 +554,7 @@ def test_a_drained_sum_matches_the_float64_reference(monkeypatch):
     checked = [body for _, body in recorded if _positions(_events(body), "drain_check")]
     assert checked, "no kernel lowered here drains into a coordinate tensor"
     torch.testing.assert_close(
-        result.to_torch(), dense.sum(dim=1), atol=0.0, rtol=1e-12
+        result.to_torch(layout=torch.strided), dense.sum(dim=1), atol=0.0, rtol=1e-12
     )
 
 

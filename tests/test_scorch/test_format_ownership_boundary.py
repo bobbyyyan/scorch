@@ -554,7 +554,7 @@ def test_forging_a_result_format_does_not_poison_later_unrelated_calls():
         LevelType.DENSE,
         LevelType.COMPRESSED,
     ]
-    assert torch.allclose(later.to_torch(), torch.eye(3), atol=1e-6)
+    assert torch.allclose(later.to_torch(layout=torch.strided), torch.eye(3), atol=1e-6)
 
 
 # -- canonical subclasses and malformed state -------------------------------

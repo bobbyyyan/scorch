@@ -80,7 +80,7 @@ def reference(inputs: Dict[str, Any]):
 
 def check(out, ref) -> Tuple[bool, float, float, str]:
     if not isinstance(out, torch.Tensor):
-        out = out.to_torch()
+        out = out.to_torch(layout=torch.strided)
     ok, err, ratio = harness.within_rounding_bound(out, *ref)
     return ok, err, float("nan"), f"largest error / bound {ratio:.3g}"
 

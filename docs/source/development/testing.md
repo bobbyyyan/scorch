@@ -64,7 +64,7 @@ RTOL = 1e-3
 def assert_close(scorch_result, expected):
     """Compare an STensor result against a torch.Tensor reference."""
     if isinstance(scorch_result, STensor):
-        actual = scorch_result.to_torch()
+        actual = scorch_result.to_torch(layout=torch.strided)
     else:
         actual = scorch_result
     assert torch.allclose(actual, expected, atol=ATOL, rtol=RTOL), (

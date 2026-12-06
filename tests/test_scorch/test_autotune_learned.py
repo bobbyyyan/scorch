@@ -142,7 +142,7 @@ def test_model_absent_falls_back_to_analytic(monkeypatch):
     # with no model, learned uses the ANALYTIC gate (not widened) and the analytic pick
     scorch.set_autotune("learned")
     out = scorch.matmul(A_st, B_st)
-    out = out if isinstance(out, torch.Tensor) else out.to_torch()
+    out = out if isinstance(out, torch.Tensor) else out.to_torch(layout=torch.strided)
     assert torch.allclose(out, ref, atol=1e-3, rtol=1e-3)
     # analytic gate: eligible scattered shape -> the analytic COST MODEL picks tiled,
     # then the one-shot v2-confirm has the last word. On this tiny synthetic shape v2
@@ -246,7 +246,7 @@ def test_v2_floor_keeps_v2_when_no_predicted_advantage(tmp_path, monkeypatch):
     A_st, B_st, ref = _make_eligible()
     scorch.set_autotune("learned")
     out = scorch.matmul(A_st, B_st)
-    out = out if isinstance(out, torch.Tensor) else out.to_torch()
+    out = out if isinstance(out, torch.Tensor) else out.to_torch(layout=torch.strided)
     assert torch.allclose(out, ref, atol=1e-3, rtol=1e-3)
     # flat model -> v2 floor -> route v2 (recorded as ("v2", None))
     assert all(v[0] == "v2" for v in T._decision.values()), T._decision
@@ -261,7 +261,7 @@ def test_learned_routes_tilej_when_model_predicts_it(tmp_path, monkeypatch):
     A_st, B_st, ref = _make_eligible()
     scorch.set_autotune("learned")
     out = scorch.matmul(A_st, B_st)
-    out = out if isinstance(out, torch.Tensor) else out.to_torch()
+    out = out if isinstance(out, torch.Tensor) else out.to_torch(layout=torch.strided)
     assert torch.allclose(out, ref, atol=1e-3, rtol=1e-3)
     kinds = {v[0] for v in T._decision.values()}
     assert kinds == {"tilej"}, T._decision
@@ -298,7 +298,7 @@ def test_learned_bit_correct_grid(tmp_path, monkeypatch, N):
     A_st, B_st, ref = _make_eligible(N=N)
     scorch.set_autotune("learned")
     out = scorch.matmul(A_st, B_st)
-    out = out if isinstance(out, torch.Tensor) else out.to_torch()
+    out = out if isinstance(out, torch.Tensor) else out.to_torch(layout=torch.strided)
     assert torch.allclose(out, ref, atol=1e-3, rtol=1e-3)
 
 
@@ -313,7 +313,7 @@ def test_confirm_opt_in_bit_correct(tmp_path, monkeypatch):
     A_st, B_st, ref = _make_eligible()
     scorch.set_autotune("learned")
     out = scorch.matmul(A_st, B_st)
-    out = out if isinstance(out, torch.Tensor) else out.to_torch()
+    out = out if isinstance(out, torch.Tensor) else out.to_torch(layout=torch.strided)
     assert torch.allclose(out, ref, atol=1e-3, rtol=1e-3)
 
 

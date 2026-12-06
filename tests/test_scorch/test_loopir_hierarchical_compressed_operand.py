@@ -173,7 +173,7 @@ def test_every_admitted_cell_executes_correctly(cell, arm):
         compile_options=_options(arm, jit=True),
     )
     torch.testing.assert_close(
-        got.to_torch(in_place=False).to(torch.float64),
+        got.to_torch(layout=torch.strided).to(torch.float64),
         torch.einsum(f"{operand}->{result}", dense.to(torch.float64)),
         atol=ATOL,
         rtol=RTOL,
@@ -219,7 +219,7 @@ def test_a_dcsr_operand_multiplies_a_dense_matrix(arm, width):
         compile_options=_options(arm, jit=True),
     )
     torch.testing.assert_close(
-        got.to_torch(in_place=False).to(torch.float64),
+        got.to_torch(layout=torch.strided).to(torch.float64),
         dense.to(torch.float64) @ other.to(torch.float64),
         atol=ATOL,
         rtol=RTOL,
@@ -245,7 +245,7 @@ def test_a_dcsr_operand_multiplies_a_dense_vector(arm):
         compile_options=_options(arm, jit=True),
     )
     torch.testing.assert_close(
-        got.to_torch(in_place=False).to(torch.float64),
+        got.to_torch(layout=torch.strided).to(torch.float64),
         dense.to(torch.float64) @ vector.to(torch.float64),
         atol=ATOL,
         rtol=RTOL,

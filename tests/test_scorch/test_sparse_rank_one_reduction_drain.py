@@ -32,7 +32,7 @@ def test_matrix_row_reduction_into_a_sparse_vector_compiles_and_matches(fmt):
     torch.manual_seed(3)
     dense = (torch.rand(4, 5) < 0.4) * torch.randn(4, 5)
     result = scorch.einsum("ij->i", sparse(dense, "A", fmt))
-    assert torch.allclose(result.to_torch(), dense.sum(dim=1), atol=1e-5, rtol=1e-5)
+    assert torch.allclose(result.to_torch(layout=torch.strided), dense.sum(dim=1), atol=1e-5, rtol=1e-5)
 
 
 @pytest.mark.parametrize("fmt", ["ss", "ds"])
@@ -40,7 +40,7 @@ def test_column_reduction_into_a_sparse_vector_matches(fmt):
     torch.manual_seed(4)
     dense = (torch.rand(4, 5) < 0.4) * torch.randn(4, 5)
     result = scorch.einsum("ij->j", sparse(dense, "A", fmt))
-    assert torch.allclose(result.to_torch(), dense.sum(dim=0), atol=1e-5, rtol=1e-5)
+    assert torch.allclose(result.to_torch(layout=torch.strided), dense.sum(dim=0), atol=1e-5, rtol=1e-5)
 
 
 @pytest.mark.parametrize(
@@ -63,7 +63,7 @@ def test_two_contraction_reduction_into_a_vector_matches(subscripts, summed):
     dense = (torch.rand(3, 4, 5) < 0.4) * torch.randn(3, 4, 5)
     result = scorch.einsum(subscripts, sparse(dense, "A", "sss"))
     assert torch.allclose(
-        result.to_torch(), dense.sum(dim=summed), atol=1e-5, rtol=1e-5
+        result.to_torch(layout=torch.strided), dense.sum(dim=summed), atol=1e-5, rtol=1e-5
     )
 
 
@@ -71,13 +71,13 @@ def test_float64_reduction_into_a_sparse_vector_matches():
     torch.manual_seed(6)
     dense = ((torch.rand(4, 5) < 0.4) * torch.randn(4, 5)).to(torch.float64)
     result = scorch.einsum("ij->i", sparse(dense, "A", "ss"))
-    assert torch.allclose(result.to_torch(), dense.sum(dim=1), atol=1e-12, rtol=1e-12)
+    assert torch.allclose(result.to_torch(layout=torch.strided), dense.sum(dim=1), atol=1e-12, rtol=1e-12)
 
 
 def test_all_empty_reduction_into_a_sparse_vector_is_zero():
     dense = torch.zeros(4, 5)
     result = scorch.einsum("ij->i", sparse(dense, "A", "ss"))
-    assert torch.allclose(result.to_torch(), torch.zeros(4), atol=1e-6)
+    assert torch.allclose(result.to_torch(layout=torch.strided), torch.zeros(4), atol=1e-6)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
@@ -95,7 +95,7 @@ def test_direct_coordinate_result_drain_matches(dtype, shape):
     expected = dense.sum(dim=1)
     assert str(result.format) == "o"
     assert torch.allclose(
-        result.to_torch(),
+        result.to_torch(layout=torch.strided),
         expected,
         atol=1e-12 if dtype is torch.float64 else 1e-6,
         rtol=1e-12 if dtype is torch.float64 else 1e-6,
@@ -107,7 +107,7 @@ def test_ragged_reduction_into_a_sparse_vector_matches():
     dense[1] = torch.arange(1.0, 6.0)
     dense[3, 4] = 7.0
     result = scorch.einsum("ij->i", sparse(dense, "A", "ss"))
-    assert torch.allclose(result.to_torch(), dense.sum(dim=1), atol=1e-6)
+    assert torch.allclose(result.to_torch(layout=torch.strided), dense.sum(dim=1), atol=1e-6)
 
 
 def test_coordinate_result_drain_preserves_noncontiguous_output_coordinates():
@@ -119,14 +119,14 @@ def test_coordinate_result_drain_preserves_noncontiguous_output_coordinates():
     result = scorch.einsum("ij->i", sparse(dense, "A", "ss"), format="o")
     assert result.storage.index.mode_indices[0][0].tolist() == [1, 4]
     assert result.storage.value.tolist() == [3.0, 7.0]
-    assert torch.equal(result.to_torch(), dense.sum(dim=1))
+    assert torch.equal(result.to_torch(layout=torch.strided), dense.sum(dim=1))
 
 
 def test_repeated_reduction_is_stable():
     torch.manual_seed(7)
     dense = (torch.rand(4, 5) < 0.4) * torch.randn(4, 5)
-    first = scorch.einsum("ij->i", sparse(dense, "A", "ss")).to_torch()
-    second = scorch.einsum("ij->i", sparse(dense, "A", "ss")).to_torch()
+    first = scorch.einsum("ij->i", sparse(dense, "A", "ss")).to_torch(layout=torch.strided)
+    second = scorch.einsum("ij->i", sparse(dense, "A", "ss")).to_torch(layout=torch.strided)
     assert torch.equal(first, second)
 
 
@@ -140,4 +140,4 @@ def test_multi_level_workspace_keys_stay_subscripted():
     torch.manual_seed(8)
     dense = (torch.rand(3, 4, 5) < 0.4) * torch.randn(3, 4, 5)
     result = scorch.einsum("ijk->ij", sparse(dense, "A", "sss"))
-    assert torch.allclose(result.to_torch(), dense.sum(dim=2), atol=1e-5, rtol=1e-5)
+    assert torch.allclose(result.to_torch(layout=torch.strided), dense.sum(dim=2), atol=1e-5, rtol=1e-5)

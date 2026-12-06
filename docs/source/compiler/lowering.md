@@ -150,7 +150,7 @@ stmt = ForAll(i, ForAll(j, TensorAssign(Ct[i, j], At[i, j] + Bt[i, j])))
 
 C = lower_and_exec_cin(stmt, (6, 5), A, B)
 print(C.format)                                          # d,s
-assert torch.allclose(C.to_torch(), a + b, atol=1e-3, rtol=1e-3)
+assert torch.allclose(C.to_torch().to_dense(), a + b, atol=1e-3, rtol=1e-3)
 ```
 
 ### Writing the result

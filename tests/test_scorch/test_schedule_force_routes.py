@@ -648,7 +648,7 @@ def _form(x):
 
 def _values(x):
     if isinstance(x, STensor):
-        x = x.to_torch()
+        x = x.to_torch(layout=torch.strided)
     x = x.detach()
     return (x.to_dense() if x.layout != torch.strided else x).numpy()
 
@@ -918,7 +918,7 @@ def test_format_dd_under_a_forced_schedule_takes_the_schedule(generated, einsum_
 
 
 def _as_torch(x):
-    x = x.to_torch() if isinstance(x, STensor) else x
+    x = x.to_torch(layout=torch.strided) if isinstance(x, STensor) else x
     assert x.layout == torch.strided
     return x.detach()
 

@@ -81,7 +81,7 @@ def test_fuse_spmm_bias_relu_csr():
     result = fused(adj, x, bias)
 
     # Compute reference eagerly
-    adj_dense = adj.to_torch(in_place=False)
+    adj_dense = adj.to_torch(layout=torch.strided)
     expected = torch.relu(adj_dense @ x + bias)
 
     assert isinstance(result, torch.Tensor)
@@ -100,7 +100,7 @@ def test_fuse_spmm_bias_csr():
 
     result = fused(adj, x, bias)
 
-    adj_dense = adj.to_torch(in_place=False)
+    adj_dense = adj.to_torch(layout=torch.strided)
     expected = adj_dense @ x + bias
 
     assert isinstance(result, torch.Tensor)
@@ -168,7 +168,7 @@ def test_cache_isolation():
     r2 = fused_no_relu(adj, x, bias)
 
     # They should differ (relu zeros out negatives)
-    adj_dense = adj.to_torch(in_place=False)
+    adj_dense = adj.to_torch(layout=torch.strided)
     expected_relu = torch.relu(adj_dense @ x + bias)
     expected_no_relu = adj_dense @ x + bias
 
@@ -192,7 +192,7 @@ def test_fuse_spmm_bias_relu_coo():
 
     result = fused(adj, x, bias)
 
-    adj_dense = adj.to_torch(in_place=False)
+    adj_dense = adj.to_torch(layout=torch.strided)
     expected = torch.relu(adj_dense @ x + bias)
 
     assert isinstance(result, torch.Tensor)
@@ -210,7 +210,7 @@ def test_fuse_relu_only():
 
     result = fused(adj, x)
 
-    adj_dense = adj.to_torch(in_place=False)
+    adj_dense = adj.to_torch(layout=torch.strided)
     expected = torch.relu(adj_dense @ x)
 
     assert isinstance(result, torch.Tensor)

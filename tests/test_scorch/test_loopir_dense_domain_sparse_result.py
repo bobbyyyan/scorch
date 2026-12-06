@@ -220,7 +220,7 @@ def test_every_copy_is_correct_or_refused_with_a_code(cell):
         assert type(_refusal_code(refusal)) is str and _refusal_code(refusal)
         return
     torch.testing.assert_close(
-        result.to_torch(in_place=False).to(torch.float64),
+        result.to_torch(layout=torch.strided).to(torch.float64),
         dense.to(torch.float64),
         atol=ATOL,
         rtol=RTOL,
@@ -304,7 +304,7 @@ def test_the_moved_seam_cells_execute_correctly(result_fmt, operand_fmts, shape)
     for dense, _ in operands[1:]:
         reference = reference * dense.to(torch.float64)
     torch.testing.assert_close(
-        result.to_torch(in_place=False).to(torch.float64),
+        result.to_torch(layout=torch.strided).to(torch.float64),
         reference,
         atol=ATOL,
         rtol=RTOL,
@@ -345,7 +345,7 @@ def test_an_all_dense_driven_copy_closes_its_root_segment():
     # Every row of a dense operand is stored structure, zeros included.
     assert level0 == [[0, 3], [0, 1, 2]]
     assert result.storage.value.numel() == 9
-    torch.testing.assert_close(result.to_torch(in_place=False), dense)
+    torch.testing.assert_close(result.to_torch(layout=torch.strided), dense)
 
 
 def _explicit_zero_ds_operand():
@@ -426,7 +426,7 @@ def test_dense_driven_reductions_store_the_projected_structure(
     )
     reference = torch.einsum(f"{operand}->{result}", dense.to(torch.float64))
     torch.testing.assert_close(
-        got.to_torch(in_place=False).to(torch.float64),
+        got.to_torch(layout=torch.strided).to(torch.float64),
         reference,
         atol=ATOL,
         rtol=RTOL,

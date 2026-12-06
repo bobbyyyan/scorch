@@ -54,13 +54,13 @@ def _dense(*shape: int, seed: int = 4) -> torch.Tensor:
 
 
 def _torch_csr(rows: int, columns: int, seed: int) -> torch.Tensor:
-    return _csr(rows, columns, seed).to_torch().to_sparse_csr()
+    return _csr(rows, columns, seed).to_torch(layout=torch.strided).to_sparse_csr()
 
 
 def _sparse(
     tensor_format: str, rows: int = 9, columns: int = 7, seed: int = 3
 ) -> STensor:
-    return STensor.from_torch(_csr(rows, columns, seed).to_torch()).to_sparse(
+    return STensor.from_torch(_csr(rows, columns, seed).to_torch(layout=torch.strided)).to_sparse(
         tensor_format
     )
 
@@ -220,9 +220,9 @@ def test_the_prebuilt_sddmm_result_is_the_untimed_one() -> None:
     with scorch.timing() as t:
         result = call()
     assert [r.name for r in t.records] == ["sddmm_coo_float_prebuilt"]
-    sample = _sparse("oo", 6, 5).to_torch()
+    sample = _sparse("oo", 6, 5).to_torch(layout=torch.strided)
     expected = sample * (_dense(6, 4) @ _dense(5, 4, seed=5).T)
-    torch.testing.assert_close(result.to_torch(), expected)
+    torch.testing.assert_close(result.to_torch(layout=torch.strided), expected)
 
 
 def test_a_call_refused_before_its_kernel_records_nothing() -> None:
@@ -276,7 +276,7 @@ def _same(x, y) -> None:
     assert type(x) is type(y), (type(x), type(y))
     if isinstance(x, STensor):
         assert x.format == y.format and x.mode_order == y.mode_order
-        x, y = x.to_torch(False), y.to_torch(False)
+        x, y = x.to_torch(layout=torch.strided), y.to_torch(layout=torch.strided)
     elif x.layout is not torch.strided:
         assert x.layout is y.layout
         x, y = x.to_dense(), y.to_dense()

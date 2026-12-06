@@ -386,7 +386,7 @@ def test_a_small_sparse_result_passes_the_wrapper_and_a_dense_one_does_not_reach
         "ij,ij->ij", STensor.from_csr(a), STensor.from_csr(b), format="ds"
     )
     expected = torch.diag(torch.tensor([0.0, 5, 10, 15], dtype=torch.float64))
-    assert torch.equal(product.to_torch(), expected)
+    assert torch.equal(product.to_torch(layout=torch.strided), expected)
 
 
 # --------------------------------------------------------------------------------------
@@ -1011,10 +1011,10 @@ def test_matrix_times_dense_and_matrix_times_vector_at_64000_square():
     vector = torch.rand(N, generator=generator, dtype=torch.float64)
     product = scorch.einsum("ij,jk->ik", STensor.from_csr(matrix), dense, format="dd")
     expected = torch.sparse.mm(matrix, dense)
-    assert (product.to_torch() - expected).abs().max() <= 1e-12 * expected.abs().max()
+    assert (product.to_torch(layout=torch.strided) - expected).abs().max() <= 1e-12 * expected.abs().max()
     image = scorch.einsum("ij,j->i", STensor.from_csr(matrix), vector, format="d")
     expected = torch.sparse.mm(matrix, vector.reshape(-1, 1)).reshape(-1)
-    assert (image.to_torch() - expected).abs().max() <= 1e-12 * expected.abs().max()
+    assert (image.to_torch(layout=torch.strided) - expected).abs().max() <= 1e-12 * expected.abs().max()
 
 
 def test_a_sum_of_two_64000_square_matrices():
@@ -1120,7 +1120,7 @@ def _moved_with_every_level_compressed(mark):
     row = _wide_row()
     mark()
     result = scorch.einsum("ik,i->i", row, weight, format="d")
-    assert result.to_torch().tolist() == [16.0]
+    assert result.to_torch(layout=torch.strided).tolist() == [16.0]
     result = scorch.einsum("ik,i->i", row, weight, format="s")
     assert result.values.tolist() == [16.0]
 

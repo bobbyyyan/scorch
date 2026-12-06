@@ -160,7 +160,7 @@ if kernel != "policy":
         got = run()
         report["added"] = threads() - before
         if not isinstance(got, torch.Tensor):
-            got = got.to_torch()
+            got = got.to_torch(layout=torch.strided)
         if got.layout != torch.strided:
             got = got.to_dense()
         err = float((got.double() - ref).abs().max() / ref.abs().max())

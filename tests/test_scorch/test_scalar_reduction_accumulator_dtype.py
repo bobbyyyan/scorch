@@ -220,7 +220,7 @@ def test_float32_all_coordinate_sddmm_still_hoists_a_float_factor() -> None:
 
 
 def _max_relative_error(result: object, expected: torch.Tensor) -> float:
-    actual = result.to_torch(in_place=False) if isinstance(result, STensor) else result
+    actual = result.to_torch(layout=torch.strided) if isinstance(result, STensor) else result
     actual = cast(torch.Tensor, actual).double()
     assert actual.shape == expected.shape
     stored = expected != 0
@@ -341,7 +341,7 @@ def test_integer_coordinate_result_sddmm_equals_int64_einsum(
         use_cache=False,
     )
 
-    actual = result.to_torch(in_place=False)
+    actual = result.to_torch(layout=torch.strided)
     assert actual.dtype is dtype
     assert torch.equal(actual.to(torch.int64), expected)
 
@@ -373,6 +373,6 @@ def test_integer_row_sum_through_einsum_equals_int64_sum(dtype, matrix_format) -
         use_cache=False,
     )
 
-    actual = result.to_torch(in_place=False)
+    actual = result.to_torch(layout=torch.strided)
     assert actual.dtype is dtype
     assert torch.equal(actual.to(torch.int64), expected)

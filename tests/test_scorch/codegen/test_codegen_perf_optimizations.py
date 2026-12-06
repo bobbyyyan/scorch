@@ -258,4 +258,4 @@ def test_parallel_dss_runtime_positions_are_complete_and_monotonic():
             result.storage.index.mode_indices[2][0][-1].item()
             == result.storage.value.numel()
         )
-        assert torch.allclose(result.to_torch(), expected, rtol=1e-5, atol=1e-5)
+        assert torch.allclose(result.to_torch(layout=torch.strided), expected, rtol=1e-5, atol=1e-5)

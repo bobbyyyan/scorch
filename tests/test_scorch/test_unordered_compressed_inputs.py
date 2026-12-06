@@ -293,11 +293,11 @@ def test_a_sparse_sparse_product_with_an_unordered_operand_is_right(left, right)
     a = STensor.from_csr(a_csr, "A")
     b = STensor.from_csr(b_csr, "B")
     if left != "ds":
-        a = scorch.from_torch(a.to_torch(), "A").to_sparse(left)
+        a = scorch.from_torch(a.to_torch(layout=torch.strided), "A").to_sparse(left)
     if right != "ds":
-        b = scorch.from_torch(b.to_torch(), "B").to_sparse(right)
+        b = scorch.from_torch(b.to_torch(layout=torch.strided), "B").to_sparse(right)
     out = scorch.matmul(a, b)
-    dense = out.to_torch() if isinstance(out, STensor) else out
+    dense = out.to_torch(layout=torch.strided) if isinstance(out, STensor) else out
     expected = reference_dense(a_csr) @ reference_dense(b_csr)
     assert torch.allclose(dense.double(), expected, atol=ATOL, rtol=RTOL)
 
@@ -306,7 +306,7 @@ def test_the_stensor_holds_the_sum_and_is_usable_downstream():
     a_csr = unordered_csr(50, 40, 7, torch.float32, seed=9)
     a = STensor.from_csr(a_csr, "A")
     assert torch.allclose(
-        a.to_torch().double(), reference_dense(a_csr), atol=ATOL, rtol=RTOL
+        a.to_torch(layout=torch.strided).double(), reference_dense(a_csr), atol=ATOL, rtol=RTOL
     )
     x = torch.rand(40, 4, generator=torch.Generator().manual_seed(1))
     y = torch.rand(4, 3, generator=torch.Generator().manual_seed(2))
@@ -326,9 +326,9 @@ def test_an_unordered_operand_is_held_as_a_copy():
     call, so its products do see the write: see the test above.)"""
     a_csr = unordered_csr(20, 16, 5, torch.float64, seed=4)
     a = STensor.from_csr(a_csr, "A")
-    before = a.to_torch().clone()
+    before = a.to_torch(layout=torch.strided).clone()
     a_csr.values().mul_(3.0)
-    assert torch.equal(a.to_torch(), before)
+    assert torch.equal(a.to_torch(layout=torch.strided), before)
 
 
 def test_well_formed_csr_still_shares_the_callers_arrays():

@@ -80,7 +80,7 @@ def _sparse(kind: str, dense: torch.Tensor):
 
 
 def _as_tensor(result) -> torch.Tensor:
-    y = result if isinstance(result, torch.Tensor) else result.to_torch(False)
+    y = result if isinstance(result, torch.Tensor) else result.to_torch(layout=torch.strided)
     y = y.detach()
     return y.to_dense() if y.layout != torch.strided else y
 
@@ -144,7 +144,7 @@ def test_parameter_operands(kind, dtype, side, requires_grad, no_grad):
         y = product()
         assert _close(y, reference, dtype)
     if requires_grad:
-        y = y if isinstance(y, torch.Tensor) else y.to_torch(False)
+        y = y if isinstance(y, torch.Tensor) else y.to_torch(layout=torch.strided)
         assert y.requires_grad, "the product lost the parameter's gradient"
         g = _rand(*y.shape, dtype=dtype, seed=8)
         (y.to_dense() if y.layout != torch.strided else y).backward(g)

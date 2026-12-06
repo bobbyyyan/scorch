@@ -101,7 +101,7 @@ def test_known_gap_spmm_transposed_mode_order():
     input_mode_orders = (a.mode_order, b.mode_order)
     result = lower_and_exec_cin(cin_stmt, (n, n), a, b)
     expected = torch.matmul(a_torch, b_torch)
-    assert torch.allclose(result.to_torch(), expected, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(result.to_torch(layout=torch.strided), expected, atol=1e-4, rtol=1e-4)
     assert canonical_cin_dump(cin_stmt) == cin_before
     assert (a.mode_order, b.mode_order) == input_mode_orders
 
@@ -126,7 +126,7 @@ def test_known_gap_broadcast_rhs_vector():
 
     row = torch.matmul(a_torch, b_torch).reshape(n, 1)
     expected = row.repeat(1, n)
-    assert torch.allclose(result.to_torch(), expected, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(result.to_torch(layout=torch.strided), expected, atol=1e-4, rtol=1e-4)
 
 
 def test_known_gap_broadcast_lhs_vector():
@@ -148,7 +148,7 @@ def test_known_gap_broadcast_lhs_vector():
     result = lower_and_exec_cin(cin_stmt, (n, n), a, b)
 
     expected = a_torch.reshape(n, 1) * b_torch.sum(dim=0).reshape(1, n)
-    assert torch.allclose(result.to_torch(), expected, atol=1e-4, rtol=1e-4)
+    assert torch.allclose(result.to_torch(layout=torch.strided), expected, atol=1e-4, rtol=1e-4)
 
 
 @pytest.mark.xfail(
@@ -203,7 +203,7 @@ def test_known_gap_sd_result_with_a_reduction_below_its_compressed_level(
         assert defect_code(error) == "compressed_coordinates_unordered", error
         raise
 
-    got = result.to_torch()
+    got = result.to_torch(layout=torch.strided)
     got = got if got.layout == torch.strided else got.to_dense()
     assert got.shape == (n, m)
     assert torch.isfinite(got).all(), got

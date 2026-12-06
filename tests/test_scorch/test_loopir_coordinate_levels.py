@@ -1162,7 +1162,7 @@ def test_a_sum_that_reads_a_coo_operand_matches_pytorch(
             for entry, value in zip(entries, values.tolist()):
                 got[entry] = value
         else:
-            got = out.to_torch().to(torch.float64)
+            got = out.to_torch(layout=torch.strided).to(torch.float64)
         assert torch.allclose(got, reference, rtol=1e-12, atol=1e-12), kind
 
 

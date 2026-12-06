@@ -167,8 +167,8 @@ def test_einsum_reads_its_operands_once(
     b = _dense(5, 4)
     a = _sparse(6, 5) if route == "compiler" else _dense(6, 5, seed=2)
     got = scorch.einsum("ij,jk->ik", a, b, format="dd")
-    want = a.to_torch() @ b.to_torch()
-    assert torch.allclose(got.to_torch(), want, rtol=1e-12, atol=0.0)
+    want = a.to_torch(layout=torch.strided) @ b.to_torch(layout=torch.strided)
+    assert torch.allclose(got.to_torch(layout=torch.strided), want, rtol=1e-12, atol=0.0)
     assert len(reads) == 1
 
 
@@ -204,8 +204,8 @@ def test_the_compiler_path_reads_the_operands_it_is_not_handed(
             ops._einsum_via_compiler("ij,jk->ik", [a, b], format="dd")
     b = _dense(5, 4)
     got = ops._einsum_via_compiler("ij,jk->ik", a, b, format="dd")
-    want = a.to_torch() @ b.to_torch()
-    assert torch.allclose(got.to_torch(), want, rtol=1e-12, atol=0.0)
+    want = a.to_torch(layout=torch.strided) @ b.to_torch(layout=torch.strided)
+    assert torch.allclose(got.to_torch(layout=torch.strided), want, rtol=1e-12, atol=0.0)
 
 
 def test_forward_mode_ad_asks_wanted_by_any_about_the_handed_operands(
@@ -231,7 +231,7 @@ def test_forward_mode_ad_asks_wanted_by_any_about_the_handed_operands(
                 scorch.einsum("ij,jk->ik", a, dual, format="dd")
             got = scorch.einsum("ij,jk->ik", a, b, format="dd")
     assert torch.allclose(
-        got.to_torch(), a.to_torch() @ b.to_torch(), rtol=1e-12, atol=0.0
+        got.to_torch(layout=torch.strided), a.to_torch(layout=torch.strided) @ b.to_torch(layout=torch.strided), rtol=1e-12, atol=0.0
     )
     # Each call asked once, about the operands ``einsum`` read and handed on.
     assert [len(operands) for operands in asked] == [2, 2]
