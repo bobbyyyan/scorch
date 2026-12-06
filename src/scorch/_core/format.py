@@ -698,8 +698,10 @@ class TensorFormat(_TensorFormatFields):
     """
 
     # Read-only fields held by TensorFormatFields: see "Read-only stored state" above. The
-    # only declared field, and so the only one equality and hashing see, is _level_formats;
-    # the others are derived from it at construction (_format_fields).
+    # declared fields, and so the only ones equality and hashing see, are _level_formats
+    # and _level_map (None unless the format splits a dimension into blocks or states the
+    # order of the dimensions); the others are derived from them at construction
+    # (_format_fields).
     __slots__ = ()
 
     _level_formats: Tuple[LevelFormat, ...]

@@ -52,7 +52,14 @@ KINDS = ("level", "format", "layout", "metadata")
 # Every field each class's base holds, the derived ones included.
 FIELDS = {
     "level": ("_mode", "_bit_width"),
-    "format": ("_level_formats", "_level_types", "_is_dense", "_str", "_canonical"),
+    "format": (
+        "_level_formats",
+        "_level_map",
+        "_level_types",
+        "_is_dense",
+        "_str",
+        "_canonical",
+    ),
     "layout": (
         "logical_shape",
         "physical_shape",
@@ -103,7 +110,9 @@ LEGACY_REPR = {
 
 LEGACY_FIELDS = {
     "level": ["_mode", "_bit_width"],
-    "format": ["_level_formats"],
+    # A format's level map (None for every format that splits no dimension into blocks)
+    # is part of its value: two formats with the same levels and different maps differ.
+    "format": ["_level_formats", "_level_map"],
     "layout": [
         "logical_shape",
         "physical_shape",
