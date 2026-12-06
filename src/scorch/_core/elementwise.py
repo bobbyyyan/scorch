@@ -1266,7 +1266,20 @@ def _blocked_kernel_sum(first: Any, second: Any, beta: Any) -> Optional[STensor]
     )
     if summed is None:
         return None
-    compressed, indices, blocks = summed
+    return _blocked_result(first, *summed)
+
+
+def _blocked_result(
+    first: STensor,
+    compressed: torch.Tensor,
+    indices: torch.Tensor,
+    blocks: torch.Tensor,
+) -> STensor:
+    """An STensor of ``first``'s layout (a blocked STensor the kernels read) over the
+    compressed level's arrays and the (count, br, bc) blocks a scorch_blocked kernel
+    returned, in ``first``'s order inside the blocks. The arrays are not copied: a kernel
+    that keeps ``first``'s pattern returns ``first``'s own."""
+
     # The stored values in storage order: blocks is row-major, or the transpose of a
     # row-major (blocks, bc, br) for column-major blocks.
     if blocks.is_contiguous():
@@ -1287,6 +1300,62 @@ def _blocked_kernel_sum(first: Any, second: Any, beta: Any) -> Optional[STensor]
         first._metadata.name, values.dtype, values.device, layout, False
     )
     return STensor._from_validated(metadata, built)
+
+
+def _blocked_kernel_mul(
+    first: Any, second: Any, shape: Tuple[int, ...]
+) -> Optional[STensor]:
+    """``first * second`` by scorch_blocked, with no gradient or tangent to record: for
+    two blocked STensors the kernels read (``ops._kernel_block_arrays``) of one shape,
+    dtype, index dtype, block size and storage, the blocks both store
+    (``blocked.block_elementwise_product``), in ``first``'s format; for one such STensor
+    and a dense operand of its dtype (a strided torch tensor or an unblocked dense
+    STensor) that broadcasts to its shape, in either order, the blocked operand's blocks
+    times the dense operand at their entries (``blocked.block_sample``), in the blocked
+    operand's format over its own index arrays. ``None`` for every other pair, which the
+    route through the unblocked counterparts answers."""
+
+    if _gradient_wanted(first, second):
+        return None
+    a = _ops._kernel_block_arrays(first)
+    b = _ops._kernel_block_arrays(second)
+    if a is not None and b is not None:
+        compressed_a, indices_a, blocks_a, shape_a, by_columns_a = a
+        compressed_b, indices_b, blocks_b, shape_b, by_columns_b = b
+        if (
+            shape_a != shape_b
+            or by_columns_a != by_columns_b
+            or blocks_a.shape[1:] != blocks_b.shape[1:]
+            or blocks_a.dtype is not blocks_b.dtype
+            or compressed_a.dtype is not compressed_b.dtype
+        ):
+            return None
+        br, bc = blocks_a.shape[1], blocks_a.shape[2]
+        product = _blocked.block_elementwise_product(
+            (compressed_a, indices_a, blocks_a),
+            (compressed_b, indices_b, blocks_b),
+            shape_a[0] // br if by_columns_a else shape_a[1] // bc,
+        )
+        return None if product is None else _blocked_result(first, *product)
+    if a is not None:
+        blocked_operand, dense_operand = first, second
+    elif b is not None:
+        blocked_operand, dense_operand = second, first
+    else:
+        return None
+    arrays = _blocked.kernel_arrays(blocked_operand._storage)
+    dense = _ops._dense_operand(dense_operand)
+    if (
+        arrays is None
+        or dense is None
+        or dense.dtype is not arrays.blocks.dtype
+        or dense.device.type != "cpu"
+        or dense.dim() > 2
+        or tuple(shape) != arrays.shape
+    ):
+        return None
+    sampled = _blocked.block_sample(arrays, dense.broadcast_to(arrays.shape))
+    return _blocked_result(blocked_operand, arrays.compressed, arrays.indices, sampled)
 
 
 def _summed(
@@ -1400,9 +1469,14 @@ def _with_values(tensor: STensor, values: torch.Tensor) -> STensor:
         padding = padding_mask(layout, storage._mode_indices, values.numel())
         if padding is not None:
             values = values.masked_fill(padding, 0)
-    arrays = tuple(
-        tuple(array.clone() for array in level) for level in storage._mode_indices
-    )
+    if layout.format._level_map is not None:
+        # A blocked tensor's map keeps its pattern: the result shares its arrays, as the
+        # results of scorch_blocked's kernels share an operand's (_blocked_result).
+        arrays = tuple(tuple(level) for level in storage._mode_indices)
+    else:
+        arrays = tuple(
+            tuple(array.clone() for array in level) for level in storage._mode_indices
+        )
     built = SparseStorage(
         layout,
         values.detach(),
@@ -1534,6 +1608,10 @@ def mul(input: Any, other: Any, *, out: Any = None, **kwargs: Any) -> Any:
             if stensor_result and not isinstance(scaled, STensor):
                 scaled = STensor.from_torch(scaled)
             return scaled
+    if not kwargs:
+        on_blocks = _blocked_kernel_mul(input, other, shape)
+        if on_blocks is not None:
+            return on_blocks
     # An STensor operand in a blocked format is computed through its unblocked
     # counterpart (ops._blocked_entry); the format's field, read in place. A value map
     # such as ``S * 2.5`` returned above, keeping the blocks.

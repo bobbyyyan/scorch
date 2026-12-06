@@ -694,7 +694,9 @@ static long segment_bits(const I* ia, long p, long pe, const I* ib, long q, long
   return both;
 }
 
-template <typename I>
+// Intersection: count the blocks both store (the elementwise product's) instead of the
+// blocks either stores (the sum's).
+template <typename I, bool Intersection = false>
 bool block_sum_counts(const I* ca, const I* ia, const I* cb, const I* ib, long nseg,
                       long block_cols, I* counts, int nthreads) {
   const long base_a = (long)ca[0], base_b = (long)cb[0];
@@ -715,24 +717,25 @@ bool block_sum_counts(const I* ca, const I* ia, const I* cb, const I* ib, long n
         continue;
       }
       if (p == pe || q == qe) {
-        counts[s] = (I)((pe - p) + (qe - q));
+        counts[s] = Intersection ? I(0) : (I)((pe - p) + (qe - q));
         continue;
       }
       const long lo = std::min<long>((long)ia[p], (long)ib[q]) >> 6;
       const long hi = std::max<long>((long)ia[pe - 1], (long)ib[qe - 1]) >> 6;
       if (bits_chosen(hi - lo + 1, (pe - p) + (qe - q), words_cap)) {
         const long both = segment_bits(ia, p, pe, ib, q, qe, lo, hi - lo + 1, bits);
-        counts[s] = (I)((pe - p) + (qe - q) - both);
+        counts[s] = Intersection ? (I)both : (I)((pe - p) + (qe - q) - both);
         continue;
       }
-      long n = 0;
+      long n = 0, both = 0;
       while (p < pe && q < qe) {
         const I x = ia[p], y = ib[q];
+        both += x == y;
         p += x <= y;
         q += y <= x;
         ++n;
       }
-      counts[s] = (I)(n + (pe - p) + (qe - q));
+      counts[s] = Intersection ? (I)both : (I)(n + (pe - p) + (qe - q));
     }
   }
   return ordered != 0;
@@ -891,6 +894,14 @@ bool same_blocks(const I* ca, const I* ia, const I* cb, const I* ib, long nseg) 
   return std::memcmp(ia, ib, sizeof(I) * (size_t)blocks) == 0;
 }
 
+// out = x * y over n values: the elementwise product of two block matrices that store the
+// same blocks.
+template <typename T>
+void scaled_product(const T* x, const T* y, long n, T* out, int nthreads) {
+#pragma omp parallel for simd schedule(static) num_threads(nthreads) if (nthreads > 1)
+  for (long e = 0; e < n; ++e) out[e] = x[e] * y[e];
+}
+
 // out = alpha * x + beta * y over n values: the sum of two block matrices that store the
 // same blocks, whose index arrays C shares.
 template <typename T>
@@ -1028,6 +1039,180 @@ void block_to_dense(const I* crow, const I* col, const I* perm, const T* values,
     const long i0 = block_rows / nthreads * t + std::min<long>(t, block_rows % nthreads);
     const long i1 = i0 + block_rows / nthreads + (t < block_rows % nthreads ? 1 : 0);
     if (i0 < i1) run(i0, i1);
+  }
+}
+
+// ---------------------------------------------------------------------------------------
+// The elementwise product of two block matrices of one block size and storage: the blocks
+// both store, each the product of the two blocks (the counts from block_sum_counts with
+// Intersection). As the sum's fill: bitmaps and ranks where a segment's span is narrow,
+// else a merge.
+
+template <typename T, typename I, int BV>
+static void block_product_fill_range(const I* ca, const I* ia, const T* va, const I* cb,
+                                     const I* ib, const T* vb, long bv_runtime, const I* cc,
+                                     I* ic, T* vc, long s0, long s1, SegmentBits& bits,
+                                     long words_cap) {
+  const long bv = BV ? BV : bv_runtime;
+  const long base_a = (long)ca[0], base_b = (long)cb[0];
+  for (long s = s0; s < s1; ++s) {
+    long p = (long)ca[s] - base_a;
+    const long pe = (long)ca[s + 1] - base_a;
+    long q = (long)cb[s] - base_b;
+    const long qe = (long)cb[s + 1] - base_b;
+    const long r = (long)cc[s];
+    if (p == pe || q == qe || cc[s] == cc[s + 1]) continue;
+    const long lo = std::min<long>((long)ia[p], (long)ib[q]) >> 6;
+    const long hi = std::max<long>((long)ia[pe - 1], (long)ib[qe - 1]) >> 6;
+    const long span = hi - lo + 1;
+    if (bits_chosen(span, (pe - p) + (qe - q), words_cap)) {
+      segment_bits(ia, p, pe, ib, q, qe, lo, span, bits);
+      const std::uint64_t* A = bits.a.data();
+      const std::uint64_t* B = bits.b.data();
+      long* before = bits.before.data();
+      long run = 0;
+      for (long w = 0; w < span; ++w) {
+        before[w] = run;
+        run += __builtin_popcountll(A[w] & B[w]);
+      }
+      // A's blocks that B also stores go to their slots; B's then multiply them.
+      for (long u = p; u < pe; ++u) {
+        const long index = (long)ia[u], w = (index >> 6) - lo;
+        const std::uint64_t bit = std::uint64_t(1) << (index & 63);
+        if (!(B[w] & bit)) continue;
+        const long at = r + before[w] + __builtin_popcountll(A[w] & B[w] & (bit - 1));
+        std::memcpy(vc + at * bv, va + u * bv, sizeof(T) * (size_t)bv);
+        ic[at] = (I)index;
+      }
+      for (long u = q; u < qe; ++u) {
+        const long index = (long)ib[u], w = (index >> 6) - lo;
+        const std::uint64_t bit = std::uint64_t(1) << (index & 63);
+        if (!(A[w] & bit)) continue;
+        const long at = r + before[w] + __builtin_popcountll(A[w] & B[w] & (bit - 1));
+        const T* y = vb + u * bv;
+        T* out = vc + at * bv;
+#pragma omp simd
+        for (long e = 0; e < bv; ++e) out[e] *= y[e];
+      }
+      continue;
+    }
+    long at = r;
+    while (p < pe && q < qe) {
+      const I x = ia[p], y = ib[q];
+      if (x == y) {
+        const T* a = va + p * bv;
+        const T* b = vb + q * bv;
+        T* out = vc + at * bv;
+#pragma omp simd
+        for (long e = 0; e < bv; ++e) out[e] = a[e] * b[e];
+        ic[at] = x;
+        ++at;
+      }
+      p += x <= y;
+      q += y <= x;
+    }
+  }
+}
+
+template <typename T, typename I>
+void block_product_fill(const I* ca, const I* ia, const T* va, const I* cb, const I* ib,
+                        const T* vb, long nseg, long block_cols, long bv, const I* cc, I* ic,
+                        T* vc, int nthreads) {
+  const long words_cap = std::min<long>(kSumBitWords, block_cols / 64 + 1);
+  auto run = [&](auto size, long s0, long s1, SegmentBits& bits) {
+    block_product_fill_range<T, I, decltype(size)::value>(ca, ia, va, cb, ib, vb, bv, cc, ic,
+                                                          vc, s0, s1, bits, words_cap);
+  };
+  auto sized = [&](long s0, long s1, SegmentBits& bits) {
+    switch (bv) {
+      case 1: run(std::integral_constant<int, 1>{}, s0, s1, bits); return;
+      case 4: run(std::integral_constant<int, 4>{}, s0, s1, bits); return;
+      case 16: run(std::integral_constant<int, 16>{}, s0, s1, bits); return;
+      case 64: run(std::integral_constant<int, 64>{}, s0, s1, bits); return;
+      default: run(std::integral_constant<int, 0>{}, s0, s1, bits); return;
+    }
+  };
+  if (nthreads <= 1) {
+    SegmentBits bits(words_cap);
+    sized(0, nseg, bits);
+    return;
+  }
+  std::vector<long> bounds;
+  block_row_bounds(ca, nseg, 1L, nthreads, bounds);
+#pragma omp parallel num_threads(nthreads)
+  {
+    const int t = omp_get_thread_num();
+    if (bounds[t] < bounds[t + 1]) {
+      SegmentBits bits(words_cap);
+      sized(bounds[t], bounds[t + 1], bits);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------
+// A block matrix times a dense matrix D elementwise, on the block matrix's blocks: out_p =
+// v_p * D at the block's entries, D read at D[i * sr + j * sc] (a broadcast dimension has
+// stride 0). out holds the blocks in storage order, in the values' order inside a block.
+
+template <typename T, typename I, bool ColumnInner>
+static void sample_segments(const I* comp, const I* idx, long s0, long s1, bool by_columns,
+                            int br, int bc, const T* SCORCH_BSR_RESTRICT values,
+                            const T* SCORCH_BSR_RESTRICT D, long sr, long sc,
+                            T* SCORCH_BSR_RESTRICT out) {
+  const long base = (long)comp[0];
+  const long bv = (long)br * bc;
+  for (long s = s0; s < s1; ++s) {
+    for (long p = (long)comp[s] - base; p < (long)comp[s + 1] - base; ++p) {
+      const long I_ = by_columns ? (long)idx[p] : s;
+      const long J_ = by_columns ? s : (long)idx[p];
+      const T* v = values + p * bv;
+      T* o = out + p * bv;
+      const T* d0 = D + I_ * br * sr + J_ * bc * sc;
+      if constexpr (ColumnInner) {
+        for (int c = 0; c < bc; ++c) {
+          const T* dc = d0 + (long)c * sc;
+          for (int r = 0; r < br; ++r)
+            o[(long)c * br + r] = v[(long)c * br + r] * dc[(long)r * sr];
+        }
+      } else {
+        for (int r = 0; r < br; ++r) {
+          const T* dr = d0 + (long)r * sr;
+          const T* vr = v + (long)r * bc;
+          T* orow = o + (long)r * bc;
+          if (sc == 1) {
+#pragma omp simd
+            for (int c = 0; c < bc; ++c) orow[c] = vr[c] * dr[c];
+          } else {
+            for (int c = 0; c < bc; ++c) orow[c] = vr[c] * dr[(long)c * sc];
+          }
+        }
+      }
+    }
+  }
+}
+
+template <typename T, typename I>
+void block_sample_product(const I* comp, const I* idx, long nseg, bool by_columns, int br,
+                          int bc, bool column_inner, const T* values, const T* D, long sr,
+                          long sc, T* out, int nthreads) {
+  auto run = [&](long s0, long s1) {
+    if (column_inner)
+      sample_segments<T, I, true>(comp, idx, s0, s1, by_columns, br, bc, values, D, sr, sc,
+                                  out);
+    else
+      sample_segments<T, I, false>(comp, idx, s0, s1, by_columns, br, bc, values, D, sr, sc,
+                                   out);
+  };
+  if (nthreads <= 1 || nseg <= 1) {
+    run(0, nseg);
+    return;
+  }
+  std::vector<long> bounds;
+  block_row_bounds(comp, nseg, (long)br * bc, nthreads, bounds);
+#pragma omp parallel num_threads(nthreads)
+  {
+    const int t = omp_get_thread_num();
+    if (bounds[t] < bounds[t + 1]) run(bounds[t], bounds[t + 1]);
   }
 }
 

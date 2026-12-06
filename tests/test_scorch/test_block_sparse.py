@@ -951,7 +951,8 @@ def kernel_calls(monkeypatch):
     """Every call of scorch_blocked's kernels during the test, in order: its two
     products (blocked.block_product, A @ dense, and blocked.dense_block_product,
     dense @ A), its sum (blocked.block_sum), its sampled products
-    (blocked.block_sddmm) and its dense export (blocked.block_to_dense)."""
+    (blocked.block_sddmm), its dense export (blocked.block_to_dense) and its
+    elementwise products (blocked.block_elementwise_product, blocked.block_sample)."""
     calls = []
     for name in (
         "block_product",
@@ -959,6 +960,8 @@ def kernel_calls(monkeypatch):
         "block_sum",
         "block_sddmm",
         "block_to_dense",
+        "block_elementwise_product",
+        "block_sample",
     ):
         product = getattr(blocked, name)
 
@@ -1428,3 +1431,122 @@ def test_one_by_one_blocks_of_bsc_are_stored_as_csc(batched):
         assert stensor.to_torch().layout is torch.sparse_csc
         x = torch.randn(6, dtype=torch.float64)
         assert torch.allclose(scorch.matmul(stensor, x), dense @ x)
+
+
+def _shares_arrays(result, operand):
+    return [
+        array.data_ptr() for level in result._storage._mode_indices for array in level
+    ] == [
+        array.data_ptr() for level in operand._storage._mode_indices for array in level
+    ]
+
+
+class TestBlockElementwiseProduct:
+    @pytest.mark.parametrize("pattern", ["same", "overlap", "disjoint"])
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=str)
+    @pytest.mark.parametrize("form", SUM_FORMS)
+    @pytest.mark.parametrize("block", KERNEL_BLOCKS, ids=str)
+    def test_two_blocked_matrices(
+        self, block, form, dtype, pattern, kernel_calls, monkeypatch
+    ):
+        first_dense = _block_matrix(block, 6, 5, dtype, seed=sum(block) + 7)
+        br, bc = block
+        blocks = _second_operand(first_dense, pattern, seed=br * 5 + bc)
+        keep = blocks.reshape(6, br, 5, bc).ne(0).any(3).any(1)
+        generator = torch.Generator().manual_seed(br + 7 * bc)
+        values = torch.randn(first_dense.shape, generator=generator).to(dtype)
+        second_dense = values * keep.repeat_interleave(br, 0).repeat_interleave(bc, 1)
+        first = _block_operand(form, first_dense, block)
+        second = _block_operand(form, second_dense, block)
+        result = first * second
+        plain = block == (1, 1)
+        assert ("block_elementwise_product" in kernel_calls) is not plain
+        assert isinstance(result, STensor) and result.format == first.format
+        tolerance = 1e-5 if dtype is torch.float32 else 1e-12
+        reference = first_dense.double() * second_dense.double()
+        assert torch.allclose(
+            _dense(result).double(), reference, rtol=tolerance, atol=tolerance
+        )
+        with monkeypatch.context() as patched:
+            patched.setattr(blocked, "block_elementwise_product", lambda *args: None)
+            other_route = first * second
+        assert other_route.format == result.format
+        assert torch.allclose(
+            _dense(other_route).double(), _dense(result).double(), atol=tolerance
+        )
+        if pattern == "same" and not plain:
+            assert _shares_arrays(result, first)
+
+    @pytest.mark.parametrize(
+        "dense_form", ["matrix", "row", "column", "dense STensor", "transposed"]
+    )
+    @pytest.mark.parametrize("order", ["blocked first", "dense first"])
+    @pytest.mark.parametrize("form", SUM_FORMS)
+    def test_a_blocked_matrix_and_a_dense_one(
+        self, form, order, dense_form, kernel_calls
+    ):
+        dense = _block_matrix((2, 3), 6, 5, torch.float64, seed=47)
+        operand = _block_operand(form, dense, (2, 3))
+        generator = torch.Generator().manual_seed(48)
+        full = torch.randn(12, 15, generator=generator, dtype=torch.float64)
+        other = {
+            "matrix": full,
+            "row": full[0],
+            "column": full[:, :1],
+            "dense STensor": STensor.from_torch(full),
+            "transposed": full.t().contiguous().t(),
+        }[dense_form]
+        result = operand * other if order == "blocked first" else other * operand
+        plain_other = _dense(other) if isinstance(other, STensor) else other
+        assert kernel_calls == ["block_sample"]
+        assert result.format == operand.format and _shares_arrays(result, operand)
+        assert torch.allclose(_dense(result), dense * plain_other)
+
+    def test_value_maps_share_the_index_arrays(self, kernel_calls):
+        dense = _block_matrix((2, 3), 4, 4, torch.float64, seed=49)
+        operand = _block_operand("bsr", dense, (2, 3))
+        for result, reference in (
+            (operand * 2.5, dense * 2.5),
+            (-operand, -dense),
+            (operand / 4, dense / 4),
+        ):
+            assert result.format == operand.format and _shares_arrays(result, operand)
+            assert torch.allclose(_dense(result), reference)
+
+
+class TestBlockElementwiseProductLeavesToOtherRoutes:
+    def test_pairs_of_other_storage(self, kernel_calls):
+        dense = _block_matrix((2, 2), 4, 6, torch.float64, seed=50)
+        other = _second_operand(dense, "overlap", 51)
+        pairs = [
+            (
+                _block_operand("bsr", dense, (2, 2)),
+                _block_operand("bsc", other, (2, 2)),
+            ),
+            (
+                _block_operand("bsr", dense, (2, 2)),
+                scorch.from_torch(other).to_sparse(scorch.bsr((4, 2))),
+            ),
+            (_block_operand("bsr", dense, (2, 2)), other.float()),
+            (
+                _block_operand("bsr", dense, (2, 2)),
+                torch.randn(3, 8, 12, dtype=torch.float64),
+            ),
+        ]
+        for first, second in pairs:
+            result = first * second
+            plain = _dense(second) if isinstance(second, STensor) else second
+            assert torch.allclose(
+                _dense(result).double(), (dense * plain).double(), atol=1e-6
+            )
+        assert "block_elementwise_product" not in kernel_calls
+        assert "block_sample" not in kernel_calls
+
+    def test_a_gradient(self, kernel_calls):
+        dense = _block_matrix((2, 2), 4, 4, torch.float64, seed=52)
+        operand = _block_operand("bsr", dense, (2, 2)).requires_grad_(True)
+        other = torch.randn(8, 8, dtype=torch.float64)
+        result = operand * other
+        assert result.requires_grad
+        assert torch.allclose(_dense(result.detach()), dense * other)
+        assert "block_sample" not in kernel_calls

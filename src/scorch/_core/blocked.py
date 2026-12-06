@@ -750,6 +750,48 @@ def block_sum(
     return compressed, indices, blocks
 
 
+def block_elementwise_product(
+    first: Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    second: Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    extent: int,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """``A * B`` elementwise for two block matrices of one shape, block size and storage,
+    given as :func:`block_sum` takes them, by scorch_blocked: the (compressed, indices,
+    blocks) of the product, whose blocks are those both store, in A's order inside the
+    blocks; A's own index arrays when A and B store the same blocks. ``None`` when an
+    index array is not ascending and distinct within a block row (block column)."""
+    module, thread_ceiling = _kernels()
+    product = module.block_elementwise_product(
+        *first, *second, extent, thread_ceiling()
+    )
+    if not len(product):
+        return None
+    compressed, indices, blocks = product
+    return compressed, indices, blocks
+
+
+def block_sample(arrays: KernelArrays, dense: torch.Tensor) -> torch.Tensor:
+    """``A * dense`` elementwise on A's blocks, for a block matrix the kernels read and a
+    strided matrix of A's shape and dtype (any strides: a broadcast dimension has stride
+    0), by scorch_blocked: the (count, br, bc) blocks of the product, in A's order inside
+    the blocks, over A's pattern."""
+    module, thread_ceiling = _kernels()
+    compressed, indices = arrays.compressed, arrays.indices
+    if compressed.dtype != indices.dtype:
+        compressed, indices = compressed.long(), indices.long()
+    rows, cols = arrays.shape
+    return module.block_sample(
+        compressed,
+        indices,
+        arrays.blocks,
+        rows,
+        cols,
+        arrays.by_columns,
+        dense,
+        thread_ceiling(),
+    )
+
+
 def block_to_dense(arrays: KernelArrays) -> torch.Tensor:
     """The dense matrix (a new row-major tensor) of a block matrix the kernels read, by
     scorch_blocked: one pass that writes each entry once."""
