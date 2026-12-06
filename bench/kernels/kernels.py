@@ -54,40 +54,18 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # bench/
 import harness  # noqa: E402
 from harness import Arm, Cell, Unsupported  # noqa: E402
-from matrices import (  # noqa: E402
-    MATRICES,
-    download,
-    find_matrix,
-    load_csr,
-    select_matrices,
-)
+from harness import gamma, within_rounding_bound  # noqa: E402
+from matrices import MATRICES, select_matrices  # noqa: E402
+from suitesparse import download, find_matrix, load_csr  # noqa: E402
 
 OPS = ("spmv", "spmm16", "spmm64", "spmm256", "sddmm64", "spgemm")
 DENSE_BYTES_CAP = 4 << 30
 SPGEMM_FLOPS_CAP = 1e9
-U32 = 2.0**-24
 
 
 # ---------------------------------------------------------------------------
 # Error bound
 # ---------------------------------------------------------------------------
-
-
-def gamma(n: np.ndarray) -> np.ndarray:
-    nu = n.astype(np.float64) * U32
-    return nu / (1.0 - nu)
-
-
-def check_dense(y, ref: np.ndarray, absref: np.ndarray, n_terms: np.ndarray):
-    """``(ok, largest error, largest error / bound)`` of a dense result.
-    ``n_terms`` broadcasts against ``ref`` (one count per row)."""
-    y64 = y.detach().to_dense().double().numpy()
-    bound = gamma(n_terms) * absref
-    err = np.abs(y64 - ref)
-    tiny = np.finfo(np.float64).tiny
-    ratio = float(np.max(err / np.maximum(bound, tiny))) if err.size else 0.0
-    ok = bool(np.all(err <= bound + tiny)) and bool(np.all(np.isfinite(y64)))
-    return ok, float(err.max(initial=0.0)), ratio
 
 
 def csr_parts(t) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Tuple[int, int]]:
@@ -141,7 +119,7 @@ def check_sparse(result, ref, absref, n_terms_per_row: np.ndarray):
 
 def check(result, reference) -> Tuple[bool, float, float, str]:
     kind, ref, absref, n_terms = reference
-    fn = check_dense if kind == "dense" else check_sparse
+    fn = within_rounding_bound if kind == "dense" else check_sparse
     ok, err, ratio = fn(result, ref, absref, n_terms)
     return ok, err, float("nan"), f"largest error / bound {ratio:.3g}"
 
@@ -170,6 +148,7 @@ def load_inputs(op: str, path: str, name: str) -> Dict[str, Any]:
         torch.from_numpy(a_sp.indices.astype(np.int64)),
         torch.from_numpy(a_sp.data),
         size=(m, n),
+        check_invariants=False,  # built from a sorted SciPy CSR matrix
     )
     inputs: Dict[str, Any] = {"op": op, "A": A, "a_sp": a_sp, "m": m, "n": n}
     k = int(op.lstrip("abcdefghijklmnopqrstuvwxyz") or 1)

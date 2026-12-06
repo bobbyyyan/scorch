@@ -1,0 +1,3 @@
+# Training the learned autotune level's model (bench/autotune/autotune.py train).
+# Using the model needs only NumPy, which Scorch already requires.
+scikit-learn>=1.3

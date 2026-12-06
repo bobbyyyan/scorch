@@ -80,7 +80,7 @@ import sys
 import threading
 import time
 import warnings
-from typing import Callable, Iterable, Optional, Tuple
+from typing import Any, Callable, Iterable, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -1139,12 +1139,12 @@ def _ijk_beats_tilej_bytes(N, M, J, nnz, Jc_tj, Nc, C):
 
 
 # ---------------------------------------------------------------------------
-# Learned level (Phase 2): an offline-trained gradient-boosted cost model predicts
-# each candidate's runtime in O(1); we argmin over the SAME probe candidate set with
-# a v2 floor. Falls back to analytic when no per-machine model is present. The
-# featurize + tree walker here are the CANONICAL definitions;
-# bench/train_autotune_model.py IMPORTS them, so training and inference are
-# byte-identical (no train/serve drift possible).
+# Learned level: an offline-trained gradient-boosted cost model predicts each
+# candidate's runtime in O(1); we argmin over the SAME probe candidate set with a v2
+# floor. Falls back to analytic when no per-machine model is present. The features,
+# the candidate list, the decision functions and the tree walker here are the only
+# definitions: bench/autotune/ (collect, train) imports them, so the model is trained
+# on the features and evaluated by the decisions the runtime uses.
 # ---------------------------------------------------------------------------
 
 # Feature vector order (a candidate row). All quantities are cheap / inference-
@@ -1336,8 +1336,8 @@ def _user_cache_dir() -> str:
 
 def _learned_model_file(machine_id: str) -> str:
     """Where the model for ``machine_id`` is installed: one file per machine in the
-    user's cache directory. bench/train_autotune_model.py writes here by default, so
-    the trainer and this loader name the file the same way."""
+    user's cache directory. ``bench/autotune/autotune.py train`` writes here by
+    default, so the trainer and this loader name the file the same way."""
     return os.path.join(_user_cache_dir(), f"autotune_model_{machine_id}.json")
 
 
@@ -1426,19 +1426,52 @@ def _eligible_learned(J: int, N: int, C: int) -> bool:
     return _operand_over_cache(J, N, C)
 
 
+def _ijk_candidate(M: int, J: int, N: int, C: int) -> Optional[Tuple[int, int]]:
+    """tile-ijk's ``(Nc, Jc)``, or None when it is not a candidate. It joins only once
+    N is wide enough that tile-j's ~N^2 output re-traffic erodes (>= _NIJK_MIN) and
+    the width strip actually splits N (Nc < N, so more than one strip)."""
+    if _HAS_TILEIJK and N >= _NIJK_MIN:
+        Nc, Jc = _ijk_params(N, M, J, C)
+        if Nc < N:
+            return Nc, Jc
+    return None
+
+
+def _analytic_choice(M: int, J: int, N: int, nnz: int, C: int) -> Tuple[str, Any]:
+    """The analytic level's pick, before the confirm against v2, for a shape that
+    passed the gate and the locality test: tile-ijk when the byte model says its
+    relayout pays for itself, else tile-j at the panel width. Returns
+    ``("tileijk", (Nc, Jc))`` or ``("tilej", Jc)``. A pure function of the shape,
+    so the learned level's trainer evaluates this exact decision."""
+    Jc = _panel_width(N, C)
+    ijk = _ijk_candidate(M, J, N, C)
+    if ijk is not None and _ijk_beats_tilej_bytes(N, M, J, nnz, Jc, ijk[0], C):
+        return "tileijk", ijk
+    return "tilej", Jc
+
+
+def _learned_candidates(M: int, J: int, N: int, C: int) -> List[Tuple[str, int, int]]:
+    """The candidates the learned level predicts, as ``(kind, Jc, Nc)``: v2, tile-j
+    at each width of the panel ladder, and tile-ijk when it is a candidate."""
+    cands = [("v2", 0, 0)]
+    for jc in _jc_ladder(_panel_width(N, C)):
+        cands.append(("tilej", int(jc), 0))
+    ijk = _ijk_candidate(M, J, N, C)
+    if ijk is not None:
+        cands.append(("tileijk", int(ijk[1]), int(ijk[0])))
+    return cands
+
+
 def _learned_decide(a, b, M, J, N, nnz, C, model):
     """Predict each candidate's runtime, argmin with a v2 floor. Returns (kind, param)
     where param is None | Jc | (Nc, Jc). Measurement-free (the 'analytic cost')."""
-    Jc0 = _panel_width(N, C)
-    loc = _locality_ratio(a, J)
-    dcv = _degree_cv(a)
-    cands = [("v2", 0, 0)]
-    for jc in _jc_ladder(Jc0):
-        cands.append(("tilej", int(jc), 0))
-    if _HAS_TILEIJK and N >= _NIJK_MIN:
-        Nc, Jci = _ijk_params(N, M, J, C)
-        if Nc < N:
-            cands.append(("tileijk", int(Jci), int(Nc)))
+    return _learned_choice(M, J, N, nnz, C, _locality_ratio(a, J), _degree_cv(a), model)
+
+
+def _learned_choice(M, J, N, nnz, C, loc, dcv, model):
+    """``_learned_decide`` given the two sampled features: a pure function of the
+    shape and the model, so the trainer evaluates this exact decision."""
+    cands = _learned_candidates(M, J, N, C)
     X = np.array(
         [_featurize(M, J, nnz, N, C, loc, dcv, k, jc, nc) for (k, jc, nc) in cands],
         dtype=np.float64,
@@ -1883,19 +1916,12 @@ def maybe_dispatch(
     # tile-ijk (B width-panel relayout) joins the candidate set only once N is wide
     # enough that tile-j's ~N^2 output re-traffic erodes (>= NIJK_MIN, above every
     # current workload) AND the width-strip actually splits N (Nc < N -> >1 strip).
-    ijk: Optional[Tuple[int, int]] = None
-    if _HAS_TILEIJK and N >= _NIJK_MIN:
-        Nc, Jc_ijk = _ijk_params(N, M, J, C)
-        if Nc < N:
-            ijk = (Nc, Jc_ijk)
+    ijk = _ijk_candidate(M, J, N, C)
 
     if not _level_probes(level):
         # analytic: the byte model picks tile-j@base, or tile-ijk when it says the
         # relayout pays for itself.
-        if ijk is not None and _ijk_beats_tilej_bytes(N, M, J, nnz, Jc, ijk[0], C):
-            kind, param = "tileijk", ijk
-        else:
-            kind, param = "tilej", Jc
+        kind, param = _analytic_choice(M, J, N, nnz, C)
         # ...and then that pick is CONFIRMED against v2, once, before being memoized.
         #
         # The premise this level used to rest on — "passing the gate implies tile-j

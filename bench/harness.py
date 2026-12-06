@@ -272,6 +272,42 @@ def compare(
     return ok, worst_abs, worst_rel, "" if ok else f"max |y - y_ref| = {worst_abs:.3g}"
 
 
+U32 = 2.0**-24  # unit roundoff of float32
+
+
+def gamma(n: Any) -> Any:
+    """Higham's ``gamma_n = n u / (1 - n u)`` for float32: a sum of ``n`` products,
+    each rounded, in any order, differs from the exact sum by at most
+    ``gamma_n * sum |a_k b_k|`` (*Accuracy and Stability of Numerical Algorithms*,
+    2nd ed., section 3.1). ``n`` may be an array."""
+    import numpy as np
+
+    nu = np.asarray(n, dtype=np.float64) * U32
+    return nu / (1.0 - nu)
+
+
+def within_rounding_bound(
+    y: Any, ref: Any, absref: Any, n_terms: Any
+) -> Tuple[bool, float, float]:
+    """Check a float32 result entry by entry against ``|y - ref| <= gamma_n * absref``,
+    where ``ref`` is the product in float64, ``absref`` the same product of the
+    operands' absolute values, and ``n_terms`` the number of products summed into
+    each entry (broadcast against ``ref``). The bound holds for every order of
+    summation, so it accepts every correct float32 kernel. Returns ``(ok, largest
+    error, largest error / bound)``."""
+    import numpy as np
+
+    if isinstance(y, torch.Tensor):
+        y = y.detach().to_dense().double().numpy()
+    y64 = np.asarray(y, dtype=np.float64)
+    bound = gamma(n_terms) * absref
+    err = np.abs(y64 - ref)
+    tiny = np.finfo(np.float64).tiny
+    ratio = float(np.max(err / np.maximum(bound, tiny))) if err.size else 0.0
+    ok = bool(np.all(err <= bound + tiny)) and bool(np.all(np.isfinite(y64)))
+    return ok, float(err.max(initial=0.0)), ratio
+
+
 # ---------------------------------------------------------------------------
 # Environment
 # ---------------------------------------------------------------------------

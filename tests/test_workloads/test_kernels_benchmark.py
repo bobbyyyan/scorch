@@ -135,7 +135,7 @@ def test_download_writes_only_the_matrix(tmp_path, monkeypatch):
             info = tarfile.TarInfo(member)
             info.size = len(text)
             tar.addfile(info, io.BytesIO(text))
-    m = bench_module("matrices", "kernels")
+    m = bench_module("suitesparse")
     monkeypatch.setattr(
         m, "URL", (tmp_path / "served").as_uri() + "/{group}/{name}.tar.gz"
     )
