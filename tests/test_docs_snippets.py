@@ -6,7 +6,8 @@ order, in one namespace, as a reader would paste them. Blocks written as
 ``{literalinclude}`` shows files whose own tests cover them.
 
 Trailing comments in a block line up in one column, and so do those in each
-definition of the example modules the pages include.
+definition of the example modules the pages include. Code lines fit in 80 characters,
+the width a code block on the site shows without scrolling.
 """
 
 from __future__ import annotations
@@ -122,3 +123,15 @@ def test_trailing_comments_line_up_in_included_examples():
                 code = "\n".join(lines[first : node.end_lineno]) + "\n"
                 columns = set(_trailing_comment_columns(code).values())
                 assert len(columns) <= 1, f"{path}: {node.name}: columns {columns}"
+
+
+CODE = re.compile(r"^(`{3,})(?:python|bash|shell)[ \t]*\n(.*?)^\1[ \t]*$", re.M | re.S)
+
+
+@pytest.mark.parametrize("page", PAGES, ids=lambda p: p.stem)
+def test_code_lines_fit_the_code_block(page):
+    text = page.read_text()
+    for m in CODE.finditer(text):
+        first = text.count("\n", 0, m.start(2)) + 1
+        for k, line in enumerate(m.group(2).splitlines()):
+            assert len(line) <= 80, f"{page.name}:{first + k}: {len(line)} characters"

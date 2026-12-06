@@ -109,8 +109,9 @@ there.
 
 The `learned` level loads a model file trained on the same machine: the path in
 `SCORCH_AUTOTUNE_MODEL`, or else `$XDG_CACHE_HOME/scorch/autotune_model_<machine
-id>.json` (under `~/.cache` when `XDG_CACHE_HOME` is unset), where the training
-script in {doc}`/performance/benchmarks` writes it by default. A file made for another machine
+id>.json` (under `~/.cache` when `XDG_CACHE_HOME` is unset), where
+`python bench/autotune/autotune.py train` writes it (see
+{doc}`/performance/benchmarks`). A file made for another machine
 or another model version is ignored. With a model loaded, only the first of the
 three conditions applies, and the model and the timing decide the rest;
 `SCORCH_AUTOTUNE_WIDEN=0` applies all three.

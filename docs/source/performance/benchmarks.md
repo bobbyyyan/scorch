@@ -1,9 +1,9 @@
 # Benchmarks
 
-The scripts in `bench/` time Scorch's kernels (SpMV, SpMM, SpGEMM, SDDMM) and
-three application workloads (graph convolutional networks, sparse autoencoders
-and sparse attention) against PyTorch and, for some workloads, PyG and DGL. This
-page gives the published result and lists the scripts and how to run them.
+The benchmarks in `bench/` time Scorch against PyTorch on four models and on the four
+sparse kernels, and train the model of the `learned` autotune level. Every
+benchmark checks each implementation's result before timing it, and records a second,
+independent run of one Scorch implementation to measure the noise of the machine.
 
 ## Published result
 
@@ -12,118 +12,128 @@ The [CGO 2026 paper](https://doi.org/10.1109/CGO68049.2026.11394842) reports
 sparse autoencoder and sparse transformer workloads, measured on an Intel Core
 i9-14900K and an Apple M1 Ultra with the paper's version of Scorch.
 
-Run times depend on the CPU, its cache sizes, the thread count and the matrix.
-To get numbers for your machine, run the harnesses below on it.
+Run times depend on the CPU, its cache sizes, the thread count and the input. To get
+numbers for your machine, run the benchmarks below on it.
+
+## Setup
+
+Run the benchmarks from the repository root, with Scorch installed:
+
+```bash
+pip install -r bench/workloads/requirements.txt  # datasets, PyG, matplotlib
+pip install --no-build-isolation torch-sparse    # PyG's SparseTensor
+```
+
+`torch-sparse` builds against the installed PyTorch; without it the PyG arms are
+recorded as unsupported and the other arms run. Datasets download on first use into
+`$SCORCH_DATA_DIR` (by default `~/.cache/scorch/data`); `--data-dir` overrides it.
+
+## How a benchmark measures
+
+The benchmarks share one harness, `bench/harness.py`. A benchmark is a list of
+*cells*, one input in one phase, and each cell has *arms*, the implementations it
+compares. PyTorch is the baseline arm of every cell.
+
+1. **Correctness first.** Each arm is prepared and called once; the time of that
+   first call, which includes any kernel compilation, is recorded on its own. Its
+   result is compared with a float64 reference, and an arm with a wrong result is
+   not timed: the run records it and exits with status 1.
+2. **Shuffled rounds.** Every arm then runs once per round, in an order shuffled for
+   each round with a seeded generator, until each arm has run `--min-rounds` times
+   and for `--budget` seconds.
+3. **A/A test.** One Scorch arm is timed twice, as two independent arms. The ratio of
+   their medians measures the noise; a speedup inside that band is not distinguishable
+   from 1.
+4. **Two passes.** All cells are measured twice, the second pass in reverse order,
+   and the speedup is the geometric mean of the two passes' median ratios.
+
+Each run writes `results.csv` (one row per cell, arm and pass) and `environment.json`
+(CPU, threads, library versions, git commit) to `bench/results/<benchmark>/<UTC
+time>/`. `--resume` continues an interrupted run, `--threads` sets the thread count,
+and `--smoke` runs a small version that needs no downloads. `bench/report.py` turns
+one or more runs, from one or several machines, into tables and figures:
+
+```bash
+python bench/report.py bench/results/gcn/<run> [<run on another machine> ...]
+```
+
+## Models
+
+The scripts in `bench/workloads/` each time a model of `examples/`, with the settings
+its example trains with. The {doc}`tutorials </tutorials/index>` walk through the
+models.
+
+| Benchmark | Model and inputs | Arms |
+|---|---|---|
+| `gcn.py` | GCN inference and one training step on Cora, CiteSeer, PubMed, ogbn-arxiv, Reddit and ogbn-products | `torch.sparse.mm`; PyG's `GCNConv` on a `SparseTensor`; `scorch.matmul`; `scorch.fuse` (inference) |
+| `sparse_attention.py` | One encoder layer with Longformer or BigBird attention, Long Range Arena and base sizes, 1,024 to 16,384 tokens, batches of 1 and 8 | `scaled_dot_product_attention` with a boolean mask; FlexAttention; Scorch's `einsum`, `sparse_softmax_csr` and `matmul`; `scorch.sparse_attention` |
+| `sparse_autoencoder.py` | OpenAI's TopK autoencoders for GPT-2 small (32,768 and 131,072 latents): the decode and the whole autoencoder, 64 to 32,768 tokens | the dense decode; `F.embedding_bag`; `torch.sparse.mm`; `scorch.matmul` |
+| `pruned_autoencoder.py` | Image autoencoders pruned to 50–99% zeros, on MNIST, SVHN and STL-10, batches of 1, 64 and 1,024 | `F.linear` with dense weights; `torch.sparse.mm`; PyG's `SparseTensor`; `scorch.matmul`; `scorch.sparse_linear_fm` |
+
+```bash
+python bench/workloads/gcn.py --datasets cora pubmed ogbn-arxiv
+python bench/workloads/sparse_attention.py --patterns longformer --sizes base
+python bench/workloads/sparse_autoencoder.py --families v5_32k
+# The pruned-autoencoder benchmark reads the models train.py saves:
+python examples/pruned_autoencoder/train.py --dataset mnist
+python bench/workloads/pruned_autoencoder.py --datasets mnist
+```
+
+`--help` lists each benchmark's options; `bench/workloads/README.md` describes the
+arms and the data in more detail.
+
+## Kernels
+
+`bench/kernels/kernels.py` times SpMV, SpMM (with 16, 64 and 256 columns), SDDMM and
+SpGEMM on 94 matrices of the [SuiteSparse Matrix Collection](https://sparse.tamu.edu/)
+with 10⁴ to 2.9 × 10⁷ stored entries, drawn with a fixed seed from 16 strata of size
+and mean entries per row. Each operation is written once with PyTorch and once with
+Scorch, on the same PyTorch CSR tensor. A result passes when every entry is within the
+rounding-error bound of a float32 sum of its products (Higham, *Accuracy and Stability
+of Numerical Algorithms*, section 3.1) of a float64 reference.
+
+```bash
+python bench/kernels/kernels.py download  # the 94 matrices, into ~/suitesparse
+python bench/kernels/kernels.py run
+python bench/kernels/kernels.py run --ops spmv spmm64 --only filter2D bcsstk12
+python bench/report.py bench/results/kernels/<run>
+```
+
+For more than 24 matrices, `report.py` gives the distribution of the speedups: the
+geometric mean, median, quartiles and range, and the number of matrices on which
+Scorch is slower.
+
+## Autotuning
+
+`bench/autotune/autotune.py` trains and checks the model of the `learned` autotune
+level ({doc}`/user_guide/autotuning`) for the machine it runs on:
+
+```bash
+pip install -r bench/autotune/requirements.txt  # scikit-learn
+python bench/autotune/autotune.py download       # nine SuiteSparse matrices
+python bench/autotune/autotune.py collect        # time the candidate kernels
+python bench/autotune/autotune.py train          # fit the model
+python bench/autotune/autotune.py verify         # time every level
+```
+
+`collect` times every kernel the level chooses among on synthetic matrices, three
+graphs of the GCN example and nine SuiteSparse matrices, at widths from 64 to 8,192.
+`train` fits the model, reports how close each level's choice comes to the fastest
+kernel on matrices held out of training, and writes the model where the `learned`
+level loads it. `verify` times `scorch.matmul` at levels `off`, `analytic`,
+`balanced` and `learned` with the harness above.
 
 :::{note}
-Scorch's kernels run on the CPU. A call that goes to the compiler compiles a
-kernel the first time it meets a new combination of operation, formats and
-dtype, and later calls load it from the cache (see the {doc}`tuning guide </performance/tuning_guide>`). The harnesses
-run warm-up iterations before they time, so compilation is not part of the
-measured times.
-:::
-
-## Running the harnesses
-
-Run the scripts from the repository root with the `scorch` environment active:
-
-```bash
-conda activate scorch
-```
-
-The scripts import a shared module, `bench/_utils.py`, which needs pandas,
-seaborn and matplotlib in addition to `requirements.txt`. Results are printed;
-most scripts also write CSV files and plots to `bench_results/` in the current
-directory (`--output-dir` changes it). Git ignores `*.csv` files.
-
-### Application workloads
-
-Each script has a `train` step, which trains a model and saves its weights to
-`weights/`, and a `bench` step, which times inference. Datasets are downloaded to
-`data/` on first use.
-
-| Script | What it measures |
-|--------|------------------|
-| `bench_gcn.py` | Inference of a two-layer GCN (Kipf and Welling, symmetric normalization) with PyTorch, Scorch, Scorch with `@scorch.fuse`, PyG and DGL, on Cora, Citeseer, PubMed, Reddit, ogbn-arxiv and ogbn-products. |
-| `bench_sparse_autoencoder.py` | Inference of autoencoders whose weights are magnitude-pruned to sparsities from 0.5 to 0.99, with dense PyTorch, sparse PyTorch, Scorch and PyG (add `--frameworks ... scorch-fused` for `sparse_linear`), on MNIST, Fashion-MNIST, KMNIST, SVHN and STL-10. |
-| `bench_sparse_transformer.py` | Inference of a transformer with Longformer-style attention (a sliding window and global tokens) on IMDB at increasing sequence lengths, with dense PyTorch, sparse PyTorch, Scorch with separate SDDMM, softmax and SpMM calls, and Scorch with `sparse_attention`. |
-
-```bash
-python bench/bench_gcn.py train --dataset cora
-python bench/bench_gcn.py bench --dataset cora
-
-python bench/bench_sparse_autoencoder.py train --model mnist
-python bench/bench_sparse_autoencoder.py bench --model mnist
-
-python bench/bench_sparse_transformer.py train
-python bench/bench_sparse_transformer.py bench
-```
-
-`--dataset all` and `--model all` run every dataset or model; `bench --help`
-lists the other options of each script.
-
-`bench_gcn.py` loads Cora, Citeseer, PubMed and Reddit with PyG and the OGB
-datasets with `ogb`; `pip install -r bench/requirements-gcn.txt` installs PyG,
-DGL and `ogb`, and frameworks that are not installed are skipped. The
-autoencoder datasets come from `torchvision`. Each script has a README in
-`bench/` (`README_GCN.md`, `README_sparse_autoencoder.md`,
-`README_sparse_transformer.md`) with its options and setup.
-
-### Kernels
-
-These scripts time Scorch and PyTorch on matrices from the SuiteSparse Matrix
-Collection. `bench_spmv.py`, `bench_spmm.py`, `bench_spmspm.py` and
-`bench_sddmm.py` download the matrices they need with `curl` into
-`~/.cache/scorch_suitesparse` on first use; the others read matrices already on
-disk.
-
-| Script | What it measures | Command |
-|--------|------------------|---------|
-| `bench_spmv.py` | SpMV, `A @ v`, on 21 matrices. | `python bench/bench_spmv.py` |
-| `bench_spmm.py` | SpMM, `A @ B` with `B` of `--k` columns (default 128), on the same 21 matrices, or with `--matrix-set full` on every matrix in the cache. Each matrix runs in a subprocess. | `python bench/bench_spmm.py --k 128` |
-| `bench_spmspm.py` | SpGEMM, `A @ Aᵀ` in CSR, on 15 matrices. | `python bench/bench_spmspm.py` |
-| `bench_sddmm.py` | SDDMM, `S ⊙ (A B)` with inner dimension `--k` (default 128), on the 21 matrices. | `python bench/bench_sddmm.py` |
-| `bench_spmm_variants.py` | The SpMM kernels in `scorch_ops` and PyTorch's SpMM on a fixed sample of matrices found in the cache. | `python bench/bench_spmm_variants.py` |
-| `readme_benchmarks.py` | SpMV, SpMM (`k` = 16, 64, 256), SDDMM (`k` = 64) and SpGEMM (`A @ A`), each written once with `import torch` and once with `import scorch as torch`, on 94 matrices read from `--matrix-dir`. `report` summarizes one or more result directories. | See below |
-
-`readme_benchmarks.py` reads matrices in Matrix Market or `.npz` form (its module
-docstring lists the file layouts) and skips matrices it does not find:
-
-```bash
-python bench/readme_benchmarks.py kernels --matrix-dir ~/suitesparse --out results/local
-python bench/readme_benchmarks.py report results/local --out results/summary
-```
-
-The first four scripts accept `--warmup`, `--repeats`, `--output-dir` and
-`--plot-only` (redraw the plot from an existing CSV); `bench_spmm.py --help`
-lists the rest.
-
-### Autotuning
-
-These scripts concern the autotune levels described in
-{doc}`/user_guide/autotuning`. They are configured with environment variables,
-listed in each script's module docstring.
-
-| Script | What it does | Command |
-|--------|--------------|---------|
-| `bench_tiling_noregress.py` | Times `scorch.matmul` at level `off` and at level `balanced` (`NR_LEVEL` changes it) in alternation, on SuiteSparse matrices from the cache, Reddit from `data/`, autoencoder weights from `weights/` and generated matrices, and prints the ratio and the kernel chosen. | `python bench/bench_tiling_noregress.py` |
-| `collect_autotune_data.py` | Times every kernel the autotune levels choose among, on a set of matrices and widths, and writes training data to `bench/bench_results/autotune_train_<os>.csv`. `ATD_QUICK=1` runs a small generated set. | `python bench/collect_autotune_data.py` |
-| `train_autotune_model.py` | Trains the `learned` level's model (a scikit-learn gradient-boosted regressor) on that file and writes it where the `learned` level looks for it. | `python bench/train_autotune_model.py` |
-| `verify_learned.py` | Times `scorch.matmul` at levels `off`, `analytic`, `balanced` and `learned`, and checks the results. | `python bench/verify_learned.py` |
-
-The other scripts in `bench/` are studies of individual kernels and scheduling
-choices; each describes itself in its module docstring.
-
-:::{warning}
-A time measured on one CPU does not carry over to another: the cache sizes, the
-mix of performance and efficiency cores, and the thread count all change it.
-Measure on the target machine, over a range of shapes, formats and densities.
+The scripts these sections replace (`bench_gcn.py`, `bench_sparse_autoencoder.py`,
+`bench_sparse_transformer.py`, `readme_benchmarks.py`, the `bench_sp*.py` kernel
+scripts, `examples/kernels/` and the autotune scripts) are in release
+[0.1.0](https://github.com/bobbyyyan/scorch/tree/v0.1.0/bench).
 :::
 
 ## See also
 
-- {doc}`/user_guide/autotuning`: the autotune levels and the conditions under
-  which a tiled kernel is chosen.
+- {doc}`/user_guide/autotuning`: the autotune levels and when a tiled kernel is
+  chosen.
 - {doc}`/performance/tuning_guide`: compile caching, threads and the
   neural-network kernels.
-- {doc}`/development/building`: building the native extension.
+- {doc}`/tutorials/index`: the models and kernels, step by step.

@@ -28,13 +28,13 @@ import torch
 import scorch
 
 n, half = 8, 1
-rows = [list(range(n))]                             # token 0 attends to every key
+rows = [list(range(n))]                         # token 0 attends to every key
 for i in range(1, n):
     window = range(max(0, i - half), min(n, i + half + 1))
-    rows.append(sorted({0, *window}))               # token 0, then the window
+    rows.append(sorted({0, *window}))           # token 0, then the window
 crow = torch.tensor([0] + [len(r) for r in rows]).cumsum(0)
 col = torch.tensor([j for r in rows for j in r])
-print(f"{col.numel()} of {n * n} scores kept")      # 34 of 64 scores kept
+print(f"{col.numel()} of {n * n} scores kept")  # 34 of 64 scores kept
 ```
 
 Within a row the columns must be sorted. `examples/sparse_attention/model.py` builds
@@ -55,10 +55,11 @@ boolean mask:
 ```python
 torch.manual_seed(0)
 heads, head_dim = 2, 4
-q, k, v = (torch.randn(n, heads, head_dim, requires_grad=True) for _ in range(3))
+shape = (n, heads, head_dim)
+q, k, v = (torch.randn(shape, requires_grad=True) for _ in range(3))
 scale = 1 / math.sqrt(head_dim)
 
-out = scorch.sparse_attention(crow, col, q, k, v, scale)   # (n, heads, head_dim)
+out = scorch.sparse_attention(crow, col, q, k, v, scale)  # (n, heads, head_dim)
 
 allowed = torch.zeros(n, n, dtype=torch.bool)
 allowed[torch.repeat_interleave(torch.arange(n), crow.diff()), col] = True
@@ -89,14 +90,15 @@ the weights times the values (an SpMM). For one head:
 from scorch import STensor
 
 ones = torch.ones(col.numel())
-pattern = STensor.from_csr(
-    torch.sparse_csr_tensor(crow, col, ones, (n, n), check_invariants=True), "pattern")
+csr = torch.sparse_csr_tensor(crow, col, ones, (n, n), check_invariants=True)
+pattern = STensor.from_csr(csr, "pattern")
 qh, kh, vh = (t[:, 0].detach().contiguous() for t in (q, k, v))
 
-scores = scorch.einsum("ij,ik,jk->ij", pattern, qh, kh)            # q_i . k_j, pattern entries
-weights = scorch.sparse_softmax_csr(crow, scores.values, scale)    # softmax within each row
-probs = torch.sparse_csr_tensor(crow, col, weights, (n, n), check_invariants=True)
-out_head = scorch.matmul(probs, vh)                                # weights times values
+scores = scorch.einsum("ij,ik,jk->ij", pattern, qh, kh)          # SDDMM
+weights = scorch.sparse_softmax_csr(crow, scores.values, scale)  # row softmax
+probs = torch.sparse_csr_tensor(crow, col, weights, (n, n),
+                                check_invariants=True)
+out_head = scorch.matmul(probs, vh)                              # SpMM
 assert torch.allclose(out_head, out[:, 0].detach(), atol=1e-3, rtol=1e-3)
 ```
 

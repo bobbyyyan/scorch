@@ -27,13 +27,13 @@ import scorch
 torch.manual_seed(0)
 tokens, d_model, n_latents, k = 64, 768, 4096, 32
 w_enc = torch.randn(n_latents, d_model) / d_model**0.5
-w_dec = torch.randn(n_latents, d_model) / k**0.5    # row j: the direction of latent j
+w_dec = torch.randn(n_latents, d_model) / k**0.5  # row j: latent j's direction
 x = torch.randn(tokens, d_model)
 
-top = torch.topk(x @ w_enc.T, k, dim=-1)            # values and indices, (tokens, k)
+top = torch.topk(x @ w_enc.T, k, dim=-1)          # both (tokens, k)
 values, indices = torch.relu(top.values), top.indices
 
-order = torch.argsort(indices, dim=1)               # sort each row's latents
+order = torch.argsort(indices, dim=1)             # sort each row's latents
 crow = torch.arange(0, tokens * k + 1, k)
 z = torch.sparse_csr_tensor(crow,
                             torch.gather(indices, 1, order).reshape(-1),
@@ -52,7 +52,7 @@ x_hat = scorch.matmul(z, w_dec)                     # (tokens, d_model), SpMM
 
 dense_z = torch.zeros(tokens, n_latents).scatter_(1, indices, values)
 assert torch.allclose(x_hat, dense_z @ w_dec, atol=1e-3, rtol=1e-3)
-print(f"{k * d_model:,} multiply-adds per token instead of {n_latents * d_model:,}")
+print(f"{k * d_model:,} instead of {n_latents * d_model:,} multiply-adds")
 ```
 
 The tolerance `atol = rtol = 1e-3` is the one Scorch's tests use. Under

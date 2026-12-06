@@ -18,16 +18,17 @@ import torch.nn.functional as F
 import scorch
 
 torch.manual_seed(0)
-layer = torch.nn.Linear(784, 1024)                  # a trained layer, in practice
+layer = torch.nn.Linear(784, 1024)        # a trained layer, in practice
 sparsity = 0.9
 
 w = layer.weight.detach()
-drop = torch.topk(w.abs().flatten(), int(sparsity * w.numel()), largest=False).indices
+n_drop = int(sparsity * w.numel())
+drop = torch.topk(w.abs().flatten(), n_drop, largest=False).indices
 mask = torch.ones(w.numel(), dtype=torch.bool)
 mask[drop] = False
 w_pruned = w * mask.view_as(w)
 kept = int(mask.sum())
-print(f"{kept:,} of {w.numel():,} weights kept")    # 80,282 of 802,816 weights kept
+print(f"{kept:,} of {w.numel():,} kept")  # 80,282 of 802,816 kept
 ```
 
 `examples/pruned_autoencoder/model.py` does this to every layer during training,
@@ -46,8 +47,9 @@ W = scorch.from_csr(w_pruned.to_sparse_csr(), "W")  # once per layer
 b = layer.bias.detach()
 x = torch.rand(256, 784)                            # a batch of 256 images
 
-y = scorch.sparse_linear(x, W, b, "relu")           # relu(x @ W.T + b), one kernel
-assert torch.allclose(y, F.relu(F.linear(x, w_pruned, b)), atol=1e-3, rtol=1e-3)
+y = scorch.sparse_linear(x, W, b, "relu")           # relu(x @ W.T + b)
+ref = F.relu(F.linear(x, w_pruned, b))
+assert torch.allclose(y, ref, atol=1e-3, rtol=1e-3)
 ```
 
 The tolerance `atol = rtol = 1e-3` is the one Scorch's tests use.
@@ -66,13 +68,13 @@ layer2 = torch.nn.Linear(1024, 784)
 W2 = scorch.from_csr(layer2.weight.detach().to_sparse_csr(), "W2")
 b2 = layer2.bias.detach()
 
-h = scorch.fast_transpose(x)                        # (batch, 784) -> (784, batch)
-h = scorch.sparse_linear_fm(h, W, b, "relu")        # (1024, batch)
-h = scorch.sparse_linear_fm(h, W2, b2, "sigmoid")   # (784, batch)
-out = h.T                                           # (batch, 784)
+h = scorch.fast_transpose(x)                       # (784, batch)
+h = scorch.sparse_linear_fm(h, W, b, "relu")       # (1024, batch)
+h = scorch.sparse_linear_fm(h, W2, b2, "sigmoid")  # (784, batch)
+out = h.T                                          # (batch, 784)
 
-ref = torch.sigmoid(F.linear(F.relu(F.linear(x, w_pruned, b)), layer2.weight, b2))
-assert torch.allclose(out, ref, atol=1e-3, rtol=1e-3)
+ref2 = torch.sigmoid(F.linear(ref, layer2.weight, b2))
+assert torch.allclose(out, ref2, atol=1e-3, rtol=1e-3)
 ```
 
 `sparse_linear` and `sparse_linear_fm` run a hand-written kernel for `float32`

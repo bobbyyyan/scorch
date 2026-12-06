@@ -33,7 +33,7 @@ edge_index = torch.tensor([[0, 1, 1, 2, 3, 4],
 loops = torch.arange(n)
 row = torch.cat([edge_index[0], loops])             # A + I
 col = torch.cat([edge_index[1], loops])
-order = torch.argsort(row * n + col)                # CSR order: by row, then column
+order = torch.argsort(row * n + col)                # sort by row, then column
 row, col = row[order], col[order]
 deg = torch.bincount(row, minlength=n).float()      # degrees of A + I
 values = deg[row].rsqrt() * deg[col].rsqrt()        # 1 / sqrt(d_i d_j)
@@ -62,8 +62,8 @@ x = torch.rand(n, 8)
 lin = torch.nn.Linear(8, 4, bias=False)
 bias = torch.zeros(4, requires_grad=True)
 
-h = scorch.matmul(adj, lin(x)) + bias               # SpMM: sparse adj times dense x W^T
-ref = adj.to_dense() @ lin(x) + bias                # the same layer, dense, in PyTorch
+h = scorch.matmul(adj, lin(x)) + bias               # SpMM on Scorch
+ref = adj.to_dense() @ lin(x) + bias                # dense, in PyTorch
 assert torch.allclose(h, ref, atol=1e-3, rtol=1e-3)
 
 grad_scorch = torch.autograd.grad(h.square().sum(), lin.weight)[0]
@@ -117,9 +117,10 @@ and the reported accuracies.
 
 ## Measure it
 
-`bench/workloads/gcn.py` times this model's inference and one training step against
-PyTorch's `torch.sparse.mm` and PyTorch Geometric's `SparseTensor`, with Scorch used
-both ways: the drop-in `scorch.matmul` and, for inference, `fused_inference`.
+`bench/workloads/gcn.py` times this model's inference and one training step with the
+sparse product computed by PyTorch's `torch.sparse.mm`, by PyTorch Geometric's
+`GCNConv` on a `SparseTensor` adjacency, by `scorch.matmul`, and, for inference, by
+`fused_inference`.
 
 ```bash
 pip install -r bench/workloads/requirements.txt

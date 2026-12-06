@@ -94,14 +94,15 @@ assert torch.allclose(scorch.matmul(A_ss, x_ss), A_ss.to_dense() @ x_ss,
 ## Benchmark on SuiteSparse
 
 `bench/kernels/kernels.py` times `torch.matmul(A, x)` against `scorch.matmul(A, x)` on 94 matrices of the
-[SuiteSparse Matrix Collection](https://sparse.tamu.edu/), drawn to cover four decades
-of stored entries and four ranges of entries per row. It checks every result against
+[SuiteSparse Matrix Collection](https://sparse.tamu.edu/) with 10⁴ to 2.9 × 10⁷ stored
+entries, drawn with a fixed seed from 16 strata of size and mean entries per row. It
+checks every result against
 a float64 product with a rounding-error bound, and records each matrix's time for
 PyTorch, for Scorch and for a second, independent run of Scorch that measures the
 noise.
 
 ```bash
-python bench/kernels/kernels.py download             # the 94 matrices, into ~/suitesparse
+python bench/kernels/kernels.py download  # the 94 matrices, into ~/suitesparse
 python bench/kernels/kernels.py run --ops spmv
 python bench/report.py bench/results/kernels/<run>
 ```

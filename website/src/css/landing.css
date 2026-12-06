@@ -344,6 +344,7 @@ html[data-theme="dark"] .mx-cell.is-nz { background: linear-gradient(160deg, #ff
 .example h3 a:hover { text-decoration: underline; }
 .example p { margin: 0 0 10px; font-size: var(--t-sm); color: var(--fg-2); }
 .example .data { font-size: var(--t-xs); color: var(--fg-3); }
+.example .nowrap { white-space: nowrap; }
 
 /* ---------- citation ---------- */
 .cite { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: clamp(24px, 4vw, 64px); align-items: start; }

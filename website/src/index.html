@@ -297,7 +297,7 @@ loss.backward()                           # X.grad = 2 Aᵀ(A X), computed with 
         </table>
         <div>
           <p class="results-note">Scorch’s time is concrete index notation lowering, scheduling and LLIR lowering (paper, Table I). It excludes compiling the generated C++, which takes seconds on the first call and is then cached. Pigeon chooses schedules by exhaustive search.</p>
-          <p class="results-note">Results with the current version and on other machines will differ. The harnesses for these workloads are in <a href="https://github.com/bobbyyyan/scorch/tree/main/bench"><code>bench/</code></a>; <a href="docs/performance/benchmarks.html">Benchmarks</a> lists them.</p>
+          <p class="results-note">Results with the current version and on other machines will differ. The benchmarks in <a href="https://github.com/bobbyyyan/scorch/tree/main/bench"><code>bench/</code></a> time the current version on your machine; <a href="docs/performance/benchmarks.html">Benchmarks</a> describes them.</p>
         </div>
       </div>
     </div>
@@ -308,13 +308,13 @@ loss.backward()                           # X.grad = 2 Aᵀ(A X), computed with 
   <div class="wrap">
     <div class="sec-head">
       <h2 class="display" id="examples-title">Examples</h2>
-      <div><p>Each example has a PyTorch version and a Scorch version of the same model, so the two can be timed against each other.</p></div>
+      <div><p>Each example trains or runs a published model with the settings of its paper. <a href="https://github.com/bobbyyyan/scorch/tree/main/bench/workloads"><code>bench/workloads</code></a> times them against PyTorch, and <a href="https://github.com/bobbyyyan/scorch/tree/main/bench/kernels"><code>bench/kernels</code></a> times SpMV, SpMM, SDDMM and SpGEMM on SuiteSparse matrices.</p></div>
     </div>
     <div class="examples">
-      <article class="example"><h3><a href="https://github.com/bobbyyyan/scorch/tree/main/examples/kernels">Kernels</a></h3><p>SpMV, SpMM, SpGEMM and SDDMM on SuiteSparse matrices.</p><p class="data"><a href="docs/tutorials/index.html">Tutorials</a></p></article>
-      <article class="example"><h3><a href="https://github.com/bobbyyyan/scorch/tree/main/examples/gcn">Graph convolutional network</a></h3><p>GCN training and inference, with PyTorch, PyG and DGL versions for comparison.</p><p class="data">Cora, Citeseer, PubMed, ogbn-arxiv</p></article>
-      <article class="example"><h3><a href="https://github.com/bobbyyyan/scorch/tree/main/examples/sparse_autoencoder">Sparse autoencoder</a></h3><p>Autoencoders with sparse weights.</p><p class="data">MNIST, CIFAR-10, CIFAR-100, CelebA</p></article>
-      <article class="example"><h3><a href="https://github.com/bobbyyyan/scorch/tree/main/examples/sparse_transformer">Sparse transformer</a></h3><p>BigBird-style sparse attention for text classification.</p><p class="data">IMDB, AG News, Yahoo Answers</p></article>
+      <article class="example"><h3><a href="https://github.com/bobbyyyan/scorch/tree/main/examples/gcn">Graph convolutional network</a></h3><p>Node classification, trained and run on Scorch with each dataset’s published settings.</p><p class="data">Cora, CiteSeer, PubMed, ogbn-arxiv, Reddit, ogbn-products</p></article>
+      <article class="example"><h3><a href="https://github.com/bobbyyyan/scorch/tree/main/examples/sparse_attention">Sparse attention</a></h3><p>Longformer and BigBird attention, forward and backward, trained on the Long Range Arena text task.</p><p class="data">IMDB reviews</p></article>
+      <article class="example"><h3><a href="https://github.com/bobbyyyan/scorch/tree/main/examples/sparse_autoencoder">Sparse autoencoder</a></h3><p>OpenAI’s TopK sparse autoencoders for GPT-2 small, with the decoder multiplying sparse latents.</p><p class="data">GPT-2 small activations</p></article>
+      <article class="example"><h3><a href="https://github.com/bobbyyyan/scorch/tree/main/examples/pruned_autoencoder">Pruned autoencoder</a></h3><p>Image autoencoders pruned to <span class="nowrap">50–99%</span> zeros, each layer one fused kernel.</p><p class="data">MNIST, SVHN, STL-10</p></article>
     </div>
   </div>
 </section>

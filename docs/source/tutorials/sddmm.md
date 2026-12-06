@@ -103,7 +103,7 @@ compiled one.
 every result against a float64 product with a rounding-error bound.
 
 ```bash
-python bench/kernels/kernels.py download             # the 94 matrices, into ~/suitesparse
+python bench/kernels/kernels.py download  # the 94 matrices, into ~/suitesparse
 python bench/kernels/kernels.py run --ops sddmm64
 python bench/report.py bench/results/kernels/<run>
 ```

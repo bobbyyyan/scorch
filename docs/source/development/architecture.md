@@ -189,8 +189,8 @@ checks that CI runs. {doc}`/development/testing` describes the conventions.
 A new sparse operation
 : Add it to `ops.py`: build the statement in concrete index notation and run it
   with `lower_and_exec_cin`, or express it as an `einsum`. Test it in
-  `tests/test_scorch/test_kernels*.py` against a PyTorch reference, and add an
-  example under `examples/kernels/`.
+  `tests/test_scorch/test_kernels*.py` against a PyTorch reference. To time it on
+  SuiteSparse matrices, add it to `bench/kernels/kernels.py`.
 
 A new level type
 : Add it to `LevelType` in `format.py` and to the format parser, give it
