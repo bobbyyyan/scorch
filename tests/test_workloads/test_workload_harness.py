@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+import sys
 
 import pytest
 import torch
@@ -222,9 +223,32 @@ def test_report_summarizes_large_groups_by_distribution(tmp_path):
     ]
     harness.run(cells, _opts(tmp_path, passes=1))
     report = bench_module("report")
-    assert report.main([str(tmp_path)]) == 0
+    assert report.main([str(tmp_path), "--no-figures"]) == 0
     text = (tmp_path / "summary.md").read_text()
     assert "| k=1 | Fast | 30 |" in text and "geometric mean" in text
+    pytest.importorskip("matplotlib")
+    assert report.main([str(tmp_path)]) == 0
     assert (tmp_path / "unit-op.png").exists() and (
         tmp_path / "unit-op-dark.png"
     ).exists()
+
+
+def test_report_without_matplotlib_names_the_requirement(tmp_path, monkeypatch):
+    cells = [
+        harness.Cell(
+            workload="unit",
+            params={"phase": "op", "config": "k=1", "dataset": "m0"},
+            arms=[
+                harness.Arm(
+                    "base", "Base", lambda i: (lambda: torch.ones(3)), baseline=True
+                ),
+            ],
+            reference=lambda i: torch.ones(3),
+        )
+    ]
+    harness.run(cells, _opts(tmp_path, passes=1))
+    report = bench_module("report")
+    monkeypatch.setitem(sys.modules, "matplotlib", None)  # import raises ImportError
+    with pytest.raises(SystemExit, match="requirements.txt"):
+        report.main([str(tmp_path)])
+    assert (tmp_path / "summary.md").exists()

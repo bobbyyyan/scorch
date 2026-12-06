@@ -282,7 +282,14 @@ def markdown(runs: List[Tuple[Path, Dict[str, Any], Dict[str, Any]]]) -> str:
 
 
 def plot(runs, out: Path) -> List[Path]:
-    import matplotlib
+    try:
+        import matplotlib
+    except ImportError:
+        raise SystemExit(
+            "report.py: the figures need matplotlib "
+            "(pip install -r bench/workloads/requirements.txt); "
+            "--no-figures writes the tables only"
+        ) from None
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
