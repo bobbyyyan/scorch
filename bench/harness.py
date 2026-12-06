@@ -472,6 +472,19 @@ def _run_cell(
         t0 = time.perf_counter()
         inputs = cell.load()
         print(f"  inputs loaded in {time.perf_counter() - t0:.2f} s", flush=True)
+    except Unsupported as exc:  # the cell does not apply to these inputs
+        for arm in arms:
+            writer.row(
+                cell,
+                arm.name,
+                arm.label,
+                arm.baseline,
+                pass_no,
+                status="unsupported",
+                detail=str(exc)[:500],
+            )
+        print(f"  unsupported: {exc}", flush=True)
+        return
     except Exception as exc:  # noqa: BLE001 - recorded as rows
         for arm in arms:
             writer.row(

@@ -203,3 +203,28 @@ def test_resume_runs_only_what_is_missing(tmp_path):
     ]
     env = json.loads((tmp_path / "environment.json").read_text())
     assert len(env["resumed_utc"]) == 1
+
+
+def test_report_summarizes_large_groups_by_distribution(tmp_path):
+    cells = [
+        harness.Cell(
+            workload="unit",
+            params={"phase": "op", "config": "k=1", "dataset": f"m{i}"},
+            arms=[
+                harness.Arm(
+                    "base", "Base", lambda i: (lambda: torch.ones(3)), baseline=True
+                ),
+                harness.Arm("fast", "Fast", lambda i: (lambda: torch.ones(3))),
+            ],
+            reference=lambda i: torch.ones(3),
+        )
+        for i in range(30)
+    ]
+    harness.run(cells, _opts(tmp_path, passes=1))
+    report = bench_module("report")
+    assert report.main([str(tmp_path)]) == 0
+    text = (tmp_path / "summary.md").read_text()
+    assert "| k=1 | Fast | 30 |" in text and "geometric mean" in text
+    assert (tmp_path / "unit-op.png").exists() and (
+        tmp_path / "unit-op-dark.png"
+    ).exists()
