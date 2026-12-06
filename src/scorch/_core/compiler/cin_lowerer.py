@@ -815,7 +815,7 @@ class CINLowerer:
         value_array = llir.Var(
             name=f"{tensor_access.tensor.name}_val",
             type=llir.DataType.ptr_type(
-                dtype_to_storage_c_datatype(tensor_access.tensor.dtype)
+                llir.DataType.storage_type(tensor_access.tensor.dtype)
             ),
         )
         if not tensor_access.indices:

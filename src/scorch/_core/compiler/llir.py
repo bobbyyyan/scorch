@@ -408,6 +408,17 @@ class DataType(Enum):
             return DataType(f"{data_type.value}*")
 
     @classmethod
+    def storage_type(cls, dtype: torch.dtype) -> DataType:
+        """The type a kernel reads stored values of ``dtype`` through: the 16-bit types
+        for float16 and bfloat16, which convert to float where an expression reads them,
+        and ``from_dtype``'s type for every other dtype."""
+        if dtype == torch.float16:
+            return cls.FLOAT16_STORAGE
+        if dtype == torch.bfloat16:
+            return cls.BFLOAT16_STORAGE
+        return cls.from_dtype(dtype)
+
+    @classmethod
     def from_dtype(cls, dtype: torch.dtype):
         if dtype == torch.int:
             return cls.INT

@@ -740,14 +740,13 @@ class KernelTensorABI:
         kernel reads them through (``utils.dtype_to_storage_c_datatype``)."""
 
         self._validate()
-        storage = dtype_to_storage_c_datatype(self.dtype)
         return llir.VarInit(
             var=llir.Var(
                 name=f"{self.name}_val",
-                type=llir.DataType.ptr_type(storage),
+                type=llir.DataType.ptr_type(llir.DataType.storage_type(self.dtype)),
                 is_restrict=True,
             ),
-            value=input_values(input_index, storage),
+            value=input_values(input_index, dtype_to_storage_c_datatype(self.dtype)),
         )
 
     def interface(self) -> llir.KernelTensorInterface:
@@ -1301,7 +1300,9 @@ class TorchCppKernelABI:
             )
         # Read, as an input's values are, through the type they are stored as.
         c_dtype = dtype_to_storage_c_datatype(self.extra_tensor_dtype)
-        ptr_type = llir.DataType.ptr_type(c_dtype)
+        ptr_type = llir.DataType.ptr_type(
+            llir.DataType.storage_type(self.extra_tensor_dtype)
+        )
         return [
             llir.VarInit(
                 var=llir.Var(
