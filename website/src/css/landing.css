@@ -353,8 +353,67 @@ html[data-theme="dark"] .mx-cell.is-nz { background: linear-gradient(160deg, #ff
 .cite .code pre { font-size: 0.78rem; }
 .cite blockquote .nowrap { white-space: nowrap; }
 
+/* ---------- what PyTorch computes on sparse tensors ---------- */
+.cov { margin: 0; }
+.cov-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 24px; }
+.cov-panels { display: grid; grid-template-columns: max-content max-content; gap: 40px 64px; align-items: start; }
+.cov-two { grid-column: 1 / -1; }
+.cov-panel { min-width: 0; overflow-x: auto; }
+.cov-panel h3 { margin: 0 0 10px; font-size: var(--t-sm); font-weight: 600; color: var(--fg); }
+.cov-grid { border-collapse: collapse; }
+.cov-grid th, .cov-grid td { padding: 2px 7px; line-height: 1.3; }
+.cov-grid thead th { font: 500 0.7rem/1 var(--font-mono); color: var(--fg-3); text-align: left; padding-bottom: 8px; white-space: nowrap; }
+.cov-grid .cov-corner { font-family: inherit; }
+.cov-spelling { text-align: left; font-weight: 400; white-space: nowrap; padding-right: 16px; }
+.cov-spelling code { font-size: 0.74rem; color: var(--fg-2); }
+.cov-family th { text-align: left; font-size: 0.78rem; font-weight: 600; color: var(--fg); padding-top: 14px; }
+.cov-family:first-child th { padding-top: 2px; }
+.q-row { display: inline-flex; gap: 2px; vertical-align: middle; }
+.q { display: block; width: 9px; height: 9px; box-sizing: border-box; border: 1px solid var(--line-2); border-radius: 2px; }
+.q[data-o="o"] { background: var(--fg-2); border-color: var(--fg-2); }
+.q[data-o="w"] { background: var(--accent); border-color: var(--accent); }
+.q:hover { outline: 2px solid var(--accent-strong); outline-offset: 1px; }
+.cov-readout {
+  position: sticky; bottom: 0; margin: 20px 0 0; padding: 10px 0; min-height: 2.9em;
+  background: var(--bg); border-top: 1px solid var(--line);
+  font: 400 0.78rem/1.45 var(--font-mono); color: var(--fg-2); overflow-wrap: anywhere;
+}
+.cov figcaption { margin-top: 10px; color: var(--fg-3); font-size: var(--t-sm); max-width: 62em; }
+
+/* ---------- PyTorch and Scorch, operation by operation ---------- */
+.cmp { margin: 0; }
+.cmp-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 24px; }
+.cmp-panels { display: grid; grid-template-columns: minmax(0, 1fr); gap: 40px; align-items: start; }
+.cmp-panel { min-width: 0; overflow-x: auto; }
+.cmp-panel h3 { margin: 0 0 10px; font-size: var(--t-sm); font-weight: 600; color: var(--fg); }
+.cmp-grid { border-collapse: collapse; }
+.cmp-grid th, .cmp-grid td { padding: 2px 7px; line-height: 1.3; }
+.cmp-grid thead th { font: 500 0.7rem/1 var(--font-mono); color: var(--fg-3); text-align: left; padding-bottom: 8px; white-space: nowrap; }
+.cmp-grid .cmp-corner { font-family: inherit; }
+.cmp-op { text-align: left; font-size: 0.8rem; font-weight: 500; color: var(--fg); white-space: nowrap; padding-right: 14px; vertical-align: middle; }
+.cmp-first > * { padding-top: 7px; }
+.cmp-last > * { padding-bottom: 7px; }
+tbody .cmp-first:not(:first-child) > * { border-top: 1px solid var(--line); }
+.cmp-lib { font-size: 0.72rem; color: var(--fg-3); white-space: nowrap; }
+.cmp-grid .q[data-o="o"] { background: var(--fg-2); border-color: var(--fg-2); }
+.cmp-grid td[data-lib="scorch"] .q[data-o="o"] { background: var(--accent); border-color: var(--accent); }
+.cmp-none { display: none; font-size: 0.68rem; color: var(--fg-3); white-space: nowrap; }
+.cmp-grid td.is-none .q-row { display: none; }
+.cmp-grid td.is-none .cmp-none { display: inline; }
+.cmp-readout {
+  position: sticky; bottom: 0; margin: 20px 0 0; padding: 10px 0; min-height: 2.9em;
+  background: var(--bg); border-top: 1px solid var(--line);
+  font: 400 0.78rem/1.45 var(--font-mono); color: var(--fg-2); overflow-wrap: anywhere;
+}
+.cmp-readout, .cov-readout { font-variant-ligatures: none; font-feature-settings: "liga" 0, "calt" 0; }
+.cmp figcaption { margin-top: 10px; color: var(--fg-3); font-size: var(--t-sm); max-width: 62em; }
+.cov-more { margin-top: 48px; border-top: 1px solid var(--line); padding-top: 20px; }
+.cov-more > summary { cursor: pointer; font-weight: 600; font-size: var(--t-sm); color: var(--fg); }
+.cov-more[open] > summary { margin-bottom: 24px; }
+
 /* ---------- responsive ---------- */
 @media (max-width: 1080px) {
+  .cov-panels, .cmp-panels { grid-template-columns: minmax(0, 1fr); }
   .hero-grid { grid-template-columns: minmax(0, 1fr); min-height: 0; }
   .hero-copy { max-width: 680px; }
   .spy-frame, .spy-caption { width: min(100%, 640px); }

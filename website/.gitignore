@@ -4,3 +4,7 @@ dist/
 # The repository's .gitignore ignores every directory named figures; these scripts
 # write the landing page's data files and belong in the repository.
 !figures/
+# Run files of figures/sparse_coverage.py: machine-specific outputs. Its merge step writes the
+# site's data (src/js/coverage-data.js, src/js/compare-data.js), which is committed.
+figures/coverage/
+figures/compare/

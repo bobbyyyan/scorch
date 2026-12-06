@@ -56,7 +56,7 @@
       <h2 class="display" id="dropin-title">Change one import</h2>
       <div>
         <p><code>import scorch as torch</code> replaces <code>torch.matmul</code> and <code>torch.einsum</code> with Scorch’s, along with <code>torch.set_num_threads</code>, which also sets the thread count of Scorch’s kernels, and <code>torch.sparse.spsolve</code>. Every other attribute is read from PyTorch, so the rest of the program is unchanged.</p>
-        <p>Operands stay <code>torch.Tensor</code>s, sparse or dense, and a dense result comes back as a <code>torch.Tensor</code>.</p>
+        <p>Importing Scorch also replaces PyTorch’s CPU kernels for <code>+</code> and <code>-</code> of its sparse tensors (<code>a + b</code>, <code>a -= b</code>, <code>torch.add</code>, <code>torch.sub</code>) and for a COO tensor’s <code>to_dense()</code>, so code that keeps PyTorch’s operators runs Scorch’s kernels too. Where PyTorch computes such a call, the result is PyTorch’s bit for bit; where PyTorch refuses it, as for CSR minus CSR or a sparse tensor plus a number, Scorch computes it.</p>
       </div>
     </div>
     <div class="dropin">
@@ -111,6 +111,8 @@ loss.backward()                           # X.grad = 2 Aᵀ(A X), computed with 
             <dd class="why">A sparse operand. CSR × dense, CSR × vector and CSR × CSR run hand-written kernels, as do COO × dense and COO × COO in float32; other combinations run a compiled kernel.</dd></div>
           <div class="route"><dt>torch.einsum("ij,jk-&gt;ik", A, X)</dt><dd class="to-scorch">Scorch</dd>
             <dd class="why">Any supported combination of formats. Needs an explicit output (<code>-&gt;</code>) and returns an <code>STensor</code>.</dd></div>
+          <div class="route"><dt>a + b, a - b, torch.add, torch.sub</dt><dd class="to-scorch">Scorch</dd>
+            <dd class="why">A COO, CSR or CSC operand on the CPU. Scorch’s kernels are registered under PyTorch’s sparse dispatch keys, below autograd; BSR and BSC stay on PyTorch’s kernel. <code>SCORCH_TORCH_OPERATORS=0</code> keeps PyTorch’s kernels.</dd></div>
           <div class="route"><dt>torch.matmul(W, X)</dt><dd>PyTorch</dd>
             <dd class="why">Both operands dense: <code>torch.matmul</code>, unchanged.</dd></div>
           <div class="route"><dt>torch.mm, torch.sparse.mm, @</dt><dd>PyTorch</dd>
@@ -120,6 +122,40 @@ loss.backward()                           # X.grad = 2 Aᵀ(A X), computed with 
         </dl>
       </div>
     </div>
+  </div>
+</section>
+
+<section class="sec" id="pytorch-sparse" aria-labelledby="cov-title">
+  <div class="wrap">
+    <div class="sec-head">
+      <h2 class="display" id="cov-title">What PyTorch and Scorch compute on sparse tensors</h2>
+      <div>
+        <p>We ran 14 sparse operations in every storage format each library offers and in nine dtypes, through PyTorch’s own functions and through Scorch, and checked each result against the same operation on dense float64 tensors. Of the <span data-cmp="torch-nomkl-total">522</span> combinations PyTorch has a format for, it computes <span data-cmp="torch-nomkl-ok">144</span> when built without MKL (its macOS ARM64 wheel) and <span data-cmp="torch-mkl-ok">168</span> when built with MKL (its Linux x86-64 wheel). Scorch computes <span data-cmp="scorch-ok">384</span> of <span data-cmp="scorch-total">576</span> on both machines: every operation in every format, in each of its six dtypes.</p>
+        <p>Scorch has no float16, bfloat16 or complex values and no blocked formats (BSR, BSC); PyTorch has no DCSR or DCSC.</p>
+      </div>
+    </div>
+    <figure class="cmp" id="cmp">
+      <div class="cmp-tabs" role="tablist" aria-label="Machine"></div>
+      <div class="cmp-panels">
+        <div class="cmp-panel" data-cmp-panel="matrices"><h3>Matrices</h3></div>
+        <div class="cmp-panel" data-cmp-panel="tensors"><h3>Three-dimensional tensors</h3></div>
+      </div>
+      <p class="cmp-readout" aria-live="polite">Point at a square to see the call and, where it fails, the error.</p>
+      <figcaption>A filled square is a dtype in which the operation returns the right result, in the order float32, float64, float16, bfloat16, complex64, int64, int32, int8, uint8. PyTorch counts as computing an operation when any of its spellings (operators, <code>torch</code> and <code>torch.sparse</code> functions, <code>torch.einsum</code>) does; Scorch is called through <code>scorch.einsum</code>, and through <code>+</code> for the sum. <code>dss</code> is a dense outer level over two compressed levels. Measured with PyTorch 2.15’s CPU wheels for macOS (ARM64, without MKL) and Linux (x86-64, with MKL), using <code>website/figures/sparse_coverage.py</code>, which runs each call once on small operands.</figcaption>
+    </figure>
+    <details class="cov-more">
+      <summary>Every PyTorch spelling of a product we called</summary>
+      <figure class="cov" id="cov" data-runs="torch">
+        <div class="cov-tabs" role="tablist" aria-label="Machine"></div>
+        <div class="cov-panels">
+          <div class="cov-panel cov-one" data-cov-panel="one"><h3>One sparse operand</h3></div>
+          <div class="cov-panel cov-other" data-cov-panel="other"><h3>Other operations, float32</h3></div>
+          <div class="cov-panel cov-two" data-cov-panel="two"><h3>Both operands sparse</h3></div>
+        </div>
+        <p class="cov-readout" aria-live="polite">Point at a square to see the call and PyTorch’s error.</p>
+        <figcaption>Each cell’s six squares are float32, float64, float16, bfloat16, complex64 and int64. A filled square returns the right result and an empty one raises.</figcaption>
+      </figure>
+    </details>
   </div>
 </section>
 
@@ -311,5 +347,9 @@ loss.backward()                           # X.grad = 2 Aᵀ(A X), computed with 
 <script src="assets/js/kernels.js"></script>
 <script src="assets/js/hero.js"></script>
 <script src="assets/js/formats.js"></script>
+<script src="assets/js/coverage-data.js"></script>
+<script src="assets/js/coverage.js"></script>
+<script src="assets/js/compare-data.js"></script>
+<script src="assets/js/compare.js"></script>
 </body>
 </html>
