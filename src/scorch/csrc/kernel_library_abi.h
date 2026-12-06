@@ -79,8 +79,15 @@ struct ScorchKernelServices {
   // the entry point then reports.
   int32_t (*allocate)(int32_t dtype, int32_t ndim, const int64_t* sizes, int32_t zeroed,
                       void** data, void** owner);
-  // Drops a tensor `allocate` made that the kernel does not return.
+  // Drops a tensor `allocate` or `adopt` made that the kernel does not return.
   void (*release)(void* owner);
+  // A 1-D tensor of `count` (at least 1) elements of `dtype` over `data`, a buffer the library
+  // allocated itself: its storage calls release_buffer(context) when torch frees it
+  // (at::for_blob with a context deleter), so the library that allocated the buffer frees it.
+  // Stores the tensor's handle in *owner and returns 0. On failure returns -1 and records the
+  // error; release_buffer(context) has then been called, so the buffer is freed either way.
+  int32_t (*adopt)(int32_t dtype, int64_t count, void* data, void* context,
+                   void (*release_buffer)(void* context), void** owner);
   // at::parallel_for(begin, end, grain, ...), calling body(closure, ...) for each chunk. Returns
   // 0, or -1 after recording an error torch raised.
   int32_t (*parallel_for)(int64_t begin, int64_t end, int64_t grain, ScorchParallelBody body,
@@ -111,9 +118,40 @@ struct ScorchSpmmWStat {
   long calls;
 };
 
-// The entry points: each is the kernel of the same name in spmm.h, and returns 0, or nonzero
-// after reporting its failure through `fail`. One whose kernel returned a tensor stores the array
-// in *out.
+// The signatures of kernels.h's typed families, one per element type T (float, double, int32,
+// int64) and result index type I (int32, int64).
+// spmv_csr_core<T>, into the caller's C_values.
+template <typename T>
+using ScorchSpmvCsrEntry = int32_t (*)(int C0_size, const int* A1_pos, const int* A1_crd,
+                                       const T* A_val, const T* B_val, T* C_values);
+// spmspm_csr_core<T, I>: the product's row positions, column coordinates and values.
+template <typename T, typename I>
+using ScorchSpgemmCsrEntry = int32_t (*)(int A0_size, const int* A1_pos, const int* A1_crd,
+                                         const T* A_val, int B0_size, const int* B1_pos,
+                                         const int* B1_crd, const T* B_val, int C1_size,
+                                         ScorchKernelLibraryArray* positions,
+                                         ScorchKernelLibraryArray* coordinates,
+                                         ScorchKernelLibraryArray* values);
+// spmspm_csr_symbolic<I>: the product's row positions and column coordinates.
+template <typename I>
+using ScorchSpgemmCsrSymbolicEntry = int32_t (*)(int A0_size, const int* A1_pos,
+                                                 const int* A1_crd, int B0_size,
+                                                 const int* B1_pos, const int* B1_crd,
+                                                 int C1_size,
+                                                 ScorchKernelLibraryArray* positions,
+                                                 ScorchKernelLibraryArray* coordinates);
+// spmspm_csr_numeric<T, I>: the values of the product whose structure is C1_pos and C1_crd,
+// into the caller's C_val.
+template <typename T, typename I>
+using ScorchSpgemmCsrNumericEntry = int32_t (*)(int A0_size, const int* A1_pos,
+                                                const int* A1_crd, const T* A_val, int B0_size,
+                                                const int* B1_pos, const int* B1_crd,
+                                                const T* B_val, int C1_size, const I* C1_pos,
+                                                const I* C1_crd, T* C_val);
+
+// The entry points: each is the kernel of the same name in spmm.h or kernels.h, and returns 0,
+// or nonzero after reporting its failure through `fail`. One whose kernel returned a tensor
+// stores the array in *out.
 struct ScorchKernelLibrary {
   int32_t abi_version;  // SCORCH_KERNEL_LIBRARY_ABI_VERSION
   // The digest of the sources this library was compiled from (scorch/_core/_native.py), which
@@ -271,6 +309,39 @@ struct ScorchKernelLibrary {
                                               const double* Op, const double* dOp,
                                               const double* Lp, double scale, double* dQp,
                                               double* dKp, double* dVp, int nthreads_override);
+  // kernels.h's typed families (see the aliases above).
+  ScorchSpmvCsrEntry<float> spmv_csr_float;
+  ScorchSpmvCsrEntry<double> spmv_csr_double;
+  ScorchSpmvCsrEntry<int32_t> spmv_csr_int32;
+  ScorchSpmvCsrEntry<int64_t> spmv_csr_int64;
+  ScorchSpgemmCsrEntry<float, int32_t> spmspm_csr_float_i32;
+  ScorchSpgemmCsrEntry<float, int64_t> spmspm_csr_float_i64;
+  ScorchSpgemmCsrEntry<double, int32_t> spmspm_csr_double_i32;
+  ScorchSpgemmCsrEntry<double, int64_t> spmspm_csr_double_i64;
+  ScorchSpgemmCsrEntry<int32_t, int32_t> spmspm_csr_int32_i32;
+  ScorchSpgemmCsrEntry<int32_t, int64_t> spmspm_csr_int32_i64;
+  ScorchSpgemmCsrEntry<int64_t, int32_t> spmspm_csr_int64_i32;
+  ScorchSpgemmCsrEntry<int64_t, int64_t> spmspm_csr_int64_i64;
+  ScorchSpgemmCsrSymbolicEntry<int32_t> spmspm_csr_symbolic_i32;
+  ScorchSpgemmCsrSymbolicEntry<int64_t> spmspm_csr_symbolic_i64;
+  ScorchSpgemmCsrNumericEntry<float, int32_t> spmspm_csr_numeric_float_i32;
+  ScorchSpgemmCsrNumericEntry<float, int64_t> spmspm_csr_numeric_float_i64;
+  ScorchSpgemmCsrNumericEntry<double, int32_t> spmspm_csr_numeric_double_i32;
+  ScorchSpgemmCsrNumericEntry<double, int64_t> spmspm_csr_numeric_double_i64;
+  ScorchSpgemmCsrNumericEntry<int32_t, int32_t> spmspm_csr_numeric_int32_i32;
+  ScorchSpgemmCsrNumericEntry<int32_t, int64_t> spmspm_csr_numeric_int32_i64;
+  ScorchSpgemmCsrNumericEntry<int64_t, int32_t> spmspm_csr_numeric_int64_i32;
+  ScorchSpgemmCsrNumericEntry<int64_t, int64_t> spmspm_csr_numeric_int64_i64;
+  // spmspm_coo_float_opt_core: the product's row and column coordinates and values.
+  int32_t (*spmspm_coo_float)(int64_t A_nnz, const int* A0_crd, const int* A1_crd,
+                              const float* A_val, int64_t B_nnz, const int* B0_crd,
+                              const int* B1_crd, const float* B_val, int B1_size,
+                              ScorchKernelLibraryArray* rows, ScorchKernelLibraryArray* columns,
+                              ScorchKernelLibraryArray* values);
+  // sddmm_coo_float_core, into the caller's D_val.
+  int32_t (*sddmm_coo_float)(int nnz, int K, const int* S_row, const int* S_col,
+                             const float* S_val, const float* A_val, const float* B_val,
+                             float* D_val);
 };
 
 // The entry points above that run a kernel, in the order they are declared. scorch_ops counts
@@ -301,7 +372,31 @@ struct ScorchKernelLibrary {
   X(sparse_attention_forward_float)      \
   X(sparse_attention_forward_double)     \
   X(sparse_attention_backward_float)     \
-  X(sparse_attention_backward_double)
+  X(sparse_attention_backward_double)    \
+  X(spmv_csr_float)                      \
+  X(spmv_csr_double)                     \
+  X(spmv_csr_int32)                      \
+  X(spmv_csr_int64)                      \
+  X(spmspm_csr_float_i32)                \
+  X(spmspm_csr_float_i64)                \
+  X(spmspm_csr_double_i32)               \
+  X(spmspm_csr_double_i64)               \
+  X(spmspm_csr_int32_i32)                \
+  X(spmspm_csr_int32_i64)                \
+  X(spmspm_csr_int64_i32)                \
+  X(spmspm_csr_int64_i64)                \
+  X(spmspm_csr_symbolic_i32)             \
+  X(spmspm_csr_symbolic_i64)             \
+  X(spmspm_csr_numeric_float_i32)        \
+  X(spmspm_csr_numeric_float_i64)        \
+  X(spmspm_csr_numeric_double_i32)       \
+  X(spmspm_csr_numeric_double_i64)       \
+  X(spmspm_csr_numeric_int32_i32)        \
+  X(spmspm_csr_numeric_int32_i64)        \
+  X(spmspm_csr_numeric_int64_i32)        \
+  X(spmspm_csr_numeric_int64_i64)        \
+  X(spmspm_coo_float)                    \
+  X(sddmm_coo_float)
 
 extern "C" {
 typedef const ScorchKernelLibrary* (*ScorchKernelLibraryEntry)(void);

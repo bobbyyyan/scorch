@@ -1,14 +1,26 @@
+// The sparse products of scorch_kernels (kernel_library_abi.h): CSR SpMV, CSR x CSR SpGEMM (in
+// one pass, or as a symbolic and a numeric phase), COO x COO SpGEMM and COO SDDMM. Compiled into
+// scorch_kernels only, without torch headers, by scorch_kernels_sparse.cpp, the one translation
+// unit that includes this file (it defines functions that are not inline); scorch_ops calls them
+// through kernels_ops.h, which unpacks the operands and makes the results tensors.
+
+#include "kernel_library_support.h"
+
+#include <vector>
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <limits>
+#include <memory>
+#include <numeric>
+
+#include "scorch_policy.h"  // shared scorch_nthreads / scorch_chunk (see header.h)
+
+// After the includes: kernel_support.h undefines SCORCH_RESTRICT at its end.
 #define SCORCH_PRAGMA_UNROLL _Pragma("unroll")
 #define SCORCH_LIKELY(x) __builtin_expect(!!(x), 1)
 #define SCORCH_UNLIKELY(x) (x)
 #define SCORCH_RESTRICT __restrict__
-
-#include <vector>
-#include <algorithm>
-#include <numeric>
-
-#include "prebuilt_types.h"
-#include "scorch_policy.h"  // shared scorch_nthreads / scorch_chunk (see header.h)
 
 // A row's dot product with the dense vector, held in ACC independent accumulator chains.
 //
@@ -55,27 +67,10 @@ static inline scalar_t scorch_spmv_row(
   }
 }
 
+// C = A x B for CSR A (C0_size rows) and a dense vector B, into the caller's C_values.
 template <typename scalar_t>
-Tensor spmv_csr(
-  std::vector<int> result_shape,
-  std::vector<int> A_shape,
-  std::vector<std::vector<torch::Tensor>> A_mode_indices,
-  torch::Tensor A_values,
-  std::vector<int> B_shape,
-  std::vector<std::vector<torch::Tensor>> B_mode_indices,
-  torch::Tensor B_values) {
-  (void)B_shape;
-  (void)B_mode_indices;
-
-  int* A1_pos = A_mode_indices[1][0].data_ptr<int>();
-  int* A1_crd = A_mode_indices[1][1].data_ptr<int>();
-  scalar_t* A_val = A_values.data_ptr<scalar_t>();
-  scalar_t* B_val = B_values.data_ptr<scalar_t>();
-
-  int C0_size = result_shape[0];
-  torch::Tensor C_values_torch =
-      torch::empty({C0_size}, scorch_torch_dtype<scalar_t>());
-  scalar_t* C_values = C_values_torch.data_ptr<scalar_t>();
+void spmv_csr_core(int C0_size, const int* A1_pos, const int* A1_crd, const scalar_t* A_val,
+                   const scalar_t* B_val, scalar_t* C_values) {
 
   // How many independent accumulator chains a row runs. 1 is the shipped path and stays the
   // default until a grid says otherwise; the hook is how the ladder gets measured. Only powers
@@ -125,20 +120,17 @@ Tensor spmv_csr(
     }
   }
   #undef SCORCH_SPMV_LOOP
-
-  Tensor C;
-  C.storage.index.mode_indices = {{}};
-  C.storage.value = C_values_torch;
-  return C;
 }
 
-// The three arrays of a CSR x CSR product, each owned by the tensor holding it
-// (scorch_tensor_from_unique_array): what spmspm_csr_core returns, for the legacy binding to
-// pack into a Tensor and for the C entry to hand to csr_result_as_torch (result_builders.h).
+// The three arrays of a CSR x CSR product, each a buffer the kernel allocated and hands to
+// scorch_ops whole (scorch_kernels::array::adopt): what spmspm_csr_core returns, for the legacy
+// binding to pack into a Tensor and for the C entry to hand to csr_result_as_torch
+// (result_builders.h).
+template <typename scalar_t, typename index_t>
 struct SpgemmCsrArrays {
-  torch::Tensor positions;
-  torch::Tensor coordinates;
-  torch::Tensor values;
+  scorch_kernels::array<index_t> positions;
+  scorch_kernels::array<index_t> coordinates;
+  scorch_kernels::array<scalar_t> values;
 };
 
 // C = A x B for CSR A (A0_size rows) and CSR B (B0_size rows, C1_size columns), over raw int32
@@ -153,7 +145,7 @@ struct SpgemmCsrArrays {
 // rows are always sorted and distinct (the per-row sort below) -- torch's own CSR invariant,
 // which torch's mul and sparse_mask rely on.
 template <typename scalar_t, typename index_t>
-SpgemmCsrArrays spmspm_csr_core(const int A0_size, const int* SCORCH_RESTRICT A1_pos,
+SpgemmCsrArrays<scalar_t, index_t> spmspm_csr_core(const int A0_size, const int* SCORCH_RESTRICT A1_pos,
                                 const int* SCORCH_RESTRICT A1_crd,
                                 const scalar_t* SCORCH_RESTRICT A_val, const int B0_size,
                                 const int* SCORCH_RESTRICT B1_pos,
@@ -364,17 +356,13 @@ SpgemmCsrArrays spmspm_csr_core(const int A0_size, const int* SCORCH_RESTRICT A1
   }
 
   // Assemble final result
-  constexpr torch::ScalarType kIndexDtype =
-      sizeof(index_t) == sizeof(int64_t) ? torch::kLong : torch::kInt;
-  SpgemmCsrArrays result;
-  result.positions = scorch_tensor_from_unique_array(
-      std::move(C1_pos_owner), static_cast<int64_t>(A0_size) + 1, kIndexDtype);
-  result.coordinates = scorch_tensor_from_unique_array(
-      std::move(C1_crd_owner), static_cast<int64_t>(total_nnz), kIndexDtype);
-  result.values = scorch_tensor_from_unique_array(
-      std::move(C_values_owner),
-      static_cast<int64_t>(total_nnz),
-      scorch_torch_dtype<scalar_t>());
+  SpgemmCsrArrays<scalar_t, index_t> result;
+  result.positions = scorch_kernels::array<index_t>::adopt(
+      std::move(C1_pos_owner), static_cast<int64_t>(A0_size) + 1);
+  result.coordinates = scorch_kernels::array<index_t>::adopt(
+      std::move(C1_crd_owner), static_cast<int64_t>(total_nnz));
+  result.values = scorch_kernels::array<scalar_t>::adopt(
+      std::move(C_values_owner), static_cast<int64_t>(total_nnz));
   return result;
 }
 
@@ -387,9 +375,10 @@ SpgemmCsrArrays spmspm_csr_core(const int A0_size, const int* SCORCH_RESTRICT A1
 // does (scorch_nthreads over the same work estimate), so the numeric phase is measured against
 // the two-phase kernel on equal terms (design note, section 2 item 4: the two-phase kernel stays
 // a candidate, and this pair is added beside it).
+template <typename index_t>
 struct SpgemmCsrStructure {
-  torch::Tensor positions;
-  torch::Tensor coordinates;
+  scorch_kernels::array<index_t> positions;
+  scorch_kernels::array<index_t> coordinates;
 };
 
 // The work estimate and thread decision spmspm_csr_core makes, shared by the two phases.
@@ -418,7 +407,7 @@ inline size_t spgemm_worker_stride(int nthreads, size_t count, size_t element_si
 }
 
 template <typename index_t>
-SpgemmCsrStructure spmspm_csr_symbolic(const int A0_size, const int* SCORCH_RESTRICT A1_pos,
+SpgemmCsrStructure<index_t> spmspm_csr_symbolic(const int A0_size, const int* SCORCH_RESTRICT A1_pos,
                                        const int* SCORCH_RESTRICT A1_crd, const int B0_size,
                                        const int* SCORCH_RESTRICT B1_pos,
                                        const int* SCORCH_RESTRICT B1_crd, const int C1_size) {
@@ -508,13 +497,11 @@ SpgemmCsrStructure spmspm_csr_symbolic(const int A0_size, const int* SCORCH_REST
       std::sort(row, row + length);
     }
   }
-  constexpr torch::ScalarType kIndexDtype =
-      sizeof(index_t) == sizeof(int64_t) ? torch::kLong : torch::kInt;
-  SpgemmCsrStructure result;
-  result.positions = scorch_tensor_from_unique_array(
-      std::move(C1_pos_owner), static_cast<int64_t>(A0_size) + 1, kIndexDtype);
-  result.coordinates = scorch_tensor_from_unique_array(
-      std::move(C1_crd_owner), static_cast<int64_t>(total_nnz), kIndexDtype);
+  SpgemmCsrStructure<index_t> result;
+  result.positions = scorch_kernels::array<index_t>::adopt(
+      std::move(C1_pos_owner), static_cast<int64_t>(A0_size) + 1);
+  result.coordinates = scorch_kernels::array<index_t>::adopt(
+      std::move(C1_crd_owner), static_cast<int64_t>(total_nnz));
   return result;
 }
 
@@ -564,44 +551,18 @@ void spmspm_csr_numeric(const int A0_size, const int* SCORCH_RESTRICT A1_pos,
   }
 }
 
-// The legacy binding's form: the product over a Tensor's level vectors, with an int32 result.
-template <typename scalar_t>
-Tensor spmspm_csr(
-  std::vector<int> result_shape, std::vector<int> A_shape, std::vector<std::vector<torch::Tensor>> A_mode_indices, torch::Tensor A_values, std::vector<int> B_shape, std::vector<std::vector<torch::Tensor>> B_mode_indices, torch::Tensor B_values) {
-  const int B0_size = B_shape[0];
-  SpgemmCsrArrays product = spmspm_csr_core<scalar_t, int32_t>(
-      A_shape[0], A_mode_indices[1][0].data_ptr<int>(), A_mode_indices[1][1].data_ptr<int>(),
-      A_values.data_ptr<scalar_t>(), B0_size, B_mode_indices[1][0].data_ptr<int>(),
-      B_mode_indices[1][1].data_ptr<int>(), B_values.data_ptr<scalar_t>(),
-      result_shape.size() > 1 ? result_shape[1] : B0_size);
-  Tensor C;
-  C.storage.index.mode_indices = {{}, {product.positions, product.coordinates}};
-  C.storage.value = product.values;
-  return C;
-}
+// The three arrays of a COO x COO product: its row and column coordinates and its values.
+struct SpgemmCooArrays {
+  scorch_kernels::array<int> rows;
+  scorch_kernels::array<int> columns;
+  scorch_kernels::array<float> values;
+};
 
-Tensor spmspm_coo_float_opt(
-  std::vector<int> result_shape,
-  std::vector<int> A_shape,
-  std::vector<std::vector<torch::Tensor>> A_mode_indices,
-  torch::Tensor A_values,
-  std::vector<int> B_shape,
-  std::vector<std::vector<torch::Tensor>> B_mode_indices,
-  torch::Tensor B_values) {
-
-  // Get A's level & value arrays
-  torch::Tensor A0_crd_tensor = A_mode_indices[0][0];
-  int* A0_crd = A_mode_indices[0][0].data_ptr<int>();
-  torch::Tensor A1_crd_tensor = A_mode_indices[1][0];
-  int* A1_crd = A_mode_indices[1][0].data_ptr<int>();
-  float* A_val = A_values.data_ptr<float>();
-
-  // Get B's level & value arrays
-  torch::Tensor B0_crd_tensor = B_mode_indices[0][0];
-  int* B0_crd = B_mode_indices[0][0].data_ptr<int>();
-  torch::Tensor B1_crd_tensor = B_mode_indices[1][0];
-  int* B1_crd = B_mode_indices[1][0].data_ptr<int>();
-  float* B_val = B_values.data_ptr<float>();
+// C = A x B for COO A (A_nnz entries, rows in order) and COO B (B_nnz entries, B1_size
+// columns), float32.
+SpgemmCooArrays spmspm_coo_float_opt_core(int64_t A_nnz, const int* A0_crd, const int* A1_crd,
+                                          const float* A_val, int64_t B_nnz, const int* B0_crd,
+                                          const int* B1_crd, const float* B_val, int B1_size) {
 
   // Init result level indices
   std::vector<int> C0_crd;
@@ -609,10 +570,9 @@ Tensor spmspm_coo_float_opt(
   std::vector<float> C_values;
 
   // Initialize iterators
-  int pA0_end = A0_crd_tensor.size(0);
+  int pA0_end = A_nnz;
   int pA1_end = 0;
 
-  int B1_size = B_shape[1];
   std::vector<int> next(B1_size, -1);
   std::vector<float> sums(B1_size, 0);
 
@@ -633,7 +593,7 @@ Tensor spmspm_coo_float_opt(
       int j = A1_crd[pA1];
       float v = A_val[pA1];
 
-      for (int pB1 = 0; pB1 < B1_crd_tensor.size(0); pB1++) {
+      for (int pB1 = 0; pB1 < B_nnz; pB1++) {
         if (B0_crd[pB1] == j) {
           int k = B1_crd[pB1];
 
@@ -677,15 +637,10 @@ Tensor spmspm_coo_float_opt(
   }
 
   // Assemble final result
-  Tensor C;
-  torch::Tensor C0_crd_torch =
-      scorch_tensor_from_vector(std::move(C0_crd), torch::kInt);
-  torch::Tensor C1_crd_torch =
-      scorch_tensor_from_vector(std::move(C1_crd), torch::kInt);
-  torch::Tensor C_values_torch =
-      scorch_tensor_from_vector(std::move(C_values), torch::kFloat32);
-  C.storage.index.mode_indices = {{C0_crd_torch}, {C1_crd_torch}};
-  C.storage.value = C_values_torch;
+  SpgemmCooArrays C;
+  C.rows = scorch_kernels::array<int>::adopt(std::move(C0_crd));
+  C.columns = scorch_kernels::array<int>::adopt(std::move(C1_crd));
+  C.values = scorch_kernels::array<float>::adopt(std::move(C_values));
   return C;
 }
 
@@ -694,30 +649,11 @@ Tensor spmspm_coo_float_opt(
 // S is COO (o,o), A and B are dense (d,d) row-major.
 // ---------------------------------------------------------------------------
 
-Tensor sddmm_coo_float_prebuilt(
-    std::vector<int> result_shape,
-    std::vector<int> S_shape,
-    std::vector<std::vector<torch::Tensor>> S_mode_indices,
-    torch::Tensor S_values,
-    std::vector<int> A_shape,
-    std::vector<std::vector<torch::Tensor>> A_mode_indices,
-    torch::Tensor A_values,
-    std::vector<int> B_shape,
-    std::vector<std::vector<torch::Tensor>> B_mode_indices,
-    torch::Tensor B_values) {
-
-  const int nnz = S_values.numel();
-  const int K = A_shape[1];
-
-  const int* SCORCH_RESTRICT S_row = S_mode_indices[0][0].data_ptr<int>();
-  const int* SCORCH_RESTRICT S_col = S_mode_indices[1][0].data_ptr<int>();
-  const float* SCORCH_RESTRICT S_val = S_values.data_ptr<float>();
-  const float* SCORCH_RESTRICT A_val = A_values.data_ptr<float>();
-  const float* SCORCH_RESTRICT B_val = B_values.data_ptr<float>();
-
-  torch::Tensor D_values_torch =
-      torch::empty({static_cast<long long>(nnz)}, torch::kFloat32);
-  float* SCORCH_RESTRICT D_val = D_values_torch.data_ptr<float>();
+// D's nnz values, into the caller's D_val; A is [*, K] and B is [*, K], row-major.
+void sddmm_coo_float_core(const int nnz, const int K, const int* SCORCH_RESTRICT S_row,
+                          const int* SCORCH_RESTRICT S_col, const float* SCORCH_RESTRICT S_val,
+                          const float* SCORCH_RESTRICT A_val, const float* SCORCH_RESTRICT B_val,
+                          float* SCORCH_RESTRICT D_val) {
 
   const int nthreads = omp_get_max_threads();
   const int chunk = std::max(16, std::min(256, nnz / (nthreads * 128)));
@@ -754,9 +690,4 @@ Tensor sddmm_coo_float_prebuilt(
       }
     }
   }
-
-  Tensor D;
-  D.storage.index.mode_indices = S_mode_indices;
-  D.storage.value = D_values_torch;
-  return D;
 }

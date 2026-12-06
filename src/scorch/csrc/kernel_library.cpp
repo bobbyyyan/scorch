@@ -7,6 +7,7 @@
 #include <omp.h>
 #include <pybind11/pybind11.h>
 
+#include <array>
 #include <atomic>
 #include <cstring>
 #include <optional>
@@ -125,6 +126,31 @@ void release(void* owner) noexcept {
   TensorImplPtr::reclaim(static_cast<c10::TensorImpl*>(owner));  // dropped here
 }
 
+// scorch_tensor_from_vector and scorch_tensor_from_unique_array (header.h), for a buffer the
+// library allocated: the TensorMaker owns `context` from the moment it is given it, and frees it
+// if make_tensor throws.
+int32_t adopt(int32_t dtype, int64_t count, void* data, void* context,
+              void (*release_buffer)(void*), void** owner) noexcept {
+  *owner = nullptr;
+  bool given = false;
+  try {
+    const std::optional<torch::ScalarType> type = scalar_type_of(dtype);
+    if (!type) throw std::logic_error("scorch_kernels adopted an array of an unknown dtype");
+    const std::array<int64_t, 1> sizes{{count}};
+    auto maker = at::for_blob(data, sizes);
+    maker.context(context, release_buffer);
+    given = true;
+    torch::Tensor made =
+        maker.options(torch::TensorOptions().dtype(*type).device(torch::kCPU)).make_tensor();
+    *owner = made.unsafeReleaseTensorImpl();
+    return 0;
+  } catch (...) {
+    if (!given) release_buffer(context);
+    failure_state.pending = std::current_exception();
+    return -1;
+  }
+}
+
 int32_t parallel_for(int64_t begin, int64_t end, int64_t grain, ScorchParallelBody body,
                      void* closure) noexcept {
   try {
@@ -152,7 +178,7 @@ void fail(int32_t kind, const char* message) noexcept {
 }
 
 const ScorchKernelServices services = {
-    SCORCH_KERNEL_LIBRARY_ABI_VERSION, allocate, release, parallel_for, get_num_threads,
+    SCORCH_KERNEL_LIBRARY_ABI_VERSION, allocate, release, adopt, parallel_for, get_num_threads,
     thread_ceiling, fail,
 };
 

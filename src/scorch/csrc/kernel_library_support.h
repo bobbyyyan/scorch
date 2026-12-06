@@ -4,7 +4,8 @@
 // scorch_kernels build of scorch_policy.h (SCORCH_KERNEL_LIBRARY), in which the thread counts
 // torch reported come from scorch_ops' services, and it provides:
 //
-//   scorch_kernels::array<T>              torch::empty / torch::zeros, through `allocate`
+//   scorch_kernels::array<T>              torch::empty / torch::zeros, through `allocate`, or a
+//                                         buffer the kernel allocated, through `adopt`
 //   scorch_kernels::parallel_for(...)     at::parallel_for, through `parallel_for`
 //   scorch_kernels::get_num_threads()     at::get_num_threads()
 //   scorch_kernels::refuse(text)          TORCH_CHECK(false, text)
@@ -18,11 +19,13 @@
 #include <cstdint>
 #include <exception>
 #include <initializer_list>
+#include <memory>
 #include <new>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "kernel_library_abi.h"
 
@@ -96,6 +99,32 @@ class array {
   T* data() const { return data_; }
   bool defined() const { return owner_ != nullptr; }
 
+  // A result the kernel allocated itself and hands over whole, with no copy: the tensor
+  // scorch_tensor_from_vector and scorch_tensor_from_unique_array (header.h) made of it when the
+  // kernels were compiled into scorch_ops. An empty buffer gives an empty tensor from torch's
+  // allocator, as they gave, and is dropped here.
+  static array adopt(std::vector<T>&& values) {
+    if (values.empty()) return array({0});
+    auto owner = std::unique_ptr<std::vector<T>>(new std::vector<T>(std::move(values)));
+    array made;
+    T* data = owner->data();
+    const int64_t count = static_cast<int64_t>(owner->size());
+    made.take_buffer(data, count, owner.release(), [](void* context) noexcept {
+      delete static_cast<std::vector<T>*>(context);
+    });
+    return made;
+  }
+  static array adopt(std::unique_ptr<T[]>&& values, int64_t count) {
+    if (count < 0) throw std::invalid_argument("negative native array size");
+    if (count == 0) return array({0});
+    if (!values) throw std::invalid_argument("null native array with nonzero size");
+    array made;
+    T* data = values.get();
+    made.take_buffer(data, count, values.release(),
+                     [](void* context) noexcept { delete[] static_cast<T*>(context); });
+    return made;
+  }
+
   // The result is tensor.narrow(0, 0, count) of the tensor this array is.
   array&& leading(int64_t count) && {
     count_ = count;
@@ -119,6 +148,14 @@ class array {
                             zeroed, &data, &owner) != 0)
       throw service_failed{};
     data_ = static_cast<T*>(data);
+    owner_ = owner;
+  }
+  // `context` is the buffer's owner, which `adopt` frees whether or not it succeeds.
+  void take_buffer(T* data, int64_t count, void* context, void (*release_buffer)(void*)) {
+    void* owner = nullptr;
+    if (services().adopt(dtype_code<T>(), count, data, context, release_buffer, &owner) != 0)
+      throw service_failed{};
+    data_ = data;
     owner_ = owner;
   }
   void reset() {

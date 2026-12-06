@@ -6,7 +6,7 @@
 
 #include "native_abi.h"
 #include "spmm_ops.h"
-#include "kernels.h"
+#include "kernels_ops.h"
 #include "plan.h"
 #include "planned_matmul.h"
 #include "result_builders.h"

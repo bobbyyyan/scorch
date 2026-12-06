@@ -25,6 +25,9 @@
 #include "kernel_profiling.h"
 #include "scorch_policy.h"
 
+// The restrict qualifier, spelled as the kernel headers spell it (an identical definition).
+#define SCORCH_RESTRICT __restrict__
+
 namespace scorch_native {
 
 // ---------------------------------------------------------------------------------------------

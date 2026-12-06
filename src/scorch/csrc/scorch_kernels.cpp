@@ -3,7 +3,8 @@
 // Each entry point runs one kernel of spmm.h under scorch_kernels::run, which turns whatever the
 // kernel throws into a report to scorch_ops, so no exception leaves the library. The kernels
 // themselves are spmm.h's, compiled here and in spmm_gathered.cpp, spmm_panelled.cpp and
-// spmm_int64.cpp.
+// spmm_int64.cpp; the entry points of kernels.h's sparse products are in
+// scorch_kernels_sparse.cpp.
 #include "spmm.h"
 
 #include <omp.h>
@@ -11,6 +12,9 @@
 #ifndef SCORCH_KERNEL_LIBRARY_SOURCE_DIGEST
 #error "scorch_kernels is compiled with SCORCH_KERNEL_LIBRARY_SOURCE_DIGEST (scorch/_core/_native.py)"
 #endif
+
+// Fills in the entry points of kernels.h's sparse products (scorch_kernels_sparse.cpp).
+void scorch_kernels_sparse_entries(ScorchKernelLibrary& t);
 
 namespace {
 
@@ -282,6 +286,7 @@ ScorchKernelLibrary make_table() {
   t.sparse_attention_forward_double = sparse_attention_forward<double>;
   t.sparse_attention_backward_float = sparse_attention_backward<float>;
   t.sparse_attention_backward_double = sparse_attention_backward<double>;
+  scorch_kernels_sparse_entries(t);
   return t;
 }
 

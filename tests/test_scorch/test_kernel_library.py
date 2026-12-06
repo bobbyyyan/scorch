@@ -600,6 +600,30 @@ KERNELS = {
     "sparse_attention_forward_double",
     "sparse_attention_backward_float",
     "sparse_attention_backward_double",
+    "spmv_csr_float",
+    "spmv_csr_double",
+    "spmv_csr_int32",
+    "spmv_csr_int64",
+    "spmspm_csr_float_i32",
+    "spmspm_csr_float_i64",
+    "spmspm_csr_double_i32",
+    "spmspm_csr_double_i64",
+    "spmspm_csr_int32_i32",
+    "spmspm_csr_int32_i64",
+    "spmspm_csr_int64_i32",
+    "spmspm_csr_int64_i64",
+    "spmspm_csr_symbolic_i32",
+    "spmspm_csr_symbolic_i64",
+    "spmspm_csr_numeric_float_i32",
+    "spmspm_csr_numeric_float_i64",
+    "spmspm_csr_numeric_double_i32",
+    "spmspm_csr_numeric_double_i64",
+    "spmspm_csr_numeric_int32_i32",
+    "spmspm_csr_numeric_int32_i64",
+    "spmspm_csr_numeric_int64_i32",
+    "spmspm_csr_numeric_int64_i64",
+    "spmspm_coo_float",
+    "sddmm_coo_float",
 }
 
 
@@ -676,3 +700,89 @@ def test_recording_counts_the_attention_and_softmax_gradient_kernels() -> None:
         "sparse_softmax_csr_float": 1,
         "sparse_softmax_csr_float_backward": 1,
     }
+
+
+def test_recording_counts_the_sparse_product_kernels() -> None:
+    rows = 5
+    dense = torch.eye(rows) * 2 + torch.diag(torch.ones(rows - 1), 1)
+    a = dense.to_sparse_csr()
+    crow, col, values = a.crow_indices(), a.col_indices(), a.values()
+    crow32, col32 = crow.to(torch.int32), col.to(torch.int32)
+    coo = dense.to_sparse_coo().coalesce()
+    coo_rows, coo_cols = (index.to(torch.int32) for index in coo.indices())
+    factor = torch.rand(rows, 3)
+    scorch_ops._record_kernel_library_calls(True)
+    try:
+        vector = scorch_ops.prebuilt_spmv_csr_f32(
+            [rows],
+            [rows, rows],
+            [[], [crow32, col32]],
+            values,
+            [rows],
+            [[]],
+            torch.ones(rows),
+        )
+        product = scorch_ops.spgemm_csr_torch_result(
+            crow, col, values, crow, col, values, rows, rows, rows, False
+        )
+        positions, coordinates = scorch_ops.spgemm_csr_symbolic(
+            crow, col, values, crow, col, values, rows, rows, rows, True
+        )
+        numeric = scorch_ops.spgemm_csr_numeric(
+            crow,
+            col,
+            values,
+            crow,
+            col,
+            values,
+            positions,
+            coordinates,
+            rows,
+            rows,
+            rows,
+        )
+        coo_product = scorch_ops.spmspm_coo_float(
+            [rows, rows],
+            [rows, rows],
+            [[coo_rows], [coo_cols]],
+            coo.values(),
+            [rows, rows],
+            [[coo_rows], [coo_cols]],
+            coo.values(),
+        )
+        sampled = scorch_ops.sddmm_coo_float_prebuilt(
+            [rows, rows],
+            [rows, rows],
+            [[coo_rows], [coo_cols]],
+            coo.values(),
+            [rows, 3],
+            [[], []],
+            factor.reshape(-1),
+            [rows, 3],
+            [[], []],
+            factor.reshape(-1),
+        )
+        counts = scorch_ops._kernel_library_calls()
+    finally:
+        scorch_ops._record_kernel_library_calls(False)
+    assert {name: count for name, count in counts.items() if count} == {
+        "spmv_csr_float": 1,
+        "spmspm_csr_float_i32": 1,
+        "spmspm_csr_symbolic_i64": 1,
+        "spmspm_csr_numeric_float_i64": 1,
+        "spmspm_coo_float": 1,
+        "sddmm_coo_float": 1,
+    }
+    square = dense @ dense
+    torch.testing.assert_close(vector.storage.value, dense @ torch.ones(rows))
+    torch.testing.assert_close(product.to_dense(), square)
+    torch.testing.assert_close(numeric, product.values())
+    assert positions.dtype == coordinates.dtype == torch.int64
+    coo_rows_out, coo_cols_out = (
+        level[0].long() for level in coo_product.storage.index.mode_indices
+    )
+    coo_dense = torch.zeros(rows, rows)
+    coo_dense[coo_rows_out, coo_cols_out] = coo_product.storage.value
+    torch.testing.assert_close(coo_dense, square)
+    expected = (factor @ factor.T)[coo_rows.long(), coo_cols.long()] * coo.values()
+    torch.testing.assert_close(sampled.storage.value, expected)
