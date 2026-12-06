@@ -13,6 +13,7 @@ import torch.fx
 
 from . import ops
 from .compiler.cin import PostOp, PostOps
+from .format import LevelFormat, TensorFormat
 from .stensor import STensor
 from .utils import parse_format
 
@@ -96,6 +97,30 @@ def _contains_fx_node(value: Any) -> bool:
     return False
 
 
+# The constructors torch.fx records for a format argument (format.py, "torch.fx and
+# formats"): calls over constants, whose value _folded computes.
+_VALUE_CONSTRUCTORS = (TensorFormat, LevelFormat)
+
+
+def _folded(value: Any) -> Any:
+    """``value`` with each graph node that calls a format constructor over constants
+    replaced by the value it builds, nested in lists, tuples and dicts. Any other node is
+    kept, for ``_contains_fx_node`` to refuse."""
+    if isinstance(value, torch.fx.Node):
+        if value.op != "call_function" or value.target not in _VALUE_CONSTRUCTORS:
+            return value
+        args = _folded(value.args)
+        kwargs = _folded(dict(value.kwargs))
+        if _contains_fx_node(args) or _contains_fx_node(kwargs):
+            return value
+        return value.target(*args, **kwargs)
+    if isinstance(value, (tuple, list)):
+        return type(value)(_folded(item) for item in value)
+    if isinstance(value, dict):
+        return {key: _folded(item) for key, item in value.items()}
+    return value
+
+
 def analyze_fx_graph(graph: torch.fx.Graph, real_args: tuple) -> FusionSpec:
     """Find one structurally proven matmul/post-op fusion subgraph.
 
@@ -119,11 +144,13 @@ def analyze_fx_graph(graph: torch.fx.Graph, real_args: tuple) -> FusionSpec:
 
     # The replacement runner accepts the original function arguments.  Do not
     # attempt to reproduce computed operands or dynamic keyword arguments.
-    matmul_kwargs = dict(matmul_node.kwargs)
+    matmul_kwargs = _folded(dict(matmul_node.kwargs))
     if len(matmul_node.args) != 2 or _contains_fx_node(matmul_kwargs):
         raise ValueError("scorch.matmul operands must be direct function arguments")
+    # A format is a string or a TensorFormat, which a traced call builds from its text
+    # or its levels (format.py, "torch.fx and formats"; folded above).
     if set(matmul_kwargs) - {"format", "output_format"} or any(
-        value is not None and not isinstance(value, str)
+        value is not None and not isinstance(value, (str, TensorFormat))
         for value in matmul_kwargs.values()
     ):
         raise ValueError("scorch.matmul kwargs are not proven fusible")

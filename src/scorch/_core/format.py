@@ -371,6 +371,23 @@ _LEVEL_MODE = _LevelFormatFields.__dict__["_mode"]
 _LEVEL_BIT_WIDTH = _LevelFormatFields.__dict__["_bit_width"]
 
 
+# torch.fx and formats
+# --------------------
+# A traced call can take a format or a level format as an argument, as in
+# ``scorch.matmul(a, b, format=TensorFormat("ds"))``. torch.fx records a dataclass
+# argument as a call of its class with its fields as keywords, which these classes do not
+# take (their constructors read level strings and level types), so the graph failed when
+# it ran. ``__fx_create_arg__``, which torch.fx asks before anything else, records instead
+# one call of the constructor with the arguments that rebuild the value: the format's text,
+# or its levels when they carry bit widths. ``scorch.fuse`` evaluates those calls to read
+# the format (trace.py, ``_folded``).
+#
+# Not PyTorch's opaque value types (``register_opaque_type(cls, typ="value")``), which
+# would put the value itself in the graph: TorchDynamo makes any attribute read on such an
+# object a hard error unless the attribute is declared, and it traces into Scorch's own
+# Python code, which reads the formats' fields on every call.
+
+
 @dataclass(frozen=True, init=False)
 class LevelFormat(_LevelFormatFields):
     """The format of one mode: a level type and an optional index bit width.
@@ -489,6 +506,22 @@ class LevelFormat(_LevelFormatFields):
 
     def __reduce__(self):
         return _reduce_value(self, (self._mode, self._bit_width))
+
+    def _fx_arguments(self) -> Tuple[Any, ...]:
+        """The constructor arguments that rebuild this level as an exact LevelFormat,
+        read through the base's descriptors, so a subclass's accessors are not run."""
+        mode = _LEVEL_MODE.__get__(self)
+        bit_width = _LEVEL_BIT_WIDTH.__get__(self)
+        if bit_width is None:
+            return (mode,)
+        return (mode, int.__int__(bit_width))
+
+    def __fx_create_arg__(self, tracer: Any) -> Any:
+        """The graph node of this level as a traced call's argument: a call of
+        LevelFormat that rebuilds it (see "torch.fx and formats")."""
+        return tracer.create_node(
+            "call_function", LevelFormat, self._fx_arguments(), {}
+        )
 
     def __setstate__(self, state):
         _restore_value(
@@ -769,6 +802,18 @@ class TensorFormat(_TensorFormatFields):
 
     def __repr__(self):
         return f"TensorFormat({str(self)!r})"
+
+    def __fx_create_arg__(self, tracer: Any) -> Any:
+        """The graph node of this format as a traced call's argument: a call of
+        TensorFormat that rebuilds it from its text, as it is pickled, or from its
+        levels when they carry bit widths (see "torch.fx and formats"). A subclass is
+        rebuilt as the exact format it holds (``owned_format``)."""
+        owned = owned_format(self)
+        if all(level._bit_width is None for level in owned._level_formats):
+            arguments: Tuple[Any, ...] = (owned._str,)
+        else:
+            arguments = ([tracer.create_arg(level) for level in owned._level_formats],)
+        return tracer.create_node("call_function", TensorFormat, arguments, {})
 
     def to_dict(self) -> Mapping[str, Any]:
         """Return a JSON-compatible canonical representation."""
