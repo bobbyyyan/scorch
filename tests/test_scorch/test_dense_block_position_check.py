@@ -340,10 +340,9 @@ def test_before_the_body_is_built_the_abi_refuses_only_what_no_body_could_addres
         pending.require_bounded_levels_checked([])
     checked = pending.with_levels_bounded_in_kernel({1})
     interface = checked.interface()
-    assert (interface.result_shape, interface.result_level_kinds) == (
-        (64000, 64000),
-        (1, 3),
-    )
+    # The layout with the bounded block, and no extent: the entry reads the result's
+    # extents from the call and holds the block to the position bound there.
+    assert (interface.result_shape, interface.result_level_kinds) == ((), (1, 3))
     with pytest.raises(IndexCapacityError):
         pending.with_levels_bounded_in_kernel(())
     with pytest.raises(IndexCapacityError):

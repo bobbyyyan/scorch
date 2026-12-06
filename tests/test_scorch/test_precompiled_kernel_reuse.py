@@ -146,6 +146,7 @@ def test_a_new_shape_loads_the_kernel_the_first_shape_built(
         want = torch.einsum(expression, *(t.to_torch(in_place=False) for t in tensors))
         builds.clear()
         got = scorch.einsum(expression, *tensors, format=output_format)
+        assert isinstance(got, STensor)
         assert torch.allclose(got.to_torch(), want, rtol=1e-12, atol=0.0)
         # A new shape lowers again: one kernel loaded per call.
         assert len(builds) == 1, (rows, cols)
@@ -186,4 +187,5 @@ def test_precompile_kernels_builds_the_kernels_products_at_other_shapes_load(
             got = scorch.einsum("ik,kj->ij", a_held, b_held, format=out)
             assert set(_names(builds)) <= precompiled, (rows, left, right, out)
             assert len(builds) == 1, (rows, left, right, out)
+            assert isinstance(got, STensor)
             assert torch.allclose(got.to_torch(), a @ b, rtol=1e-5, atol=1e-5)

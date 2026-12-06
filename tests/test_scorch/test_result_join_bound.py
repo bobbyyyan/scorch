@@ -34,9 +34,7 @@ coordinate of the product, and for two factors its size is exactly the multiply 
 from __future__ import annotations
 
 import itertools
-import os
 from collections import Counter
-from pathlib import Path
 from typing import List, Sequence, Tuple
 
 import pytest
@@ -93,10 +91,6 @@ def fresh_caches(fresh_kernel_caches, monkeypatch):
     to the next. These tests count what one call computes, so it starts empty too.
     """
     monkeypatch.setattr(result_bound, "_JOIN_CACHE", {})
-
-
-def _kernel_sources() -> List[Path]:
-    return sorted(Path(os.environ["TORCH_EXTENSIONS_DIR"]).rglob("main.cpp"))
 
 
 def _random_dense(shape: Sequence[int], density: float, seed: int) -> torch.Tensor:
@@ -885,15 +879,24 @@ def test_spgemm_the_counts_refused_is_computed(
         return real(self, operands)
 
     monkeypatch.setattr(result_bound.EntryBound, "join_bound", spy)
-    before = set(_kernel_sources())
+    # The source of each kernel the call loads, built now or kept from an earlier test
+    # that built it at another shape (no extent is compiled in).
+    loaded = []
+    real_load = ops._load_validated_prepared_kernel
+
+    def recording(prepared):
+        loaded.append("".join(prepared.request.cpp_sources))
+        return real_load(prepared)
+
+    monkeypatch.setattr(ops, "_load_validated_prepared_kernel", recording)
     kwargs = {} if loop_order is None else {"schedule": Schedule(loop_order=loop_order)}
     result = scorch.einsum("ij,jk->ik", a, b, format=result_format, **kwargs)
     _assert_product(result, a_ref, b_ref)
     assert len(read) <= 1
     if not read:
         # Not read only where the kernel checks every failing level's total itself.
-        built = [p.read_text() for p in _kernel_sources() if p not in before]
-        assert any("scorch_check_level_total(" in text for text in built)
+        assert loaded
+        assert any("scorch_check_level_total(" in text for text in loaded)
 
 
 def test_a_join_past_the_limit_is_refused_before_the_product_is_built(
