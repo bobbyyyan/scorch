@@ -57,6 +57,8 @@ Autotune levels (the user-facing knob):
 Env (the Python API is primary; env is for override/CI):
   SCORCH_AUTOTUNE=<level>  initial global level (off/analytic/balanced/max/learned).
   SCORCH_AUTOTUNE_CACHE=<path>  persistent-cache location; =0 disables read+write.
+  SCORCH_AUTOTUNE_MODEL=<path>  learned-level model file; =0 disables it. Default:
+                           $XDG_CACHE_HOME/scorch/autotune_model_<machine id>.json.
   SCORCH_TILING=0          legacy: maps to level "off" (pure v2 baseline).
   SCORCH_TILING_PROBE=0    legacy: maps to "analytic"; =1 maps to "balanced".
   SCORCH_LLC_BYTES=<n>     override the queried last-level cache size (gate knob).
@@ -1219,7 +1221,7 @@ def _walker_predict(stacked: dict, X) -> "np.ndarray":
     return stacked["init"] + stacked["lr"] * val[trange, state].sum(axis=1)
 
 
-# --- per-machine model loading (lazy, machine-keyed; cache-dir -> models-dir -> None)
+# --- per-machine model loading (lazy, machine-keyed; env override -> cache dir -> None)
 _LEARNED_VERSION = 1
 _learned_loaded = False
 _learned_model: Optional[dict] = None
@@ -1236,20 +1238,26 @@ def _user_cache_dir() -> str:
     return os.path.join(base, "scorch")
 
 
+def _learned_model_file(machine_id: str) -> str:
+    """Where the model for ``machine_id`` is installed: one file per machine in the
+    user's cache directory. bench/train_autotune_model.py writes here by default, so
+    the trainer and this loader name the file the same way."""
+    return os.path.join(_user_cache_dir(), f"autotune_model_{machine_id}.json")
+
+
 def _learned_model_path() -> Optional[str]:
+    """The model file the learned level reads: ``$SCORCH_AUTOTUNE_MODEL`` if it is set
+    (``0`` disables the level's model), else this machine's file in the user's cache
+    directory if it exists, else None. The package never looks inside its own source
+    tree, so an installed copy and a checkout find the same file."""
     env = os.environ.get("SCORCH_AUTOTUNE_MODEL")
     if env == "0":
         return None  # learned disabled -> analytic fallback
     if env:
         return env  # explicit override
-    mid = _machine_id()
-    cand = os.path.join(_user_cache_dir(), f"autotune_model_{mid}.json")
+    cand = _learned_model_file(_machine_id())
     if os.path.isfile(cand):
         return cand
-    repo = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    cand2 = os.path.join(repo, "autotune-levels", "models", f"model_{mid}.json")
-    if os.path.isfile(cand2):
-        return cand2
     return None
 
 

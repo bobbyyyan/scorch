@@ -167,6 +167,46 @@ def test_foreign_machine_model_rejected(tmp_path, monkeypatch):
     assert T._load_learned_model() is None
 
 
+def _cache_home(tmp_path, monkeypatch):
+    """Unset the model override and point the user's cache directory at tmp."""
+    monkeypatch.delenv("SCORCH_AUTOTUNE_MODEL", raising=False)
+    home = tmp_path / "cache_home"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(home))
+    monkeypatch.setenv("LOCALAPPDATA", str(home))
+    return home
+
+
+def test_model_installed_in_user_cache_is_loaded(tmp_path, monkeypatch):
+    # The file the trainer writes by default is the file the learned level loads.
+    T._llc_bytes = 131072
+    home = _cache_home(tmp_path, monkeypatch)
+    path = T._learned_model_file(T._machine_id())
+    assert path == str(home / "scorch" / f"autotune_model_{T._machine_id()}.json")
+    assert T._learned_model_path() is None  # nothing installed yet
+    spec = _write_model(tmp_path, monkeypatch, _ALL_EQUAL)
+    monkeypatch.delenv("SCORCH_AUTOTUNE_MODEL")
+    (home / "scorch").mkdir(parents=True)
+    (home / "scorch" / f"autotune_model_{T._machine_id()}.json").write_text(
+        json.dumps(spec))
+    T._reset_learned_model_cache()
+    assert T._learned_model_path() == path
+    assert T._load_learned_model() is not None
+
+
+def test_model_not_read_from_source_tree(tmp_path, monkeypatch):
+    # The learned level reads only the override and the user's cache directory. An
+    # installed package has no source tree to look in, so a checkout must not look in
+    # its own either.
+    T._llc_bytes = 131072
+    _cache_home(tmp_path, monkeypatch)
+    tree = tmp_path / "tree"
+    models = tree / "autotune-levels" / "models"
+    models.mkdir(parents=True)
+    (models / f"model_{T._machine_id()}.json").write_text("{}")
+    monkeypatch.setattr(T, "__file__", str(tree / "src" / "scorch" / "tiling.py"))
+    assert T._learned_model_path() is None
+
+
 # --------------------------------------------------------------------------- #
 # 4. widened gate: operand>C admits low-degree shapes, but 99% stays byte-neutral
 # --------------------------------------------------------------------------- #

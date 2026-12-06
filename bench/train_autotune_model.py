@@ -3,8 +3,10 @@ r"""train_autotune_model.py — Phase-2 offline training for the `learned` autot
 
 Input : bench/bench_results/autotune_train_<machine>.csv  (one row per (matrix,N,candidate)
         with cheap features -> measured median time/GFLOP/s; from collect_autotune_data.py)
-Output: autotune-levels/models/model_<machine_id>.json  (dependency-free tree walker the
-        runtime predictor loads; numpy-only inference, no sklearn at runtime)
+Output: $XDG_CACHE_HOME/scorch/autotune_model_<machine_id>.json, by default
+        ~/.cache/scorch/ (dependency-free tree walker the runtime predictor loads from
+        that path; numpy-only inference, no sklearn at runtime). --out names another file,
+        which the learned level reads when SCORCH_AUTOTUNE_MODEL names it.
 
 Model : predict-runtime per candidate -> argmin over the probe's candidate set
         (the confirmed Phase-2 framing). A classic sklearn GradientBoostingRegressor on
@@ -21,9 +23,11 @@ Eval  : at the CELL level (each (matrix,N)): predict every candidate's time, arg
 Ablations prove the two design hypotheses carry signal:
     full  vs  (- degree_cv)  vs  (- analytic-bytes)  vs  analytic-only(no ML).
 
-Usage: python bench/train_autotune_model.py [csv_path]   (default: pick by platform)
+Usage: python bench/train_autotune_model.py [csv_path] [--out PATH]
+       (csv_path default: pick by platform)
 """
 from __future__ import annotations
+import argparse
 import os
 import sys
 import json
@@ -38,9 +42,7 @@ sys.path.insert(0, os.path.join(REPO, "src"))
 # CANONICAL feature/walker definitions live in the shipped package -> import them so
 # training and the tiling.py runtime predictor are byte-identical (no train/serve drift).
 from scorch.tiling import (  # noqa: E402
-    _FEATURES, _featurize, _build_stacked, _walker_predict)
-
-MODELS_DIR = os.path.join(REPO, "autotune-levels", "models")
+    _FEATURES, _featurize, _build_stacked, _learned_model_file, _walker_predict)
 
 # tiling constants for the analytic baseline (mirror src/scorch/tiling.py defaults)
 DEG_FLOOR = float(os.environ.get("SCORCH_TILING_DEG_FLOOR", "64"))
@@ -225,11 +227,14 @@ def group_split(rows, held_frac=0.25, seed=0):
 
 
 def main():
-    if len(sys.argv) > 1:
-        csv_path = sys.argv[1]
-    else:
-        csv_path = os.path.join(REPO, "bench", "bench_results",
-                                f"autotune_train_{platform.system().lower()}.csv")
+    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser.add_argument("csv_path", nargs="?", default=os.path.join(
+        REPO, "bench", "bench_results", f"autotune_train_{platform.system().lower()}.csv"))
+    parser.add_argument("--out", default=None, help=(
+        "model file to write (default: the file the learned level loads for the "
+        "machine that collected the CSV, in the user's cache directory)"))
+    args = parser.parse_args()
+    csv_path = args.csv_path
     rows = load_rows(csv_path)
     machine_id = rows[0]["machine_id"]
     print(f"[load] {csv_path}: {len(rows)} rows, machine={machine_id}, "
@@ -304,8 +309,8 @@ def main():
     spec.update(version=1, machine_id=machine_id, platform=platform.system(),
                 n_train_rows=len(rows),
                 heldout_geomean=round(geomean([r for r in lreg]), 4))
-    os.makedirs(MODELS_DIR, exist_ok=True)
-    out = os.path.join(MODELS_DIR, f"model_{machine_id}.json")
+    out = args.out or _learned_model_file(machine_id)
+    os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     with open(out, "w") as f:
         json.dump(spec, f)
     print(f"\n[write] {out}  ({os.path.getsize(out)/1024:.0f} KB, {len(spec['trees'])} trees)", flush=True)

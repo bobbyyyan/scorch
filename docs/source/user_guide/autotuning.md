@@ -81,6 +81,9 @@ The `v2` floor
 :::{warning}
 `learned` is Phase 2 and only partially landed. Treat it as experimental: without
 a trained model file for the current machine it behaves exactly like `analytic`.
+The model is read from `$XDG_CACHE_HOME/scorch/autotune_model_<machine id>.json`
+(by default `~/.cache/scorch/`), which is where `bench/train_autotune_model.py`
+writes it, or from the file `SCORCH_AUTOTUNE_MODEL` names.
 :::
 
 ## The API
@@ -173,7 +176,7 @@ the legacy `SCORCH_TILING*` vars map on; else the built-in default `analytic`.
 | `SCORCH_TILING_PROBE=0` / `=1` | Legacy: maps to `analytic` / `balanced`. |
 | `SCORCH_LLC_BYTES=<n>` | Override the queried last-level-cache size (gate knob). |
 | `SCORCH_TILING_DEG_FLOOR` / `_NIJK_MIN` / `_LOC_MIN` | Gate knobs (defaults 64 / 512 / 0.3). |
-| `SCORCH_AUTOTUNE_MODEL=<path>` / `=0` | Learned model path override / disable. |
+| `SCORCH_AUTOTUNE_MODEL=<path>` / `=0` | Learned model path override / disable. Default `$XDG_CACHE_HOME/scorch/autotune_model_<machine id>.json`. |
 | `SCORCH_AUTOTUNE_WIDEN=0` | Learned: revert to the analytic gate (default is widened). |
 | `SCORCH_AUTOTUNE_CONFIRM=0` | Skip the one-shot `v2`-confirm that `analytic` and `learned` now always perform. For A/B measurement only — it restores a configuration that is known to regress up to 2.68x. |
 | `SCORCH_AUTOTUNE_MARGIN` | Learned `v2`-floor margin (default `0.03`). |

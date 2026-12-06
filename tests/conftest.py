@@ -48,10 +48,10 @@ def _private_autotune_files(tmp_path_factory):
 
     The "max" autotune level keeps its verdicts in $XDG_CACHE_HOME/scorch/autotune.json
     unless SCORCH_AUTOTUNE_CACHE names another file, and the "learned" level reads its
-    model from the same directory or from the tree's autotune-levels/models/ unless
-    SCORCH_AUTOTUNE_MODEL names one. Without this the suite read and wrote the
-    developer's own files: test_every_autotune_level_composes[max] stored its verdicts in
-    the real autotune.json, and the runs after it were served them instead of probing.
+    model from the same directory unless SCORCH_AUTOTUNE_MODEL names one. Without this
+    the suite read and wrote the developer's own files:
+    test_every_autotune_level_composes[max] stored its verdicts in the real
+    autotune.json, and the runs after it were served them instead of probing.
     The model variable names a file that does not exist, which is what a machine with no
     model has. Tests of either file point the variable at a file of their own.
     """

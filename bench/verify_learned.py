@@ -14,8 +14,9 @@ rotated-round median timing (the cold-first / hybrid-turbo gotcha). A final NEUT
 block confirms the 99% (operand<=C: GCN-small / AE) routes to v2 at the learned level
 (is_candidate False) exactly like off.
 
-Env: VL_MATS (comma list), VL_NS (comma list). Requires the model at
-autotune-levels/models/model_<machine_id>.json (train it first).
+Env: VL_MATS (comma list), VL_NS (comma list). Requires this machine's model, which
+bench/train_autotune_model.py writes to $XDG_CACHE_HOME/scorch/autotune_model_<machine_id>.json
+(by default under ~/.cache/scorch/), or SCORCH_AUTOTUNE_MODEL naming another file.
 """
 from __future__ import annotations
 import os
@@ -90,7 +91,8 @@ def main():
           f"model={'LOADED' if model else 'MISSING (-> analytic fallback!)'} "
           f"widen={T._LEARNED_WIDEN} LLC={T.query_llc()/1e6:.0f}MB", flush=True)
     if model is None:
-        print("  !! no per-machine model; train bench/train_autotune_model.py first", flush=True)
+        print("  !! no per-machine model; train bench/train_autotune_model.py first "
+              f"(it writes {T._learned_model_file(mid)})", flush=True)
 
     default_mats = "scatter_deg50,scatter_deg200,powerlaw_avg200,reddit,ogbn-arxiv,cant"
     mats = os.environ.get("VL_MATS", default_mats).split(",")
