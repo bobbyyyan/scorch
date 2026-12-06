@@ -166,9 +166,10 @@ class Config:
     mlp_dim: int
     max_len: int
     dropout: float = 0.1
-    window: int = 512  # Longformer
-    block: int = 64  # BigBird
-    num_random: int = 3  # BigBird
+    # Longformer's window width, and BigBird's block size and random blocks per row.
+    window: int = 512
+    block: int = 64
+    num_random: int = 3
     source: str = ""
 
     @property

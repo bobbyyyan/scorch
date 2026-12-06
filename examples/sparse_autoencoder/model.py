@@ -36,8 +36,9 @@ class Latents:
     """The TopK latents of a batch of tokens: row ``t`` has the nonzero values
     ``values[t]`` at the latent indices ``indices[t]``."""
 
-    values: torch.Tensor  # (tokens, k)
-    indices: torch.Tensor  # (tokens, k), int64
+    # Both (tokens, k); the indices are int64.
+    values: torch.Tensor
+    indices: torch.Tensor
     n_latents: int
 
     def to_csr(self) -> torch.Tensor:
@@ -61,8 +62,9 @@ class Latents:
 
 @dataclass
 class Normalization:
-    mu: torch.Tensor  # (tokens, 1)
-    std: torch.Tensor  # (tokens, 1)
+    # Each token's mean and standard deviation, both (tokens, 1).
+    mu: torch.Tensor
+    std: torch.Tensor
 
 
 class TopKSAE(nn.Module):

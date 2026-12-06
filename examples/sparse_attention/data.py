@@ -39,9 +39,11 @@ def default_root() -> Path:
 class Split:
     """Encoded reviews: review ``i`` is ``data[offsets[i]:offsets[i + 1]]``."""
 
-    data: torch.Tensor  # uint8 bytes, all reviews concatenated
-    offsets: torch.Tensor  # int64, len(labels) + 1
-    labels: torch.Tensor  # int64, 0 = negative, 1 = positive
+    # uint8 bytes of all reviews, one after another; int64 offsets, one more than
+    # there are reviews; int64 labels, 0 for negative and 1 for positive.
+    data: torch.Tensor
+    offsets: torch.Tensor
+    labels: torch.Tensor
 
     def __len__(self) -> int:
         return int(self.labels.numel())
@@ -78,9 +80,8 @@ def _encode(archive: Path) -> dict:
     texts = {s: {0: [], 1: []} for s in ("train", "test")}
     with tarfile.open(archive, "r:gz") as tar:
         for member in tar:
-            parts = member.name.split(
-                "/"
-            )  # aclImdb/<split>/<pos|neg>/<id>_<rating>.txt
+            # aclImdb/<split>/<pos|neg>/<id>_<rating>.txt
+            parts = member.name.split("/")
             if (
                 member.isfile()
                 and len(parts) == 4
@@ -95,9 +96,8 @@ def _encode(archive: Path) -> dict:
         items = [
             (name, text, label) for label in (0, 1) for name, text in by_label[label]
         ]
-        items.sort(
-            key=lambda t: (t[2], t[0])
-        )  # a fixed order, independent of the archive
+        # A fixed order, independent of the archive's.
+        items.sort(key=lambda t: (t[2], t[0]))
         lengths = torch.tensor([len(t[1]) for t in items], dtype=torch.long)
         offsets = torch.zeros(len(items) + 1, dtype=torch.long)
         offsets[1:] = torch.cumsum(lengths, 0)

@@ -42,8 +42,10 @@ class Config:
     input_dim: int
     hidden: Tuple[int, int]
     dense_epochs: int
-    ramp_epochs: int = 2  # gradual pruning from one sparsity to the next
-    finetune_epochs: int = 2  # with the mask fixed
+    # Epochs of gradual pruning from one sparsity to the next, then of training
+    # with the mask fixed.
+    ramp_epochs: int = 2
+    finetune_epochs: int = 2
     lr: float = 1e-3
     batch_size: int = 256
 
