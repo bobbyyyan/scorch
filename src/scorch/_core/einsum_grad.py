@@ -140,7 +140,9 @@ def _to_torch_layout(gradient: STensor, layout: torch.layout) -> torch.Tensor:
     for example) is refused by code rather than converted."""
 
     natural = gradient._torch_layout()
-    if natural is not torch.strided and (layout is natural or layout is torch.sparse_coo):
+    if natural is not torch.strided and (
+        layout is natural or layout is torch.sparse_coo
+    ):
         return gradient.to_torch(layout=layout)
     order = list(gradient.mode_order)
     raise ScorchAssertionError(
