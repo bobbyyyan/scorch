@@ -35,7 +35,7 @@ defaults unless ``--threads`` is given.
     python bench/kernels/kernels.py download        # the 94 matrices, into ~/suitesparse
     python bench/kernels/kernels.py run
     python bench/kernels/kernels.py run --matrix-dir ~/suitesparse --ops spmv spmm64 \\
-        --only filter2D ship_003
+        --only filter2D bcsstk12
     python bench/kernels/kernels.py select          # check MATRICES against the index
     python bench/report.py bench/results/kernels/<run> [<run on another host>]
 """
@@ -287,12 +287,27 @@ def cells(ops: Sequence[str], found: List[Tuple[Tuple, Path]]) -> Iterator[Cell]
             )
 
 
+def _selected(
+    only: Optional[Sequence[str]],
+) -> List[Tuple[int, str, str, int, int, int]]:
+    """The matrices named by ``--only``, or all of them; an unknown name stops the
+    run rather than shrinking it."""
+    if not only:
+        return list(MATRICES)
+    unknown = sorted(set(only) - {m[2] for m in MATRICES})
+    if unknown:
+        raise SystemExit(
+            f"--only: not in the benchmark's matrices: {', '.join(unknown)}"
+        )
+    return [m for m in MATRICES if m[2] in only]
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     opts = harness.options(args, "kernels")
     if args.smoke:
         return harness.run(lambda: cells(args.ops, _smoke_matrices(opts.out)), opts)
     roots = [Path(d).expanduser() for d in args.matrix_dir]
-    entries = [m for m in MATRICES if not args.only or m[2] in args.only]
+    entries = _selected(args.only)
     found = [(m, find_matrix(roots, m[1], m[2])) for m in entries]
     missing = [m for m, p in found if p is None]
     if missing:
@@ -346,7 +361,7 @@ def cmd_select(args: argparse.Namespace) -> int:
 
 def cmd_download(args: argparse.Namespace) -> int:
     root = Path(args.matrix_dir).expanduser()
-    entries = [m for m in MATRICES if not args.only or m[2] in args.only]
+    entries = _selected(args.only)
     failed = download(entries, root)
     print(f"{len(entries) - len(failed)} of {len(entries)} matrices in {root}")
     for f in failed:

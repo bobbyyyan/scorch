@@ -146,3 +146,13 @@ def test_download_writes_only_the_matrix(tmp_path, monkeypatch):
     assert sorted(p.name for p in (root / "G").rglob("*") if p.is_file()) == ["m.mtx"]
     assert len(failed) == 1 and failed[0].startswith("G/absent:")
     assert m.download(entries[:1], root) == []  # present: not fetched again
+
+
+def test_only_selects_named_matrices_and_refuses_unknown_names():
+    k = kernels()
+    assert [m[2] for m in k._selected(["bcsstk12", "filter2D"])] == [
+        m[2] for m in k.MATRICES if m[2] in ("bcsstk12", "filter2D")
+    ]
+    assert len(k._selected(None)) == len(k.MATRICES)
+    with pytest.raises(SystemExit, match="ship_003"):
+        k._selected(["filter2D", "ship_003"])
