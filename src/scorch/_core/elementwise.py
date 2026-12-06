@@ -1320,7 +1320,7 @@ def _with_values(tensor: STensor, values: torch.Tensor) -> STensor:
     values = values.contiguous()
     storage = tensor._storage
     layout = storage.layout
-    if layout.format.is_blocked:
+    if layout.format._level_map is not None:
         # Padding past the shape stays zero whatever the map gives it (0 * inf).
         padding = padding_mask(layout, storage._mode_indices, values.numel())
         if padding is not None:

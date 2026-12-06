@@ -829,9 +829,10 @@ def _validate_index_storage(
     """
     nnz = values.numel()
     level_types = layout.format.level_types
-    # The extent of each level: the physical shape, or for a blocked format the extents
-    # of its digits (``TensorLayout.level_extents``).
-    extents = layout.level_extents
+    # A blocked format's levels have the extents of its digits; any other format's
+    # are the physical shape (``TensorLayout.level_extents``), read without a call.
+    blocked_map = layout.format._level_map
+    extents = layout.physical_shape if blocked_map is None else layout.level_extents
 
     for mode, arrays in enumerate(mode_indices):
         for slot, index in enumerate(arrays):
@@ -855,7 +856,8 @@ def _validate_index_storage(
                 f"{layout.physical_shape}",
                 code="values_count_mismatch",
             )
-        _check_blocked_padding(layout, mode_indices, values)
+        if blocked_map is not None:
+            _check_blocked_padding(layout, mode_indices, values)
         return False
 
     if level_types and all(
@@ -876,7 +878,8 @@ def _validate_index_storage(
             return _coo_order_violated(coordinates_per_mode, nnz)
         defect = _first_coo_order_defect(coordinates_per_mode, nnz)
         if defect is None:
-            _check_blocked_padding(layout, mode_indices, values)
+            if blocked_map is not None:
+                _check_blocked_padding(layout, mode_indices, values)
             return False
         position, repeated = defect
         if not repeated:
@@ -901,7 +904,7 @@ def _validate_index_storage(
     # below it. The run's levels then hold one coordinate per stored block, which must
     # strictly ascend; an unblocked format's coordinate levels hold one per value.
     run = 0
-    if layout.format.is_blocked:
+    if blocked_map is not None:
         while run < len(level_types) and level_types[run] == LevelType.COORDINATE:
             run += 1
     if 0 < run < len(level_types):
@@ -1014,7 +1017,8 @@ def _validate_index_storage(
             code="values_count_mismatch",
         )
     if not unordered:
-        _check_blocked_padding(layout, mode_indices, values)
+        if blocked_map is not None:
+            _check_blocked_padding(layout, mode_indices, values)
     return unordered
 
 

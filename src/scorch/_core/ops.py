@@ -3061,6 +3061,10 @@ def _matmul_options(
 
 
 def _blocked_stensor(x: Any) -> bool:
+    # A layout holds a level map only for a blocked format (a map that only permutes
+    # the modes is stored as letters and a mode order), so the field alone answers.
+    if type(x) is STensor:
+        return x._metadata.layout.format._level_map is not None
     return isinstance(x, STensor) and x.format.is_blocked
 
 
@@ -6395,8 +6399,10 @@ def _einsum_compiled(
     (``_einsum_operands``) when the caller has read them, else ``None``.  ``einsum``
     calls it directly, with the operands it chose the route by."""
 
-    if not compile_only and any(_blocked_stensor(x) for x in tensors):
-        return _blocked_einsum(expression, tensors, kwargs)
+    if not compile_only:
+        for x in tensors:
+            if _blocked_stensor(x):
+                return _blocked_einsum(expression, tensors, kwargs)
     if not compile_only and "_deferred_options" not in kwargs:
         # autograd.wanted_by_any written out, grad mode and the operands' flags first and
         # forward-mode AD after, so a call through which no gradient is wanted makes no
