@@ -1,47 +1,68 @@
 name: pytest
 
+# Runs the test suite from a checkout, installed the way the installation docs and
+# setup.sh's no-conda fallback install it: requirements.txt, then an editable install.
+# The first `import scorch` compiles scorch_ops; tests/conftest.py then makes the
+# processes that tests start load that build instead of compiling their own.
+
 on:
   pull_request:
-    branches: [ main ]
+    branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build:
+  test:
     runs-on: ubuntu-latest
+
+    env:
+      SCORCH_CACHE_DIR: ${{ github.workspace }}/.scorch-cache
 
     steps:
       - name: Check out code
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
 
       - name: Set up Python
-        uses: actions/setup-python@v3
+        uses: actions/setup-python@v5
         with:
-          python-version: "3.11.7"
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y ninja-build
-
-      - name: Install pipenv
-        run: |
-          pip install pipenv
+          python-version: "3.11"
+          cache: pip
 
       - name: Install dependencies
         run: |
-          pipenv install --dev --ignore-pipfile
-          pipenv run pip install torch==2.0.1 -f https://download.pytorch.org/whl/cpu/torch_stable.html
+          python -m pip install --upgrade pip
+          # PyTorch's CPU-only build: PyPI's Linux wheels pull in CUDA libraries the
+          # runner has no use for. requirements.txt then finds torch already installed.
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r requirements.txt
+          python -m pip install -e .
+
+      - name: Compile scorch_ops
+        run: python -c "import scorch, scorch_ops; print(scorch_ops.__file__)"
 
       - name: Run tests
-        working-directory: /home/runner/work/scorch/scorch
-        run: |
-          pipenv run test
+        # Tests marked perf assert timings, which a shared runner cannot hold.
+        run: python -m pytest tests -m "not perf" --junitxml=pytest-report.xml
 
       - name: Upload test results
         if: always()
-        uses: actions/upload-artifact@v3
+        uses: actions/upload-artifact@v4
         with:
           name: test-results
-          path: |
-            pytest-report.xml
+          path: pytest-report.xml
+          if-no-files-found: warn
+
+      - name: Upload the scorch_ops build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scorch-ops-build-log
+          # A failed build's log stays in its staging directory.
+          path: ${{ github.workspace }}/.scorch-cache/native/**/build.log
+          if-no-files-found: ignore
