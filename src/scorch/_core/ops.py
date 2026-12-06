@@ -3069,8 +3069,9 @@ def _blocked_stensor(x: Any) -> bool:
 
 
 def _blocked_request(kwargs: Dict[str, Any]) -> bool:
-    """Whether the keywords ask for a blocked result format. Read on every call with
-    keywords: a letter string or a format without a level map answers at once."""
+    """Whether the keywords ask for a result format with a level map: blocks, or the
+    order of the dimensions written in the map. Read on every call with keywords: a
+    letter string or a format without a level map answers at once."""
     requested = kwargs.get("format")
     if requested is None:
         requested = kwargs.get("output_format")
@@ -3079,9 +3080,9 @@ def _blocked_request(kwargs: Dict[str, Any]) -> bool:
     if type(requested) is str and "->" not in requested:
         return False
     try:
-        if type(requested) is TensorFormat and requested._level_map is None:
-            return False
-        return parse_format(requested).is_blocked
+        if type(requested) is TensorFormat:
+            return requested._level_map is not None
+        return parse_format(requested).level_map is not None
     except Exception:
         # Refused where the entry reads it, with the entry's own code.
         return False
@@ -3265,21 +3266,30 @@ def _blocked_entry(
     requested_format = None if requested is None else parse_format(requested)
     call_kwargs = dict(kwargs)
     target: Optional[TensorFormat] = None
-    if requested_format is not None and requested_format.is_blocked:
+    level_map = None if requested_format is None else requested_format.level_map
+    if requested_format is not None and level_map is not None:
         rank = requested_format.dimension_count
         given_order = call_kwargs.pop("output_mode_order", None)
         if given_order is not None and list(given_order) != list(range(rank)):
             raise TensorLayoutError(
-                "a blocked result format states the order of its levels in its level "
-                f"map; output_mode_order must be the identity, got {list(given_order)}",
-                code="blocked_layout_mode_order_not_identity",
+                "a result format with a level map states the order of its levels in "
+                f"the map; output_mode_order must be the identity, got "
+                f"{list(given_order)}",
+                code="level_map_with_mode_order",
             )
-        plain, order = _blocked.unblocked_format(requested_format)
+        if level_map.is_blocked:
+            plain, order = _blocked.unblocked_format(requested_format)
+            target = requested_format
+        else:
+            # Only an order of the dimensions: the letters and that order as the mode
+            # order, which the entry computes in directly when it takes one.
+            plain = TensorFormat(requested_format.get_level_formats())
+            order = level_map.permutation
+            target = None if takes_mode_order else requested_format
         call_kwargs.pop("output_format", None)
         call_kwargs["format"] = plain
         if takes_mode_order:
             call_kwargs["output_mode_order"] = list(order)
-        target = requested_format
     plain_operands = tuple(_unblocked_operand(x) for x in operands)
     result = compute(*plain_operands, **call_kwargs)
     if target is None and requested_format is None:

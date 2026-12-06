@@ -131,6 +131,20 @@ class TestBlockedFormat:
             "fill_value": 0.0,
         }
 
+    def test_maps_tell_formats_apart(self):
+        # Kernel and layout caches key on formats: the same letters with another map,
+        # or none, must be another key.
+        bsr = scorch.bsr((2, 2))
+        others = [
+            TensorFormat("dsdd"),
+            scorch.bsr((2, 2), inner="column"),
+            scorch.bsr((4, 2)),
+            scorch.bsc((2, 2)),
+        ]
+        for other in others:
+            assert bsr != other
+            assert len({bsr, other}) == 2
+
     def test_serialization(self):
         tensor_format = TensorFormat.blocked("ss", (2, 8), inner="column")
         assert pickle.loads(pickle.dumps(tensor_format)) == tensor_format
@@ -433,6 +447,22 @@ class TestOperations:
         assert einsum.format == scorch.bsc((3, 2))
         torch.testing.assert_close(_dense(einsum), self.a @ self.b)
 
+    def test_a_map_that_orders_the_dimensions(self):
+        csc = "(i, j) -> (j : dense, i : compressed)"
+        csr_a = scorch.from_torch(self.a.to_sparse_csr())
+        csr_b = scorch.from_torch(self.b.to_sparse_csr())
+        product = scorch.matmul(csr_a, csr_b, format=csc)
+        assert product.format == TensorFormat("ds")
+        assert list(product.mode_order) == [1, 0]
+        torch.testing.assert_close(_dense(product), self.a @ self.b)
+        tensor = scorch.from_torch(self.a)
+        tensor.to_sparse(csc)
+        assert list(tensor.mode_order) == [1, 0]
+        assert torch.equal(_dense(tensor), self.a)
+        with pytest.raises(scorch.TensorLayoutError) as error:
+            scorch.matmul(csr_a, csr_b, format=csc, output_mode_order=[1, 0])
+        assert _code(error) == "level_map_with_mode_order"
+
     def test_sums_and_elementwise_products(self):
         same = scorch.from_torch(self.c).to_sparse_bsr((2, 3))
         total = self.bsr_a + same
@@ -587,3 +617,75 @@ class TestPermute:
         rows, cols = source.crow_indices(), source.col_indices()
         block_rows = torch.repeat_interleave(torch.arange(3), rows[1:] - rows[:-1])
         torch.testing.assert_close(values.grad, expected[block_rows, cols])
+
+
+# --------------------------------------------------------- random maps (properties)
+def _random_format(rng, rank):
+    """A random level map of ``rank`` dimensions: up to two block sizes per dimension
+    from {2, 3, 4, 8}, the digits in any order, each level dense or compressed, and
+    sometimes a leading run of coordinate levels."""
+    digits = []
+    for dimension in range(rank):
+        sizes = [rng.choice([2, 3, 4, 8]) for _ in range(rng.choice([0, 1, 1, 2]))]
+        stride, inner = 1, []
+        for size in reversed(sizes):
+            inner.append((dimension, stride, size))
+            stride *= size
+        digits.append((dimension, stride, 0))
+        digits.extend(inner)
+    rng.shuffle(digits)
+    kinds = [rng.choice("ds") for _ in digits]
+    level_map = LevelMap(rank, digits)
+    if not level_map.is_blocked and set(kinds) == {"d"}:
+        kinds[-1] = "s"  # to_sparse refuses an unblocked target with no sparse level
+    if rng.random() < 0.25:
+        if level_map.is_blocked:
+            run = rng.randint(1, len(digits))
+            kinds[:run] = ["o"] * run
+        else:
+            kinds = ["o"] * len(digits)
+    return TensorFormat(list(kinds), level_map)
+
+
+def _layout_of(tensor):
+    return tensor._storage.layout
+
+
+@pytest.mark.parametrize("seed", range(80))
+def test_random_maps_store_and_convert(seed):
+    import random
+
+    rng = random.Random(seed)
+    rank = rng.choice([1, 2, 2, 3])
+    shape = tuple(
+        rng.choice([0, 1, 5, 7, 8, 10]) if rng.random() < 0.15 else rng.randint(1, 10)
+        for _ in range(rank)
+    )
+    dense = _sparse(shape, density=rng.choice([0.05, 0.3, 0.9]), seed=seed)
+    first = _random_format(rng, rank)
+    second = _random_format(rng, rank)
+
+    tensor = scorch.from_torch(dense).to_sparse(first)
+    assert _layout_of(tensor) == TensorLayout.from_logical_shape(
+        shape, first, None, _layout_of(tensor).index_dtype
+    )
+    assert torch.equal(_dense(tensor), dense)
+    assert _padding_is_zero(tensor)
+
+    tensor.to_sparse(second)
+    assert torch.equal(_dense(tensor), dense)
+    assert _padding_is_zero(tensor)
+
+    loaded = pickle.loads(pickle.dumps(tensor))
+    assert loaded.format == tensor.format
+    assert torch.equal(_dense(loaded), dense)
+
+    if rank == 2:
+        torch.testing.assert_close(
+            _dense(
+                scorch.matmul(
+                    tensor, scorch.from_torch(torch.ones(shape[1], 3).double())
+                )
+            ),
+            dense @ torch.ones(shape[1], 3).double(),
+        )

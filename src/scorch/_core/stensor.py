@@ -806,17 +806,18 @@ def _csc_from_torch(
 
 
 def _blocked_request_of(fmt: Any) -> Optional[TensorFormat]:
-    """The format ``fmt`` names when it is a blocked one, else ``None``. A format that
-    cannot be read is ``None`` here: the conversion that reads it refuses it with its
-    own code, as it did before blocked formats."""
+    """The format ``fmt`` names when it has a level map (blocks, or an order of the
+    dimensions written in the map), else ``None``. A format that cannot be read is
+    ``None`` here: the conversion that reads it refuses it with its own code, as it did
+    before level maps."""
 
-    if fmt is None:
+    if fmt is None or (type(fmt) is str and "->" not in fmt):
         return None
     try:
         requested = owned_format(parse_format(fmt))
     except Exception:
         return None
-    return requested if requested.is_blocked else None
+    return requested if requested._level_map is not None else None
 
 
 def _block_from_torch(
