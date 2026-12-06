@@ -950,9 +950,16 @@ def _block_operand(form, dense, block, index_dtype=torch.int64):
 def kernel_calls(monkeypatch):
     """Every call of scorch_blocked's kernels during the test, in order: its two
     products (blocked.block_product, A @ dense, and blocked.dense_block_product,
-    dense @ A) and its sum (blocked.block_sum)."""
+    dense @ A), its sum (blocked.block_sum), its sampled products
+    (blocked.block_sddmm) and its dense export (blocked.block_to_dense)."""
     calls = []
-    for name in ("block_product", "dense_block_product", "block_sum"):
+    for name in (
+        "block_product",
+        "dense_block_product",
+        "block_sum",
+        "block_sddmm",
+        "block_to_dense",
+    ):
         product = getattr(blocked, name)
 
         def counted(*args, _product=product, _name=name, **kwargs):
@@ -1022,6 +1029,18 @@ class TestBlockKernel:
         assert torch.allclose(result, x @ weight.t())
         assert kernel_calls == ["dense_block_product"]
 
+    def test_the_kept_arrays_follow_the_values(self, kernel_calls):
+        # ops._kernel_block_arrays keeps its reading on the storage; the blocks it gives
+        # the kernel are made from the values tensor on every call.
+        dense = _block_matrix((2, 3), 4, 4, torch.float64, seed=41)
+        operand = _block_operand("bsr", dense, (2, 3))
+        x = torch.randn(12, dtype=torch.float64)
+        first = scorch.matmul(operand, x)
+        operand._storage._value.mul_(2.0)
+        assert torch.allclose(scorch.matmul(operand, x), 2 * first)
+        assert torch.allclose(scorch.matmul(operand * 3.0, x), 6 * first)
+        assert len(kernel_calls) == 3
+
     @pytest.mark.parametrize("form", ["torch bsr", "torch bsc"])
     def test_int32_indices(self, form, kernel_calls):
         dense = _block_matrix((2, 3), 5, 4, torch.float64, seed=4)
@@ -1069,17 +1088,6 @@ class TestBlockKernel:
 class TestBlockKernelLeavesToOtherRoutes:
     """Calls the kernel does not take keep the route they had: the unblocked
     counterpart for a blocked STensor, torch for a pair of torch tensors."""
-
-    def test_a_gradient(self, kernel_calls):
-        dense = _block_matrix((2, 2), 4, 4, torch.float64, seed=7)
-        operand = _block_operand("bsr", dense, (2, 2))
-        rhs = torch.randn(8, 3, dtype=torch.float64, requires_grad=True)
-        result = scorch.matmul(operand, rhs)
-        result.sum().backward()
-        assert not kernel_calls
-        assert torch.allclose(
-            rhs.grad, dense.t() @ torch.ones(8, 3, dtype=torch.float64)
-        )
 
     def test_padding_keywords_and_other_dtypes(self, kernel_calls):
         ragged = _sparse((13, 17))
@@ -1238,7 +1246,7 @@ class TestBlockSumLeavesToOtherRoutes:
         for first, second in pairs:
             result = first + second
             assert torch.allclose(_dense(result).double(), dense + other, atol=1e-6)
-        assert not kernel_calls
+        assert "block_sum" not in kernel_calls
 
     def test_a_gradient_and_keywords(self, kernel_calls):
         dense = _block_matrix((2, 2), 4, 4, torch.float64, seed=26)
@@ -1252,4 +1260,171 @@ class TestBlockSumLeavesToOtherRoutes:
         result = first + second
         assert result.requires_grad
         assert torch.allclose(_dense(result.detach()), dense + other)
+        assert "block_sum" not in kernel_calls
+
+
+def _grad_operands(form, block, side, width, seed):
+    """A blocked STensor that requires grad, its dense matrix, and a dense operand that
+    requires grad on ``side`` (left: ``S @ dense``; right: ``dense @ S``)."""
+    dense = _block_matrix(block, 4, 3, torch.float64, seed=seed)
+    stensor = _block_operand(form, dense, block).requires_grad_(True)
+    generator = torch.Generator().manual_seed(seed + 1)
+    inner = dense.shape[1] if side == "left" else dense.shape[0]
+    shape = (
+        (inner,)
+        if width is None
+        else ((inner, width) if side == "left" else (width, inner))
+    )
+    other = torch.randn(shape, generator=generator, dtype=torch.float64)
+    return stensor, dense, other.requires_grad_(True)
+
+
+def _product(side, stensor, other):
+    return (
+        scorch.matmul(stensor, other)
+        if side == "left"
+        else scorch.matmul(other, stensor)
+    )
+
+
+def _dense_gradient(stensor):
+    grad = stensor.grad
+    return _dense(grad) if isinstance(grad, STensor) else grad.to_dense()
+
+
+GRAD_BLOCKS = [(2, 3), (4, 4), (1, 5), (3, 1)]
+
+
+class TestBlockKernelGradients:
+    """A product a gradient or tangent is wanted through is recorded on scorch_blocked's
+    kernels (autograd._BlockOperand): A @ B and B @ A for the operand's products, A^T
+    read from the same arrays, and the values' gradient by the sampled products."""
+
+    @pytest.mark.parametrize("width", [None, 3])
+    @pytest.mark.parametrize("side", ["left", "right"])
+    @pytest.mark.parametrize("form", SUM_FORMS)
+    @pytest.mark.parametrize("block", GRAD_BLOCKS, ids=str)
+    def test_first_order(self, block, form, side, width, kernel_calls):
+        stensor, dense, other = _grad_operands(form, block, side, width, seed=31)
+        result = _product(side, stensor, other)
+        upstream = torch.randn(result.shape, dtype=torch.float64)
+        result.backward(upstream)
+        assert "block_sddmm" in kernel_calls and "block_product" in kernel_calls
+        reference_matrix = dense.clone().requires_grad_(True)
+        reference_other = other.detach().clone().requires_grad_(True)
+        reference = _product(side, reference_matrix, reference_other)
+        reference.backward(upstream)
+        assert type(result) is torch.Tensor and result.layout is torch.strided
+        assert torch.allclose(result, reference)
+        assert torch.allclose(other.grad, reference_other.grad)
+        # The values' gradient: the dense one at the stored entries.
+        assert torch.allclose(
+            _dense_gradient(stensor), reference_matrix.grad * (dense != 0)
+        )
+
+    @pytest.mark.parametrize("side", ["left", "right"])
+    @pytest.mark.parametrize("form", SUM_FORMS)
+    def test_second_order(self, form, side, kernel_calls):
+        stensor, dense, other = _grad_operands(form, (2, 3), side, 3, seed=33)
+        first = torch.autograd.grad(
+            _product(side, stensor, other).pow(2).sum(), other, create_graph=True
+        )[0]
+        first.sum().backward()
+        reference_matrix = dense.clone().requires_grad_(True)
+        reference_other = other.detach().clone().requires_grad_(True)
+        reference_first = torch.autograd.grad(
+            _product(side, reference_matrix, reference_other).pow(2).sum(),
+            reference_other,
+            create_graph=True,
+        )[0]
+        reference_first.sum().backward()
+        assert torch.allclose(first, reference_first)
+        assert torch.allclose(other.grad, reference_other.grad)
+        assert torch.allclose(
+            _dense_gradient(stensor), reference_matrix.grad * (dense != 0)
+        )
+        assert "block_sddmm" in kernel_calls
+
+    @pytest.mark.parametrize("side", ["left", "right"])
+    @pytest.mark.parametrize("width", [None, 3])
+    def test_forward_mode(self, side, width, kernel_calls):
+        import torch.autograd.forward_ad as fwad
+
+        stensor, dense, other = _grad_operands("bsr", (2, 3), side, width, seed=35)
+        stensor = stensor.detach()
+        primal = other.detach()
+        tangent = torch.randn(primal.shape, dtype=torch.float64)
+        with fwad.dual_level():
+            dual = fwad.make_dual(primal, tangent)
+            unpacked = fwad.unpack_dual(_product(side, stensor, dual))
+        assert torch.allclose(unpacked.primal, _product(side, dense, primal))
+        assert torch.allclose(unpacked.tangent, _product(side, dense, tangent))
+        assert kernel_calls
+
+    def test_a_padded_matrix_keeps_the_route_through_the_unblocked_counterpart(
+        self, kernel_calls
+    ):
+        # 13 x 17 in 2 x 3 blocks is padded, which PyTorch's block layouts cannot hold.
+        ragged = _sparse((13, 17))
+        stensor = scorch.from_torch(ragged).to_sparse(scorch.bsr((2, 3)))
+        stensor.requires_grad_(True)
+        other = torch.randn(17, 4, dtype=torch.float64, requires_grad=True)
+        scorch.matmul(stensor, other).sum().backward()
         assert not kernel_calls
+        assert torch.allclose(
+            other.grad, ragged.t() @ torch.ones(13, 4, dtype=torch.float64)
+        )
+
+
+class TestBlockDense:
+    """A blocked matrix the kernels read is made dense by scorch_blocked's export, in
+    to_dense and to_torch(layout=torch.strided) alike."""
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=str)
+    @pytest.mark.parametrize("form", SUM_FORMS)
+    @pytest.mark.parametrize("block", KERNEL_BLOCKS, ids=str)
+    def test_dense_matches(self, block, form, dtype, kernel_calls):
+        dense = _block_matrix(block, 6, 5, dtype, seed=sum(block) + 5)
+        operand = _block_operand(form, dense, block)
+        exported = operand.to_torch(layout=torch.strided)
+        made = operand.to_dense()
+        plain = block == (1, 1)  # CSR or CSC: no blocks
+        assert kernel_calls == ([] if plain else ["block_to_dense"] * 2)
+        assert torch.equal(exported, dense)
+        assert made.format == TensorFormat("dd") and made.name == operand.name
+        assert torch.equal(_dense(made), dense)
+
+    def test_in_place(self, kernel_calls):
+        dense = _block_matrix((2, 3), 4, 4, torch.float64, seed=43)
+        operand = _block_operand("bsr", dense, (2, 3))
+        assert operand.to_dense(in_place=True) is operand
+        assert operand.format == TensorFormat("dd")
+        assert torch.equal(_dense(operand), dense)
+        assert kernel_calls == ["block_to_dense"]
+
+    def test_a_padded_matrix_keeps_the_reference_conversion(self, kernel_calls):
+        ragged = _sparse((13, 17))
+        padded = scorch.from_torch(ragged).to_sparse(scorch.bsr((2, 3)))
+        assert torch.equal(padded.to_torch(layout=torch.strided), ragged)
+        assert not kernel_calls
+
+    def test_values_with_history_keep_their_gradient(self, kernel_calls):
+        dense = _block_matrix((2, 3), 4, 4, torch.float64, seed=44)
+        operand = _block_operand("bsr", dense, (2, 3)).requires_grad_(True)
+        operand.to_torch(layout=torch.strided).sum().backward()
+        assert torch.equal(_dense_gradient(operand), (dense != 0).to(torch.float64))
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_one_by_one_blocks_of_bsc_are_stored_as_csc(batched):
+    # A map that only orders dimensions is stored as plain levels over a mode order.
+    mask = torch.rand(4, 6, generator=torch.Generator().manual_seed(45)) < 0.4
+    dense = torch.randn(2, 4, 6, dtype=torch.float64) * mask
+    dense = dense if batched else dense[0]
+    stensor = STensor.from_torch(dense.to_sparse_bsc((1, 1)))
+    assert torch.equal(stensor.to_torch(layout=torch.strided), dense)
+    assert not stensor.format.is_blocked
+    if not batched:
+        assert stensor.to_torch().layout is torch.sparse_csc
+        x = torch.randn(6, dtype=torch.float64)
+        assert torch.allclose(scorch.matmul(stensor, x), dense @ x)

@@ -899,6 +899,138 @@ void scaled_sum(const T* x, const T* y, T alpha, T beta, long n, T* out, int nth
   for (long e = 0; e < n; ++e) out[e] = alpha * x[e] + beta * y[e];
 }
 
+// ---------------------------------------------------------------------------------------
+// The products sampled at the stored blocks: for each stored block p, in block row I and
+// block column J, out_p[r][c] = X[I * br + r, :] . Y[J * bc + c, :] over k columns (X:
+// rows x k and Y: cols x k, row-major). This is the gradient of a block matrix's values in
+// A @ B (X = the output's gradient, Y = B) and in x @ A (X = x^T, Y = the gradient^T), and
+// SDDMM at the blocks. out holds the blocks in storage order, each row-major or, with
+// ColumnInner, column-major, as the operand stores its values.
+
+template <typename T, typename I, bool ColumnInner>
+static void sddmm_segments(const I* comp, const I* idx, long s0, long s1, bool by_columns,
+                           int br, int bc, const T* SCORCH_BSR_RESTRICT X,
+                           const T* SCORCH_BSR_RESTRICT Y, long k, T* SCORCH_BSR_RESTRICT out) {
+  const long base = (long)comp[0];
+  const long bv = (long)br * bc;
+  for (long s = s0; s < s1; ++s) {
+    for (long p = (long)comp[s] - base; p < (long)comp[s + 1] - base; ++p) {
+      const long I_ = by_columns ? (long)idx[p] : s;
+      const long J_ = by_columns ? s : (long)idx[p];
+      T* o = out + p * bv;
+      const T* x0 = X + I_ * br * k;
+      const T* y0 = Y + J_ * bc * k;
+      if (k == 1) {
+        for (int r = 0; r < br; ++r)
+          for (int c = 0; c < bc; ++c)
+            o[ColumnInner ? (long)c * br + r : (long)r * bc + c] = x0[r] * y0[c];
+        continue;
+      }
+      for (int r = 0; r < br; ++r) {
+        const T* x = x0 + (long)r * k;
+        for (int c = 0; c < bc; ++c) {
+          const T* y = y0 + (long)c * k;
+          T sum = T(0);
+#pragma omp simd reduction(+ : sum)
+          for (long n = 0; n < k; ++n) sum += x[n] * y[n];
+          o[ColumnInner ? (long)c * br + r : (long)r * bc + c] = sum;
+        }
+      }
+    }
+  }
+}
+
+// out (count * br * bc values) = the sampled products above, over nseg segments (block
+// rows for BSR, block columns for BSC: by_columns).
+template <typename T, typename I>
+void block_sddmm(const I* comp, const I* idx, long nseg, bool by_columns, int br, int bc,
+                 bool column_inner, const T* X, const T* Y, long k, T* out, int nthreads) {
+  auto run = [&](long s0, long s1) {
+    if (column_inner)
+      sddmm_segments<T, I, true>(comp, idx, s0, s1, by_columns, br, bc, X, Y, k, out);
+    else
+      sddmm_segments<T, I, false>(comp, idx, s0, s1, by_columns, br, bc, X, Y, k, out);
+  };
+  if (nthreads <= 1 || nseg <= 1) {
+    run(0, nseg);
+    return;
+  }
+  std::vector<long> bounds;
+  block_row_bounds(comp, nseg, (long)br * bc * k, nthreads, bounds);
+#pragma omp parallel num_threads(nthreads)
+  {
+    const int t = omp_get_thread_num();
+    if (bounds[t] < bounds[t + 1]) run(bounds[t], bounds[t + 1]);
+  }
+}
+
+// ---------------------------------------------------------------------------------------
+// A block matrix as a dense row-major matrix (rows x cols). Each output row is written once:
+// the gaps between a block row's blocks are zeroed and the blocks copied, when the block
+// columns ascend within the block row; a block row whose block columns do not ascend has its
+// rows zeroed first and its blocks copied after. Parallel over block rows, whose output rows
+// are disjoint. A BSC operand is read through bsc_block_rows (Permuted).
+
+template <typename T, typename I, bool ColumnInner, bool Permuted>
+static void dense_block_rows(const I* crow, const I* col, const I* perm, const T* values, int br,
+                             int bc, long cols, T* SCORCH_BSR_RESTRICT D, long i0, long i1) {
+  const long bv = (long)br * bc;
+  for (long i = i0; i < i1; ++i) {
+    const long p0 = (long)crow[i], p1 = (long)crow[i + 1];
+    bool ascending = true;
+    for (long p = p0 + 1; p < p1; ++p) ascending &= col[p - 1] < col[p];
+    for (int r = 0; r < br; ++r) {
+      T* out = D + (i * br + r) * cols;
+      if (!ascending) std::memset(out, 0, sizeof(T) * (size_t)cols);
+      long done = 0;  // columns of this row written so far (ascending case)
+      for (long p = p0; p < p1; ++p) {
+        const T* block = values + stored_block<Permuted>(perm, p) * bv;
+        const long c0 = (long)col[p] * bc;
+        if (ascending) {
+          if (c0 > done) std::memset(out + done, 0, sizeof(T) * (size_t)(c0 - done));
+          done = c0 + bc;
+        }
+        if constexpr (ColumnInner) {
+          for (int c = 0; c < bc; ++c) out[c0 + c] = block[(long)c * br + r];
+        } else {
+          std::memcpy(out + c0, block + (long)r * bc, sizeof(T) * (size_t)bc);
+        }
+      }
+      if (ascending && done < cols) std::memset(out + done, 0, sizeof(T) * (size_t)(cols - done));
+    }
+  }
+}
+
+// D (block_rows * br x cols, row-major) = the block matrix given as bsr_matmul takes it.
+template <typename T, typename I>
+void block_to_dense(const I* crow, const I* col, const I* perm, const T* values, long block_rows,
+                    int br, int bc, bool column_inner, long cols, T* D, int nthreads) {
+  auto run = [&](long i0, long i1) {
+    if (column_inner) {
+      if (perm != nullptr)
+        dense_block_rows<T, I, true, true>(crow, col, perm, values, br, bc, cols, D, i0, i1);
+      else
+        dense_block_rows<T, I, true, false>(crow, col, perm, values, br, bc, cols, D, i0, i1);
+    } else {
+      if (perm != nullptr)
+        dense_block_rows<T, I, false, true>(crow, col, perm, values, br, bc, cols, D, i0, i1);
+      else
+        dense_block_rows<T, I, false, false>(crow, col, perm, values, br, bc, cols, D, i0, i1);
+    }
+  };
+  if (nthreads <= 1 || block_rows <= 1) {
+    run(0, block_rows);
+    return;
+  }
+#pragma omp parallel num_threads(nthreads)
+  {
+    const int t = omp_get_thread_num();
+    const long i0 = block_rows / nthreads * t + std::min<long>(t, block_rows % nthreads);
+    const long i1 = i0 + block_rows / nthreads + (t < block_rows % nthreads ? 1 : 0);
+    if (i0 < i1) run(i0, i1);
+  }
+}
+
 }  // namespace scorch_blocked
 
 #endif  // SCORCH_BSR_H

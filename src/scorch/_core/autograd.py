@@ -62,7 +62,7 @@ from __future__ import annotations
 import functools
 import threading
 import weakref
-from typing import Any, Callable, Dict, Optional, Tuple, Type, cast
+from typing import Any, Callable, Dict, Optional, Tuple, Type, Union, cast
 
 import torch
 import torch.autograd.forward_ad as _fwad
@@ -88,6 +88,7 @@ from .format import LevelType
 from .layout import TensorLayout, TensorSpec
 from .matmul_rules import operands_expression
 from .plan import GRAD_ATTR, torch_object_state
+from . import blocked as _blocked
 from . import einsum_grad
 from .stensor import STensor
 from .stensor_grad import AUTOGRAD_VALUES, attach
@@ -1343,10 +1344,141 @@ def _torch_operand(a: torch.Tensor) -> Optional[Tuple[_Operand, torch.Tensor]]:
     return None
 
 
-def _stensor_operand(s: STensor) -> Optional[Tuple[_Operand, torch.Tensor]]:
+class _BlockOperand:
+    """A blocked operand of one product, stored in one of PyTorch's block layouts (BSR, or
+    BSC: ``by_columns``) with no batch or dense dimensions, read by scorch_blocked's
+    kernels. The methods are :class:`_Operand`'s, so the Functions above record its
+    products: ``values`` are the stored values in storage order, blocks row-major or
+    (``column_inner``) column-major. ``A^T`` is read from the same arrays: the transpose of
+    a BSR matrix is a BSC one with each block transposed."""
+
+    __slots__ = (
+        "owner",
+        "owner_values",
+        "compressed",
+        "indices",
+        "count",
+        "block",
+        "column_inner",
+        "by_columns",
+        "shape",
+    )
+
+    # Never the operand a CSR kernel runs on directly (_Operand.direct).
+    direct = False
+
+    def __init__(
+        self,
+        owner: Any,
+        owner_values: torch.Tensor,
+        arrays: Tuple[torch.Tensor, torch.Tensor, int],
+        block: Tuple[int, int],
+        column_inner: bool,
+        by_columns: bool,
+        shape: Tuple[int, int],
+    ) -> None:
+        self.owner = owner
+        self.owner_values = owner_values
+        self.compressed, self.indices, self.count = arrays
+        self.block = block
+        self.column_inner = column_inner
+        self.by_columns = by_columns
+        self.shape = shape
+
+    def _blocks(self, values: torch.Tensor) -> torch.Tensor:
+        """``values`` (storage order) as the (count, br, bc) blocks the kernels read."""
+        br, bc = self.block
+        if self.column_inner:
+            return values.reshape(self.count, bc, br).transpose(1, 2)
+        return values.reshape(self.count, br, bc)
+
+    def mm(self, values: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+        """``A @ b`` for a dense matrix or vector ``b``: a new tensor, never a view."""
+        return _blocked.block_product(
+            self.compressed,
+            self.indices,
+            self._blocks(values),
+            self.shape,
+            self.by_columns,
+            b,
+        )
+
+    def mm_t(
+        self, values: torch.Tensor, b: torch.Tensor, right: bool = False
+    ) -> torch.Tensor:
+        """``A^T @ b`` for a dense matrix or vector ``b``: the product with A read as its
+        transpose (``right`` is :class:`_Operand`'s, for a torch CSR operand only)."""
+        rows, cols = self.shape
+        return _blocked.block_product(
+            self.compressed,
+            self.indices,
+            self._blocks(values).transpose(1, 2),
+            (cols, rows),
+            not self.by_columns,
+            b,
+        )
+
+    def sddmm(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        """``x[i, :] . y[j, :]`` for each stored ``A[i, j]``, in storage order; ``x`` and
+        ``y`` both vectors, or both matrices."""
+        if x.ndim != y.ndim:
+            x, y = x.reshape(x.shape[0], -1), y.reshape(y.shape[0], -1)
+        return _blocked.block_sddmm(
+            self.compressed,
+            self.indices,
+            self.count,
+            self.block,
+            self.column_inner,
+            self.by_columns,
+            x,
+            y,
+        )
+
+
+# Either kind of sparse operand a product's Functions read.
+_AnyOperand = Union[_Operand, _BlockOperand]
+
+
+def _block_operand(s: STensor) -> Optional[Tuple[_BlockOperand, torch.Tensor]]:
+    """A blocked STensor's operand for scorch_blocked's kernels (``blocked.kernel_arrays``);
+    None when the kernels do not read it."""
+    storage = s._storage
+    arrays = _blocked.kernel_arrays(storage)
+    if arrays is None:
+        return None
+    blocks = arrays.blocks
+    values = storage._value
+    op = _BlockOperand(
+        s,
+        values,
+        (arrays.compressed, arrays.indices, int(blocks.shape[0])),
+        (int(blocks.shape[1]), int(blocks.shape[2])),
+        arrays.column_inner,
+        arrays.by_columns,
+        arrays.shape,
+    )
+    return op, values
+
+
+def blocked_product(a: Any, b: Any) -> Optional[torch.Tensor]:
+    """``a @ b`` recorded for autograd, for a blocked STensor that scorch_blocked's kernels
+    read (``_block_operand``) and a dense CPU vector or matrix of its dtype, in either
+    order; None for every other pair, which the caller computes otherwise."""
+    if not (
+        (type(a) is STensor and a._metadata.layout.format._level_map is not None)
+        or (type(b) is STensor and b._metadata.layout.format._level_map is not None)
+    ):
+        return None
+    return _differentiable(a, b)
+
+
+def _stensor_operand(s: STensor) -> Optional[Tuple[_AnyOperand, torch.Tensor]]:
     """An STensor's stored structure as CSR, for the two-level layouts scorch stores
     matrices in: dense-compressed (CSR, or CSC under mode order [1, 0]),
-    compressed-compressed (DCSR) and coordinate (COO, lexicographically sorted)."""
+    compressed-compressed (DCSR) and coordinate (COO, lexicographically sorted); a
+    blocked STensor's block operand (``_block_operand``)."""
+    if s._metadata.layout.format._level_map is not None:
+        return _block_operand(s)
     if s.dim() != 2:
         return None
     order = list(s.storage.index.mode_order or [0, 1])
@@ -1417,7 +1549,7 @@ def _stensor_operand(s: STensor) -> Optional[Tuple[_Operand, torch.Tensor]]:
     return _Operand(s, values, stored, order == [1, 0], csr), values
 
 
-def _sparse_operand(x: Any) -> Optional[Tuple[_Operand, torch.Tensor]]:
+def _sparse_operand(x: Any) -> Optional[Tuple[_AnyOperand, torch.Tensor]]:
     if type(x) is STensor:
         return _stensor_operand(x)
     if isinstance(x, torch.Tensor) and x.dim() == 2:
@@ -1536,7 +1668,7 @@ def matmul(a: Any, b: Any, ordinary: Callable[..., Any], kwargs: Dict[str, Any])
 
 def _covered(
     a: Any, b: Any
-) -> Optional[Tuple[bool, _Operand, torch.Tensor, torch.Tensor]]:
+) -> Optional[Tuple[bool, _AnyOperand, torch.Tensor, torch.Tensor]]:
     """``(left, op, values, dense)`` when this module computes ``a @ b``: one operand
     sparse and 2-D, the other a dense CPU matrix or vector of the same float dtype;
     ``left`` says whether the sparse one is ``a``. None otherwise."""

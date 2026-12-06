@@ -1254,10 +1254,8 @@ def _blocked_kernel_sum(first: Any, second: Any, beta: Any) -> Optional[STensor]
         or isinstance(beta, complex)
     ):
         return None
-    if torch.is_grad_enabled() and (
-        _ops._operand_requires_grad(first) or _ops._operand_requires_grad(second)
-    ):
-        return None
+    if _gradient_wanted(first, second):
+        return None  # recorded by the route through the unblocked counterparts
     br, bc = blocks_a.shape[1], blocks_a.shape[2]
     summed = _blocked.block_sum(
         (compressed_a, indices_a, blocks_a),

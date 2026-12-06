@@ -333,6 +333,96 @@ py::tuple block_sum(torch::Tensor compressed_a, torch::Tensor indices_a, torch::
   return result;
 }
 
+// For each stored block of a BSR (by_columns = false) or BSC (by_columns = true) matrix A
+// of rows x cols with count blocks of br x bc, given by its compressed and index arrays,
+// the products X[i, :] . Y[j, :] at the block's entries (i, j): X is rows x k (or a vector
+// of rows), Y cols x k (or a vector of cols). Returns count * br * bc values in storage
+// order, each block row-major or (column_inner) column-major.
+torch::Tensor block_sddmm(torch::Tensor compressed, torch::Tensor indices, int64_t count,
+                          int64_t br, int64_t bc, bool column_inner, bool by_columns,
+                          torch::Tensor X, torch::Tensor Y, int64_t thread_ceiling) {
+  TORCH_CHECK(thread_ceiling > 0, "block_sddmm: thread_ceiling must be positive");
+  TORCH_CHECK(br > 0 && bc > 0 && count >= 0, "block_sddmm: invalid block size or count");
+  TORCH_CHECK(X.dim() == Y.dim() && (X.dim() == 1 || X.dim() == 2),
+              "block_sddmm: X and Y must both be vectors or both matrices");
+  TORCH_CHECK(X.scalar_type() == Y.scalar_type(), "block_sddmm: X and Y must have one dtype");
+  TORCH_CHECK(X.dim() == 1 || X.size(1) == Y.size(1), "block_sddmm: X and Y have ",
+              X.dim() == 2 ? X.size(1) : 1, " and ", Y.dim() == 2 ? Y.size(1) : 1, " columns");
+  TORCH_CHECK(X.size(0) % br == 0 && Y.size(0) % bc == 0,
+              "block_sddmm: the rows of X and Y must be multiples of the block size");
+  TORCH_CHECK(compressed.scalar_type() == indices.scalar_type(),
+              "block_sddmm: the index arrays must have one dtype");
+  TORCH_CHECK(indices.numel() == count, "block_sddmm: ", indices.numel(),
+              " indices for ", count, " blocks");
+  compressed = compressed.contiguous();
+  indices = indices.contiguous();
+  X = X.contiguous();
+  Y = Y.contiguous();
+  const long k = X.dim() == 1 ? 1 : (long)X.size(1);
+  const long nseg = (long)compressed.numel() - 1;
+  torch::Tensor out = torch::empty({count * br * bc}, X.options());
+  if (count == 0) return out;
+  const ceiling_scope scope((int)thread_ceiling);
+  const int nthreads = scorch_nthreads(count * br * bc * k, nseg, SCORCH_GRAIN_SPMM, 1,
+                                       SCORCH_SPMM_ROWS_PER_THREAD);
+  dispatch(X, compressed, [&](auto t, auto i) {
+    using T = decltype(t);
+    using I = decltype(i);
+    scorch_blocked::block_sddmm<T, I>(compressed.data_ptr<I>(), indices.data_ptr<I>(), nseg,
+                                      by_columns, (int)br, (int)bc, column_inner,
+                                      X.data_ptr<T>(), Y.data_ptr<T>(), k, out.data_ptr<T>(),
+                                      nthreads);
+  });
+  return out;
+}
+
+// The dense matrix (rows x cols, a new row-major tensor) of a BSR (by_columns = false) or
+// BSC (by_columns = true) matrix given as block_matmul takes it.
+torch::Tensor block_to_dense(torch::Tensor compressed, torch::Tensor indices,
+                             torch::Tensor values, int64_t rows, int64_t cols, bool by_columns,
+                             int64_t thread_ceiling) {
+  TORCH_CHECK(thread_ceiling > 0, "block_to_dense: thread_ceiling must be positive");
+  TORCH_CHECK(values.dim() == 3, "block_to_dense: values must be (blocks, br, bc)");
+  const int64_t br = values.size(1), bc = values.size(2);
+  TORCH_CHECK(br > 0 && bc > 0 && rows % br == 0 && cols % bc == 0,
+              "block_to_dense: the shape must be a multiple of the block size");
+  TORCH_CHECK(compressed.scalar_type() == indices.scalar_type(),
+              "block_to_dense: the index arrays must have one dtype");
+  compressed = compressed.contiguous();
+  indices = indices.contiguous();
+  int inner = block_inner(values);
+  if (inner < 0) {
+    values = values.contiguous();
+    inner = 0;
+  }
+  torch::Tensor D = torch::empty({rows, cols}, values.options());
+  if (rows == 0 || cols == 0) return D;
+  const ceiling_scope scope((int)thread_ceiling);
+  const long block_rows = (long)(rows / br), block_cols = (long)(cols / bc);
+  // Entries written, at least SCORCH_GRAIN_SPMM of them per worker.
+  const int nthreads = scorch_nthreads((long)rows * cols, block_rows, SCORCH_GRAIN_SPMM, 1,
+                                       SCORCH_SPMM_ROWS_PER_THREAD);
+  dispatch(values, compressed, [&](auto t, auto i) {
+    using T = decltype(t);
+    using I = decltype(i);
+    const I* row_ptr = compressed.data_ptr<I>();
+    const I* col_ptr = indices.data_ptr<I>();
+    const I* perm_ptr = nullptr;
+    std::vector<I> crow, col, perm;
+    if (by_columns) {
+      scorch_blocked::bsc_block_rows<I>(row_ptr, col_ptr, block_cols, block_rows, crow, col,
+                                        perm, nthreads);
+      row_ptr = crow.data();
+      col_ptr = col.data();
+      perm_ptr = perm.data();
+    }
+    scorch_blocked::block_to_dense<T, I>(row_ptr, col_ptr, perm_ptr, values.data_ptr<T>(),
+                                         block_rows, (int)br, (int)bc, inner == 1, (long)cols,
+                                         D.data_ptr<T>(), nthreads);
+  });
+  return D;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("block_matmul", &block_matmul, py::arg("compressed"), py::arg("indices"),
         py::arg("values"), py::arg("rows"), py::arg("cols"), py::arg("by_columns"),
@@ -346,4 +436,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("values_a"), py::arg("compressed_b"), py::arg("indices_b"), py::arg("values_b"),
         py::arg("alpha"), py::arg("beta"), py::arg("extent"), py::arg("thread_ceiling"),
         "alpha * A + beta * B for two BSR (or two BSC) matrices of one block size (bsr.h)");
+  m.def("block_sddmm", &block_sddmm, py::arg("compressed"), py::arg("indices"),
+        py::arg("count"), py::arg("br"), py::arg("bc"), py::arg("column_inner"),
+        py::arg("by_columns"), py::arg("X"), py::arg("Y"), py::arg("thread_ceiling"),
+        "X[i, :] . Y[j, :] at each stored entry of a BSR or BSC matrix (bsr.h)");
+  m.def("block_to_dense", &block_to_dense, py::arg("compressed"), py::arg("indices"),
+        py::arg("values"), py::arg("rows"), py::arg("cols"), py::arg("by_columns"),
+        py::arg("thread_ceiling"), "The dense matrix of a BSR or BSC matrix (bsr.h)");
 }

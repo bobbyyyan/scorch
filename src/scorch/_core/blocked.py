@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import functools
 import math
-from typing import Any, Callable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, List, NamedTuple, Optional, Sequence, Tuple
 
 import torch
 
@@ -579,6 +579,90 @@ def _kernels() -> Tuple[Any, Callable[[], int]]:
     return _module, _thread_ceiling
 
 
+class KernelArrays(NamedTuple):
+    """A blocked matrix as scorch_blocked's kernels read it: the compressed level's
+    arrays as PyTorch stores them, the values as (count, br, bc) blocks (a view: row-major
+    blocks, or the transpose of (count, bc, br) for column-major ones), the logical shape,
+    and whether it is BSC (``by_columns``) rather than BSR."""
+
+    compressed: torch.Tensor
+    indices: torch.Tensor
+    blocks: torch.Tensor
+    shape: Tuple[int, int]
+    by_columns: bool
+    column_inner: bool
+
+
+# The storage attribute kernel_arrays keeps its reading in.
+_KERNEL_ARRAYS = "_scorch_kernel_block_arrays"
+
+
+def kernel_arrays(storage: Any) -> Optional[KernelArrays]:
+    """The kernels' reading of a blocked storage stored in one of PyTorch's block layouts
+    with no batch or dense dimensions, of a dtype they compute in; None for any other.
+
+    What the arrays come from -- the storage's layout, level arrays and values -- is read
+    once per storage and kept on it, with those three objects: a later call that finds
+    the same three reuses it, at three identity tests, in place of about 1.4 us. The
+    blocks view is made on every call, so it always reads the values tensor's current
+    memory."""
+    kept = storage.__dict__.get(_KERNEL_ARRAYS)
+    layout, mode_indices, values = storage.layout, storage._mode_indices, storage._value
+    if (
+        kept is None
+        or kept[0] is not layout
+        or kept[1] is not mode_indices
+        or kept[2] is not values
+    ):
+        kept = (
+            layout,
+            mode_indices,
+            values,
+            _kernel_form(layout, mode_indices, values),
+        )
+        storage.__dict__[_KERNEL_ARRAYS] = kept
+    form = kept[3]
+    if form is None:
+        return None
+    positions, coordinates, count, br, bc, column_inner, shape, by_columns = form
+    if column_inner:
+        blocks = values.view(count, bc, br).transpose(1, 2)
+    else:
+        blocks = values.view(count, br, bc)
+    return KernelArrays(positions, coordinates, blocks, shape, by_columns, column_inner)
+
+
+def _kernel_form(
+    layout: TensorLayout, mode_indices: IndexModes, values: torch.Tensor
+) -> Optional[
+    Tuple[torch.Tensor, torch.Tensor, int, int, int, bool, Tuple[int, int], bool]
+]:
+    """(compressed, indices, count, br, bc, column_inner, shape, by_columns) of a storage
+    :func:`kernel_arrays` reads; None for any other."""
+    arrays = torch_block_arrays(layout, mode_indices)
+    if arrays is None:
+        return None
+    (
+        (torch_layout, (br, bc), batch_dim, dense_dim, inner),
+        positions,
+        coordinates,
+        count,
+    ) = arrays
+    if batch_dim or dense_dim or values.dtype not in KERNEL_DTYPES:
+        return None
+    rows, cols = (int(n) for n in layout.logical_shape)
+    return (
+        positions,
+        coordinates,
+        count,
+        br,
+        bc,
+        inner == "column",
+        (rows, cols),
+        torch_layout is torch.sparse_bsc,
+    )
+
+
 def block_product(
     compressed: torch.Tensor,
     indices: torch.Tensor,
@@ -664,6 +748,57 @@ def block_sum(
         return None
     compressed, indices, blocks = summed
     return compressed, indices, blocks
+
+
+def block_to_dense(arrays: KernelArrays) -> torch.Tensor:
+    """The dense matrix (a new row-major tensor) of a block matrix the kernels read, by
+    scorch_blocked: one pass that writes each entry once."""
+    module, thread_ceiling = _kernels()
+    compressed, indices = arrays.compressed, arrays.indices
+    if compressed.dtype != indices.dtype:
+        compressed, indices = compressed.long(), indices.long()
+    rows, cols = arrays.shape
+    return module.block_to_dense(
+        compressed,
+        indices,
+        arrays.blocks,
+        rows,
+        cols,
+        arrays.by_columns,
+        thread_ceiling(),
+    )
+
+
+def block_sddmm(
+    compressed: torch.Tensor,
+    indices: torch.Tensor,
+    count: int,
+    block: Tuple[int, int],
+    column_inner: bool,
+    by_columns: bool,
+    x: torch.Tensor,
+    y: torch.Tensor,
+) -> torch.Tensor:
+    """``x[i, :] . y[j, :]`` at each stored entry ``(i, j)`` of a BSR (or, ``by_columns``,
+    BSC) matrix with ``count`` blocks of ``block``, given by its compressed and index
+    arrays, by scorch_blocked: ``count * br * bc`` values in storage order, each block
+    row-major or (``column_inner``) column-major. ``x`` has the matrix's rows, ``y`` its
+    columns; both vectors, or both matrices of one width."""
+    module, thread_ceiling = _kernels()
+    if compressed.dtype != indices.dtype:
+        compressed, indices = compressed.long(), indices.long()
+    return module.block_sddmm(
+        compressed,
+        indices,
+        int(count),
+        int(block[0]),
+        int(block[1]),
+        column_inner,
+        by_columns,
+        x,
+        y,
+        thread_ceiling(),
+    )
 
 
 def _torch_block_arrays_of(

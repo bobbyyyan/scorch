@@ -844,15 +844,47 @@ def _block_from_torch(
     tensor_format, mode_indices, values = _blocked.torch_block_parts(
         tensor, _torch_index_members
     )
-    built = STensor._from_parts(
-        name,
+    # The storage's own layout: a map that only orders dimensions (1 x 1 blocks of BSC)
+    # is stored as plain levels over a mode order, as CSC stores a matrix's columns
+    # first, so the format, shape and mode order given are the layout's.
+    layout = TensorLayout.from_logical_shape(
         tuple(tensor.shape),
         tensor_format,
+        None,
+        (
+            tensor.crow_indices()
+            if tensor.layout is torch.sparse_bsr
+            else tensor.ccol_indices()
+        ).dtype,
+    )
+    built = STensor._from_parts(
+        name,
+        tuple(layout.physical_shape),
+        layout.format,
         mode_indices,
         values,
+        mode_order=layout.permutation,
         adopt=True,  # shared with `tensor`, as torch shares them
     )
     return _linked(built, values, mode_indices)
+
+
+def _dense_by_kernel(storage: Any, target: TensorLayout) -> Optional[torch.Tensor]:
+    """The values of ``storage`` stored as the dense matrix ``target`` (row-major,
+    unblocked), by scorch_blocked's dense export, when the kernels read the storage
+    (``blocked.kernel_arrays``); None otherwise, for the reference conversion."""
+    target_format = target.format
+    if (
+        target_format._level_map is not None
+        or len(target_format.level_types) != 2
+        or any(kind != LevelType.DENSE for kind in target_format.level_types)
+        or tuple(target.permutation) != (0, 1)
+    ):
+        return None
+    arrays = _blocked.kernel_arrays(storage)
+    if arrays is None:
+        return None
+    return _blocked.block_to_dense(arrays).reshape(-1)
 
 
 def _dense_from_torch(
@@ -3661,9 +3693,19 @@ class STensor:
         target = TensorLayout.from_logical_shape(
             layout.logical_shape, target_format, mode_order, layout.index_dtype
         )
-        arrays, values = _blocked.converted_storage(
-            layout, storage._mode_indices, storage._value, target, keep_zeros=keep_zeros
-        )
+        dense = _dense_by_kernel(storage, target)
+        arrays: Tuple[Tuple[torch.Tensor, ...], ...]
+        if dense is not None:
+            # A dense target's levels store no arrays.
+            arrays, values = tuple(() for _ in target.format.level_types), dense
+        else:
+            arrays, values = _blocked.converted_storage(
+                layout,
+                storage._mode_indices,
+                storage._value,
+                target,
+                keep_zeros=keep_zeros,
+            )
         converted = STensor._from_parts(
             self.name,
             target.physical_shape,

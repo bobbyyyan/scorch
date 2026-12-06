@@ -3313,40 +3313,19 @@ def _dense_operand(x: Any) -> Optional[torch.Tensor]:
 def _kernel_block_arrays(
     x: Any,
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Tuple[int, int], bool]]:
-    """(compressed, indices, blocks, shape, by_columns) of a blocked STensor stored in one
-    of PyTorch's block layouts with no batch or dense dimensions, of a dtype
-    scorch_blocked computes in (``blocked.torch_block_arrays``); None otherwise."""
+    """(compressed, indices, blocks, shape, by_columns) of a blocked STensor that
+    scorch_blocked's kernels read (``blocked.kernel_arrays``); None otherwise."""
     if type(x) is not STensor:
         return None
-    storage = x._storage
-    arrays = _blocked.torch_block_arrays(storage.layout, storage._mode_indices)
-    if arrays is None:
+    arrays = _blocked.kernel_arrays(x._storage)
+    if arrays is None or x.dtype is not arrays.blocks.dtype:
         return None
-    (
-        (torch_layout, (br, bc), batch_dim, dense_dim, inner),
-        positions,
-        coordinates,
-        count,
-    ) = arrays
-    values = storage._value
-    if (
-        batch_dim
-        or dense_dim
-        or x.dtype is not values.dtype
-        or values.dtype not in _blocked.KERNEL_DTYPES
-    ):
-        return None
-    if inner == "row":
-        blocks = values.view(count, br, bc)
-    else:
-        blocks = values.view(count, bc, br).transpose(1, 2)
-    rows, cols = (int(n) for n in x.logical_shape)
     return (
-        positions,
-        coordinates,
-        blocks,
-        (rows, cols),
-        torch_layout is torch.sparse_bsc,
+        arrays.compressed,
+        arrays.indices,
+        arrays.blocks,
+        arrays.shape,
+        arrays.by_columns,
     )
 
 
@@ -3358,13 +3337,9 @@ def _blocked_kernel_product(
     dimensions (``_kernel_block_arrays``) and a dense vector or matrix of its dtype (a
     strided torch tensor, or an unblocked dense STensor), in either order; a strided
     torch tensor, as the route through the unblocked counterpart returns. ``None`` for
-    every other call, and for one with a gradient to record, which that route
-    answers."""
+    every other call. The caller asks it only when no gradient or tangent is wanted
+    through the product (``autograd.blocked_product`` records the others)."""
     if kwargs:
-        return None
-    if torch.is_grad_enabled() and (
-        _operand_requires_grad(a) or _operand_requires_grad(b)
-    ):
         return None
     blocked_left = _kernel_block_arrays(a)
     if blocked_left is not None:
@@ -3654,7 +3629,14 @@ def matmul(
             else _blocked_stensor(b)
         )
     ):
-        if (product := _blocked_kernel_product(a, b, kwargs)) is not None:
+        # scorch_blocked's kernels: recorded for autograd when a gradient or a tangent is
+        # wanted through the product, else unrecorded. Every other call goes through
+        # the unblocked counterparts.
+        if not kwargs and _autograd.wanted(a, b):
+            recorded = _autograd.blocked_product(a, b)
+            if recorded is not None:
+                return recorded
+        elif (product := _blocked_kernel_product(a, b, kwargs)) is not None:
             return product
         return _blocked_entry(
             matmul,
