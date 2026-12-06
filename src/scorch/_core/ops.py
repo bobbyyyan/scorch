@@ -4226,7 +4226,8 @@ def sparse_linear_fm(
         if torch_weight is not None and torch_weight.layout is torch.strided:
             y = torch.nn.functional.linear(x_dense.t(), torch_weight).t()
         elif torch_weight is not None:
-            y = matmul(torch_weight, x_dense)
+            # A torch sparse matrix times a dense one: a dense torch.Tensor.
+            y = cast(torch.Tensor, matmul(torch_weight, x_dense))
         else:
             y = torch.matmul(weight.to_torch(), x_dense)
         if bias is not None:
