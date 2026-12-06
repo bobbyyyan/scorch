@@ -21,9 +21,11 @@ PyTorch operations:
   PyTorch product. A float16 or bfloat16 weight raises
   `TensorValidationError` when it is converted to an `STensor`.
 - `fast_transpose` returns `x.T.contiguous()` for any dtype.
-- `sparse_softmax_csr` and `sparse_attention` compute float64 in float64, and
-  float16 and bfloat16 in float32 with the result rounded to their dtype once at
-  the end.
+- `sparse_softmax_csr` computes float64 in float64, and float16 and bfloat16 in
+  float32 with the result rounded to their dtype once at the end.
+- `sparse_attention` does not fall back: it has native kernels for float32 and
+  float64, and computes float16 and bfloat16 in float32 with the result rounded to
+  their dtype once at the end.
 :::
 
 The examples import PyTorch and Scorch under their own names:
@@ -307,14 +309,23 @@ attention layer built on it.
   mask's values are ignored.
 
 `Q`, `K`, `V`
-: Dense float32 `[S, H, D]` tensors (`S` sequence length, `H` heads, `D` head
-  dimension), as `q_proj(x).view(S, H, D)` produces them.
+: Dense `[S, H, D]` tensors of one dtype (`S` sequence length, `H` heads, `D`
+  head dimension), as `q_proj(x).view(S, H, D)` produces them.
 
 `scale`
 : Factor applied to the scores, usually `1/sqrt(D)`. Default `1.0`.
 
 **Returns** a dense `[S, H, D]` tensor. A row with no stored columns gives a
-zero output row. The kernel records no gradient.
+zero output row.
+
+**Gradients:** the result is differentiable with respect to `Q`, `K` and `V`, so
+a model that uses it trains in Scorch. The backward pass is native: it recomputes
+each attention weight from its row's log-sum-exp, which the forward pass keeps
+(`[S, H]` values, not one per stored position), computes the gradient of `Q` in a
+pass over the rows of the mask and those of `K` and `V` in a pass over the rows of
+its transpose. It uses no atomic updates, so the gradients are the same for every
+thread count. Only the gradients autograd needs are computed. Second derivatives
+are not supported. A call that needs no gradient runs the inference kernel alone.
 
 ### Example
 

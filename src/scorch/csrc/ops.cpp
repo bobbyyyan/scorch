@@ -766,11 +766,10 @@ void bind_experimental_spmm_variants(py::module_& m) {
         "Row-wise softmax over CSR value spans (softmax of scale*values)",
         py::arg("crow_indices"), py::arg("values"), py::arg("scale") = 1.0,
         py::arg("nthreads_override") = -1);
-  // Fused sparse (masked) multi-head attention over a shared CSR mask: one pass
-  // computes softmax(scale * Q.K) . V over each row's nonzero columns, batched
-  // over heads, taking Q/K/V as [S,H,D] directly (no per-head slice) and the CSR
-  // mask once. Replaces the per-head SDDMM -> softmax -> SpMM chain + CSR
-  // round-trip. Pass the host thread count to run on torch's warm intra-op pool.
+  // Sparse (masked) multi-head attention over a shared CSR mask, float32
+  // inference: one pass computes softmax(scale * Q.K) . V over each row's stored
+  // columns for every head, taking Q/K/V as [S,H,D] and the CSR mask once. Pass
+  // the host thread count to run on torch's intra-op pool.
   m.def("scorch_sparse_attention_csr_float",
         [](torch::Tensor crow_indices, torch::Tensor col_indices,
            torch::Tensor Q, torch::Tensor K, torch::Tensor V, double scale,
@@ -787,6 +786,103 @@ void bind_experimental_spmm_variants(py::module_& m) {
         "Fused sparse multi-head attention (SDDMM + row-softmax + weighted-V)",
         py::arg("crow_indices"), py::arg("col_indices"), py::arg("Q"),
         py::arg("K"), py::arg("V"), py::arg("scale") = 1.0,
+        py::arg("nthreads_override") = -1);
+  // Sparse attention for float32 or float64 that can also return the per-row
+  // log-sum-exp [S, H] the backward pass needs (an undefined tensor when
+  // with_lse is false).
+  m.def("scorch_sparse_attention_csr_forward",
+        [](torch::Tensor crow_indices, torch::Tensor col_indices,
+           torch::Tensor Q, torch::Tensor K, torch::Tensor V, double scale,
+           bool with_lse, int nthreads_override) {
+          constexpr const char* op = "scorch_sparse_attention_csr_forward";
+          TORCH_CHECK(Q.defined() && (Q.scalar_type() == torch::kFloat32 ||
+                                      Q.scalar_type() == torch::kFloat64),
+                      op, ": Q, K and V must be float32 or float64");
+          const auto dtype = Q.scalar_type();
+          scorch_native::validate_attention_inputs(op, crow_indices, col_indices,
+                                                   Q, K, V, dtype);
+          scorch_native::validate_finite_scale(scale, op);
+          scorch_native::validate_thread_override(nthreads_override, op);
+          const int64_t S = Q.size(0), H = Q.size(1), D = Q.size(2);
+          torch::Tensor out = torch::empty({S, H, D}, Q.options());
+          torch::Tensor lse;
+          if (with_lse) lse = torch::empty({S, H}, Q.options());
+          const int32_t* rp = crow_indices.data_ptr<int32_t>();
+          const int32_t* cp = col_indices.data_ptr<int32_t>();
+          if (dtype == torch::kFloat64) {
+            scorch_sparse_attention_forward_impl<double>(
+                rp, cp, S, H, D, Q.data_ptr<double>(), K.data_ptr<double>(),
+                V.data_ptr<double>(), scale, out.data_ptr<double>(),
+                with_lse ? lse.data_ptr<double>() : nullptr, nthreads_override);
+          } else {
+            scorch_sparse_attention_forward_impl<float>(
+                rp, cp, S, H, D, Q.data_ptr<float>(), K.data_ptr<float>(),
+                V.data_ptr<float>(), static_cast<float>(scale),
+                out.data_ptr<float>(),
+                with_lse ? lse.data_ptr<float>() : nullptr, nthreads_override);
+          }
+          return std::make_tuple(out, lse);
+        },
+        "Sparse multi-head attention for float32/float64, optionally with the "
+        "per-row log-sum-exp",
+        py::arg("crow_indices"), py::arg("col_indices"), py::arg("Q"),
+        py::arg("K"), py::arg("V"), py::arg("scale") = 1.0,
+        py::arg("with_lse") = false, py::arg("nthreads_override") = -1);
+  // Gradients of sparse attention with respect to Q, K and V, from the forward
+  // output O, its gradient dO and the log-sum-exp the forward returned. A gradient
+  // that is not requested is returned undefined (None) and not computed.
+  m.def("scorch_sparse_attention_csr_backward",
+        [](torch::Tensor crow_indices, torch::Tensor col_indices,
+           torch::Tensor Q, torch::Tensor K, torch::Tensor V, torch::Tensor O,
+           torch::Tensor dO, torch::Tensor lse, double scale, bool need_dq,
+           bool need_dk, bool need_dv, int nthreads_override) {
+          constexpr const char* op = "scorch_sparse_attention_csr_backward";
+          TORCH_CHECK(Q.defined() && (Q.scalar_type() == torch::kFloat32 ||
+                                      Q.scalar_type() == torch::kFloat64),
+                      op, ": Q, K and V must be float32 or float64");
+          const auto dtype = Q.scalar_type();
+          scorch_native::validate_attention_inputs(op, crow_indices, col_indices,
+                                                   Q, K, V, dtype);
+          scorch_native::check_tensor_common(O, dtype, op, "O", 3);
+          scorch_native::check_tensor_common(dO, dtype, op, "dO", 3);
+          scorch_native::check_tensor_common(lse, dtype, op, "lse", 2);
+          TORCH_CHECK(O.sizes() == Q.sizes() && dO.sizes() == Q.sizes(), op,
+                      ": O and dO must have the [S, H, D] shape of Q");
+          TORCH_CHECK(lse.size(0) == Q.size(0) && lse.size(1) == Q.size(1), op,
+                      ": lse must have shape [S, H]");
+          scorch_native::validate_finite_scale(scale, op);
+          scorch_native::validate_thread_override(nthreads_override, op);
+          const int64_t S = Q.size(0), H = Q.size(1), D = Q.size(2);
+          torch::Tensor dQ, dK, dV;
+          if (need_dq) dQ = torch::empty({S, H, D}, Q.options());
+          if (need_dk) dK = torch::empty({S, H, D}, Q.options());
+          if (need_dv) dV = torch::empty({S, H, D}, Q.options());
+          const int32_t* rp = crow_indices.data_ptr<int32_t>();
+          const int32_t* cp = col_indices.data_ptr<int32_t>();
+          if (dtype == torch::kFloat64) {
+            scorch_sparse_attention_backward_impl<double>(
+                rp, cp, S, H, D, Q.data_ptr<double>(), K.data_ptr<double>(),
+                V.data_ptr<double>(), O.data_ptr<double>(), dO.data_ptr<double>(),
+                lse.data_ptr<double>(), scale,
+                need_dq ? dQ.data_ptr<double>() : nullptr,
+                need_dk ? dK.data_ptr<double>() : nullptr,
+                need_dv ? dV.data_ptr<double>() : nullptr, nthreads_override);
+          } else {
+            scorch_sparse_attention_backward_impl<float>(
+                rp, cp, S, H, D, Q.data_ptr<float>(), K.data_ptr<float>(),
+                V.data_ptr<float>(), O.data_ptr<float>(), dO.data_ptr<float>(),
+                lse.data_ptr<float>(), static_cast<float>(scale),
+                need_dq ? dQ.data_ptr<float>() : nullptr,
+                need_dk ? dK.data_ptr<float>() : nullptr,
+                need_dv ? dV.data_ptr<float>() : nullptr, nthreads_override);
+          }
+          return std::make_tuple(dQ, dK, dV);
+        },
+        "Gradients of sparse multi-head attention with respect to Q, K and V",
+        py::arg("crow_indices"), py::arg("col_indices"), py::arg("Q"),
+        py::arg("K"), py::arg("V"), py::arg("O"), py::arg("dO"), py::arg("lse"),
+        py::arg("scale") = 1.0, py::arg("need_dq") = true,
+        py::arg("need_dk") = true, py::arg("need_dv") = true,
         py::arg("nthreads_override") = -1);
 }
 

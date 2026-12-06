@@ -33,6 +33,13 @@ Scorch is at version **0.1.0**. The API can change between releases.
   records every kernel they run, prebuilt, generated or PyTorch's, with its time;
   `t.seconds` replaces `time_dict["eval_time"]`, and a generated kernel's
   `record.path` replaces `time_dict["kernel_path"]`.
+- **`scorch.sparse_attention` is differentiable.** Gradients with respect to `Q`, `K`
+  and `V` are computed by native kernels, so a model with sparse attention trains in
+  Scorch. A call that needs no gradient runs the same inference kernel as before.
+- **`scorch.sparse_attention` has no PyTorch fallback.** float64 runs on a native
+  kernel; float16 and bfloat16 are computed natively in float32. A build without the
+  kernels raises `ScorchRuntimeError` with code `attention_kernel_missing`, and
+  invalid arguments raise `ScorchTypeError` or `ScorchValueError` with a code.
 
 ## 0.1.0
 

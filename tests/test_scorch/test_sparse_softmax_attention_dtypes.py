@@ -1,11 +1,14 @@
 """``sparse_softmax_csr`` and ``sparse_attention`` accept every floating-point dtype.
 
-Both functions send any input that is not float32 to a pure-torch fallback. That
-fallback used to allocate its per-row maximum and sum buffers in the default dtype
-(float32) and then scatter values of the input's dtype into them, which torch rejects
-("scatter(): Expected self.dtype to be equal to src.dtype"): every float64, float16
-and bfloat16 call raised RuntimeError. No test reached the fallback, because the only
-tests of these operations called the native float32 kernels directly.
+``sparse_softmax_csr`` sends any input that is not float32 to a pure-torch fallback.
+That fallback used to allocate its per-row maximum and sum buffers in the default
+dtype (float32) and then scatter values of the input's dtype into them, which torch
+rejects ("scatter(): Expected self.dtype to be equal to src.dtype"): every float64,
+float16 and bfloat16 call raised RuntimeError. No test reached the fallback, because
+the only tests of these operations called the native float32 kernels directly.
+``sparse_attention`` has native kernels for float32 and float64 and computes float16
+and bfloat16 in float32; with its kernels removed it fails closed instead of falling
+back to PyTorch.
 
 Each result is compared with a float64 reference computed from the same input values
 and rounded to the tested dtype. float64 results must agree to a relative 1e-12, so a
@@ -28,9 +31,14 @@ import torch
 
 import scorch  # type: ignore[import-untyped]
 import scorch_ops  # type: ignore[import-not-found]
+from scorch.exceptions import ScorchRuntimeError  # type: ignore[import-untyped]
 
 SOFTMAX_KERNEL = "scorch_sparse_softmax_csr_float"
-ATTENTION_KERNEL = "scorch_sparse_attention_csr_float"
+ATTENTION_KERNELS = (
+    "scorch_sparse_attention_csr_float",
+    "scorch_sparse_attention_csr_forward",
+    "scorch_sparse_attention_csr_backward",
+)
 
 DTYPES = [torch.float32, torch.float64, torch.float16, torch.bfloat16]
 DTYPE_IDS = ["float32", "float64", "float16", "bfloat16"]
@@ -169,8 +177,14 @@ def test_sparse_attention_matches_float64_reference(
     crow, col, Q, K, V = _attention_inputs(dtype)
     reference = _attention_reference(crow, col, Q, K, V, SCALE).to(dtype)
     assert torch.count_nonzero(reference[EMPTY_ROW]) == 0
-    _set_kernel(monkeypatch, ATTENTION_KERNEL, state)
+    for name in ATTENTION_KERNELS:
+        _set_kernel(monkeypatch, name, state)
 
+    if state == "kernel removed":
+        with pytest.raises(ScorchRuntimeError) as caught:
+            scorch.sparse_attention(crow, col, Q, K, V, scale=SCALE)
+        assert caught.value.code == "attention_kernel_missing"
+        return
     result = scorch.sparse_attention(crow, col, Q, K, V, scale=SCALE)
 
     assert result.shape == Q.shape

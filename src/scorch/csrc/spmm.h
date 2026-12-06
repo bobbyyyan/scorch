@@ -8003,35 +8003,33 @@ torch::Tensor scorch_sparse_softmax_csr_float(torch::Tensor crow_indices,
   return out;
 }
 
-// scorch_sparse_attention_csr_float — fused sparse (masked) multi-head attention
-// over a shared CSR mask. The "lever 2" ceiling for the sparse-attention bench:
-// one native pass computes the whole attention output, replacing the per-head
-// three-kernel chain (SDDMM -> softmax -> SpMM) driven by a Python H x L loop with
-// CSR round-tripping and per-head .contiguous() copies between stages.
+// scorch_sparse_attention_csr_float — sparse (masked) multi-head attention over a
+// CSR mask shared by all heads, for float32 inference. One native pass computes the
+// whole attention output; the alternative is a sampled dense-dense product (SDDMM),
+// a row softmax and a sparse-dense product (SpMM) per head, with an intermediate the
+// size of the mask between them.
 //
-// Layout: Q/K/V are dense [S, H, D] row-major (Q[i,h,d] at (i*H + h)*D + d) —
-// taken directly from `q_proj(x).view(S, H, D)`, with NO per-head slice/copy. The
-// mask is the CSR structure (crow[S+1], col[nnz]) passed ONCE; its stored values
-// are the 0/1 attend pattern, so structural presence == attend and we compute the
-// raw scaled dot for each nonzero (no per-value multiply). Output is dense
-// [S, H, D] (feeds straight into the out-projection after a reshape to [S, H*D]).
+// Layout: Q/K/V are dense [S, H, D] row-major (Q[i,h,d] at (i*H + h)*D + d), as
+// `q_proj(x).view(S, H, D)` produces them, so no head needs its own copy. The mask
+// is the CSR structure (crow[S+1], col[nnz]); only its structure is read: a stored
+// column is attended, whatever its value. The output is dense [S, H, D].
 //
 // Per row i (the parallel unit) and head h, a two-pass softmax over the row's
-// nonzero columns j in [crow[i], crow[i+1]) — rows are tiny (~2W+1 for the window,
-// S for the few global rows) so a row stays L1/L2-resident:
+// stored columns j in [crow[i], crow[i+1]):
 //   pass 1: score[jj] = scale * dot(Q[i,h], K[j,h]); track the row max m.
 //   pass 2: w = exp(score[jj] - m); l += w; acc[d] += w * V[j,h,d].
 //   out[i,h,d] = acc[d] / l.
-// This is exactly softmax(scale * Q[i,h].K[j,h]) . V over the attended j, i.e. the
-// masked-attention math the dense path does with -inf fills — identical up to
-// float rounding. The row max is seeded from the first nonzero (NOT -INFINITY) so
-// the code is safe under the build's -ffast-math (matches the lever-1 softmax).
+// This is softmax(scale * Q[i,h].K[j,h]) . V over the attended j, the same result
+// as dense attention with -inf outside the mask, up to rounding. The row max is
+// seeded from the first stored column, not -INFINITY, because the build uses
+// -ffast-math. A row with no stored columns gets output 0.
 //
-// One thread-local scratch (score buffer sized to the widest row + a D-wide V
-// accumulator) is allocated once per parallel task, so there are NO nnz-sized
-// intermediates and NO heap churn per row/head. Rows are independent -> parallel
-// over rows on torch's warm intra-op pool (the same pool the projections run on)
-// when the caller passes the host thread count.
+// Each parallel task allocates one scratch buffer (a score buffer as wide as the
+// widest row and a D-wide accumulator), so there is no intermediate the size of the
+// mask and no allocation per row or head. Rows are independent and run in parallel
+// on torch's intra-op pool when the caller passes the host thread count.
+// scorch_sparse_attention_forward_impl and scorch_sparse_attention_backward_impl
+// below serve float64 and the calls that need gradients.
 torch::Tensor scorch_sparse_attention_csr_float(torch::Tensor crow_indices,
                                                 torch::Tensor col_indices,
                                                 torch::Tensor Q, torch::Tensor K,
@@ -8095,7 +8093,7 @@ torch::Tensor scorch_sparse_attention_csr_float(torch::Tensor crow_indices,
     for (int64_t i = r0; i < r1; ++i) {
       const int64_t s = rp[i], e = rp[i + 1];
       float* SCORCH_RESTRICT out_i = Op + i * HD;
-      if (s >= e) {  // empty row (never happens for this mask; kept safe)
+      if (s >= e) {  // a row with no stored columns
         for (int64_t t = 0; t < HD; ++t) out_i[t] = 0.0f;
         continue;
       }
@@ -8103,8 +8101,8 @@ torch::Tensor scorch_sparse_attention_csr_float(torch::Tensor crow_indices,
       for (int64_t h = 0; h < H; ++h) {
         const float* SCORCH_RESTRICT q = Qp + i * HD + h * D;
 
-        // Pass 1: scaled Q.K scores over the row's nonzeros + running max. Seed
-        // the max from the first nonzero (ffast-math safe, matches lever-1).
+        // Pass 1: scaled Q.K scores over the row's stored columns and their
+        // maximum, seeded from the first stored column (see above).
         float m;
         {
           const float* SCORCH_RESTRICT k0 = Kp + cp[s] * HD + h * D;
@@ -8156,6 +8154,325 @@ torch::Tensor scorch_sparse_attention_csr_float(torch::Tensor crow_indices,
     do_rows(0, S, 0);
   }
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Sparse attention with gradients.
+//
+// The kernel above is the inference path for float32 and is left as it is. The
+// functions below serve float64 inference and every call that needs gradients:
+//
+//   scorch_sparse_attention_forward_impl<T>   the same two-pass row softmax for float
+//       or double; when `lse` is given it also writes, for each row i and head h,
+//       the log-sum-exp L[i,h] = m + log(l) of the row's scaled logits (0 for a row
+//       with no stored columns), which is all the backward pass needs to recompute
+//       the attention weights P[i,j] = exp(scale * Q[i,h].K[j,h] - L[i,h]).
+//   scorch_csr_transpose_pattern               the CSR structure of the mask's
+//       transpose, built in O(nnz), in parallel and deterministically: within each
+//       transposed row the source rows appear in increasing order.
+//   scorch_sparse_attention_backward_impl<T>  gradients in the FlashAttention-2
+//       form, with no atomics: dQ in one pass over the rows of the mask, dK and dV
+//       in one pass over the rows of its transpose, both recomputing P from L.
+//
+// With O = P V and dO the gradient of the output, Delta[i,h] = dO[i,h] . O[i,h],
+//   dP[i,j] = dO[i,h] . V[j,h],   dS[i,j] = P[i,j] (dP[i,j] - Delta[i,h]),
+//   dQ[i,h] = scale sum_j dS[i,j] K[j,h],   dK[j,h] = scale sum_i dS[i,j] Q[i,h],
+//   dV[j,h] = sum_i P[i,j] dO[i,h].
+// A row with no stored columns has output 0, contributes nothing to dK and dV, and
+// gets dQ = 0. Every pass is parallel over rows on torch's intra-op pool when the
+// caller passes a thread count, with the forward kernel's row grain.
+// ---------------------------------------------------------------------------
+
+template <typename T>
+void scorch_sparse_attention_forward_impl(const int32_t* SCORCH_RESTRICT rp,
+                                          const int32_t* SCORCH_RESTRICT cp,
+                                          int64_t S, int64_t H, int64_t D,
+                                          const T* SCORCH_RESTRICT Qp,
+                                          const T* SCORCH_RESTRICT Kp,
+                                          const T* SCORCH_RESTRICT Vp, T scale,
+                                          T* SCORCH_RESTRICT Op,
+                                          T* SCORCH_RESTRICT Lp,
+                                          int nthreads_override) {
+  if (S == 0) return;
+  const int64_t HD = H * D;
+  int64_t max_len = 0;
+  for (int64_t i = 0; i < S; ++i) {
+    max_len = std::max<int64_t>(max_len, rp[i + 1] - rp[i]);
+  }
+  TORCH_CHECK(D <= std::numeric_limits<int64_t>::max() - max_len,
+              "sparse-attention scratch size overflow");
+  const size_t scratch_elements = static_cast<size_t>(max_len + D);
+  const size_t scratch_stride = (scratch_elements + 15) & ~size_t{15};
+  const int scratch_workers = std::max(1, at::get_num_threads());
+  auto scratch_by_worker = scorch_make_aligned_buffer_pool<T>(
+      static_cast<size_t>(scratch_workers), scratch_stride);
+
+  auto do_rows = [&](int64_t r0, int64_t r1, int worker_id) {
+    T* SCORCH_RESTRICT scores =
+        scratch_by_worker.get() + static_cast<size_t>(worker_id) * scratch_stride;
+    T* SCORCH_RESTRICT acc = scores + max_len;
+    for (int64_t i = r0; i < r1; ++i) {
+      const int64_t s = rp[i], e = rp[i + 1];
+      T* SCORCH_RESTRICT out_i = Op + i * HD;
+      if (s >= e) {
+        for (int64_t t = 0; t < HD; ++t) out_i[t] = T(0);
+        if (Lp != nullptr) {
+          for (int64_t h = 0; h < H; ++h) Lp[i * H + h] = T(0);
+        }
+        continue;
+      }
+      const int64_t len = e - s;
+      for (int64_t h = 0; h < H; ++h) {
+        const T* SCORCH_RESTRICT q = Qp + i * HD + h * D;
+        // Pass 1: scaled logits and their maximum, seeded from the first stored
+        // column rather than -infinity, which -ffast-math does not preserve.
+        T m;
+        {
+          const T* SCORCH_RESTRICT k0 = Kp + int64_t(cp[s]) * HD + h * D;
+          T dot0 = T(0);
+          for (int64_t d = 0; d < D; ++d) dot0 += q[d] * k0[d];
+          scores[0] = dot0 * scale;
+          m = scores[0];
+        }
+        for (int64_t jj = 1; jj < len; ++jj) {
+          const T* SCORCH_RESTRICT krow = Kp + int64_t(cp[s + jj]) * HD + h * D;
+          if (jj + 1 < len) {
+            __builtin_prefetch(Kp + int64_t(cp[s + jj + 1]) * HD + h * D, 0, 1);
+          }
+          T dot = T(0);
+          for (int64_t d = 0; d < D; ++d) dot += q[d] * krow[d];
+          const T sco = dot * scale;
+          scores[jj] = sco;
+          if (sco > m) m = sco;
+        }
+        // Pass 2: weights, their sum, and the weighted sum of V.
+        for (int64_t d = 0; d < D; ++d) acc[d] = T(0);
+        T l = T(0);
+        for (int64_t jj = 0; jj < len; ++jj) {
+          const T* SCORCH_RESTRICT vrow = Vp + int64_t(cp[s + jj]) * HD + h * D;
+          if (jj + 1 < len) {
+            __builtin_prefetch(Vp + int64_t(cp[s + jj + 1]) * HD + h * D, 0, 1);
+          }
+          const T w = std::exp(scores[jj] - m);
+          l += w;
+          for (int64_t d = 0; d < D; ++d) acc[d] += w * vrow[d];
+        }
+        const T inv = T(1) / l;
+        T* SCORCH_RESTRICT out_ih = out_i + h * D;
+        for (int64_t d = 0; d < D; ++d) out_ih[d] = acc[d] * inv;
+        if (Lp != nullptr) Lp[i * H + h] = m + std::log(l);
+      }
+    }
+  };
+
+  if (nthreads_override > 0 && S > 1) {
+    at::parallel_for(0, S, 8, [&](int64_t r0, int64_t r1) {
+      do_rows(r0, r1, at::get_thread_num());
+    });
+  } else {
+    do_rows(0, S, 0);
+  }
+}
+
+// CSR structure of the transpose of an (nrows x ncols) pattern: tp[ncols + 1] and
+// tc[nnz]. The rows are split into contiguous chunks; each chunk counts its entries
+// per column, a prefix over (column, chunk) gives every chunk its own write offset in
+// each transposed row, and the chunks then fill in parallel. Entries of one
+// transposed row therefore come in chunk order and, within a chunk, in row order:
+// increasing source row, the same result for every thread count.
+inline void scorch_csr_transpose_pattern(const int32_t* SCORCH_RESTRICT rp,
+                                         const int32_t* SCORCH_RESTRICT cp,
+                                         int64_t nrows, int64_t ncols,
+                                         int32_t* SCORCH_RESTRICT tp,
+                                         int32_t* SCORCH_RESTRICT tc,
+                                         int nthreads_override) {
+  const int64_t nnz = rp[nrows];
+  // One chunk per pool worker, at least 64K entries each, and at most 64M counters.
+  int64_t chunks = 1;
+  if (nthreads_override > 0 && nrows > 1) {
+    chunks = std::min<int64_t>(at::get_num_threads(), nnz / 65536);
+    chunks = std::min<int64_t>(chunks, nrows);
+    if (ncols > 0) {
+      chunks = std::min<int64_t>(chunks, (int64_t{1} << 26) / ncols);
+    }
+    chunks = std::max<int64_t>(chunks, 1);
+  }
+  std::vector<int64_t> row_begin(static_cast<size_t>(chunks + 1));
+  for (int64_t c = 0; c <= chunks; ++c) row_begin[c] = nrows * c / chunks;
+  std::vector<int64_t> next(static_cast<size_t>(chunks * ncols), 0);
+
+  auto count_chunk = [&](int64_t c) {
+    int64_t* SCORCH_RESTRICT cnt = next.data() + c * ncols;
+    for (int64_t p = rp[row_begin[c]]; p < rp[row_begin[c + 1]]; ++p) ++cnt[cp[p]];
+  };
+  auto fill_chunk = [&](int64_t c) {
+    int64_t* SCORCH_RESTRICT pos = next.data() + c * ncols;
+    for (int64_t i = row_begin[c]; i < row_begin[c + 1]; ++i) {
+      for (int64_t p = rp[i]; p < rp[i + 1]; ++p) {
+        tc[pos[cp[p]]++] = static_cast<int32_t>(i);
+      }
+    }
+  };
+  auto for_chunks = [&](auto&& body) {
+    if (chunks > 1) {
+      at::parallel_for(0, chunks, 1, [&](int64_t c0, int64_t c1) {
+        for (int64_t c = c0; c < c1; ++c) body(c);
+      });
+    } else {
+      body(0);
+    }
+  };
+
+  for_chunks(count_chunk);
+  int64_t offset = 0;
+  for (int64_t j = 0; j < ncols; ++j) {
+    tp[j] = static_cast<int32_t>(offset);
+    for (int64_t c = 0; c < chunks; ++c) {
+      const int64_t count = next[c * ncols + j];
+      next[c * ncols + j] = offset;
+      offset += count;
+    }
+  }
+  tp[ncols] = static_cast<int32_t>(offset);
+  TORCH_CHECK(offset == nnz, "sparse-attention mask transpose lost entries");
+  for_chunks(fill_chunk);
+}
+
+template <typename T>
+void scorch_sparse_attention_backward_impl(
+    const int32_t* SCORCH_RESTRICT rp, const int32_t* SCORCH_RESTRICT cp,
+    int64_t S, int64_t H, int64_t D, const T* SCORCH_RESTRICT Qp,
+    const T* SCORCH_RESTRICT Kp, const T* SCORCH_RESTRICT Vp,
+    const T* SCORCH_RESTRICT Op, const T* SCORCH_RESTRICT dOp,
+    const T* SCORCH_RESTRICT Lp, T scale, T* SCORCH_RESTRICT dQp,
+    T* SCORCH_RESTRICT dKp, T* SCORCH_RESTRICT dVp, int nthreads_override) {
+  if (S == 0) return;
+  const int64_t HD = H * D;
+  const bool parallel = nthreads_override > 0 && S > 1;
+  auto for_rows = [&](auto&& body) {
+    if (parallel) {
+      at::parallel_for(0, S, 8, [&](int64_t r0, int64_t r1) {
+        body(r0, r1, at::get_thread_num());
+      });
+    } else {
+      body(0, S, 0);
+    }
+  };
+  const size_t scratch_stride = (static_cast<size_t>(2 * D) + 15) & ~size_t{15};
+  const int scratch_workers = std::max(1, at::get_num_threads());
+  auto scratch_by_worker = scorch_make_aligned_buffer_pool<T>(
+      static_cast<size_t>(scratch_workers), scratch_stride);
+
+  // Delta[i,h] = dO[i,h] . O[i,h].
+  std::vector<T> delta(static_cast<size_t>(S * H));
+  T* SCORCH_RESTRICT Dp = delta.data();
+  for_rows([&](int64_t r0, int64_t r1, int) {
+    for (int64_t i = r0; i < r1; ++i) {
+      for (int64_t h = 0; h < H; ++h) {
+        const T* SCORCH_RESTRICT o = Op + i * HD + h * D;
+        const T* SCORCH_RESTRICT g = dOp + i * HD + h * D;
+        T dot = T(0);
+        for (int64_t d = 0; d < D; ++d) dot += g[d] * o[d];
+        Dp[i * H + h] = dot;
+      }
+    }
+  });
+
+  // dQ: rows of the mask.
+  if (dQp != nullptr) {
+    for_rows([&](int64_t r0, int64_t r1, int worker_id) {
+      T* SCORCH_RESTRICT acc =
+          scratch_by_worker.get() + static_cast<size_t>(worker_id) * scratch_stride;
+      for (int64_t i = r0; i < r1; ++i) {
+        const int64_t s = rp[i], e = rp[i + 1];
+        for (int64_t h = 0; h < H; ++h) {
+          const T* SCORCH_RESTRICT q = Qp + i * HD + h * D;
+          const T* SCORCH_RESTRICT g = dOp + i * HD + h * D;
+          const T lse = Lp[i * H + h];
+          const T delta_ih = Dp[i * H + h];
+          for (int64_t d = 0; d < D; ++d) acc[d] = T(0);
+          for (int64_t p = s; p < e; ++p) {
+            const int64_t j = cp[p];
+            const T* SCORCH_RESTRICT k = Kp + j * HD + h * D;
+            const T* SCORCH_RESTRICT v = Vp + j * HD + h * D;
+            if (p + 1 < e) {
+              __builtin_prefetch(Kp + int64_t(cp[p + 1]) * HD + h * D, 0, 1);
+              __builtin_prefetch(Vp + int64_t(cp[p + 1]) * HD + h * D, 0, 1);
+            }
+            T qk = T(0), gv = T(0);
+            for (int64_t d = 0; d < D; ++d) {
+              qk += q[d] * k[d];
+              gv += g[d] * v[d];
+            }
+            const T prob = std::exp(qk * scale - lse);
+            const T ds = prob * (gv - delta_ih);
+            for (int64_t d = 0; d < D; ++d) acc[d] += ds * k[d];
+          }
+          T* SCORCH_RESTRICT dq = dQp + i * HD + h * D;
+          for (int64_t d = 0; d < D; ++d) dq[d] = acc[d] * scale;
+        }
+      }
+    });
+  }
+
+  if (dKp == nullptr && dVp == nullptr) return;
+
+  // dK, dV: rows of the transposed mask.
+  const int64_t nnz = rp[S];
+  std::vector<int32_t> tpos(static_cast<size_t>(S + 1));
+  std::vector<int32_t> tcrd(static_cast<size_t>(std::max<int64_t>(nnz, 1)));
+  scorch_csr_transpose_pattern(rp, cp, S, S, tpos.data(), tcrd.data(),
+                               nthreads_override);
+  const int32_t* SCORCH_RESTRICT tp = tpos.data();
+  const int32_t* SCORCH_RESTRICT tc = tcrd.data();
+  const bool want_dk = dKp != nullptr;
+  const bool want_dv = dVp != nullptr;
+  for_rows([&](int64_t r0, int64_t r1, int worker_id) {
+    T* SCORCH_RESTRICT acc_k =
+        scratch_by_worker.get() + static_cast<size_t>(worker_id) * scratch_stride;
+    T* SCORCH_RESTRICT acc_v = acc_k + D;
+    for (int64_t j = r0; j < r1; ++j) {
+      const int64_t s = tp[j], e = tp[j + 1];
+      for (int64_t h = 0; h < H; ++h) {
+        const T* SCORCH_RESTRICT k = Kp + j * HD + h * D;
+        const T* SCORCH_RESTRICT v = Vp + j * HD + h * D;
+        for (int64_t d = 0; d < D; ++d) {
+          acc_k[d] = T(0);
+          acc_v[d] = T(0);
+        }
+        for (int64_t p = s; p < e; ++p) {
+          const int64_t i = tc[p];
+          const T* SCORCH_RESTRICT q = Qp + i * HD + h * D;
+          const T* SCORCH_RESTRICT g = dOp + i * HD + h * D;
+          if (p + 1 < e) {
+            __builtin_prefetch(Qp + int64_t(tc[p + 1]) * HD + h * D, 0, 1);
+            __builtin_prefetch(dOp + int64_t(tc[p + 1]) * HD + h * D, 0, 1);
+          }
+          T qk = T(0), gv = T(0);
+          for (int64_t d = 0; d < D; ++d) {
+            qk += q[d] * k[d];
+            gv += g[d] * v[d];
+          }
+          const T prob = std::exp(qk * scale - Lp[i * H + h]);
+          if (want_dv) {
+            for (int64_t d = 0; d < D; ++d) acc_v[d] += prob * g[d];
+          }
+          if (want_dk) {
+            const T ds = prob * (gv - Dp[i * H + h]);
+            for (int64_t d = 0; d < D; ++d) acc_k[d] += ds * q[d];
+          }
+        }
+        if (want_dk) {
+          T* SCORCH_RESTRICT dk = dKp + j * HD + h * D;
+          for (int64_t d = 0; d < D; ++d) dk[d] = acc_k[d] * scale;
+        }
+        if (want_dv) {
+          T* SCORCH_RESTRICT dv = dVp + j * HD + h * D;
+          for (int64_t d = 0; d < D; ++d) dv[d] = acc_v[d];
+        }
+      }
+    }
+  });
 }
 
 // Variant 9: Large-Tile NEON with Direct Accumulation

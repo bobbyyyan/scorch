@@ -2345,10 +2345,11 @@ inline void validate_csr_segments(
 
 inline void validate_attention_inputs(
     const char* op, torch::Tensor& positions, torch::Tensor& coordinates,
-    const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v) {
-  check_tensor_common(q, torch::kFloat32, op, "Q", 3);
-  check_tensor_common(k, torch::kFloat32, op, "K", 3);
-  check_tensor_common(v, torch::kFloat32, op, "V", 3);
+    const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
+    torch::ScalarType dtype = torch::kFloat32) {
+  check_tensor_common(q, dtype, op, "Q", 3);
+  check_tensor_common(k, dtype, op, "K", 3);
+  check_tensor_common(v, dtype, op, "V", 3);
   TORCH_CHECK(q.sizes() == k.sizes() && q.sizes() == v.sizes(), op,
               ": Q, K, and V must have identical [S, H, D] shapes");
   const int64_t sequence = q.size(0);

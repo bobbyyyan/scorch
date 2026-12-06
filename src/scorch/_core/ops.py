@@ -3789,40 +3789,140 @@ def _sparse_softmax_csr_fallback(
     return (exp_vals / row_sum[row_ids]).to(out_dtype)
 
 
-def _sparse_attention_fallback(
+_ATTENTION_INFERENCE_FLOAT = "scorch_sparse_attention_csr_float"
+_ATTENTION_FORWARD = "scorch_sparse_attention_csr_forward"
+_ATTENTION_BACKWARD = "scorch_sparse_attention_csr_backward"
+
+
+def _attention_kernel(name: str) -> Any:
+    """The native attention entry ``name``; a build without it fails closed."""
+    import scorch_ops as _native
+
+    fn = getattr(_native, name, None)
+    if fn is None:
+        raise ScorchRuntimeError(
+            f"sparse_attention: the native extension at "
+            f"{getattr(_native, '__file__', '<unknown>')} has no {name}; it was built "
+            "from other sources than this version of Scorch",
+            code="attention_kernel_missing",
+        )
+    return fn
+
+
+def _call_attention_kernel(fn: Any, *args: Any) -> Any:
+    try:
+        return fn(*args)
+    except RuntimeError as error:
+        raise_if_native_coded(error)
+        raise
+
+
+def _check_attention_arguments(
     crow_indices: torch.Tensor,
     col_indices: torch.Tensor,
     Q: torch.Tensor,
     K: torch.Tensor,
     V: torch.Tensor,
-    scale: float,
-) -> torch.Tensor:
-    """Pure-torch reference for ``sparse_attention`` (kernel unavailable/dtype).
+) -> None:
+    """Refuse arguments the kernels cannot take, with a structured error."""
+    for name, tensor in (
+        ("crow_indices", crow_indices),
+        ("col_indices", col_indices),
+        ("Q", Q),
+        ("K", K),
+        ("V", V),
+    ):
+        if not isinstance(tensor, torch.Tensor):
+            raise ScorchTypeError(
+                f"sparse_attention: {name} must be a torch.Tensor, got "
+                f"{type(tensor).__name__}",
+                code="attention_argument_type",
+            )
+        if tensor.device.type != "cpu" or tensor.layout != torch.strided:
+            raise ScorchValueError(
+                f"sparse_attention: {name} must be a dense CPU tensor, got "
+                f"layout {tensor.layout} on {tensor.device}",
+                code="attention_argument_device",
+            )
+    if not (Q.dtype == K.dtype == V.dtype):
+        raise ScorchTypeError(
+            "sparse_attention: Q, K and V must have the same dtype, got "
+            f"Q {Q.dtype}, K {K.dtype}, V {V.dtype}",
+            code="attention_dtype_mismatch",
+        )
+    if Q.dim() != 3 or Q.shape != K.shape or Q.shape != V.shape:
+        raise ScorchValueError(
+            "sparse_attention: Q, K and V must have one shape (S, H, D), got "
+            f"Q {tuple(Q.shape)}, K {tuple(K.shape)}, V {tuple(V.shape)}",
+            code="attention_shape_mismatch",
+        )
+    for name, index in (("crow_indices", crow_indices), ("col_indices", col_indices)):
+        if index.dim() != 1 or index.dtype not in (torch.int32, torch.int64):
+            raise ScorchValueError(
+                f"sparse_attention: {name} must be a 1-D int32 or int64 tensor, got "
+                f"shape {tuple(index.shape)} and dtype {index.dtype}",
+                code="attention_mask_invalid",
+            )
+    if crow_indices.numel() != Q.shape[0] + 1:
+        raise ScorchValueError(
+            "sparse_attention: the mask must be (S, S) with S = Q.shape[0] = "
+            f"{Q.shape[0]}, so crow_indices needs {Q.shape[0] + 1} entries; it has "
+            f"{crow_indices.numel()}",
+            code="attention_mask_invalid",
+        )
 
-    Reproduces the fused kernel's math head-by-head with a gather SDDMM, the
-    CSR-native row softmax (``sparse_softmax_csr``, itself torch-fallback safe),
-    and a torch sparse SpMM — so the API always returns the right ``[S,H,D]``.
 
-    Computes in ``torch.promote_types(Q.dtype, torch.float32)``: float64 stays
-    float64, and float16/bfloat16 accumulate in float32 (torch has no CPU sparse
-    matmul for them) with the output rounded to ``Q.dtype`` once at the end.
+class _SparseAttentionFunction(torch.autograd.Function):
+    """``sparse_attention`` with gradients for Q, K and V, all computed natively.
+
+    The forward pass also returns the log-sum-exp of each row's logits; the backward
+    pass recomputes the attention weights from it rather than storing them, so the
+    memory kept for the backward pass is O(S * H), not O(nnz * H).
     """
-    S, H, D = int(Q.shape[0]), int(Q.shape[1]), int(Q.shape[2])
-    acc_dtype = torch.promote_types(Q.dtype, torch.float32)
-    out_dtype = Q.dtype if Q.is_floating_point() else acc_dtype
-    Q, K, V = Q.to(acc_dtype), K.to(acc_dtype), V.to(acc_dtype)
-    crow = crow_indices.long()
-    col = col_indices.long()
-    counts = crow[1:] - crow[:-1]
-    rows = torch.repeat_interleave(torch.arange(S, device=Q.device), counts)
-    out = torch.empty((S, H, D), dtype=acc_dtype, device=Q.device)
-    for h in range(H):
-        Qh, Kh, Vh = Q[:, h, :], K[:, h, :], V[:, h, :]
-        score = (Qh[rows] * Kh[col]).sum(dim=-1)  # (nnz,)
-        attn = sparse_softmax_csr(crow_indices, score.contiguous(), scale)
-        attn_csr = torch.sparse_csr_tensor(crow, col, attn, (S, S))
-        out[:, h, :] = torch.sparse.mm(attn_csr, Vh.contiguous())
-    return out.to(out_dtype)
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        crow_indices: torch.Tensor,
+        col_indices: torch.Tensor,
+        Q: torch.Tensor,
+        K: torch.Tensor,
+        V: torch.Tensor,
+        scale: float,
+        nthreads: int,
+    ) -> torch.Tensor:
+        forward = _attention_kernel(_ATTENTION_FORWARD)
+        out, lse = _call_attention_kernel(
+            forward, crow_indices, col_indices, Q, K, V, scale, True, nthreads
+        )
+        ctx.save_for_backward(crow_indices, col_indices, Q, K, V, out, lse)
+        ctx.scale = scale
+        ctx.nthreads = nthreads
+        return out
+
+    @staticmethod
+    @torch.autograd.function.once_differentiable
+    def backward(ctx: Any, grad_out: torch.Tensor) -> Tuple[Any, ...]:
+        crow_indices, col_indices, Q, K, V, out, lse = ctx.saved_tensors
+        need_dq, need_dk, need_dv = ctx.needs_input_grad[2:5]
+        backward = _attention_kernel(_ATTENTION_BACKWARD)
+        dQ, dK, dV = _call_attention_kernel(
+            backward,
+            crow_indices,
+            col_indices,
+            Q,
+            K,
+            V,
+            out,
+            grad_out.contiguous(),
+            lse,
+            ctx.scale,
+            need_dq,
+            need_dk,
+            need_dv,
+            ctx.nthreads,
+        )
+        return None, None, dQ, dK, dV, None, None
 
 
 def sparse_attention(
@@ -3838,18 +3938,27 @@ def sparse_attention(
     For each query row ``i`` and head ``h`` computes
     ``out[i, h] = sum_j softmax_j(scale * Q[i, h] . K[j, h]) * V[j, h]``, where ``j``
     ranges over the stored columns of row ``i`` of the mask. This equals dense masked
-    attention with ``-inf`` at every position outside the mask.
+    attention with ``-inf`` at every position outside the mask. A row with no stored
+    columns gives zeros.
 
     One kernel computes the sampled products ``Q[i, h] . K[j, h]`` (an SDDMM), the
     softmax of each row and the weighted sum of ``V`` for all heads in one parallel
     pass over the rows. All heads share the mask.
 
+    The result is differentiable with respect to ``Q``, ``K`` and ``V``. The backward
+    pass is native too: it recomputes the attention weights from each row's
+    log-sum-exp, computes the gradient of ``Q`` in a pass over the rows of the mask
+    and those of ``K`` and ``V`` in a pass over the rows of its transpose, without
+    atomic updates, so gradients are the same for every thread count. Only the
+    gradients autograd asks for are computed. Second derivatives are not supported.
+
     Parameters
     ----------
     crow_indices, col_indices : torch.Tensor
-        The CSR structure of the ``(S, S)`` attention mask, shared by all heads.
+        The CSR structure of the ``(S, S)`` attention mask, shared by all heads, as
+        int32 or int64. Only the structure is read: a stored column is attended.
     Q, K, V : torch.Tensor
-        Dense tensors of one dtype and shape ``(S, H, D)``: sequence length,
+        Dense CPU tensors of one dtype and shape ``(S, H, D)``: sequence length,
         heads, head dimension.
     scale : float, default 1.0
         Factor applied to each logit before the softmax, for example
@@ -3863,16 +3972,25 @@ def sparse_attention(
 
     Raises
     ------
-    TypeError
+    ScorchTypeError
         If ``Q``, ``K`` and ``V`` do not all have the same dtype (as
-        ``torch.nn.functional.scaled_dot_product_attention`` requires).
+        ``torch.nn.functional.scaled_dot_product_attention`` requires); code
+        ``attention_dtype_mismatch``.
+    ScorchValueError
+        If ``Q``, ``K`` and ``V`` do not share one ``(S, H, D)`` shape (code
+        ``attention_shape_mismatch``) or the mask is not a CSR structure of an
+        ``(S, S)`` matrix (code ``attention_mask_invalid``). A column index outside
+        ``[0, S)`` or a decreasing ``crow_indices`` is refused by the kernel.
+    ScorchRuntimeError
+        If the native extension lacks the kernel (code
+        ``attention_kernel_missing``). There is no PyTorch fallback.
 
     Notes
     -----
-    The kernel takes float32 tensors. Other dtypes, or a build without the kernel,
-    are computed per head with PyTorch operations, with the same result up to
-    rounding: float64 in float64, and float16 and bfloat16 in float32 with the output
-    rounded to their dtype once at the end.
+    float32 and float64 are computed in their own precision. float16 and bfloat16,
+    and integer inputs, are computed in float32 and the result is rounded to the
+    input's floating-point dtype once at the end; their gradients flow back through
+    that conversion.
 
     Examples
     --------
@@ -3887,26 +4005,31 @@ def sparse_attention(
     >>> tuple(out.shape)
     (128, 4, 32)
     """
-    import scorch_ops as _native
-
-    if not (Q.dtype == K.dtype == V.dtype):
-        raise TypeError(
-            "sparse_attention: Q, K and V must have the same dtype, got "
-            f"Q {Q.dtype}, K {K.dtype}, V {V.dtype}"
-        )
-    fn = getattr(_native, "scorch_sparse_attention_csr_float", None)
-    if fn is None or Q.dtype != torch.float32:
-        return _sparse_attention_fallback(crow_indices, col_indices, Q, K, V, scale)
+    _check_attention_arguments(crow_indices, col_indices, Q, K, V)
+    out_dtype = Q.dtype if Q.is_floating_point() else torch.float32
+    compute_dtype = Q.dtype if Q.dtype in (torch.float32, torch.float64) else None
+    if compute_dtype is None:
+        compute_dtype = torch.float32
+        Q, K, V = Q.to(compute_dtype), K.to(compute_dtype), V.to(compute_dtype)
+    Q, K, V = Q.contiguous(), K.contiguous(), V.contiguous()
     nthreads = torch.get_num_threads() if _MATCH_HOST_THREADS else -1
-    return fn(
-        crow_indices,
-        col_indices,
-        Q.contiguous(),
-        K.contiguous(),
-        V.contiguous(),
-        float(scale),
-        nthreads,
-    )
+    if torch.is_grad_enabled() and (
+        Q.requires_grad or K.requires_grad or V.requires_grad
+    ):
+        out = _SparseAttentionFunction.apply(
+            crow_indices, col_indices, Q, K, V, float(scale), nthreads
+        )
+    elif compute_dtype == torch.float32:
+        inference = _attention_kernel(_ATTENTION_INFERENCE_FLOAT)
+        out = _call_attention_kernel(
+            inference, crow_indices, col_indices, Q, K, V, float(scale), nthreads
+        )
+    else:
+        forward = _attention_kernel(_ATTENTION_FORWARD)
+        out, _ = _call_attention_kernel(
+            forward, crow_indices, col_indices, Q, K, V, float(scale), False, nthreads
+        )
+    return out if out.dtype == out_dtype else out.to(out_dtype)
 
 
 def sparse_linear_fm(
