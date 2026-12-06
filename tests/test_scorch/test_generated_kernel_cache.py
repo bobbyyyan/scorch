@@ -556,14 +556,18 @@ def _to_dense(**spec: Any) -> Case:
     return run
 
 
+# The extent rows are SAME_KERNEL: no extent is compiled into a generated kernel
+# (TorchCppKernelABI.interface), so call 2 lowers to the kernel call 1 built.  The key
+# keeps the extents all the same, because the lowering chooses from them: a conversion
+# from dense of a million cells or more sizes its position arrays exactly, for one.
 _TO_DENSE_ROWS = (
     ("source format", {"fmt": "ss"}, (1,), CHANGES_KERNEL),
     ("source mode order", {"mode_order": (1, 0)}, (1,), CHANGES_KERNEL),
     ("value dtype", {"dtype": F32}, (3,), CHANGES_KERNEL),
     ("index dtype", {"index_dtype": I64}, (1,), SAME_KERNEL),
     ("rank", {"shape": (4, 3, 5), "fmt": "dss"}, (1, 5), CHANGES_KERNEL),
-    ("first extent", {"shape": (7, 5)}, (1,), CHANGES_KERNEL),
-    ("second extent", {"shape": (6, 4)}, (1,), CHANGES_KERNEL),
+    ("first extent", {"shape": (7, 5)}, (1,), SAME_KERNEL),
+    ("second extent", {"shape": (6, 4)}, (1,), SAME_KERNEL),
 )
 
 
@@ -591,8 +595,11 @@ _TO_SPARSE_ROWS = (
         (1, 5),
         CHANGES_KERNEL,
     ),
-    ("first extent", {"shape": (7, 5)}, (1,), CHANGES_KERNEL),
-    ("second extent", {"shape": (6, 4)}, (1,), CHANGES_KERNEL),
+    ("first extent", {"shape": (7, 5)}, (1,), SAME_KERNEL),
+    ("second extent", {"shape": (6, 4)}, (1,), SAME_KERNEL),
+    # A million cells or more: the conversion sizes its position array exactly, another
+    # kernel, which is why the key keeps the extents.
+    ("extents of a million cells", {"shape": (1024, 1024)}, (1,), CHANGES_KERNEL),
 )
 
 
@@ -627,9 +634,9 @@ _CHANGE_MODE_ORDER_ROWS = (
     ("value dtype", {"dtype": F32}, (2,), CHANGES_KERNEL),
     ("index dtype", {"index_dtype": I64}, (1,), SAME_KERNEL),
     ("rank", {"shape": (6, 5), "fmt": "ss", "to": (1, 0)}, (1, 4, 5), CHANGES_KERNEL),
-    ("first extent", {"shape": (5, 3, 5)}, (1,), CHANGES_KERNEL),
-    ("second extent", {"shape": (4, 4, 5)}, (1,), CHANGES_KERNEL),
-    ("third extent", {"shape": (4, 3, 6)}, (1,), CHANGES_KERNEL),
+    ("first extent", {"shape": (5, 3, 5)}, (1,), SAME_KERNEL),
+    ("second extent", {"shape": (4, 4, 5)}, (1,), SAME_KERNEL),
+    ("third extent", {"shape": (4, 3, 6)}, (1,), SAME_KERNEL),
     ("every stored entry kept", {"keep": True}, (6,), CHANGES_KERNEL),
 )
 
@@ -660,7 +667,7 @@ _ADD_ROWS = (
     ("right value dtype", {"right": {"dtype": F32}}, (4,), CHANGES_KERNEL),
     ("index dtype", _both(index_dtype=I64), (1, 2), SAME_KERNEL),
     ("rank", _both(shape=(4, 3, 5), fmt="sss"), (1, 2), CHANGES_KERNEL),
-    ("first extent", _both(shape=(7, 5)), (1, 2), CHANGES_KERNEL),
+    ("first extent", _both(shape=(7, 5)), (1, 2), SAME_KERNEL),
 )
 
 
@@ -681,8 +688,8 @@ _SPMV_ROWS = (
     ("vector value dtype", {"vector_dtype": F32}, (4,), REFUSED),
     ("both value dtypes", {"dtype": F32}, (3, 4), CHANGES_KERNEL),
     ("index dtype", {"index_dtype": I64}, (1,), SAME_KERNEL),
-    ("rows", {"shape": (7, 5)}, (1,), CHANGES_KERNEL),
-    ("columns", {"shape": (6, 4)}, (1, 2), CHANGES_KERNEL),
+    ("rows", {"shape": (7, 5)}, (1,), SAME_KERNEL),
+    ("columns", {"shape": (6, 4)}, (1, 2), SAME_KERNEL),
 )
 
 # name: (case factory, rows, the operation the key names, position of the options key,

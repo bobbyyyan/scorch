@@ -2586,7 +2586,11 @@ def test_a_build_that_could_not_run_stops_the_run_with_its_diagnostic(
     new build fails to write its files (or to start the compiler). The run stops with
     the builder's own message, rather than penalizing the five other loop orders."""
 
+    # Every build here is new: an empty extensions directory, and an empty in-process
+    # library cache, which would otherwise serve a kernel another test built for this
+    # template at another n (no extent is compiled in, so the two sources are one).
     monkeypatch.setenv("TORCH_EXTENSIONS_DIR", str(tmp_path / "extensions"))
+    monkeypatch.setattr(utils, "_so_cache", {})
     spec = _spec("broadcast_rhs_vec", n=12)
     dense = tune_scheduler._instantiate_dense_inputs(spec, seed=0)
     inputs = tune_scheduler._instantiate_inputs_for_spec(spec, seed=0)
