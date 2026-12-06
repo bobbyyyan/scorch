@@ -143,3 +143,63 @@ def test_environment_outside_a_git_checkout(tmp_path, monkeypatch):
     assert env["git_commit"] is None and env["git_tree_modified"] is None
     report = bench_module("report")
     assert "unknown commit" in report._commit(env)
+
+
+def test_cell_check_replaces_the_tolerance(tmp_path):
+    seen = []
+
+    def check(result, reference):
+        seen.append(float(result.sum()))
+        return False, 0.0, 0.0, "checked by the cell"
+
+    arms = [
+        harness.Arm("base", "Base", lambda i: (lambda: torch.ones(3)), baseline=True)
+    ]
+    cell = harness.Cell(
+        workload="unit",
+        params={"phase": "inference"},
+        arms=arms,
+        reference=lambda i: torch.ones(3),
+        check=check,
+    )
+    assert harness.run([cell], _opts(tmp_path, passes=1)) == 1
+    assert seen == [3.0]
+    assert _rows(tmp_path)[0]["detail"] == "checked by the cell"
+
+
+def test_resume_runs_only_what_is_missing(tmp_path):
+    calls = []
+
+    def make(name):
+        def prepare(inputs):
+            calls.append(name)
+            return lambda: torch.ones(3)
+
+        return prepare
+
+    def cells():
+        return [
+            harness.Cell(
+                workload="unit",
+                params={"phase": "inference", "batch": b},
+                arms=[harness.Arm("base", "Base", make(f"b{b}"), baseline=True)],
+                reference=lambda i: torch.ones(3),
+            )
+            for b in (1, 2)
+        ]
+
+    opts = _opts(tmp_path, passes=1)
+    assert harness.run(cells()[:1], opts) == 0  # an interrupted run: batch 1 only
+    calls.clear()
+    opts = _opts(tmp_path, passes=2, resume=True)
+    assert harness.run(cells, opts) == 0
+    assert sorted(calls) == ["b1", "b2", "b2"]  # batch 1 pass 2, batch 2 both passes
+    rows = _rows(tmp_path)
+    assert sorted((r["batch"], r["pass"]) for r in rows) == [
+        ("1", "1"),
+        ("1", "2"),
+        ("2", "1"),
+        ("2", "2"),
+    ]
+    env = json.loads((tmp_path / "environment.json").read_text())
+    assert len(env["resumed_utc"]) == 1

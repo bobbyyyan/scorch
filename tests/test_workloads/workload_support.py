@@ -26,9 +26,10 @@ def load_example(workload: str, module: str) -> ModuleType:
     return mod
 
 
-def bench_module(name: str) -> ModuleType:
-    """Import ``bench/workloads/<name>.py``."""
-    path = str(REPO / "bench" / "workloads")
-    if path not in sys.path:
-        sys.path.insert(0, path)
+def bench_module(name: str, directory: str = "workloads") -> ModuleType:
+    """Import ``bench/<name>.py`` (``harness``, ``report``) or
+    ``bench/<directory>/<name>.py``."""
+    for path in (str(REPO / "bench"), str(REPO / "bench" / directory)):
+        if path not in sys.path:
+            sys.path.insert(0, path)
     return importlib.import_module(name)

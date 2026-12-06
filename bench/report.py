@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Summarize workload benchmark results: tables and speedup figures.
 
-    python bench/workloads/report.py bench/results/gcn/20261206T010203Z [more dirs] \\
+    python bench/report.py bench/results/gcn/20261206T010203Z [more dirs] \\
         --out bench/results/report
 
 For every result directory (one run on one host) and every cell, the speedup of an

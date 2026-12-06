@@ -27,7 +27,7 @@ the same PyTorch operation in every arm.
     python bench/workloads/gcn.py --datasets cora ogbn-arxiv --phases inference
     python bench/workloads/gcn.py --smoke               # synthetic graphs, one round
 
-See ``harness.py`` for the measurement method and the output files.
+See ``bench/harness.py`` for the measurement method and the output files.
 """
 
 from __future__ import annotations
@@ -35,14 +35,16 @@ from __future__ import annotations
 import argparse
 import sys
 from functools import partial
+from pathlib import Path
 from typing import Any, Dict, Iterator, List
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
-import harness
-from harness import Arm, Cell, Unsupported
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # bench/
+import harness  # noqa: E402
+from harness import Arm, Cell, Unsupported  # noqa: E402
 
 model_mod = harness.load_example("gcn", "model")
 data_mod = harness.load_example("gcn", "data")

@@ -1,4 +1,4 @@
-"""Timing harness shared by the workload benchmarks in ``bench/workloads/``.
+"""Timing harness shared by the benchmarks in ``bench/workloads/`` and ``bench/kernels/``.
 
 A benchmark describes its measurements as *cells*. A cell is one input to one model
 in one phase (inference or a training step); its *arms* are the implementations
@@ -8,8 +8,10 @@ being compared (PyTorch, PyG, Scorch, ...). The harness runs every cell the same
    model; the time is recorded as ``setup_s``) and called once (``first_call_s``,
    which includes any kernel compilation). Its result is compared elementwise with a
    float64 reference: ``|y - y_ref| <= atol + rtol * |y_ref|``, by default with
-   ``atol = rtol = 1e-3``, the tolerance Scorch's tests use. An arm that fails gets
-   ``status=wrong_result`` and is not timed, and the run exits with status 1.
+   ``atol = rtol = 1e-3``, the tolerance Scorch's tests use, or with a check of the
+   cell's own (``Cell.check``; the kernel benchmarks use a rounding-error bound). An
+   arm that fails gets ``status=wrong_result`` and is not timed, and the run exits
+   with status 1.
 2. **Rounds.** After one more untimed call per arm, every arm runs once per round,
    in an order shuffled for each round with a seeded random generator, so drift,
    frequency changes and warm caches fall on all arms alike. Rounds continue until
@@ -31,6 +33,8 @@ Every run writes ``results.csv`` (one row per cell, arm and pass, flushed as it 
 written) and ``environment.json`` (CPU, cores, threads, library versions, git commit)
 to ``--out``, by default ``bench/results/<workload>/<UTC time>/``. Threads are left at
 PyTorch's default unless ``--threads`` is given; the count used is recorded.
+``--resume`` continues an interrupted run in ``--out``: a cell whose rows for a pass
+are all written is not run again in that pass.
 
 Datasets are read from ``--data-dir``, by default ``$SCORCH_DATA_DIR`` or else
 ``~/.cache/scorch/data``.
@@ -65,7 +69,7 @@ import torch
 # uses CSR tensors, so the warning would only interleave with the results.
 warnings.filterwarnings("ignore", message="Sparse CSR tensor support is in beta state")
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[1]
 RESULTS_ROOT = REPO / "bench" / "results"
 
 FIELDS = [
@@ -177,6 +181,9 @@ class Cell:
     aa_of: Optional[str] = None
     atol: float = ATOL
     rtol: float = RTOL
+    # check(result, reference) -> (ok, max_abs_err, max_rel_err, detail); when None,
+    # compare() with atol and rtol.
+    check: Optional[Callable[[Any, Any], Tuple[bool, float, float, str]]] = None
 
     def key(self) -> Dict[str, Any]:
         row = {k: self.params.get(k, "") for k in CELL_KEYS}
@@ -201,6 +208,7 @@ class Options:
     arms: Optional[List[str]] = None
     memory_fraction: float = 0.8
     extra_env: Dict[str, Any] = field(default_factory=dict)
+    resume: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -405,12 +413,23 @@ class Writer:
     """Appends rows to ``results.csv`` and flushes each one, so an interrupted run
     keeps every finished row."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, append: bool = False) -> None:
         self.path = path
-        self._f = open(path, "w", newline="", buffering=1)
-        self._w = csv.DictWriter(self._f, fieldnames=FIELDS)
-        self._w.writeheader()
         self.statuses: List[str] = []
+        if append and path.exists():
+            with open(path, newline="") as f:
+                reader = csv.DictReader(f)
+                if reader.fieldnames != FIELDS:
+                    raise ValueError(f"{path}: columns differ from this harness's")
+                self.existing = list(reader)
+            self.statuses = [r["status"] for r in self.existing]
+            self._f = open(path, "a", newline="", buffering=1)
+            self._w = csv.DictWriter(self._f, fieldnames=FIELDS)
+        else:
+            self.existing = []
+            self._f = open(path, "w", newline="", buffering=1)
+            self._w = csv.DictWriter(self._f, fieldnames=FIELDS)
+            self._w.writeheader()
 
     def row(
         self,
@@ -537,7 +556,12 @@ def _run_cell(
             if ref_error is not None:
                 checked[key] = ("error", math.nan, math.nan, "reference: " + ref_error)
             else:
-                ok, aerr, rerr, detail = compare(out, reference, cell.atol, cell.rtol)
+                if cell.check is not None:
+                    ok, aerr, rerr, detail = cell.check(out, reference)
+                else:
+                    ok, aerr, rerr, detail = compare(
+                        out, reference, cell.atol, cell.rtol
+                    )
                 checked[key] = ("ok" if ok else "wrong_result", aerr, rerr, detail)
         status, aerr, rerr, detail = checked[key]
         del out
@@ -667,6 +691,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
     g.add_argument("--arms", nargs="+", help="run only these arms")
     g.add_argument(
+        "--resume",
+        action="store_true",
+        help="continue an interrupted run in --out: skip every cell whose rows for "
+        "a pass are already written",
+    )
+    g.add_argument(
         "--smoke",
         action="store_true",
         help="small synthetic inputs, one pass of one round: checks that "
@@ -694,6 +724,8 @@ def options(args: argparse.Namespace, workload: str) -> Options:
             seed=args.seed,
             arms=args.arms,
         )
+    if args.resume and not args.out:
+        raise SystemExit("--resume needs --out, the directory of the run to continue")
     return Options(
         out=out,
         passes=args.passes,
@@ -702,7 +734,22 @@ def options(args: argparse.Namespace, workload: str) -> Options:
         budget=args.budget,
         seed=args.seed,
         arms=args.arms,
+        resume=args.resume,
     )
+
+
+def _row_key(values: Dict[str, Any]) -> str:
+    return json.dumps(
+        {k: str(values[k]) for k in ("workload",) + CELL_KEYS + ("extra",)}
+    )
+
+
+def _done(existing: List[Dict[str, str]]) -> Dict[Tuple[str, str], set]:
+    """The arms with a row, per (cell, pass), in an earlier run's rows."""
+    done: Dict[Tuple[str, str], set] = {}
+    for r in existing:
+        done.setdefault((_row_key(r), r["pass"]), set()).add(r["arm"])
+    return done
 
 
 def run(
@@ -717,11 +764,22 @@ def run(
     pass builds its inputs again and a cell's data is released before the next.
     """
     opts.out.mkdir(parents=True, exist_ok=True)
-    env = environment(sys.argv if argv is None else argv)
-    env.update(opts.extra_env)
     env_path = opts.out / "environment.json"
+    now = environment(sys.argv if argv is None else argv)
+    if opts.resume and env_path.exists():
+        env = json.loads(env_path.read_text())
+        if env.get("git_commit") != now.get("git_commit"):
+            raise SystemExit(
+                f"--resume: {opts.out} was measured at commit {env.get('git_commit')}, "
+                f"this tree is at {now.get('git_commit')}"
+            )
+        env.setdefault("resumed_utc", []).append(now["start_utc"])
+    else:
+        env = now
+        env.update(opts.extra_env)
     env_path.write_text(json.dumps(env, indent=2) + "\n")
-    writer = Writer(opts.out / "results.csv")
+    writer = Writer(opts.out / "results.csv", append=opts.resume)
+    done = _done(writer.existing)
     print(
         f"Writing {opts.out}  ({env['cpu']}, {env['torch_threads']} threads)",
         flush=True,
@@ -737,6 +795,13 @@ def run(
             if pass_no % 2 == 0:
                 listed.reverse()
             for cell in listed:
+                wanted = {
+                    a.name
+                    for a in cell.arms
+                    if opts.arms is None or a.name in opts.arms
+                }
+                if wanted <= done.get((_row_key(cell.key()), str(pass_no)), set()):
+                    continue
                 _run_cell(cell, pass_no, opts, writer, checked)
     finally:
         writer.close()
