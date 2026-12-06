@@ -7076,6 +7076,12 @@ def precompile_kernels():
     - ``ds @ ds -> dd``  (CSR x CSR -> dense)
     - ``ds @ ds -> ds``  (CSR x CSR -> CSR / SpGEMM)
 
+    The kernels are built for float32 values and int32 indices. No extent is
+    compiled into a generated kernel, so a later product of these formats and
+    dtypes at any shape loads the kernel built here instead of compiling one,
+    unless its shape changes a choice the lowering makes from extents, which
+    gives a different kernel.
+
     Prints ``"Precompiled kernels."`` when done. The call at module import in
     ``__init__.py`` is **commented out**, so this does not run automatically —
     invoke ``scorch.precompile_kernels()`` explicitly to warm up.
@@ -7090,8 +7096,10 @@ def precompile_kernels():
     >>> scorch.precompile_kernels()   # doctest: +SKIP
     Precompiled kernels.
     """
-    # Extents are irrelevant to generated code; a real, immutable rank-2 spec
-    # replaces the former format-only (and invalid) STensor placeholders.
+    # The kernel text holds no extent (TorchCppKernelABI.interface), so 1 x 1 specs
+    # build the kernels calls at other shapes load, wherever the lowering's
+    # extent-driven choices agree.  A real, immutable rank-2 spec replaces the former
+    # format-only (and invalid) STensor placeholders.
     DS = TensorSpec("ds", (1, 1), name="csr_spec")
     DD = TensorSpec("dd", (1, 1), name="dense_spec")
     OO = TensorSpec("oo", (1, 1), name="coo_spec")

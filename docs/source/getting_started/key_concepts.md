@@ -141,8 +141,12 @@ Y = scorch.matmul(A, x)   # 2nd call: reuses the cached .so, full speed
 assert torch.allclose(Y, A_dense @ x, atol=1e-3, rtol=1e-3)
 ```
 
-The cache is keyed by the operand and output **formats**, not by shape or
-values — so a warmed kernel is reused across every matrix of the same format.
+A compiled kernel is keyed by its generated source, which depends on the operand
+and output **formats** and dtypes and holds no shape or value, so a warmed kernel
+is reused across matrices of the same format. A new shape still reruns scheduling
+and code generation (a few tens of milliseconds on an Apple M5 Max, with no C++
+compile), and a few choices the compiler makes from shapes, such as how a
+conversion sizes its index arrays above a million cells, give a different kernel.
 If you want to pay the compile cost up front (e.g. before timing), warm the
 common SpMM/SpGEMM combinations once with
 {func}`~scorch.precompile_kernels`.

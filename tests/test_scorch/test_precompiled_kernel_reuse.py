@@ -10,7 +10,12 @@ tree before step 31c as well.  They pin:
 * after a compile-only call on specs, the same call on STensors whose layout, dtype and
   device are the specs' builds nothing, and a second such call builds nothing and reads
   the one dispatch entry the first made; the results equal the float64 product;
-* specs and STensors of one layout, dtype and device give one dispatch key.
+* specs and STensors of one layout, dtype and device give one dispatch key;
+* the same call at another shape loads the kernel the first shape built (its source,
+  and so its name, is the same): no extent is compiled into a generated kernel, so a new
+  shape lowers again and compiles nothing;
+* the kernels ``precompile_kernels`` builds on 1 x 1 specs are the ones the products of
+  those formats load at other shapes.
 """
 
 from __future__ import annotations
@@ -107,3 +112,78 @@ def test_specs_and_stensors_of_one_layout_give_one_dispatch_key(case: str) -> No
     by_tensors = ops._einsum_cache_key(expression, tensors, output_format, None, None)
     assert by_specs == by_tensors
     assert hash(by_specs) == hash(by_tensors)
+
+
+def _names(builds: List[Any]) -> List[str]:
+    """The kernels loaded, by name: a hash of the kernel's source and build options."""
+    return [prepared.request.name for prepared in builds]
+
+
+# Each case: expression, output format, operands of a given row and column count.
+_SIZED_CASES = {
+    "spmm": (
+        "ik,kj->ij",
+        "dd",
+        lambda rows, cols: (_sparse(rows, cols), _dense(cols, 4)),
+    ),
+    "spmv": ("ij,j->i", "d", lambda rows, cols: (_sparse(rows, cols), _dense(cols))),
+    "spgemm": (
+        "ik,kj->ij",
+        "ds",
+        lambda rows, cols: (_sparse(rows, cols), _sparse(cols, rows)),
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_SIZED_CASES))
+def test_a_new_shape_loads_the_kernel_the_first_shape_built(
+    case: str, builds: List[Any]
+) -> None:
+    expression, output_format, make = _SIZED_CASES[case]
+    first: List[str] = []
+    for rows, cols in ((6, 5), (40, 30), (1, 1), (3, 200)):
+        tensors = make(rows, cols)
+        want = torch.einsum(expression, *(t.to_torch(in_place=False) for t in tensors))
+        builds.clear()
+        got = scorch.einsum(expression, *tensors, format=output_format)
+        assert torch.allclose(got.to_torch(), want, rtol=1e-12, atol=0.0)
+        # A new shape lowers again: one kernel loaded per call.
+        assert len(builds) == 1, (rows, cols)
+        if not first:
+            first = _names(builds)
+        assert _names(builds) == first, (rows, cols)
+
+
+def test_precompile_kernels_builds_the_kernels_products_at_other_shapes_load(
+    builds: List[Any],
+) -> None:
+    scorch.precompile_kernels()
+    precompiled = set(_names(builds))
+    assert len(precompiled) == 5
+
+    def operand(
+        rows: int, cols: int, fmt: str, seed: int
+    ) -> Tuple[torch.Tensor, STensor]:
+        generator = torch.Generator().manual_seed(seed)
+        dense = torch.rand(rows, cols, generator=generator)
+        if fmt != "dd":
+            dense[dense < 0.8] = 0.0
+            return dense, STensor.from_torch(dense).to_sparse(fmt)
+        return dense, STensor.from_torch(dense)
+
+    for rows, inner, cols in ((40, 30, 8), (300, 200, 64)):
+        for left, right, out in (
+            ("ds", "dd", "dd"),
+            ("oo", "dd", "dd"),
+            ("oo", "ds", "dd"),
+            ("ds", "ds", "dd"),
+            ("ds", "ds", "ds"),
+        ):
+            a, a_held = operand(rows, inner, left, 1)
+            b, b_held = operand(inner, cols, right, 2)
+            assert a_held.dtype == b_held.dtype == torch.float32
+            builds.clear()
+            got = scorch.einsum("ik,kj->ij", a_held, b_held, format=out)
+            assert set(_names(builds)) <= precompiled, (rows, left, right, out)
+            assert len(builds) == 1, (rows, left, right, out)
+            assert torch.allclose(got.to_torch(), a @ b, rtol=1e-5, atol=1e-5)

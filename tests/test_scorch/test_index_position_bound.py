@@ -210,13 +210,13 @@ def test_the_emitted_result_check_carries_the_result_layout():
     assert abi.result_rank == 2
     interface = abi.interface()
     assert interface.function_name == "evaluate"
-    assert interface.result_shape == (64000, 64000)
+    # The layout, and no extent: the kernel reads the result's from the call, and the
+    # entry holds them to the position bound there (check_result_positions).
+    assert interface.result_shape == ()
     assert interface.result_level_kinds == (0, 1)
     assert all(type(kind) is int for kind in interface.result_level_kinds)
     table = _emitted_table(abi)
-    assert table["scorch_interface_result_shape"] == (
-        "const int64_t scorch_interface_result_shape[] = {64000, 64000};"
-    )
+    assert "scorch_interface_result_shape" not in table  # none: a null pointer
     assert table["scorch_interface_result_level_kinds"] == (
         "const int32_t scorch_interface_result_level_kinds[] = {0, 1};"
     )
@@ -291,7 +291,7 @@ def test_both_compilers_build_the_abi_with_the_result_layout():
         abi = _torch_cpp_kernel_abi(result, [operand], None)
         assert abi.result_level_types == _levels(letters)
         interface = abi.interface()
-        assert (interface.result_shape, interface.result_level_kinds) == ((5, 3), kinds)
+        assert (interface.result_shape, interface.result_level_kinds) == ((), kinds)
         assert _emitted_table(abi)["scorch_interface_result_level_kinds"] == (
             "const int32_t scorch_interface_result_level_kinds[] = "
             f"{{{kinds[0]}, {kinds[1]}}};"

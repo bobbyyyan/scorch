@@ -6,11 +6,12 @@ with ``len(v) != A.shape[1]`` read ``v`` past its end (``matmul`` and ``spmv`` n
 at their front door, patch 0074), and through ``scorch._core.ops.lower_and_exec_cin`` a result one
 row short was written past its end.  Now the kernel ABI records which argument dimensions
 each index variable is bound to (``index_extent_bindings``); the ABI refuses known extents
-that disagree before a kernel is built, and a kernel whose extents are not all compiled in, as
-a kept kernel is, compares them at its entry: its interface table names the bindings left to
-compare, and scorch_ops compares them after every per-argument check
-(``scorch_native::validate_jit_index_extent_table``, csrc/generated_kernel.cpp).  A post-op's extra tensor must hold exactly the result's cells.  All raise
-``IndexExtentMismatchError`` with the code ``einsum_index_extent_mismatch``.
+that disagree before a kernel is built, and every generated kernel compares them at its
+entry, since none has its extents compiled in (one kernel serves every shape whose lowering
+gives its text): its interface table names every binding, and scorch_ops compares them
+after every per-argument check (``scorch_native::validate_jit_index_extent_table``,
+csrc/generated_kernel.cpp).  A post-op's extra tensor must hold exactly the result's cells.
+All raise ``IndexExtentMismatchError`` with the code ``einsum_index_extent_mismatch``.
 
 The end-to-end cases run in a child interpreter: on a tree without the check they read or
 write past an argument's end, which may crash, and must fail the test, not end the process.
@@ -146,23 +147,35 @@ def test_the_error_is_both_a_spec_error_and_a_runtime_error() -> None:
     assert issubclass(IndexExtentMismatchError, RuntimeError)
 
 
-def test_known_extents_that_agree_leave_the_entry_unchanged() -> None:
-    # The interface table carries no extent comparison: scorch_ops makes none.
-    interface = _matvec_abi(x_shape=(4,)).interface()
-    assert interface.extent_argument_names == ()
-    assert interface.extent_index_names == ()
-    assert interface.extent_bindings == ()
-
-
-def test_an_unknown_extent_is_compared_at_the_entry_last() -> None:
-    # i is known on both sides and was compared at construction; only j is left, as
-    # index 0: (0, A, level 1) and (0, x, level 0).  The table names every argument, the
-    # result first, in the order scorch_ops lists their shapes.  That the comparison runs
-    # after the per-argument checks is shown end to end, on a kept kernel, below.
-    interface = _matvec_abi(x_shape=()).interface()
+@pytest.mark.parametrize("x_shape", [(4,), ()], ids=["known", "unknown"])
+def test_every_bound_index_is_compared_at_the_entry(x_shape) -> None:
+    # Known or not, no extent is compiled in, so the entry compares every index: i as
+    # index 0, (0, result, level 0) and (0, A, level 0); j as index 1, (1, A, level 1) and
+    # (1, x, level 0).  The table names every argument, the result first, in the order
+    # scorch_ops lists their shapes.  That the comparison runs after the per-argument
+    # checks is shown end to end, on kept kernels, below.
+    interface = _matvec_abi(x_shape=x_shape).interface()
+    assert interface.result_shape == ()
+    assert [tensor.shape for tensor in interface.inputs] == [(), ()]
     assert interface.extent_argument_names == ("result", "A", "x")
-    assert interface.extent_index_names == ("j",)
-    assert interface.extent_bindings == (0, 1, 1, 0, 2, 0)
+    assert interface.extent_index_names == ("i", "j")
+    assert interface.extent_bindings == (0, 0, 0, 0, 1, 0, 1, 1, 1, 1, 2, 0)
+
+
+def test_known_extents_leave_the_kernel_text_unchanged() -> None:
+    # The emitted text of two ABIs that differ only in their known extents is one text,
+    # so one compiled kernel serves both shapes.
+    from scorch._core.compiler.codegen import LLIRLowerer
+    from scorch._core.compiler import llir
+
+    def text(abi: TorchCppKernelABI) -> str:
+        return LLIRLowerer().lower_llir(abi.assemble_function([llir.Return()]))
+
+    small = _matvec_abi(x_shape=(4,))
+    large = _matvec_abi(x_shape=(400,), result_shape=(700,), a_shape=(700, 400))
+    unknown = _matvec_abi(x_shape=(), result_shape=(), a_shape=())
+    assert text(small) == text(large) == text(unknown)
+    assert "_shape[] = {" not in text(small)
 
 
 @pytest.mark.parametrize(
@@ -233,12 +246,12 @@ def test_a_vector_of_the_wrong_length_is_refused_on_every_format(delta) -> None:
 
 
 def test_a_kept_kernel_refuses_a_mismatch_at_its_entry() -> None:
-    # A kernel compiled for no particular shape (its tensor variables carry none, so no
-    # extent is compiled in) is built and kept the way the production lowering emits it,
-    # then called past every front door: once with agreeing arguments, once with the
-    # vector one entry short.  Only the kernel's entry check stands in the way.  (The
-    # public entries compile the operands' extents into the kernel, whose per-argument
-    # check then refuses a wrong length before this one.)
+    # Two kernels per format are built and kept the way the production lowering emits
+    # them: one lowered for no particular shape (its tensor variables carry none), one
+    # lowered for 50 x 40 as the public entries lower it.  Neither has an extent compiled
+    # in, so their texts are one text.  Each is called past every front door: with
+    # agreeing arguments of three shapes, the one it was lowered for and two others, then
+    # with the vector one entry short.  Only the kernel's entry check stands in the way.
     lines = _child("""
         import re
 
@@ -256,8 +269,11 @@ def test_a_kept_kernel_refuses_a_mismatch_at_its_entry() -> None:
         options = CompileOptions.from_environment()
 
 
-        def kept(fmt):
-            a, x, y = (TensorVar(n, fmt=f, dtype=f64) for n, f in zip("Axy", (fmt, "d", "d")))
+        def kept(fmt, shapes):
+            a, x, y = (
+                TensorVar(n, shape=s, fmt=f, dtype=f64)
+                for n, f, s in zip("Axy", (fmt, "d", "d"), shapes)
+            )
             body = TensorAssign(y[i], BinaryOp(Operation.MUL, a[i, j], x[j]), op=Operation.ADD)
             scheduled = Scheduler.auto_schedule(ForAll(i, ForAll(j, body)), compile_options=options)
             lowered = CINLowerer(compile_options=options).lower_IndexStmt(scheduled)
@@ -266,46 +282,57 @@ def test_a_kept_kernel_refuses_a_mismatch_at_its_entry() -> None:
             assert "scorch_interface_extent_bindings[] = {" in generated.text
             prepared = ops._prepare_generated_kernel_build(
                 options.build.preamble_source, generated, options, CompilationContext(options))
-            return ops._load_validated_prepared_kernel(prepared).evaluate
+            return ops._load_validated_prepared_kernel(prepared).evaluate, generated.text
 
 
-        def arguments(*tensors):
-            args = [[50]]
+        def arguments(rows, *tensors):
+            args = [[rows]]
             for snapshot in ops._snapshot_runtime_tensors(tensors, expected_count=len(tensors)):
                 args += [snapshot.shape, snapshot.native_mode_indices, snapshot.values]
             return args
 
 
         a = sparse(50, 40)
+        others = [(sparse(rows, cols), torch.rand(cols, dtype=f64)) for rows, cols in
+                  ((50, 40), (30, 70), (1, 1))]
         for fmt in ("ss", "sd", "oo"):
-            kernel = kept(fmt)
-            held = STensor.from_torch(a, "A").to_sparse(fmt)
-            good = torch.rand(40, dtype=torch.float64)
-            got = ops._evaluate_native(
-                kernel, *arguments(held, STensor.from_torch(good, "x").to_dense()))
-            correct = (got.storage.value - a @ good).abs().max().item() <= 1e-12
-            short = STensor.from_torch(good[:39].clone(), "x").to_dense()
-            # One entry short and float32: the per-argument check, which runs first,
-            # refuses the dtype before the extents are compared.
-            short32 = STensor.from_torch(good[:39].float(), "x").to_dense()
-            try:
-                ops._evaluate_native(kernel, *arguments(held, short32))
-                first = "RETURNED"
-            except Exception as error:
-                first = "extents" if "has extent" in str(error) else "argument"
-            try:
-                ops._evaluate_native(kernel, *arguments(held, short))
-                print(fmt, "|", correct, "|", "RETURNED", "|", first)
-            except Exception as error:
-                text = str(error).splitlines()[0]
-                named = re.search(r"has extent 40 in .* and 39 in ", text) is not None
-                kind = f"{type(error).__name__} {defect_code(error)}"
-                print(fmt, "|", correct, "|", kind, named, "|", first)
+            unshaped, unshaped_text = kept(fmt, (None, None, None))
+            shaped, shaped_text = kept(fmt, ((50, 40), (40,), (50,)))
+            same = shaped_text == unshaped_text
+            for name, kernel in (("unshaped", unshaped), ("shaped", shaped)):
+                held = STensor.from_torch(a, "A").to_sparse(fmt)
+                correct = True
+                for matrix, vector in others:
+                    got = ops._evaluate_native(kernel, *arguments(
+                        matrix.shape[0], STensor.from_torch(matrix, "A").to_sparse(fmt),
+                        STensor.from_torch(vector, "x").to_dense()))
+                    error = (got.storage.value - matrix @ vector).abs().max().item()
+                    correct = correct and error <= 1e-12
+                good = others[0][1]
+                short = STensor.from_torch(good[:39].clone(), "x").to_dense()
+                # One entry short and float32: the per-argument check, which runs first,
+                # refuses the dtype before the extents are compared.
+                short32 = STensor.from_torch(good[:39].float(), "x").to_dense()
+                try:
+                    ops._evaluate_native(kernel, *arguments(50, held, short32))
+                    first = "RETURNED"
+                except Exception as error:
+                    first = "extents" if "has extent" in str(error) else "argument"
+                head = f"{fmt} {name} | {same} | {correct} |"
+                try:
+                    ops._evaluate_native(kernel, *arguments(50, held, short))
+                    print(head, "RETURNED", "|", first)
+                except Exception as error:
+                    text = str(error).splitlines()[0]
+                    named = re.search(r"has extent 40 in .* and 39 in ", text) is not None
+                    kind = f"{type(error).__name__} {defect_code(error)}"
+                    print(head, kind, named, "|", first)
         """)
-    assert len(lines) == 3
+    assert len(lines) == 6
     for line in lines:
-        _, correct, refused, first = line.split(" | ")
-        assert correct == "True" and refused == REFUSED + " True", line
+        _, same, correct, refused, first = line.split(" | ")
+        assert same == "True" and correct == "True", line
+        assert refused == REFUSED + " True", line
         assert first == "argument", line
 
 

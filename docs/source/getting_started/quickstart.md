@@ -59,8 +59,8 @@ at that tolerance.
 **First call compiles, then caches.** The first time you run a given
 operation for a specific combination of input/output formats and dtypes, Scorch
 either dispatches a prebuilt C++ kernel or JIT-compiles one — so the first call
-carries a one-time compile/dispatch cost. Every subsequent call with the same
-shapes-class and formats reuses the cached kernel and runs at full speed. Time
+carries a one-time compile/dispatch cost. Every later call with the same formats
+and dtypes, at other shapes too, reuses the cached kernel and runs at full speed. Time
 the *second* call, not the first, when you benchmark. To warm the common SpMM
 and SpGEMM kernels up front, call {func}`~scorch.precompile_kernels`.
 :::

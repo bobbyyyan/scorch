@@ -2402,8 +2402,8 @@ inline void validate_attention_inputs(
   if (!known) abi_struct_store(std::move(memo));
 }
 
-// Generic entry validation emitted at the beginning of every JIT evaluate().
-// Shapes and layouts are compile-time kernel contracts encoded by CINLowerer.
+// Entry validation of one generated kernel's input (GeneratedKernel::evaluate). Its layout
+// is compiled into the kernel; its extents only when `expected_shape` is not empty.
 inline void validate_jit_tensor(
     const char* op, const char* argument, const std::vector<int64_t>& shape,
     std::vector<std::vector<torch::Tensor>>& mode_indices,

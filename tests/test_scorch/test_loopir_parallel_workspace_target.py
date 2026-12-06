@@ -194,14 +194,15 @@ _CURRENT_RESULT = (
     "namespace {\n"
     "const int32_t scorch_interface_input0_level_kinds[] = {0, 1};\n"
     "const int32_t scorch_interface_input0_mode_order[] = {0, 1};\n"
-    "const int64_t scorch_interface_input0_shape[] = {4, 6};\n"
     "const int32_t scorch_interface_input1_level_kinds[] = {0, 1};\n"
     "const int32_t scorch_interface_input1_mode_order[] = {0, 1};\n"
-    "const int64_t scorch_interface_input1_shape[] = {6, 5};\n"
     "const int32_t scorch_interface_result_level_types[] = {0, 1};\n"
     "const int32_t scorch_interface_result_level_kinds[] = {0, 1};\n"
-    "const int64_t scorch_interface_result_shape[] = {4, 5};\n"
-    'const ScorchKernelTensorInterface scorch_interface_inputs[] = {{"A", SCORCH_KERNEL_FLOAT32, 2, scorch_interface_input0_level_kinds, scorch_interface_input0_mode_order, 2, scorch_interface_input0_shape}, {"B", SCORCH_KERNEL_FLOAT32, 2, scorch_interface_input1_level_kinds, scorch_interface_input1_mode_order, 2, scorch_interface_input1_shape}};\n'
+    'const ScorchKernelTensorInterface scorch_interface_inputs[] = {{"A", SCORCH_KERNEL_FLOAT32, 2, scorch_interface_input0_level_kinds, scorch_interface_input0_mode_order, 0, nullptr}, {"B", SCORCH_KERNEL_FLOAT32, 2, scorch_interface_input1_level_kinds, scorch_interface_input1_mode_order, 0, nullptr}};\n'
+    'const char* const scorch_interface_extent_argument_names[] = {"result", "A", "B"};\n'
+    'const char* const scorch_interface_extent_index_names[] = {"i", "k", "j"};\n'
+    "const int32_t scorch_interface_extent_bindings[] = "
+    "{0, 0, 0, 0, 1, 0, 1, 0, 1, 1, 2, 1, 2, 1, 1, 2, 2, 0};\n"
     "}  // namespace\n"
     "SCORCH_KERNEL_EXPORT const ScorchKernelInterface scorch_kernel_interface = {\n"
     "    SCORCH_KERNEL_ABI_VERSION,\n"
@@ -209,19 +210,19 @@ _CURRENT_RESULT = (
     "    2,\n"
     "    scorch_interface_result_level_types,\n"
     "    scorch_interface_result_level_kinds,\n"
-    "    2,\n"
-    "    scorch_interface_result_shape,\n"
+    "    0,\n"
+    "    nullptr,\n"
     "    2,\n"
     "    scorch_interface_inputs,\n"
     "    0,\n"
     "    nullptr,\n"
     "    0,\n"
-    "    0,\n"
-    "    nullptr,\n"
-    "    0,\n"
-    "    nullptr,\n"
-    "    0,\n"
-    "    nullptr,\n"
+    "    3,\n"
+    "    scorch_interface_extent_argument_names,\n"
+    "    3,\n"
+    "    scorch_interface_extent_index_names,\n"
+    "    18,\n"
+    "    scorch_interface_extent_bindings,\n"
     "};\n"
     "SCORCH_KERNEL_EXPORT int32_t scorch_kernel_run(const ScorchKernelCall* call) noexcept {\n"
     "  return scorch_kernel::run<&evaluate>(call);\n"
@@ -237,10 +238,11 @@ _ABI_REWRITES = (
 )
 # f718fa51... with 0038's result check alone; 5302541f... with 0038c's check as well;
 # 1b6800d8... with row 15b's team too; 96ff9de2... with the kernel library's boundary;
-# this one with the kernel-runtime helpers and result array type named from the global
-# namespace and scorch_native::span for std::span (C++17).
+# 7f7fd5cf... with the kernel-runtime helpers and result array type named from the global
+# namespace and scorch_native::span for std::span (C++17); this one with no extents
+# compiled into the interface table and every bound index's extents compared at the entry.
 _CURRENT_SPGEMM_SHA256 = (
-    "7f7fd5cf3af3b4ef0438e75e7170410f0d959661c6d380803374d865be0fc327"
+    "6422b036bfa8d2ddb33a2611bb82c34b3acaaaf807f9ca2058e80aae183fbbb0"
 )
 
 

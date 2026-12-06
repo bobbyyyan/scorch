@@ -250,8 +250,8 @@ The `fmt` argument accepts a format string like `"ss"`, a list like
 :::{note}
 `to_sparse` **always mutates in place and returns `self`** (it has no `in_place`
 flag), whereas `to_dense` defaults to `in_place=False` and returns a fresh STensor.
-Both compile a small C++ kernel on first use, so the first call to a new
-shape/format pays a one-time JIT cost that is then cached.
+Both compile a small C++ kernel on first use, so the first call for a new
+format and dtype pays a one-time JIT cost that is then cached.
 :::
 
 ### `change_mode_order` — transpose / relayout

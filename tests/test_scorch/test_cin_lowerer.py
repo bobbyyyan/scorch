@@ -887,29 +887,30 @@ def test_kernel_abi_arguments_validation_and_function_are_fresh_and_byte_exact()
     )
 
     # The constants each entry check took, now in the interface table scorch_ops
-    # validates the call with: the result's shape and level kinds; each input's value
-    # type, level kinds, mode order and shape; the post-op tensor's name and value type.
+    # validates the call with: the result's level kinds; each input's value type, level
+    # kinds and mode order; the post-op tensor's name and value type.  No extent: the
+    # ABI knows them, and the kernel reads them from the call.
     first_interface = abi.interface()
     second_interface = abi.interface()
     assert first_interface == llir.KernelInterface(
         function_name="evaluate",
         result_level_types=(0, 0),
         result_level_kinds=(0, 0),
-        result_shape=(5, 3),
+        result_shape=(),
         inputs=(
             llir.KernelTensorInterface(
                 name="Left",
                 dtype="SCORCH_KERNEL_FLOAT64",
                 level_kinds=(0, 1),
                 mode_order=(1, 0),
-                shape=(3, 5),
+                shape=(),
             ),
             llir.KernelTensorInterface(
                 name="Mask",
                 dtype="SCORCH_KERNEL_FLOAT32",
                 level_kinds=(2, 2),
                 mode_order=(0, 1),
-                shape=(5, 3),
+                shape=(),
             ),
         ),
         extra_names=("bias_values",),
@@ -1041,7 +1042,7 @@ def test_kernel_abi_interface_is_structured_frozen_and_byte_exact() -> None:
         assert type(field) is tuple
         assert all(type(value) is int for value in field)
     assert (first.result_level_types, first.result_level_kinds) == ((0, 0), (0, 0))
-    assert first.result_shape == (5, 3)
+    assert first.result_shape == ()
     assert type(first.inputs) is tuple
     left, mask = first.inputs
     assert type(left) is llir.KernelTensorInterface
@@ -1051,19 +1052,19 @@ def test_kernel_abi_interface_is_structured_frozen_and_byte_exact() -> None:
         "SCORCH_KERNEL_FLOAT64",
         (0, 1),
         (1, 0),
-        (3, 5),
+        (),
     )
     assert (mask.name, mask.dtype, mask.level_kinds, mask.mode_order, mask.shape) == (
         "Mask",
         "SCORCH_KERNEL_FLOAT32",
         (2, 2),
         (0, 1),
-        (5, 3),
+        (),
     )
     # Each post-op tensor must hold a value per result cell (result_shape's product).
     assert first.extra_names == ("bias_values", "scale_values")
     assert first.extra_dtype == "SCORCH_KERNEL_FLOAT64"
-    # Every extent is compiled in, so no index's extents are compared at the call.
+    # No extent is compiled in, and this ABI binds no index, so the call compares none.
     assert first.extent_argument_names == first.extent_index_names == ()
     assert first.extent_bindings == ()
 
@@ -1081,18 +1082,15 @@ def test_kernel_abi_interface_is_structured_frozen_and_byte_exact() -> None:
         "namespace {",
         "const int32_t scorch_interface_input0_level_kinds[] = {0, 1};",
         "const int32_t scorch_interface_input0_mode_order[] = {1, 0};",
-        "const int64_t scorch_interface_input0_shape[] = {3, 5};",
         "const int32_t scorch_interface_input1_level_kinds[] = {2, 2};",
         "const int32_t scorch_interface_input1_mode_order[] = {0, 1};",
-        "const int64_t scorch_interface_input1_shape[] = {5, 3};",
         "const int32_t scorch_interface_result_level_types[] = {0, 0};",
         "const int32_t scorch_interface_result_level_kinds[] = {0, 0};",
-        "const int64_t scorch_interface_result_shape[] = {5, 3};",
         "const ScorchKernelTensorInterface scorch_interface_inputs[] = "
         '{{"Left", SCORCH_KERNEL_FLOAT64, 2, scorch_interface_input0_level_kinds, '
-        "scorch_interface_input0_mode_order, 2, scorch_interface_input0_shape}, "
+        "scorch_interface_input0_mode_order, 0, nullptr}, "
         '{"Mask", SCORCH_KERNEL_FLOAT32, 2, scorch_interface_input1_level_kinds, '
-        "scorch_interface_input1_mode_order, 2, scorch_interface_input1_shape}};",
+        "scorch_interface_input1_mode_order, 0, nullptr}};",
         "const char* const scorch_interface_extra_names[] = "
         '{"bias_values", "scale_values"};',
         "}  // namespace",
@@ -1102,8 +1100,8 @@ def test_kernel_abi_interface_is_structured_frozen_and_byte_exact() -> None:
         "    2,",
         "    scorch_interface_result_level_types,",
         "    scorch_interface_result_level_kinds,",
-        "    2,",
-        "    scorch_interface_result_shape,",
+        "    0,",
+        "    nullptr,",
         "    2,",
         "    scorch_interface_inputs,",
         "    2,",

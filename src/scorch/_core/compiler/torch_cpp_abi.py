@@ -581,6 +581,10 @@ class KernelTensorABI:
     name: str
     level_types: Tuple[LevelType, ...]
     mode_order: Tuple[int, ...]
+    #: The extents the lowering knows, empty when it knows none.  The ABI refuses known
+    #: extents no kernel could address, and never writes them into the kernel: the
+    #: interface table (:meth:`interface`) leaves them out (see
+    #: ``TorchCppKernelABI.interface``).
     shape: Tuple[int, ...]
     dtype: torch.dtype
 
@@ -737,14 +741,15 @@ class KernelTensorABI:
         )
 
     def interface(self) -> llir.KernelTensorInterface:
-        """This input in the kernel's interface table (csrc/kernel_abi.h)."""
+        """This input in the kernel's interface table (csrc/kernel_abi.h), with no
+        extents compiled in (``TorchCppKernelABI.interface`` says why)."""
 
         return llir.KernelTensorInterface(
             name=self.name,
             dtype=_KERNEL_DTYPE_NAME[self.dtype],
             level_kinds=self._level_kind_codes(),
             mode_order=self.mode_order,
-            shape=self.shape,
+            shape=(),
         )
 
 
@@ -792,6 +797,9 @@ def index_extent_bindings(
 class TorchCppKernelABI:
     """Own one frozen public ``evaluate`` signature and input ABI contract."""
 
+    #: The result's extents the lowering knows, empty when it knows none; as for
+    #: ``KernelTensorABI.shape``, refused at construction when no kernel could address
+    #: them and never compiled into the kernel.
     result_shape: Tuple[int, ...]
     result_level_types: Tuple[LevelType, ...]
     input_tensors: Tuple[KernelTensorABI, ...]
@@ -810,8 +818,9 @@ class TorchCppKernelABI:
     #: ``argument`` 0 for the result and ``k`` for the k-th input, ``level`` a physical
     #: level (shape arguments are in physical level order), an index's triples together and
     #: the indices in order (:func:`index_extent_bindings`).  The extents of an index's
-    #: dimensions must agree: refused at construction where every one is known
-    #: (:meth:`_refuse_disagreeing_extents`), and at the kernel's entry otherwise.
+    #: dimensions must agree: refused at construction where two known ones differ
+    #: (:meth:`_refuse_disagreeing_extents`), and compared at the kernel's entry on every
+    #: call, since no extent is compiled in.
     index_names: Tuple[str, ...] = ()
     index_bindings: Tuple[Tuple[int, int, int], ...] = ()
 
@@ -967,8 +976,8 @@ class TorchCppKernelABI:
     def _refuse_disagreeing_extents(self) -> None:
         """Refuse two known extents of one index that differ, before a kernel is built.
 
-        At construction, as for :meth:`_refuse_unaddressable_shapes`: a kernel compiled for
-        known shapes would be built only for its entry check to refuse every call.
+        At construction, as for :meth:`_refuse_unaddressable_shapes`: a kernel built for
+        these shapes would be built only for its entry check to refuse the call.
         """
 
         for index, group in enumerate(self._index_groups()):
@@ -985,17 +994,6 @@ class TorchCppKernelABI:
                         f"extent {first[2]} in {first[0]} (level {first[1]}) and "
                         f"{shape[level]} in {name} (level {level})"
                     )
-
-    def _entry_checked_bindings(self) -> Tuple[Tuple[int, int, int], ...]:
-        """The bindings of the indices one of whose extents is not known: the ones the
-        kernel's entry must compare (every known one was compared at construction)."""
-
-        groups = self._index_groups()
-        return tuple(
-            (index, argument, level)
-            for index, argument, level in self.index_bindings
-            if any(not self._argument(other)[2] for other, _ in groups[index])
-        )
 
     def _validate(self) -> None:
         if type(self.function_name) is not str or not self.function_name.isidentifier():
@@ -1181,12 +1179,21 @@ class TorchCppKernelABI:
 
     def interface(self) -> llir.KernelInterface:
         """The kernel's interface table: the constants scorch_ops validates a call with, in
-        the order and with the messages the kernel's own entry checks had."""
+        the order and with the messages the kernel's own entry checks had.
+
+        No extent is compiled in, known or not.  The body reads every extent from the
+        call, so a table holding them was the only part of the kernel's text that changed
+        with the shape, and the on-disk cache is keyed by a hash of that text: each new
+        shape compiled a new kernel that differed only in those numbers.  The entry instead
+        holds each argument to its rank and the 32-bit position bound (``checked_shape``,
+        ``check_result_positions``) and, on every call, compares the extents of every
+        index bound to two or more argument dimensions.  Known extents still steer choices
+        the lowering makes (the scheduler's cost model, how a conversion sizes its position
+        arrays), so two shapes share a kernel when their lowering gives the same text.
+        """
 
         self._validate()
-        bindings = self._entry_checked_bindings()
-        indices = sorted({index for index, _, _ in bindings})
-        renumbered = {index: position for position, index in enumerate(indices)}
+        bindings = self.index_bindings
         extra_dtype = (
             _KERNEL_DTYPE_NAME[self.extra_tensor_dtype]
             if self.extra_tensor_names and self.extra_tensor_dtype is not None
@@ -1206,24 +1213,19 @@ class TorchCppKernelABI:
             # which dense blocks the body bounds itself (csrc/native_abi.h,
             # check_result_positions).
             result_level_kinds=self._result_level_kinds(),
-            result_shape=self.result_shape,
+            result_shape=(),
             inputs=tuple(tensor.interface() for tensor in self.input_tensors),
             # Read at the result's cell: each must hold that many values.
             extra_names=tuple(f"{name}_values" for name in self.extra_tensor_names),
             extra_dtype=extra_dtype,
-            # The comparison of the extents the indices are bound to, when an extent
-            # was unknown at construction (each known one was compared then).
+            # The comparison of the extents the indices are bound to.
             extent_argument_names=(
                 ("result", *(tensor.name for tensor in self.input_tensors))
                 if bindings
                 else ()
             ),
-            extent_index_names=tuple(self.index_names[index] for index in indices),
-            extent_bindings=tuple(
-                part
-                for index, argument, level in bindings
-                for part in (renumbered[index], argument, level)
-            ),
+            extent_index_names=self.index_names,
+            extent_bindings=tuple(part for binding in bindings for part in binding),
         )
 
     def emit_input_prologue(self) -> List[llir.Stmt]:
