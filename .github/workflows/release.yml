@@ -1,13 +1,13 @@
 name: release
 
-# Publishes Scorch to PyPI, as the scorch-sparse distribution, when a tag v<version> is
+# Publishes Scorch to PyPI, as the scorchpy distribution, when a tag v<version> is
 # pushed. The tag must match scorch.__version__ (src/scorch/__init__.py). The packaging
 # workflow builds the distributions, with the README's links pointed at the tag, and
 # installs each one cleanly before anything is uploaded.
 #
 # Publishing uses PyPI's trusted publishing (OpenID Connect): no API token is stored.
 # PyPI must list this repository, this workflow file and the environment "pypi" as a
-# trusted publisher of scorch-sparse.
+# trusted publisher of scorchpy.
 
 on:
   push:
@@ -50,7 +50,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/project/scorch-sparse/
+      url: https://pypi.org/project/scorchpy/
     permissions:
       id-token: write
     steps:

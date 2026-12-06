@@ -8,7 +8,7 @@ build-backend = "setuptools.build_meta"
 [project]
 # "scorch" on PyPI is an unrelated project, so the distribution has its own name; the
 # package it installs is still imported as `scorch`.
-name = "scorch-sparse"
+name = "scorchpy"
 dynamic = ["version"]
 description = "A sparse tensor compiler for PyTorch"
 readme = "README.md"

@@ -1,7 +1,7 @@
 # Installation
 
 Scorch is a CPU sparse-tensor library for PyTorch. It is installed from PyPI as
-`scorch-sparse` and imported as `scorch`. This page covers the prerequisites, the
+`scorchpy` and imported as `scorch`. This page covers the prerequisites, the
 install itself, what the first import compiles and where it keeps the result, the
 install from a clone for development, and how to verify the result.
 
@@ -35,16 +35,16 @@ Upgrade with `pip install --upgrade torch`.
 ## Install
 
 ```console
-$ pip install scorch-sparse
+$ pip install scorchpy
 ```
 
 or, in a [uv](https://docs.astral.sh/uv/) project,
 
 ```console
-$ uv add scorch-sparse
+$ uv add scorchpy
 ```
 
-The distribution is named `scorch-sparse` because `scorch` on PyPI is another
+The distribution is named `scorchpy` because `scorch` on PyPI is another
 project; the package it installs is still `import scorch`. pip installs PyTorch
 if it is not installed yet. On Linux, PyPI's PyTorch includes CUDA libraries that
 Scorch does not use. To get the smaller CPU-only build, install PyTorch first from
@@ -52,11 +52,11 @@ its CPU index, or let uv choose it:
 
 ```console
 $ pip install torch --index-url https://download.pytorch.org/whl/cpu
-$ pip install scorch-sparse
+$ pip install scorchpy
 ```
 
 ```console
-$ uv pip install scorch-sparse --torch-backend cpu
+$ uv pip install scorchpy --torch-backend cpu
 ```
 
 To install the latest commit from GitHub instead of a release:

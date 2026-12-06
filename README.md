@@ -64,10 +64,10 @@ Y = scorch.einsum("ij,jk->ik", A, X, format="dd")    # first call compiles a DCS
 ## Installation
 
 ```bash
-pip install scorch-sparse          # in a uv project: uv add scorch-sparse
+pip install scorchpy    # in a uv project: uv add scorchpy
 ```
 
-The distribution is named `scorch-sparse`, because `scorch` on PyPI is another
+The distribution is named `scorchpy`, because `scorch` on PyPI is another
 project; the package it installs is imported as `scorch`. To install the latest
 commit instead, run `pip install git+https://github.com/bobbyyyan/scorch`.
 
