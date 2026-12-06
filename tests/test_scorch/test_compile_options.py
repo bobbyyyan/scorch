@@ -784,7 +784,9 @@ def test_default_explicit_options_preserve_csr_dense_generated_cpp_anchor() -> N
     # of its interface is undefined as a macro around it (push_macro, #undef and
     # pop_macro lines, codegen._macro_guarded), which change no machine code: without
     # those lines, and with the declarator's brace back on its line, the text is the
-    # 4009 one.
+    # 4009 one. 8786 (4036 without the macro lines) with the result's dtype in the
+    # interface table, one line after the function's name; without that line the texts
+    # are the 8759 and 4009 ones, byte for byte.
     _check_the_csr_dense_anchor(cpp)
 
 
@@ -795,13 +797,13 @@ def _check_the_csr_dense_anchor(cpp: str) -> None:
         r'^(?:#pragma (?:push|pop)_macro\("[^"]*"\)|#undef \S+)\n', re.MULTILINE
     )
     kernel = guard.sub("", cpp).replace(")\n{\n", ") {\n", 1)
-    assert len(kernel) == 4009
+    assert len(kernel) == 4036
     assert hashlib.sha256(kernel.encode()).hexdigest() == (
-        "bfa55ef20a6169ab1fe590ff156dd67291ba5db568d4ea0f40bf6f9acee8b784"
+        "fc86f70b764f91f0dfc012ec871f7efff3560362cd0dae432e2134647ad62e0f"
     )
-    assert len(cpp) == 8759
+    assert len(cpp) == 8786
     assert hashlib.sha256(cpp.encode()).hexdigest() == (
-        "179e53842e63b02687f7bd3ac6ee393ea0f7052cfac15042f4086c602a370c42"
+        "3922359917ea9891cce7ea74a1980c860ff5c566ffc5e835285d203d8e2cbefa"
     )
 
 

@@ -306,14 +306,17 @@ def test_tuner_free_k_stack_workspace_is_structured_owned_and_byte_exact() -> No
     # its length and restored after it (#pragma push_macro, #undef, #pragma
     # pop_macro) and its declarator on a line of its own; without those lines the
     # text is the 4564 above, byte for byte.
-    assert len(first_cpp) == 9565
+    # 9592 (4591 without the push_macro and pop_macro lines) with the result's dtype in
+    # the interface table, one line after the function's name; without that line the
+    # texts are the 9565 and 4564 above, byte for byte.
+    assert len(first_cpp) == 9592
     assert hashlib.sha256(first_cpp.encode()).hexdigest() == (
-        "cfcc726613be19b36e85627b32a9ecb61c1d965fd134f368207b3b001bb816a0"
+        "580e594f07a024215976f68423f968f0488dba2a444ac5d1d54258e3931320bc"
     )
     code = without_push_pop_macro(first_cpp)
-    assert len(code) == 4564
+    assert len(code) == 4591
     assert hashlib.sha256(code.encode()).hexdigest() == (
-        "71268fb98359475e675ff884176cca2e3278baf6f8b0bdaf37693f18942ddbf9"
+        "94cee2614af612505616f106027c51fa8216b16e61f95e9d3b2a82470153368d"
     )
 
     assert ownership_state(statement) == original_state
