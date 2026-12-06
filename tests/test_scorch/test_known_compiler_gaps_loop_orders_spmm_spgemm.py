@@ -28,7 +28,12 @@ from scorch._core.compiler.scheduler import Scheduler
 
 @contextlib.contextmanager
 def _force_loop_order(loop_order_names):
-    original_select_loop_order = Scheduler.select_loop_order
+    # Read the class's own staticmethod object, not the function the attribute lookup
+    # returns: restoring the bare function would leave Scheduler with a plain
+    # function in its place, which an instance call binds to the instance, and which
+    # tools/tune_scheduler.py refuses ("is not a static method") for every later test
+    # in the same process.
+    original_select_loop_order = Scheduler.__dict__["select_loop_order"]
 
     def _forced_select_loop_order(
         cin,
@@ -51,6 +56,16 @@ def _force_loop_order(loop_order_names):
         yield
     finally:
         Scheduler.select_loop_order = original_select_loop_order
+
+
+def test_forcing_a_loop_order_puts_back_the_static_method():
+    """After the block, Scheduler holds the same staticmethod object it held before,
+    so the tests that run later in the same process see the class unchanged."""
+
+    before = Scheduler.__dict__["select_loop_order"]
+    with _force_loop_order(("i", "j", "k")):
+        assert Scheduler.__dict__["select_loop_order"] is not before
+    assert Scheduler.__dict__["select_loop_order"] is before
 
 
 def _make_sparse_matrix(n: int, keep_prob: float, seed: int) -> torch.Tensor:
