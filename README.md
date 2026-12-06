@@ -283,6 +283,7 @@ paper's version of Scorch.
 | [Kernels](examples/kernels/README.md) | SpMV, SpMM, SpGEMM and SDDMM on SuiteSparse matrices |
 | [Graph convolutional network](examples/gcn/README.md) | Node classification with the GCN of Kipf and Welling, trained on Scorch, on Cora, CiteSeer, PubMed, ogbn-arxiv, Reddit and ogbn-products |
 | [Sparse autoencoder](examples/sparse_autoencoder/README.md) | OpenAI's TopK sparse autoencoders for GPT-2 small, with the decoder computed by Scorch |
+| [Pruned autoencoder](examples/pruned_autoencoder/README.md) | Image autoencoders pruned to 50–99% sparse weights by gradual magnitude pruning, run on Scorch |
 | [Sparse attention](examples/sparse_attention/README.md) | A Longformer or BigBird encoder trained on Scorch on the Long Range Arena text task (IMDB reviews as bytes) |
 
 The benchmark harnesses for these workloads are in [`bench/`](bench);

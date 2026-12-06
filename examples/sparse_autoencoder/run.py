@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import statistics
 import time
+import warnings
 
 import torch
 import torch.nn.functional as F
@@ -21,6 +22,9 @@ import torch.nn.functional as F
 import scorch
 from data import FAMILIES, gpt2_activations, load_sae_state
 from model import TopKSAE, normalized_mse
+
+# Every product here uses CSR tensors; PyTorch warns once that they are in beta.
+warnings.filterwarnings("ignore", message="Sparse CSR tensor support is in beta state")
 
 
 def median_time(fn, repeats: int = 20) -> float:
