@@ -31,10 +31,11 @@ From the repository root:
 
 ```shell
 pip install -r bench/workloads/requirements.txt
-pip install --no-build-isolation torch-sparse
+pip install --no-build-isolation torch-scatter torch-sparse
 ```
 
-`torch-sparse`, which the PyG arms use, builds against the installed PyTorch;
+`torch-sparse`, which the PyG arms use, and `torch-scatter`, which it imports, build
+against the installed PyTorch;
 [PyG's installation page](https://pytorch-geometric.readthedocs.io/en/latest/install/installation.html)
 lists prebuilt wheels. Without it the PyG arms are recorded as unsupported.
 

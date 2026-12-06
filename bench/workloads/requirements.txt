@@ -1,8 +1,9 @@
 # Packages the workload benchmarks import beyond Scorch and PyTorch. From the
 # repository root:
 #   pip install -r bench/workloads/requirements.txt
-#   pip install --no-build-isolation torch-sparse
-# torch-sparse (the PyG arms' SparseTensor) has source distributions only on PyPI and
-# builds against the installed PyTorch; PyG's installation page lists prebuilt wheels.
+#   pip install --no-build-isolation torch-scatter torch-sparse
+# torch-sparse (the PyG arms' SparseTensor) and torch-scatter, which it imports, have
+# source distributions only on PyPI and build against the installed PyTorch; PyG's
+# installation page lists prebuilt wheels.
 -r ../../examples/requirements.txt
 matplotlib>=3.7         # report.py figures

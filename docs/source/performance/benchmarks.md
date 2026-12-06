@@ -20,12 +20,14 @@ numbers for your machine, run the benchmarks below on it.
 Run the benchmarks from the repository root, with Scorch installed:
 
 ```bash
-pip install -r bench/workloads/requirements.txt  # datasets, PyG, matplotlib
-pip install --no-build-isolation torch-sparse    # PyG's SparseTensor
+pip install -r bench/workloads/requirements.txt
+pip install --no-build-isolation torch-scatter torch-sparse
 ```
 
-`torch-sparse` builds against the installed PyTorch; without it the PyG arms are
-recorded as unsupported and the other arms run. Datasets download on first use into
+The first line installs the datasets' packages, PyG, and matplotlib for `report.py`'s
+figures. `torch-sparse`, PyG's `SparseTensor`, and `torch-scatter`, which it imports,
+build against the installed PyTorch; without them the PyG arms are recorded as
+unsupported and the other arms run. Datasets download on first use into
 `$SCORCH_DATA_DIR` (by default `~/.cache/scorch/data`); `--data-dir` overrides it.
 
 ## How a benchmark measures
