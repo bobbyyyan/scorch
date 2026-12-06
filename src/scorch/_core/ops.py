@@ -3069,11 +3069,18 @@ def _blocked_stensor(x: Any) -> bool:
 
 
 def _blocked_request(kwargs: Dict[str, Any]) -> bool:
-    """Whether the keywords ask for a blocked result format."""
-    requested = kwargs.get("format", kwargs.get("output_format"))
+    """Whether the keywords ask for a blocked result format. Read on every call with
+    keywords: a letter string or a format without a level map answers at once."""
+    requested = kwargs.get("format")
     if requested is None:
+        requested = kwargs.get("output_format")
+        if requested is None:
+            return False
+    if type(requested) is str and "->" not in requested:
         return False
     try:
+        if type(requested) is TensorFormat and requested._level_map is None:
+            return False
         return parse_format(requested).is_blocked
     except Exception:
         # Refused where the entry reads it, with the entry's own code.
@@ -3485,7 +3492,19 @@ def matmul(
     # carries its tracer, which can record this exact call without descending
     # into the eager dispatch below, autograd.py's included.
     proxy = a if isinstance(a, Proxy) else b if isinstance(b, Proxy) else None
-    if proxy is None and (_blocked_stensor(a) or _blocked_stensor(b)):
+    # _blocked_stensor written out for the exact class: every STensor product reads it.
+    if proxy is None and (
+        (
+            a._metadata.layout.format._level_map is not None
+            if type(a) is STensor
+            else _blocked_stensor(a)
+        )
+        or (
+            b._metadata.layout.format._level_map is not None
+            if type(b) is STensor
+            else _blocked_stensor(b)
+        )
+    ):
         return _blocked_entry(
             matmul,
             (a, b),

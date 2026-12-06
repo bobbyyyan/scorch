@@ -297,7 +297,9 @@ class TensorLayout(_TensorLayoutFields):
         tensor_format = owned_format(parse_format(format))
         rank = len(logical_shape)
         permutation = _normalize_permutation(permutation, rank)
-        level_map = tensor_format.level_map
+        # The field itself: ``owned_format`` returned an exact TensorFormat, and a
+        # format without blocks pays this one read.
+        level_map = tensor_format._level_map
         if level_map is not None and not level_map.is_blocked:
             # One layout has one form: a map that only permutes the modes is stored as
             # the letters and the permutation (``_split_permutation_map``).
@@ -332,10 +334,14 @@ class TensorLayout(_TensorLayoutFields):
                 "logical_shape and physical_shape must have the same rank",
                 code="physical_shape_mismatch",
             )
-        if tensor_format.dimension_count != rank:
+        dimensions = (
+            len(tensor_format._level_formats)
+            if level_map is None
+            else level_map.dimension_count
+        )
+        if dimensions != rank:
             raise TensorLayoutError(
-                f"format rank {tensor_format.dimension_count} does not match shape "
-                f"rank {rank}",
+                f"format rank {dimensions} does not match shape rank {rank}",
                 code="format_rank_mismatch",
             )
         if level_map is not None and 0 not in logical_shape:
@@ -406,9 +412,16 @@ class TensorLayout(_TensorLayoutFields):
         index_dtype: torch.dtype = torch.int32,
     ) -> "TensorLayout":
         logical = _normalize_shape(logical_shape, "logical_shape")
-        parsed, permutation = _split_permutation_map(
-            parse_format(tensor_format), permutation
-        )
+        parsed = parse_format(tensor_format)
+        try:
+            # One read tells a format without a level map (every format but a blocked
+            # one) from the rest; a format never constructed has no field to read, and
+            # the constructor refuses it with its code.
+            plain = type(parsed) is TensorFormat and parsed._level_map is None
+        except AttributeError:
+            plain = False
+        if not plain:
+            parsed, permutation = _split_permutation_map(parsed, permutation)
         order = _normalize_permutation(permutation, len(logical))
         physical = tuple(logical[mode] for mode in order)
         return cls(logical, physical, parsed, order, index_dtype)
@@ -446,9 +459,16 @@ class TensorLayout(_TensorLayoutFields):
             return cached
 
         physical = _normalize_shape(physical_shape, "physical_shape")
-        parsed, permutation = _split_permutation_map(
-            parse_format(tensor_format), permutation
-        )
+        parsed = parse_format(tensor_format)
+        try:
+            # One read tells a format without a level map (every format but a blocked
+            # one) from the rest; a format never constructed has no field to read, and
+            # the constructor refuses it with its code.
+            plain = type(parsed) is TensorFormat and parsed._level_map is None
+        except AttributeError:
+            plain = False
+        if not plain:
+            parsed, permutation = _split_permutation_map(parsed, permutation)
         order = _normalize_permutation(permutation, len(physical))
         logical = [0] * len(physical)
         for physical_mode, logical_mode in enumerate(order):

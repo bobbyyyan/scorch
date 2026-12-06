@@ -328,8 +328,16 @@ def _index_components(
     # ``TensorLayout`` already owns the format it hands over.
     tensor_format = owned_format(parse_format(tensor_format))
     normalized = _normalize_mode_indices(mode_indices, tensor_format, copy)
+    # A blocked format has more levels than dimensions; the mode order permutes the
+    # dimensions. Read from the exact format's fields: every construction comes here.
+    level_map = tensor_format._level_map
+    dimensions = (
+        len(tensor_format._level_formats)
+        if level_map is None
+        else level_map.dimension_count
+    )
     if mode_order is None:
-        order = tuple(range(tensor_format.dimension_count))
+        order = tuple(range(dimensions))
     else:
         if isinstance(mode_order, (str, bytes)) or not isinstance(mode_order, Sequence):
             raise TensorTypeError(
@@ -345,9 +353,6 @@ def _index_components(
                 "mode_order entries must be integers", code="mode_order_type_invalid"
             )
         order = tuple(int.__int__(mode) for mode in supplied_order)
-    # A blocked format has more levels than dimensions; the mode order permutes the
-    # dimensions.
-    dimensions = tensor_format.dimension_count
     if len(order) != dimensions or sorted(order) != list(range(dimensions)):
         raise TensorIndexError(
             f"mode_order must be a permutation of range({dimensions})",
