@@ -103,3 +103,38 @@ def test_kipf_weight_decay_applies_to_the_first_layer_only():
     assert len(groups[0]["params"]) + len(groups[1]["params"]) == len(
         list(model.parameters())
     )
+
+
+def test_ogb_download_does_not_ask_on_stdin(monkeypatch, tmp_path):
+    """OGB asks on stdin before downloading ogbn-products (1.38 GB). load_graph answers
+    for the caller, so a run without a terminal does not stop, and it puts OGB's
+    function back afterwards."""
+    pytest.importorskip("ogb")
+    import ogb.nodeproppred as nodeproppred
+    import ogb.nodeproppred.dataset_pyg as dataset_pyg
+
+    class Stop(Exception):
+        pass
+
+    answers = []
+
+    class Dataset:
+        def __init__(self, name, root):
+            # The real class calls this module function before it downloads.
+            answers.append(dataset_pyg.decide_download("https://example.invalid/x"))
+            raise Stop
+
+    def asks(url):
+        # OGB's decide_download, without the request for the file's size.
+        return input("This will download 1.38GB. Will you proceed? (y/N)\n") == "y"
+
+    def no_terminal(prompt=""):
+        raise EOFError("no terminal")
+
+    monkeypatch.setattr(nodeproppred, "PygNodePropPredDataset", Dataset)
+    monkeypatch.setattr(dataset_pyg, "decide_download", asks)
+    monkeypatch.setattr("builtins.input", no_terminal)
+    with pytest.raises(Stop):
+        data_mod.load_graph("ogbn-products", root=tmp_path)
+    assert answers == [True]
+    assert dataset_pyg.decide_download is asks

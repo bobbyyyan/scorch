@@ -22,6 +22,7 @@ reference GCN does.
 
 from __future__ import annotations
 
+import contextlib
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -116,6 +117,24 @@ def _allow_pyg_pickles() -> None:
         pass
 
 
+@contextlib.contextmanager
+def _no_ogb_download_question():
+    # OGB asks on stdin before a download larger than 1 GB (ogbn-products is 1.38 GB).
+    # The caller already chose the dataset by name, and without a terminal (nohup,
+    # Slurm, CI) the question ends the run with EOFError, so answer yes for it.
+    import ogb.nodeproppred.dataset_pyg as dataset_pyg
+
+    ask = getattr(dataset_pyg, "decide_download", None)
+    if ask is None:
+        yield
+        return
+    dataset_pyg.decide_download = lambda url: True
+    try:
+        yield
+    finally:
+        dataset_pyg.decide_download = ask
+
+
 def load_graph(name: str, root: Optional[Path] = None) -> Graph:
     """Load one of ``DATASETS``, downloading it into ``root`` the first time."""
     root = Path(root) if root is not None else default_root()
@@ -140,7 +159,8 @@ def load_graph(name: str, root: Optional[Path] = None) -> Graph:
         _allow_pyg_pickles()
         from ogb.nodeproppred import PygNodePropPredDataset
 
-        ds = PygNodePropPredDataset(name=name, root=str(root / name))
+        with _no_ogb_download_question():
+            ds = PygNodePropPredDataset(name=name, root=str(root / name))
         d = ds[0]
         masks = _masks(d.num_nodes, ds.get_idx_split())
         y, num_classes = d.y.view(-1), ds.num_classes
