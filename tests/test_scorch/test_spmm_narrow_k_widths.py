@@ -23,9 +23,12 @@ AVX2, because that is where multi-strip rows live -- and the float64 arm reaches
 at k = 32, a value a first version of the hoisted switch could not express: it wrote
 NV-1 vectors and left the last lanes of every row unwritten, silently.
 
-These run on any build; the masked-versus-unmasked timing comparison needs the
-instrumented build and lives in bench/bench_spmm_narrowk_mask.py, and the
-NEON-versus-workspace comparison in bench/bench_spmm_neon_regkernel.py.
+These run on any build and check results only. The speed of the two choices they
+cover was measured in one binary built with SCORCH_BUILD_TUNE_HOOKS=1, whose hooks
+switch between the variants per call: the unmasked last vector at multiples of 8
+against the masked one, and the NEON register kernel against the workspace loop it
+replaced (geometric mean 1.37x over 447 readings on an Apple M5, k from 4 to 128,
+none below 1.0).
 """
 
 import pytest

@@ -285,8 +285,7 @@ def test_a_drop_in_spmm_verdict_does_not_route_the_fused_call():
 def test_a_fused_call_first_does_not_decide_for_the_unfused_path():
     """The other ordering, which nothing exercised.
 
-    A benchmark that runs its unfused arm first (bench_gcn's FRAMEWORK_ORDER does)
-    populates the drop-in-SpMM verdict, and the fused arm then reads a memo entry that
+    A benchmark that runs its unfused arm first populates the drop-in-SpMM verdict, and the fused arm then reads a memo entry that
     was measured correctly -- so the leak only shows up in the order nobody ran. Here
     the fused call goes first: it must write only its own entry, and the `matmul` that
     follows must measure and record its own rather than inherit one from a comparison

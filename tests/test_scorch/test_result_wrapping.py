@@ -21,7 +21,8 @@ both directions, including that it really is skipped when off -- otherwise the f
 nothing.
 
 Together they are worth 1.04-1.15x of a whole sparse-result `einsum` on both hosts, with
-the walk the larger half. See `bench/bench_index_validation.py --what adopt`.
+the walk the larger half (measured with the two arms and an A/A copy interleaved in
+one process).
 """
 
 from types import SimpleNamespace

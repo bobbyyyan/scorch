@@ -330,7 +330,7 @@ def _scipy_to_torch_coo(csr):
 def _to_scorch_csr(csr, name):
     """scipy CSR -> scorch STensor in "ds" (DENSE, COMPRESSED = CSR) format,
     built directly from the sparse arrays (no dense n x n intermediate — real
-    matrices can be 100k-dim). Mirrors bench/_utils.to_scorch_csr."""
+    matrices can be 100k-dim)."""
     import numpy as np
     import torch
     from scorch import STensor

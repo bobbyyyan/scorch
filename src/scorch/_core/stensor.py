@@ -319,7 +319,7 @@ def _wrap_generated_result(
     output microseconds ago -- and Scorch already treats the result's *values* exactly
     that way, sharing them through ``detach`` rather than cloning. Adopting and skipping
     the walk are together worth 1.04-1.15x of a whole sparse-result ``einsum`` on both
-    hosts (``bench/bench_index_validation.py --what adopt``, three arms in one process).
+    hosts (measured with the two arms and an A/A copy interleaved in one process).
 
     Adopting is only sound where the kernel's output index arrays do not alias an
     *input's*. Sharing index buffers between a result and its operand would be safe only

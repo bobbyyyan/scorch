@@ -1,8 +1,9 @@
 """Adaptive SpMM tiling selector (runtime dispatch for the drop-in CSR SpMM).
 
-Derived + validated offline (bench/tiling_selector.py + bench_tiling_autotuner.py)
-on an Intel Core i9-14900K (probe geomean 1.000 / 25 cells) and an Apple M5 Max (0.999 /
-20 cells). This is the production wiring: it routes scorch.matmul's prebuilt CSR@dense
+Derived and validated offline by timing every candidate kernel and width on 25 cells
+on an Intel Core i9-14900K and 20 on an Apple M5 Max: the probe's pick ran at 1.000 and
+0.999 of the fastest candidate's throughput (geometric mean over cells), the analytic
+cost model's at 0.977 and 0.833. This is the production wiring: it routes scorch.matmul's prebuilt CSR@dense
 path (spmm_csr_float_v2) to a column-panel kernel (spmm_csr_float_tilej) — or, for the
 very-wide-B tail, the width-panel-relaid 3D kernel (spmm_csr_float_tileijk) — ONLY
 on shapes where tiling provably beats v2 (the high-degree, operand-over-LLC thrash
@@ -433,7 +434,7 @@ def _panel_width(N: int, C: int) -> int:
 
 def _ijk_params(N: int, M: int, J: int, C: int) -> Tuple[int, int]:
     """Free-dim strip width Nc and contraction-panel width Jc for tile-ijk, from
-    the validated cost model (bench_tiling_autotuner.model_costs). Nc is bounded so
+    the byte cost model the selector's rules were derived with. Nc is bounded so
     the cache-resident output panel Cp (M*Nc bytes) plus a B column-panel both fit
     the LLC; Jc then sizes the B panel to ~C. Nc is rounded down to a multiple of 16
     (SIMD width), floored at 16, and capped at N."""
@@ -1126,8 +1127,8 @@ def clear_autotune_cache() -> None:
 def _ijk_beats_tilej_bytes(N, M, J, nnz, Jc_tj, Nc, C):
     """Analytic-level tiebreak (no probe): predicted DRAM bytes for tile-ijk (INCLUDING
     the one-shot O(J*N) relayout: read B + write the relaid strips) vs tile-j (which
-    re-streams C P=ceil(J/Jc) times, so ~N^2). Mirrors bench_tiling_autotuner
-    .model_costs; used only when the probe is disabled."""
+    re-streams C P=ceil(J/Jc) times, so ~N^2), by the byte model the selector's rules
+    were derived with; used by the analytic level, which does not probe."""
     BN = 4.0 * N
     Cwr = M * BN
     A = 8.0 * nnz
