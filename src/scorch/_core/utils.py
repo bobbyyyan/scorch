@@ -7,7 +7,6 @@ import re
 import shlex
 import shutil
 import stat
-import struct
 import subprocess
 import tempfile
 import threading
@@ -35,6 +34,7 @@ from typing import (
 )
 
 import torch
+from . import cxx_runtime
 from .compiler.llir import DataType
 from ..exceptions import (
     EinsumLoopOrderError,
@@ -521,22 +521,12 @@ _KERNEL_EXPORTS_SCRIPT = (
     "  local:\n    *;\n};\n"
 )
 
-# KernelCxxRuntime.STATIC (compile_options.py says why): libstdc++ and libgcc linked into
-# the library, their symbols kept local (--exclude-libs), and the sections nothing reaches
-# dropped (--gc-sections).
-_KERNEL_STATIC_CXX_RUNTIME_LINK_FLAGS = (
-    "-static-libstdc++",
-    "-static-libgcc",
-    "-Wl,--exclude-libs,ALL",
-    "-Wl,--gc-sections",
-)
-# The archives carry their own debug information, which would make every library about
-# 8.9 MB instead of 0.75 MB (gcc 13 on x86-64 Linux, 2026-12-02). The link leaves debug
-# information out (-S) when the kernel's object has none, so then it drops only the
-# archives'. A kernel compiled with -g (by a compiler wrapper such as
-# tests/sanitizers/sanitizer_cxx.sh) keeps all of it, its own lines in main.cpp included,
-# which the build directory keeps.
-_KERNEL_STRIP_DEBUG_FLAG = "-Wl,-S"
+# KernelCxxRuntime.STATIC (compile_options.py says why): the link flags of a static C++
+# runtime, and the flag that leaves debug information out when the kernel's object has
+# none (cxx_runtime.py). A kernel compiled with -g keeps all of it, its own lines in
+# main.cpp included, which the build directory keeps.
+_KERNEL_STATIC_CXX_RUNTIME_LINK_FLAGS = cxx_runtime.STATIC_RUNTIME_LINK_FLAGS
+_KERNEL_STRIP_DEBUG_FLAG = cxx_runtime.STRIP_DEBUG_FLAG
 
 
 def _kernel_link_flags(
@@ -572,55 +562,7 @@ def _kernel_build_recipe(build_options: "KernelBuildOptions") -> Tuple[object, .
     )
 
 
-def _elf_object_has_debug_info(path: str) -> bool:
-    """Whether the ELF file at ``path`` has a DWARF ``.debug_info`` section (or
-    ``.zdebug_info``, the old name of a compressed one), read from its section headers.
-    A file that cannot be read, or is not ELF, has none."""
-
-    try:
-        with open(path, "rb") as file:
-            data = file.read()
-    except OSError:
-        return False
-    if len(data) < 6 or data[:4] != b"\x7fELF" or data[4] not in (1, 2):
-        return False
-    if data[5] not in (1, 2):
-        return False
-    order = "<" if data[5] == 1 else ">"
-    try:
-        if data[4] == 2:  # ELFCLASS64
-            (table,) = struct.unpack_from(order + "Q", data, 0x28)
-            entry_size, count, names_index = struct.unpack_from(
-                order + "HHH", data, 0x3A
-            )
-            header = order + "IIQQQQIIQQ"
-        else:  # ELFCLASS32
-            (table,) = struct.unpack_from(order + "I", data, 0x20)
-            entry_size, count, names_index = struct.unpack_from(
-                order + "HHH", data, 0x2E
-            )
-            header = order + "IIIIIIIIII"
-        if table == 0 or entry_size < struct.calcsize(header):
-            return False
-
-        def section(index: int) -> Tuple[int, ...]:
-            return struct.unpack_from(header, data, table + index * entry_size)
-
-        first = section(0)
-        if count == 0:  # more sections than e_shnum holds: section 0's sh_size
-            count = first[5]
-        if names_index == 0xFFFF:  # SHN_XINDEX: section 0's sh_link
-            names_index = first[6]
-        names_offset, names_size = section(names_index)[4:6]
-        names = data[names_offset : names_offset + names_size]
-        for index in range(count):
-            start = section(index)[0]
-            name = names[start : names.find(b"\0", start)]
-            if name in (b".debug_info", b".zdebug_info"):
-                return True
-    except (struct.error, IndexError):
-        return False
-    return False
+_elf_object_has_debug_info = cxx_runtime.elf_object_has_debug_info
 
 
 def _toolchain_command(build_options: "KernelBuildOptions") -> List[str]:

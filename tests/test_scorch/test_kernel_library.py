@@ -12,7 +12,9 @@ services gave it.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -27,7 +29,7 @@ import torch
 
 import scorch
 import scorch_ops
-from scorch._core import _native
+from scorch._core import _native, cxx_runtime
 
 CSRC = Path(_native.native_source_directory())
 PACKAGE_ROOT = Path(scorch.__file__).resolve().parents[1]
@@ -786,3 +788,172 @@ def test_recording_counts_the_sparse_product_kernels() -> None:
     torch.testing.assert_close(coo_dense, square)
     expected = (factor @ factor.T)[coo_rows.long(), coo_cols.long()] * coo.values()
     torch.testing.assert_close(sampled.storage.value, expected)
+
+
+# --------------------------------------------------------------------------------------
+# The C++ runtime the library holds (cxx_runtime.py)
+
+# A compiler driver for the build to run: it finds the runtime's archives or not, writes
+# what the build asks it to write, and fails the link with the static runtime when
+# $STAND_IN_DRIVER says so. It logs every command it is given, one per line.
+STAND_IN_DRIVER = r"""#!/bin/sh
+printf '%s\n' "$*" >> "$STAND_IN_DRIVER_LOG"
+case "$1" in
+  -print-file-name=*)
+    name="${1#-print-file-name=}"
+    if [ "$STAND_IN_DRIVER" = no_archive ]; then echo "$name"; else
+      : > "$STAND_IN_ARCHIVES/$name"; echo "$STAND_IN_ARCHIVES/$name"; fi
+    exit 0 ;;
+esac
+output=""
+static=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) output="$2"; shift ;;
+    -static-libstdc++) static=1 ;;
+  esac
+  shift
+done
+if [ "$static" = 1 ] && [ "$STAND_IN_DRIVER" = static_fails ]; then
+  echo "cannot link the static runtime"; : > "$output"; exit 1
+fi
+: > "$output"
+"""
+
+
+def _links(log: Path) -> List[List[str]]:
+    return [
+        line.split()
+        for line in log.read_text().splitlines()
+        if "-o " + _native.KERNEL_LIBRARY_FILE in line
+    ]
+
+
+@pytest.mark.parametrize(
+    "driver, linked",
+    [
+        ("static", "static"),
+        ("debug_objects", "static"),
+        ("no_archive", "shared"),
+        ("static_fails", "shared"),
+    ],
+)
+def test_the_build_links_the_cxx_runtime_into_the_library_when_it_can(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, driver: str, linked: str
+) -> None:
+    program = tmp_path / "driver"
+    program.write_text(STAND_IN_DRIVER)
+    program.chmod(0o755)
+    (tmp_path / "archives").mkdir()
+    monkeypatch.setenv("STAND_IN_DRIVER", driver)
+    monkeypatch.setenv("STAND_IN_DRIVER_LOG", str(tmp_path / "commands.txt"))
+    monkeypatch.setenv("STAND_IN_ARCHIVES", str(tmp_path / "archives"))
+    plan = dataclasses.replace(
+        _plan(),
+        compiler=(str(program),),
+        openmp_runtime=None,
+        static_runtime_link_args=cxx_runtime.STATIC_RUNTIME_LINK_FLAGS,
+    )
+    monkeypatch.setattr(_native, "KERNEL_LIBRARY_SOURCES", ("a.cpp", "b.cpp"))
+    monkeypatch.setattr(_native, "KERNEL_LIBRARY_HEADERS", ())
+    # The stand-in's objects are empty files, which hold no debug information.
+    monkeypatch.setattr(
+        cxx_runtime,
+        "elf_object_has_debug_info",
+        lambda path: driver == "debug_objects",
+    )
+    directory = tmp_path / "build"
+    _native.compile_kernel_library(
+        str(directory), [("a.cpp", b""), ("b.cpp", b"")], {"driver": driver}, plan
+    )
+    record = json.loads((directory / "build.json").read_text())
+    assert record == {"driver": driver, "cxx_runtime_linked": linked}
+    links = _links(tmp_path / "commands.txt")
+    static = [link for link in links if "-static-libstdc++" in link]
+    shared = [link for link in links if "-static-libstdc++" not in link]
+    if driver == "no_archive":
+        assert static == [] and len(shared) == 1
+    else:
+        assert len(static) == 1
+        # Debug information is left out only when no object has any.
+        tail = list(cxx_runtime.STATIC_RUNTIME_LINK_FLAGS) + (
+            [] if driver == "debug_objects" else [cxx_runtime.STRIP_DEBUG_FLAG]
+        )
+        assert static[0][-len(tail) :] == tail
+        assert static[0].count(cxx_runtime.STRIP_DEBUG_FLAG) == (
+            0 if driver == "debug_objects" else 1
+        )
+        # After a failed static link, the shared one.
+        assert len(shared) == (1 if driver == "static_fails" else 0)
+    for link in links:  # the driver logs its arguments
+        assert link[:4] == ["a.o", "b.o", "-o", _native.KERNEL_LIBRARY_FILE]
+    log = (directory / "build.log").read_text()
+    assert ("did not link" in log) == (driver == "static_fails")
+
+
+def _dynamic_section(library: str) -> Optional[str]:
+    for command in (["readelf", "-d", library], ["objdump", "-p", library]):
+        if shutil.which(command[0]):
+            completed = subprocess.run(
+                command, capture_output=True, text=True, check=False
+            )
+            if completed.returncode == 0:
+                return completed.stdout
+    return None
+
+
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"),
+    reason="only Linux links the C++ runtime into the library",
+)
+def test_the_library_holds_its_own_cxx_runtime_where_the_compiler_has_one(
+    tmp_path: Path,
+) -> None:
+    library = _native.kernel_library_file()
+    assert library is not None
+    record = Path(library).parent / "build.json"
+    if not record.is_file():
+        pytest.skip(
+            f"{library} was not built by this cache ({KERNEL_LIBRARY_VARIABLE})"
+        )
+    plan = _plan()
+    with open(tmp_path / "query.log", "wb") as log:
+        archives = _native._static_runtime_archives(
+            plan.compiler, str(tmp_path), _native.build_environment(), log
+        )
+    linked = json.loads(record.read_text())["cxx_runtime_linked"]
+    if archives is None:
+        assert linked == "shared"
+        pytest.skip(f"{plan.compiler} has no static C++ runtime to link")
+    assert linked == "static"
+    dynamic = _dynamic_section(library)
+    if dynamic is None:
+        pytest.skip("neither readelf nor objdump is installed")
+    needed = [line for line in dynamic.splitlines() if "NEEDED" in line]
+    assert needed, dynamic
+    for line in needed:
+        assert "libstdc++" not in line and "libgcc_s" not in line, needed
+    exported = subprocess.run(
+        ["nm", "-D", "--defined-only", library],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split()
+    assert "scorch_kernel_library" in exported
+    assert not [name for name in exported if name.startswith(("_ZNS", "_ZSt", "__cxa"))]
+
+
+def test_a_library_that_needs_a_newer_cxx_runtime_is_explained(tmp_path: Path) -> None:
+    library = tmp_path / _native.KERNEL_LIBRARY_FILE
+    message = (
+        f"{library}: /lib/x86_64-linux-gnu/libstdc++.so.6: version `CXXABI_1.3.13' not "
+        f"found (required by {library})"
+    )
+    assert _native._cxx_runtime_advice(str(library), "no such file") == ""
+    plain = _native._cxx_runtime_advice(str(library), message)
+    assert "newer C++ runtime" in plain and "static" not in plain
+    for linked, explained in (("shared", True), ("static", False)):
+        (tmp_path / "build.json").write_text(json.dumps({"cxx_runtime_linked": linked}))
+        advice = _native._cxx_runtime_advice(str(library), message)
+        assert advice.startswith(plain)
+        assert ("install the compiler's static C++ runtime" in advice) == explained

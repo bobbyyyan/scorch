@@ -47,7 +47,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import torch
 
-from . import PACKAGE_DIR
+from . import PACKAGE_DIR, cxx_runtime
 from ..exceptions import ScorchImportError
 
 EXTENSION_NAME = "scorch_ops"
@@ -900,6 +900,11 @@ class KernelLibraryPlan:
     openmp_header: Optional[str]
     # The OpenMP runtime the library links by path: PyTorch's.
     openmp_runtime: Optional[str]
+    # Linux: the flags that link the C++ runtime into the library, its symbols kept local
+    # (cxx_runtime.py says why it can and should be), which the build adds when the
+    # compiler driver finds the runtime's static archives. Empty on macOS, where libc++
+    # is part of the system.
+    static_runtime_link_args: Tuple[str, ...]
 
 
 def _dylib_install_name(path: str) -> Optional[str]:
@@ -941,6 +946,7 @@ def kernel_library_plan(environment: Dict[str, str], digest: str) -> KernelLibra
     torch_include = os.path.join(os.path.dirname(torch_lib), "include")
     header: Optional[str] = None
     runtime: Optional[str] = None
+    static_runtime: Tuple[str, ...] = ()
     if sys.platform == "darwin":
         # Python may run under Rosetta: the library must be built for its architecture,
         # which is not always the machine's.
@@ -984,12 +990,14 @@ def kernel_library_plan(environment: Dict[str, str], digest: str) -> KernelLibra
         else:
             link_args.append("-fopenmp")
         link_args.append("-Wl,--version-script=exports.map")
+        static_runtime = cxx_runtime.STATIC_RUNTIME_LINK_FLAGS
     return KernelLibraryPlan(
         compiler=compiler,
         compile_args=tuple(compile_args),
         link_args=tuple(link_args),
         openmp_header=header,
         openmp_runtime=runtime,
+        static_runtime_link_args=static_runtime,
     )
 
 
@@ -1024,6 +1032,16 @@ def kernel_library_identity(
         ],
         "compile_args": list(plan.compile_args),
         "link_args": list(plan.link_args),
+        # Everything the link with a static C++ runtime adds (see the build).
+        "static_runtime": (
+            [
+                list(plan.static_runtime_link_args),
+                cxx_runtime.STRIP_DEBUG_FLAG,
+                list(cxx_runtime.STATIC_RUNTIME_ARCHIVES),
+            ]
+            if plan.static_runtime_link_args
+            else None
+        ),
         "openmp": [
             _content_identity(plan.openmp_header),
             _content_identity(plan.openmp_runtime),
@@ -1052,6 +1070,8 @@ def compile_kernel_library(
 ) -> None:
     """Build scorch_kernels into ``directory``, unless another process does it first or
     did it already: the lock, staging directory and publishing of ``compile_extension``.
+    The directory's ``build.json`` holds ``identity`` and ``cxx_runtime_linked``, how the
+    link held the C++ runtime ("static" or "shared", ``_link_static_runtime``).
     """
 
     parent = os.path.dirname(directory)
@@ -1090,6 +1110,73 @@ def _run_logged(
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
+
+
+def _static_runtime_archives(
+    compiler: Tuple[str, ...], directory: str, environment: Dict[str, str], log: Any
+) -> Optional[List[str]]:
+    """The C++ runtime's static archives (``cxx_runtime.STATIC_RUNTIME_ARCHIVES``) the
+    compiler driver would link, or None if it finds one of them nowhere:
+    ``-print-file-name`` prints the path it would link, or the bare name when it finds
+    none (a toolchain that packages them apart, such as Fedora's libstdc++-static)."""
+
+    found = []
+    for archive in cxx_runtime.STATIC_RUNTIME_ARCHIVES:
+        process = _run_logged(
+            list(compiler) + [f"-print-file-name={archive}"],
+            directory,
+            environment,
+            log,
+        )
+        output, _ = process.communicate()
+        log.write(output)
+        path = output.decode(errors="replace").strip()
+        if process.returncode != 0 or not os.path.isabs(path):
+            return None
+        if not os.path.isfile(path):
+            return None
+        found.append(path)
+    return found
+
+
+def _link_static_runtime(
+    link: List[str],
+    objects: List[str],
+    plan: KernelLibraryPlan,
+    directory: str,
+    environment: Dict[str, str],
+    log: Any,
+) -> str:
+    """Link scorch_kernels in ``directory`` with the C++ runtime inside it: "static" if
+    the driver finds the runtime's archives and the link succeeds, else "shared", and
+    then the caller links the shared runtime, as the library was linked before. The
+    archives can be present and still not link into a shared library (built without
+    -fPIC, or a linker without --exclude-libs); the log keeps the failed link."""
+
+    if _static_runtime_archives(plan.compiler, directory, environment, log) is None:
+        log.write(b"--- no static C++ runtime: linking the shared one\n")
+        return "shared"
+    command = link + list(plan.static_runtime_link_args)
+    if not any(
+        cxx_runtime.elf_object_has_debug_info(os.path.join(directory, obj))
+        for obj in objects
+    ):
+        command.append(cxx_runtime.STRIP_DEBUG_FLAG)
+    process = _run_logged(command, directory, environment, log)
+    output, _ = process.communicate()
+    log.write(
+        f"--- link with the static C++ runtime (exit {process.returncode})\n".encode()
+        + output
+    )
+    built = os.path.join(directory, KERNEL_LIBRARY_FILE)
+    if process.returncode == 0 and os.path.isfile(built):
+        return "static"
+    try:
+        os.remove(built)
+    except OSError:
+        pass
+    log.write(b"--- the static C++ runtime did not link: linking the shared one\n")
+    return "shared"
 
 
 def _compile_kernel_library_holding(
@@ -1142,6 +1229,8 @@ def _compile_kernel_library_holding(
     started = time.monotonic()
     objects = [os.path.splitext(name)[0] + ".o" for name in KERNEL_LIBRARY_SOURCES]
     failed = None
+    # How the library holds the C++ runtime: "static" or "shared" (see the link).
+    cxx_runtime_linked = "shared"
     with open(log_path, "wb") as log:
         # The translation units compile in parallel; their output is logged in turn.
         running = [
@@ -1166,10 +1255,15 @@ def _compile_kernel_library_holding(
         if failed is None:
             link = list(plan.compiler) + objects + ["-o", KERNEL_LIBRARY_FILE]
             link += list(plan.link_args)
-            process = _run_logged(link, staging, environment, log)
-            output, _ = process.communicate()
-            log.write(f"--- link (exit {process.returncode})\n".encode() + output)
-            failed = process.returncode or None
+            if plan.static_runtime_link_args:
+                cxx_runtime_linked = _link_static_runtime(
+                    link, objects, plan, staging, environment, log
+                )
+            if cxx_runtime_linked != "static":
+                process = _run_logged(link, staging, environment, log)
+                output, _ = process.communicate()
+                log.write(f"--- link (exit {process.returncode})\n".encode() + output)
+                failed = process.returncode or None
         install_name = (
             _dylib_install_name(plan.openmp_runtime)
             if failed is None and sys.platform == "darwin" and plan.openmp_runtime
@@ -1211,7 +1305,12 @@ def _compile_kernel_library_holding(
         except OSError:
             pass
     with open(os.path.join(staging, "build.json"), "w", encoding="utf-8") as handle:
-        json.dump(identity, handle, indent=1, sort_keys=True)
+        json.dump(
+            dict(identity, cxx_runtime_linked=cxx_runtime_linked),
+            handle,
+            indent=1,
+            sort_keys=True,
+        )
     try:
         os.rename(staging, directory)
     except OSError:
@@ -1263,6 +1362,40 @@ def _kernel_library(files: List[Tuple[str, bytes]], digest: str) -> str:
     return library
 
 
+# What glibc's dynamic loader says when a library needs a symbol version the process's
+# libstdc++ lacks, as in "version `CXXABI_1.3.13' not found".
+_MISSING_CXX_RUNTIME_VERSION = re.compile(
+    r"version `(?:GLIBCXX|CXXABI)_[0-9.]+' not found"
+)
+
+
+def _cxx_runtime_advice(library: str, message: str) -> str:
+    """What to do when ``library`` cannot load because it needs a newer C++ runtime than
+    the process holds (cxx_runtime.py)."""
+
+    if not _MISSING_CXX_RUNTIME_VERSION.search(message):
+        return ""
+    advice = (
+        " The library needs a newer C++ runtime than the libstdc++ this process loaded "
+        "(PyTorch loads the system's)."
+    )
+    try:
+        with open(
+            os.path.join(os.path.dirname(library), "build.json"), encoding="utf-8"
+        ) as handle:
+            linked = json.load(handle).get("cxx_runtime_linked")
+    except (OSError, ValueError, AttributeError):
+        linked = None
+    if linked == "shared":
+        advice += (
+            " Its build linked the shared runtime because the compiler had no static "
+            "one it could link into the library (libstdc++.a and libgcc_eh.a; its "
+            "build.log says which): install the compiler's static C++ runtime, or set "
+            "CXX to a compiler whose runtime this process's libstdc++ covers."
+        )
+    return advice
+
+
 def _attach(module: ModuleType, library: str) -> None:
     """Load scorch_kernels from ``library`` into ``module``, or raise why it cannot be."""
 
@@ -1276,7 +1409,9 @@ def _attach(module: ModuleType, library: str) -> None:
             else " Delete it and import Scorch again."
         )
         raise ScorchImportError(
-            f"scorch_ops cannot use the kernel library {message}.{advice}", code=code
+            f"scorch_ops cannot use the kernel library {message}."
+            f"{_cxx_runtime_advice(library, message)}{advice}",
+            code=code,
         )
 
 

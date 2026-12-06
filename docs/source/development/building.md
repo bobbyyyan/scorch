@@ -128,6 +128,19 @@ table's version, the `SCORCH_TUNE_HOOKS` setting, and that both resolve
 `native_kernel_library_mismatch` or `native_kernel_library_openmp` if any differs, or
 `native_kernel_library_load_failed` if the file cannot be loaded.
 
+On Linux the library holds its own copy of the C++ runtime. A process uses one
+`libstdc++`, the first one loaded, and `import torch` loads the system's, which can
+be older than the compiler's: conda-forge's gcc 13 compiles code that needs
+`CXXABI_1.3.13`, which Ubuntu 20.04's `libstdc++` lacks. So the link adds
+`-static-libstdc++ -static-libgcc` with the runtime's symbols kept local, which is
+safe because nothing of the runtime crosses the library's interface: the table and
+the functions `scorch_ops` gives it are C, and no exception leaves either side. If
+the compiler driver finds no `libstdc++.a` and `libgcc_eh.a` (Fedora packages them
+as `libstdc++-static`), or that link fails, the library links the shared runtime, as
+on macOS, where `libc++` is part of the system. `build.json` in the library's
+directory records which (`cxx_runtime_linked`). Generated kernels make the same
+choice (see below).
+
 ## Loading a build you made
 
 `SCORCH_OPS_LIBRARY=/path/to/scorch_ops....so` loads that compiled module instead

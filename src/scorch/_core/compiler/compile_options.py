@@ -34,7 +34,7 @@ from .llir_pass_manager import (
     LLIRPassOptions,
     PRODUCTION_LLIR_PASS_OPTIONS,
 )
-from .. import PACKAGE_DIR
+from .. import PACKAGE_DIR, cxx_runtime
 from ...exceptions import ScorchTypeError
 
 if TYPE_CHECKING:
@@ -2272,9 +2272,8 @@ def _resolve_kernel_build_options(
     )
 
 
-# The archives a static C++ runtime links (KernelCxxRuntime.STATIC): libstdc++ itself,
-# and libgcc_eh, the unwinder -static-libgcc puts in place of libgcc_s.
-_STATIC_CXX_RUNTIME_ARCHIVES = ("libstdc++.a", "libgcc_eh.a")
+# The archives a static C++ runtime links (KernelCxxRuntime.STATIC; cxx_runtime.py).
+_STATIC_CXX_RUNTIME_ARCHIVES = cxx_runtime.STATIC_RUNTIME_ARCHIVES
 # The library the trial link builds (``_static_cxx_runtime_links``): std::string's
 # members, which gcc 13 instantiates in a C++20 translation unit, call into libstdc++,
 # and its constructor can throw, which needs the unwinder, so it links what a kernel does.
