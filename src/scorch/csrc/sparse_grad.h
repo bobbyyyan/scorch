@@ -12,20 +12,25 @@
 // Neither kernel validates index arrays. The caller (autograd.py) screens them through the
 // call boundary's verdict memo before the first use and re-checks their identity and version
 // counter before every later one, the same contract the plans in plan.h keep.
+//
+// Compiled into scorch_kernels only (kernel_library_abi.h), without torch headers, by
+// scorch_kernels_grad.cpp, the one translation unit that includes this file; scorch_ops calls
+// these kernels through sparse_grad_ops.h, which checks the operands, allocates the results
+// and times each call.
 
-#include <ATen/Parallel.h>
-#include <torch/extension.h>
+#include "kernel_library_support.h"
+
+#include <omp.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <limits>
-#include <tuple>
 #include <vector>
 
-#include "kernel_profiling.h"
 #include "scorch_policy.h"
 
-// The restrict qualifier, spelled as the kernel headers spell it (an identical definition).
+// The restrict qualifier, spelled as the kernel headers spell it (an identical definition);
+// after the includes, since kernel_support.h undefines it at its end.
 #define SCORCH_RESTRICT __restrict__
 
 namespace scorch_native {
@@ -43,20 +48,14 @@ namespace scorch_native {
 // Sequential. It runs once per sparsity structure -- autograd.py caches the result against the
 // arrays' identity and version -- so its cost is paid on the first backward pass through a
 // structure, not on every one.
+//
+// The caller gives the transpose's arrays: positions of cols + 1 entries, zeroed, and
+// coordinates and perm of positions[rows] entries each.
 template <typename I, typename O>
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> csr_transpose_typed(
-    const torch::Tensor& positions, const torch::Tensor& coordinates, int64_t rows, int64_t cols,
-    torch::ScalarType out_index) {
-  const I* SCORCH_RESTRICT pos = positions.data_ptr<I>();
-  const I* SCORCH_RESTRICT crd = coordinates.data_ptr<I>();
+void csr_transpose_typed(const I* SCORCH_RESTRICT pos, const I* SCORCH_RESTRICT crd,
+                         int64_t rows, int64_t cols, O* SCORCH_RESTRICT tpos,
+                         O* SCORCH_RESTRICT tcrd, int64_t* SCORCH_RESTRICT tperm) {
   const int64_t nnz = static_cast<int64_t>(pos[rows]);
-  auto index_options = torch::TensorOptions().dtype(out_index);
-  torch::Tensor t_positions = torch::zeros({cols + 1}, index_options);
-  torch::Tensor t_coordinates = torch::empty({nnz}, index_options);
-  torch::Tensor perm = torch::empty({nnz}, torch::TensorOptions().dtype(torch::kInt64));
-  O* SCORCH_RESTRICT tpos = t_positions.data_ptr<O>();
-  O* SCORCH_RESTRICT tcrd = t_coordinates.data_ptr<O>();
-  int64_t* SCORCH_RESTRICT tperm = perm.data_ptr<int64_t>();
   for (int64_t q = 0; q < nnz; ++q) ++tpos[static_cast<int64_t>(crd[q]) + 1];
   for (int64_t j = 0; j < cols; ++j) tpos[j + 1] += tpos[j];
   std::vector<O> cursor(tpos, tpos + cols);
@@ -68,35 +67,6 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> csr_transpose_typed(
       tperm[dst] = q;
     }
   }
-  return {t_positions, t_coordinates, perm};
-}
-
-// The transpose's index arrays are int32 whenever its extents and nonzero count fit, which is
-// the width every native kernel reads; int64 otherwise.
-inline std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> csr_transpose(
-    const torch::Tensor& positions, const torch::Tensor& coordinates, int64_t cols) {
-  TORCH_CHECK(positions.dim() == 1 && coordinates.dim() == 1 && positions.numel() >= 1,
-              "csr_transpose: positions and coordinates must be 1-D");
-  TORCH_CHECK(positions.scalar_type() == coordinates.scalar_type() &&
-                  (positions.scalar_type() == torch::kInt32 ||
-                   positions.scalar_type() == torch::kInt64),
-              "csr_transpose: index arrays must both be int32 or both int64");
-  TORCH_CHECK(positions.is_contiguous() && coordinates.is_contiguous() &&
-                  positions.device().is_cpu() && coordinates.device().is_cpu(),
-              "csr_transpose: index arrays must be contiguous CPU tensors");
-  TORCH_CHECK(cols >= 0, "csr_transpose: cols must be non-negative");
-  const int64_t rows = positions.numel() - 1;
-  const int64_t nnz = coordinates.numel();
-  const bool narrow = nnz <= std::numeric_limits<int32_t>::max() &&
-                      rows <= std::numeric_limits<int32_t>::max() &&
-                      cols < std::numeric_limits<int32_t>::max();
-  const torch::ScalarType out = narrow ? torch::kInt32 : torch::kInt64;
-  scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, "csr_transpose");
-  if (positions.scalar_type() == torch::kInt32)
-    return narrow ? csr_transpose_typed<int32_t, int32_t>(positions, coordinates, rows, cols, out)
-                  : csr_transpose_typed<int32_t, int64_t>(positions, coordinates, rows, cols, out);
-  return narrow ? csr_transpose_typed<int64_t, int32_t>(positions, coordinates, rows, cols, out)
-                : csr_transpose_typed<int64_t, int64_t>(positions, coordinates, rows, cols, out);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -118,76 +88,19 @@ static void gather_values_range(const T* SCORCH_RESTRICT values,
   for (int64_t q = begin; q < end; ++q) out[q] = values[perm[q]];
 }
 
-// gather_values for float16, bfloat16, complex64 and complex128: a gather computes nothing, so
-// each value moves as an integer (or two) of its width, exactly, NaN payloads included.
-struct alignas(16) GatheredBits128 {
-  uint64_t low;
-  uint64_t high;
-};
-
+// T is float or double, or, for the values whose gather computes nothing (float16, bfloat16,
+// complex64, complex128), an integer or ScorchBits128 of their width (sparse_grad_ops.h).
 template <typename T>
-static void gather_bits_as(const torch::Tensor& values, const int64_t* perm, torch::Tensor& out,
-                           int64_t n, int64_t pool, int64_t nthreads_override) {
-  const T* v = static_cast<const T*>(values.data_ptr());
-  T* o = static_cast<T*>(out.data_ptr());
+void gather_values_core(const T* values, const int64_t* perm, T* out, int64_t n,
+                        int64_t nthreads_override) {
+  const int64_t pool = scorch_kernels::get_num_threads();
   if (nthreads_override > 0 && pool > 1 && n >= SCORCH_POOL_SPLIT_MIN_ELEMS) {
-    at::parallel_for(0, n, (n + pool - 1) / pool,
-                     [&](int64_t b, int64_t e) { gather_values_range(v, perm, o, b, e); });
+    scorch_kernels::parallel_for(0, n, (n + pool - 1) / pool, [&](int64_t b, int64_t e) {
+      gather_values_range(values, perm, out, b, e);
+    });
   } else {
-    gather_values_range(v, perm, o, 0, n);
+    gather_values_range(values, perm, out, 0, n);
   }
-}
-
-static void gather_value_bits(const torch::Tensor& values, const int64_t* perm,
-                              torch::Tensor& out, int64_t n, int64_t pool,
-                              int64_t nthreads_override) {
-  switch (values.element_size()) {
-    case 2:  // float16, bfloat16
-      gather_bits_as<uint16_t>(values, perm, out, n, pool, nthreads_override);
-      break;
-    case 8:  // complex64
-      gather_bits_as<uint64_t>(values, perm, out, n, pool, nthreads_override);
-      break;
-    default:  // 16: complex128
-      gather_bits_as<GatheredBits128>(values, perm, out, n, pool, nthreads_override);
-      break;
-  }
-}
-
-inline void gather_values(const torch::Tensor& values, const torch::Tensor& perm,
-                          torch::Tensor& out, int64_t nthreads_override = -1) {
-  TORCH_CHECK(values.dim() == 1 && perm.dim() == 1 && out.dim() == 1,
-              "gather_values: values, perm and out must be 1-D");
-  TORCH_CHECK(values.numel() == perm.numel() && out.numel() == perm.numel(),
-              "gather_values: values, perm and out must have one length");
-  TORCH_CHECK(perm.scalar_type() == torch::kInt64, "gather_values: perm must be int64");
-  const auto dtype = values.scalar_type();
-  TORCH_CHECK(dtype == out.scalar_type() &&
-                  (dtype == torch::kFloat32 || dtype == torch::kFloat64 ||
-                   dtype == torch::kFloat16 || dtype == torch::kBFloat16 ||
-                   dtype == torch::kComplexFloat || dtype == torch::kComplexDouble),
-              "gather_values: values and out must have one floating or complex dtype");
-  TORCH_CHECK(values.is_contiguous() && perm.is_contiguous() && out.is_contiguous() &&
-                  values.device().is_cpu() && perm.device().is_cpu() && out.device().is_cpu(),
-              "gather_values: values, perm and out must be contiguous CPU tensors");
-  scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, "gather_values");
-  const int64_t n = perm.numel();
-  const int64_t pool = at::get_num_threads();
-  const int64_t* p = perm.data_ptr<int64_t>();
-  if (dtype != torch::kFloat32 && dtype != torch::kFloat64) {
-    gather_value_bits(values, p, out, n, pool, nthreads_override);
-    return;
-  }
-  AT_DISPATCH_FLOATING_TYPES(values.scalar_type(), "gather_values", [&] {
-    const scalar_t* v = values.data_ptr<scalar_t>();
-    scalar_t* o = out.data_ptr<scalar_t>();
-    if (nthreads_override > 0 && pool > 1 && n >= SCORCH_POOL_SPLIT_MIN_ELEMS) {
-      at::parallel_for(0, n, (n + pool - 1) / pool,
-                       [&](int64_t b, int64_t e) { gather_values_range(v, p, o, b, e); });
-    } else {
-      gather_values_range(v, p, o, 0, n);
-    }
-  });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -236,11 +149,11 @@ void sddmm_csr_rows(const I* SCORCH_RESTRICT pos, const I* SCORCH_RESTRICT crd,
   };
   // The launch of spmm_csr_v2_core, step for step (see the measurements there).
   if (on_torch_pool) {
-    if (nthreads >= 2 * at::get_num_threads()) {
+    if (nthreads >= 2 * scorch_kernels::get_num_threads()) {
 #pragma omp parallel num_threads(nthreads)
       worker(omp_get_thread_num(), omp_get_num_threads());
     } else {
-      at::parallel_for(0, (int64_t)nthreads, 1, [&](int64_t wbeg, int64_t wend) {
+      scorch_kernels::parallel_for(0, (int64_t)nthreads, 1, [&](int64_t wbeg, int64_t wend) {
         for (int64_t w = wbeg; w < wend; ++w) worker(static_cast<int>(w), nthreads);
       });
     }
@@ -252,58 +165,19 @@ void sddmm_csr_rows(const I* SCORCH_RESTRICT pos, const I* SCORCH_RESTRICT crd,
   }
 }
 
-inline torch::Tensor sddmm_csr(const torch::Tensor& positions, const torch::Tensor& coordinates,
-                               const torch::Tensor& x, const torch::Tensor& y,
-                               int64_t nthreads_override, bool atparallel) {
-  TORCH_CHECK(positions.dim() == 1 && coordinates.dim() == 1 && positions.numel() >= 1,
-              "sddmm_csr: positions and coordinates must be 1-D");
-  TORCH_CHECK(positions.scalar_type() == coordinates.scalar_type() &&
-                  (positions.scalar_type() == torch::kInt32 ||
-                   positions.scalar_type() == torch::kInt64),
-              "sddmm_csr: index arrays must both be int32 or both int64");
-  TORCH_CHECK(x.dim() == 2 && y.dim() == 2 && x.size(1) == y.size(1),
-              "sddmm_csr: x and y must be 2-D with the same number of columns");
-  TORCH_CHECK(x.scalar_type() == y.scalar_type() &&
-                  (x.scalar_type() == torch::kFloat32 || x.scalar_type() == torch::kFloat64),
-              "sddmm_csr: x and y must both be float32 or both float64");
-  TORCH_CHECK(x.is_contiguous() && y.is_contiguous() && positions.is_contiguous() &&
-                  coordinates.is_contiguous(),
-              "sddmm_csr: every operand must be contiguous");
-  TORCH_CHECK(x.device().is_cpu() && y.device().is_cpu() && positions.device().is_cpu() &&
-                  coordinates.device().is_cpu(),
-              "sddmm_csr: every operand must be on the CPU");
-  TORCH_CHECK(!x.is_conj() && !x.is_neg() && !y.is_conj() && !y.is_neg(),
-              "sddmm_csr: lazy conjugate or negative views must be materialized first");
-  const int64_t rows = positions.numel() - 1;
-  TORCH_CHECK(x.size(0) == rows, "sddmm_csr: x must have one row per row of the structure");
-  TORCH_CHECK(nthreads_override >= -1 && nthreads_override <= std::numeric_limits<int>::max(),
-              "sddmm_csr: nthreads must be -1 or a thread count");
-  const int64_t nnz = coordinates.numel();
-  const int64_t k = x.size(1);
-  scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, "sddmm_csr");
-  torch::Tensor out = torch::empty({nnz}, x.options());
-  if (nnz == 0 || rows == 0) return out;
-  if (k == 0) return out.zero_();
-
+// The thread count and launch of sddmm_csr_rows, chosen from nnz, the structure's coordinate
+// count, as the SpMM chooses them. The caller has dealt with an empty structure or k == 0.
+template <typename I, typename T>
+void sddmm_csr_core(const I* positions, const I* coordinates, const T* x, const T* y, T* out,
+                    int64_t rows, int64_t k, int64_t nnz, int64_t nthreads_override,
+                    bool atparallel) {
   const long work = scorch_spmm_work((long)nnz, 0, (long)k, (long)k);
   const int nthreads =
       scorch_spmm_nthreads(work, (long)rows, (int)nthreads_override, (long)nnz * (long)k,
                            (long)nnz, scorch_spmm_full_team(atparallel));
   const bool on_pool =
       scorch_spmm_on_torch_pool(atparallel, (int)nthreads_override, nthreads, work, (long)rows);
-  AT_DISPATCH_FLOATING_TYPES(x.scalar_type(), "sddmm_csr", [&] {
-    if (positions.scalar_type() == torch::kInt32)
-      sddmm_csr_rows<int32_t, scalar_t>(positions.data_ptr<int32_t>(),
-                                        coordinates.data_ptr<int32_t>(), x.data_ptr<scalar_t>(),
-                                        y.data_ptr<scalar_t>(), out.data_ptr<scalar_t>(), rows, k,
-                                        nthreads, on_pool);
-    else
-      sddmm_csr_rows<int64_t, scalar_t>(positions.data_ptr<int64_t>(),
-                                        coordinates.data_ptr<int64_t>(), x.data_ptr<scalar_t>(),
-                                        y.data_ptr<scalar_t>(), out.data_ptr<scalar_t>(), rows, k,
-                                        nthreads, on_pool);
-  });
-  return out;
+  sddmm_csr_rows<I, T>(positions, coordinates, x, y, out, rows, k, nthreads, on_pool);
 }
 
 }  // namespace scorch_native

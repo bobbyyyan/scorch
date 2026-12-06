@@ -97,20 +97,21 @@ the sources it compiled.
 
 ## How `scorch_kernels` is compiled
 
-The hand-written kernels (`spmm.h`, `kernels.h` and the translation units that
-instantiate them) are a second shared library, `scorch_kernels`, which `scorch_ops`
-loads right after it is imported. The library includes no PyTorch, pybind11 or
-Python header: its sources are `KERNEL_LIBRARY_SOURCES` and `KERNEL_LIBRARY_HEADERS`
-in `src/scorch/_core/_native.py`, it is compiled with `KERNEL_LIBRARY_COMPILE_ARGS`
-(`-std=c++17 -fvisibility=hidden -O3 -march=native -ffast-math -funroll-loops` and
-OpenMP), and it exports one symbol, `scorch_kernel_library`, which returns the table
-of entry points declared in `csrc/kernel_library_abi.h`. `scorch_ops` checks the
-operands, calls a kernel through the table, and turns the arrays it returns into
-tensors. The kernels reach PyTorch only through functions `scorch_ops` gives the
-library when it loads it: PyTorch's allocator (for a result whose size the kernel
-computes, a tensor over the buffer the kernel allocated, which the library frees
-when PyTorch drops the tensor), `at::parallel_for` (each chunk gets its range and
-`at::get_thread_num()`), and the thread count.
+The hand-written kernels (`spmm.h`, `kernels.h`, `sparse_grad.h` and the translation
+units that instantiate them) are a second shared library, `scorch_kernels`, which
+`scorch_ops` loads right after it is imported. The library includes no PyTorch,
+pybind11 or Python header: its sources are `KERNEL_LIBRARY_SOURCES` and
+`KERNEL_LIBRARY_HEADERS` in `src/scorch/_core/_native.py`, it is compiled with
+`KERNEL_LIBRARY_COMPILE_ARGS` (`-std=c++17 -fvisibility=hidden -O3 -march=native
+-ffast-math -funroll-loops` and OpenMP), and it exports one symbol,
+`scorch_kernel_library`, which returns the table of entry points declared in
+`csrc/kernel_library_abi.h`. `scorch_ops` checks the operands, calls a kernel
+through the table, and turns the arrays it returns into tensors. The kernels reach
+PyTorch only through functions `scorch_ops` gives the library when it loads it:
+PyTorch's allocator (for a result whose size the kernel computes, a tensor over the
+buffer the kernel allocated, which the library frees when PyTorch drops the tensor),
+`at::parallel_for` (each chunk gets its range and `at::get_thread_num()`), and the
+thread count.
 
 Its build has its own identity and directory,
 `~/.cache/scorch/native/scorch_kernels-<machine>-<digest>/`: a digest of its own

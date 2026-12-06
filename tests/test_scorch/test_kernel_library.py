@@ -626,6 +626,19 @@ KERNELS = {
     "spmspm_csr_numeric_int64_i64",
     "spmspm_coo_float",
     "sddmm_coo_float",
+    "csr_transpose_i32_i32",
+    "csr_transpose_i32_i64",
+    "csr_transpose_i64_i32",
+    "csr_transpose_i64_i64",
+    "gather_values_float",
+    "gather_values_double",
+    "gather_values_bits16",
+    "gather_values_bits64",
+    "gather_values_bits128",
+    "sddmm_csr_float_i32",
+    "sddmm_csr_float_i64",
+    "sddmm_csr_double_i32",
+    "sddmm_csr_double_i64",
 }
 
 
@@ -788,6 +801,72 @@ def test_recording_counts_the_sparse_product_kernels() -> None:
     torch.testing.assert_close(coo_dense, square)
     expected = (factor @ factor.T)[coo_rows.long(), coo_cols.long()] * coo.values()
     torch.testing.assert_close(sampled.storage.value, expected)
+
+
+def test_recording_counts_the_gradient_kernels() -> None:
+    dense = torch.tensor(
+        [[2.0, 0.0, 1.0], [0.0, 0.0, 3.0], [4.0, 5.0, 0.0], [0.0, 6.0, 0.0]],
+        dtype=torch.float64,
+    )
+    a = dense.to_sparse_csr()
+    crow, col = a.crow_indices(), a.col_indices()
+    x, y = torch.rand(4, 5, dtype=torch.float64), torch.rand(3, 5, dtype=torch.float64)
+    gathers = {
+        torch.float32: "gather_values_float",
+        torch.float64: "gather_values_double",
+        torch.float16: "gather_values_bits16",
+        torch.bfloat16: "gather_values_bits16",
+        torch.complex64: "gather_values_bits64",
+        torch.complex128: "gather_values_bits128",
+    }
+    scorch_ops._record_kernel_library_calls(True)
+    try:
+        transposes = {
+            width: scorch_ops.csr_transpose(crow.to(width), col.to(width), 3)
+            for width in (torch.int32, torch.int64)
+        }
+        sampled = {
+            (width, dtype): scorch_ops.sddmm_csr(
+                crow.to(width), col.to(width), x.to(dtype), y.to(dtype)
+            )
+            for width in (torch.int32, torch.int64)
+            for dtype in (torch.float32, torch.float64)
+        }
+        gathered = {}
+        for dtype in gathers:
+            values = (a.values() * (1 + 1j) if dtype.is_complex else a.values()).to(
+                dtype
+            )
+            out = torch.empty_like(values)
+            scorch_ops.gather_values(values, transposes[torch.int64][2], out)
+            gathered[dtype] = (values, out)
+        counts = scorch_ops._kernel_library_calls()
+    finally:
+        scorch_ops._record_kernel_library_calls(False)
+    # A 4 x 3 structure with 6 nonzeros: the transpose's index arrays are int32 either way.
+    expected = {
+        "csr_transpose_i32_i32": 1,
+        "csr_transpose_i64_i32": 1,
+        "sddmm_csr_float_i32": 1,
+        "sddmm_csr_float_i64": 1,
+        "sddmm_csr_double_i32": 1,
+        "sddmm_csr_double_i64": 1,
+    }
+    for name in gathers.values():
+        expected[name] = expected.get(name, 0) + 1
+    assert {name: count for name, count in counts.items() if count} == expected
+    reference = dense.T.to_sparse_csr()
+    for positions, coordinates, perm in transposes.values():
+        assert positions.dtype == coordinates.dtype == torch.int32
+        assert torch.equal(positions.long(), reference.crow_indices())
+        assert torch.equal(coordinates.long(), reference.col_indices())
+        assert torch.equal(a.values()[perm], reference.values())
+    rows = torch.repeat_interleave(torch.arange(4), crow.diff())
+    for (_, dtype), out in sampled.items():
+        torch.testing.assert_close(out, (x.to(dtype)[rows] * y.to(dtype)[col]).sum(1))
+    perm = transposes[torch.int64][2]
+    for values, out in gathered.values():
+        assert torch.equal(out.view(torch.uint8), values[perm].view(torch.uint8))
 
 
 # --------------------------------------------------------------------------------------

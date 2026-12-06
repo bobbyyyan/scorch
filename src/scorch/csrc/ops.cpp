@@ -10,7 +10,7 @@
 #include "plan.h"
 #include "planned_matmul.h"
 #include "result_builders.h"
-#include "sparse_grad.h"
+#include "sparse_grad_ops.h"
 
 namespace scorch {
 namespace py = pybind11;

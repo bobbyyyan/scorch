@@ -72,6 +72,7 @@ SOURCES: Tuple[str, ...] = (
 KERNEL_LIBRARY_NAME = "scorch_kernels"
 KERNEL_LIBRARY_SOURCES: Tuple[str, ...] = (
     "scorch_kernels.cpp",
+    "scorch_kernels_grad.cpp",
     "scorch_kernels_sparse.cpp",
     "spmm_gathered.cpp",
     "spmm_panelled.cpp",
@@ -83,6 +84,7 @@ KERNEL_LIBRARY_HEADERS: Tuple[str, ...] = (
     "kernel_support.h",
     "kernels.h",
     "scorch_policy.h",
+    "sparse_grad.h",
     "spmm.h",
 )
 KERNEL_LIBRARY_FILE = "scorch_kernels.so"

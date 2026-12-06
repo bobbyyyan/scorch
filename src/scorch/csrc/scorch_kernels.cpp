@@ -4,7 +4,8 @@
 // kernel throws into a report to scorch_ops, so no exception leaves the library. The kernels
 // themselves are spmm.h's, compiled here and in spmm_gathered.cpp, spmm_panelled.cpp and
 // spmm_int64.cpp; the entry points of kernels.h's sparse products are in
-// scorch_kernels_sparse.cpp.
+// scorch_kernels_sparse.cpp, and those of sparse_grad.h's gradient kernels in
+// scorch_kernels_grad.cpp.
 #include "spmm.h"
 
 #include <omp.h>
@@ -15,6 +16,8 @@
 
 // Fills in the entry points of kernels.h's sparse products (scorch_kernels_sparse.cpp).
 void scorch_kernels_sparse_entries(ScorchKernelLibrary& t);
+// Fills in the entry points of sparse_grad.h's gradient kernels (scorch_kernels_grad.cpp).
+void scorch_kernels_grad_entries(ScorchKernelLibrary& t);
 
 namespace {
 
@@ -287,6 +290,7 @@ ScorchKernelLibrary make_table() {
   t.sparse_attention_backward_float = sparse_attention_backward<float>;
   t.sparse_attention_backward_double = sparse_attention_backward<double>;
   scorch_kernels_sparse_entries(t);
+  scorch_kernels_grad_entries(t);
   return t;
 }
 

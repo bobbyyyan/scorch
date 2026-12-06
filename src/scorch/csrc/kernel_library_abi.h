@@ -149,7 +149,32 @@ using ScorchSpgemmCsrNumericEntry = int32_t (*)(int A0_size, const int* A1_pos,
                                                 const T* B_val, int C1_size, const I* C1_pos,
                                                 const I* C1_crd, T* C_val);
 
-// The entry points: each is the kernel of the same name in spmm.h or kernels.h, and returns 0,
+// The signatures of sparse_grad.h's typed families.
+// csr_transpose_typed<I, O>: the CSR transpose of a rows x cols structure, into the caller's
+// arrays of cols + 1 (zeroed), positions[rows] and positions[rows] entries.
+template <typename I, typename O>
+using ScorchCsrTransposeEntry = int32_t (*)(const I* positions, const I* coordinates,
+                                            int64_t rows, int64_t cols, O* t_positions,
+                                            O* t_coordinates, int64_t* perm);
+// A value gather_values moves without reading it: a complex128, as two 64-bit words, aligned as
+// the value is.
+struct alignas(16) ScorchBits128 {
+  uint64_t low;
+  uint64_t high;
+};
+// gather_values_core<T>: out[q] = values[perm[q]] for q < n, into the caller's out.
+template <typename T>
+using ScorchGatherValuesEntry = int32_t (*)(const T* values, const int64_t* perm, T* out,
+                                            int64_t n, int64_t nthreads_override);
+// sddmm_csr_core<I, T>: out[q] = x[i, :] . y[coordinates[q], :] for every stored q of row i,
+// into the caller's out; nnz is the coordinates' length, which the thread count is chosen from.
+template <typename I, typename T>
+using ScorchSddmmCsrEntry = int32_t (*)(const I* positions, const I* coordinates, const T* x,
+                                        const T* y, T* out, int64_t rows, int64_t k, int64_t nnz,
+                                        int64_t nthreads_override, bool atparallel);
+
+// The entry points: each is the kernel of the same name in spmm.h, kernels.h or sparse_grad.h,
+// and returns 0,
 // or nonzero after reporting its failure through `fail`. One whose kernel returned a tensor
 // stores the array in *out.
 struct ScorchKernelLibrary {
@@ -342,6 +367,20 @@ struct ScorchKernelLibrary {
   int32_t (*sddmm_coo_float)(int nnz, int K, const int* S_row, const int* S_col,
                              const float* S_val, const float* A_val, const float* B_val,
                              float* D_val);
+  // sparse_grad.h's typed families (see the aliases above).
+  ScorchCsrTransposeEntry<int32_t, int32_t> csr_transpose_i32_i32;
+  ScorchCsrTransposeEntry<int32_t, int64_t> csr_transpose_i32_i64;
+  ScorchCsrTransposeEntry<int64_t, int32_t> csr_transpose_i64_i32;
+  ScorchCsrTransposeEntry<int64_t, int64_t> csr_transpose_i64_i64;
+  ScorchGatherValuesEntry<float> gather_values_float;
+  ScorchGatherValuesEntry<double> gather_values_double;
+  ScorchGatherValuesEntry<uint16_t> gather_values_bits16;
+  ScorchGatherValuesEntry<uint64_t> gather_values_bits64;
+  ScorchGatherValuesEntry<ScorchBits128> gather_values_bits128;
+  ScorchSddmmCsrEntry<int32_t, float> sddmm_csr_float_i32;
+  ScorchSddmmCsrEntry<int64_t, float> sddmm_csr_float_i64;
+  ScorchSddmmCsrEntry<int32_t, double> sddmm_csr_double_i32;
+  ScorchSddmmCsrEntry<int64_t, double> sddmm_csr_double_i64;
 };
 
 // The entry points above that run a kernel, in the order they are declared. scorch_ops counts
@@ -396,7 +435,20 @@ struct ScorchKernelLibrary {
   X(spmspm_csr_numeric_int64_i32)        \
   X(spmspm_csr_numeric_int64_i64)        \
   X(spmspm_coo_float)                    \
-  X(sddmm_coo_float)
+  X(sddmm_coo_float)                     \
+  X(csr_transpose_i32_i32)               \
+  X(csr_transpose_i32_i64)               \
+  X(csr_transpose_i64_i32)               \
+  X(csr_transpose_i64_i64)               \
+  X(gather_values_float)                 \
+  X(gather_values_double)                \
+  X(gather_values_bits16)                \
+  X(gather_values_bits64)                \
+  X(gather_values_bits128)               \
+  X(sddmm_csr_float_i32)                 \
+  X(sddmm_csr_float_i64)                 \
+  X(sddmm_csr_double_i32)                \
+  X(sddmm_csr_double_i64)
 
 extern "C" {
 typedef const ScorchKernelLibrary* (*ScorchKernelLibraryEntry)(void);

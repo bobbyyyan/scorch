@@ -41,7 +41,7 @@
 #include <string>
 
 #include "kernel_profiling.h"
-#include "sparse_grad.h"
+#include "sparse_grad_ops.h"
 #include <utility>
 #include <vector>
 
