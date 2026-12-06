@@ -10,6 +10,10 @@ Scorch is at version **0.1.0**. The API can change between releases.
 
 ## Unreleased
 
+- **A `scale` that is not finite is refused.** `scorch.sparse_softmax_csr` and
+  `scorch.sparse_attention` raise `ScorchValueError` (code `scale_invalid`) for a NaN
+  or infinite `scale`, or one outside float32's range. The native check was compiled
+  away by `-ffast-math`, so a NaN `scale` returned NaN everywhere.
 - **Element-wise arithmetic on `STensor`s with PyTorch's broadcasting.** `+`, `-`, `*`,
   `/`, `//`, unary `-`, and the methods `add`, `sub`, `mul`, `div` and their in-place
   forms take an `STensor`, a dense or sparse `torch.Tensor` or a number, with PyTorch's

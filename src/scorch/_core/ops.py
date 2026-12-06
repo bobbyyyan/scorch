@@ -3732,6 +3732,12 @@ def sparse_softmax_csr(
         has the dtype of ``values`` when that is a floating-point dtype, and float32
         otherwise.
 
+    Raises
+    ------
+    ScorchValueError
+        If ``scale`` is not finite or is outside float32's range (code
+        ``scale_invalid``).
+
     Notes
     -----
     The kernel takes float32 values. Other dtypes, or a build without the kernel,
@@ -3761,15 +3767,35 @@ def sparse_softmax_csr(
 
     fn = getattr(_native, "scorch_sparse_softmax_csr_float", None)
     if fn is None or values.dtype != torch.float32:
+        _check_scale("sparse_softmax_csr", scale)
         return _sparse_softmax_csr_fallback(crow_indices, values, scale)
     nthreads = torch.get_num_threads() if _MATCH_HOST_THREADS else -1
-    if (values.requires_grad and torch.is_grad_enabled()) or (
-        _fwad._current_level >= 0 and _autograd.wanted_for(values)
-    ):
-        return _autograd.sparse_softmax_csr(
-            crow_indices, values.contiguous(), float(scale), nthreads, fn
+    try:
+        if (values.requires_grad and torch.is_grad_enabled()) or (
+            _fwad._current_level >= 0 and _autograd.wanted_for(values)
+        ):
+            return _autograd.sparse_softmax_csr(
+                crow_indices, values.contiguous(), float(scale), nthreads, fn
+            )
+        return fn(crow_indices, values.contiguous(), float(scale), nthreads)
+    except RuntimeError:
+        # The binding validates every argument; a refused scale gets its code here.
+        _check_scale("sparse_softmax_csr", scale)
+        raise
+
+
+_FLOAT32_MAX = float(torch.finfo(torch.float32).max)
+
+
+def _check_scale(op: str, scale: float) -> None:
+    """Refuse a ``scale`` the native kernels refuse: one that is not finite or is
+    outside float32's range (the float32 kernels compute in float32)."""
+    value = float(scale)
+    if not math.isfinite(value) or abs(value) > _FLOAT32_MAX:
+        raise ScorchValueError(
+            f"{op}: scale must be a finite number within float32's range, got {value}",
+            code="scale_invalid",
         )
-    return fn(crow_indices, values.contiguous(), float(scale), nthreads)
 
 
 def _sparse_softmax_csr_fallback(
@@ -3941,8 +3967,9 @@ def sparse_attention(
     ScorchValueError
         If ``Q``, ``K`` and ``V`` do not share one ``(S, H, D)`` shape (code
         ``attention_shape_mismatch``) or the mask is not a CSR structure of an
-        ``(S, S)`` matrix (code ``attention_mask_invalid``). A column index outside
-        ``[0, S)`` or a decreasing ``crow_indices`` is refused by the kernel.
+        ``(S, S)`` matrix (code ``attention_mask_invalid``), or if ``scale`` is not
+        finite or is outside float32's range (code ``scale_invalid``). A column index
+        outside ``[0, S)`` or a decreasing ``crow_indices`` is refused by the kernel.
     ScorchRuntimeError
         If the native extension lacks the kernel (code
         ``attention_kernel_missing``). There is no PyTorch fallback.
@@ -4021,6 +4048,7 @@ def _sparse_attention_checked(
     """``sparse_attention`` for every call: arguments checked in Python, float16 and
     bfloat16 computed in float32, and the derivative recorded when one is wanted."""
     _check_attention_arguments(crow_indices, col_indices, Q, K, V)
+    _check_scale("sparse_attention", scale)
     out_dtype = Q.dtype if Q.is_floating_point() else torch.float32
     if Q.dtype not in (torch.float32, torch.float64):
         Q, K, V = Q.to(torch.float32), K.to(torch.float32), V.to(torch.float32)

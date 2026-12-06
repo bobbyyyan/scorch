@@ -488,7 +488,7 @@ def test_attention_backward_binding_accepts_a_valid_call():
         (6, torch.ones(2, 1, 2, dtype=F64), "must have dtype"),
         (6, torch.ones(2, 1, 4)[:, :, ::2], "must be contiguous"),
         (7, torch.zeros(2, 2), "lse must have shape"),
-        (8, float("inf"), "scale cannot be represented as float32"),
+        (8, float("inf"), "scale must be finite"),
     ],
     ids=[
         "column_out_of_bounds",

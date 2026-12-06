@@ -2272,8 +2272,23 @@ inline void validate_thread_override(int value, const char* op) {
               ": nthreads_override must be -1, 0, or positive, got ", value);
 }
 
+// Whether `value` is finite, read from its bits. scorch_ops is compiled with
+// -ffast-math, which lets the compiler assume no value is NaN or infinite: it folds
+// std::isfinite(value) to true, and a comparison with NaN to whatever is cheapest.
+// The empty asm statement hides the bits from the optimizer, so the exponent test
+// below cannot be folded either.
+inline bool finite_bits(double value) {
+  uint64_t bits;
+  std::memcpy(&bits, &value, sizeof bits);
+#if defined(__GNUC__) || defined(__clang__)
+  asm("" : "+r"(bits));
+#endif
+  constexpr uint64_t exponent = 0x7ff0000000000000ULL;
+  return (bits & exponent) != exponent;
+}
+
 inline void validate_finite_scale(double value, const char* op) {
-  TORCH_CHECK(std::isfinite(value), op, ": scale must be finite, got ", value);
+  TORCH_CHECK(finite_bits(value), op, ": scale must be finite, got ", value);
   TORCH_CHECK(value >= -std::numeric_limits<float>::max() &&
                   value <= std::numeric_limits<float>::max(),
               op, ": scale cannot be represented as float32: ", value);
