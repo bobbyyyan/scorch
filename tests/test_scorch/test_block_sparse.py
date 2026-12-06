@@ -948,10 +948,11 @@ def _block_operand(form, dense, block, index_dtype=torch.int64):
 
 @pytest.fixture
 def kernel_calls(monkeypatch):
-    """Every call of scorch_blocked's two products (blocked.block_product, A @ dense,
-    and blocked.dense_block_product, dense @ A) during the test, in order."""
+    """Every call of scorch_blocked's kernels during the test, in order: its two
+    products (blocked.block_product, A @ dense, and blocked.dense_block_product,
+    dense @ A) and its sum (blocked.block_sum)."""
     calls = []
-    for name in ("block_product", "dense_block_product"):
+    for name in ("block_product", "dense_block_product", "block_sum"):
         product = getattr(blocked, name)
 
         def counted(*args, _product=product, _name=name, **kwargs):
@@ -1114,4 +1115,141 @@ class TestBlockKernelLeavesToOtherRoutes:
     def test_dense_pairs_never_reach_it(self, kernel_calls):
         a, b = torch.randn(4, 5), torch.randn(5, 3)
         assert torch.equal(scorch.matmul(a, b), torch.matmul(a, b))
+        assert not kernel_calls
+
+
+SUM_FORMS = ["bsr", "bsc", "bsr column-major"]
+
+
+def _second_operand(dense, pattern, seed):
+    """A matrix of ``dense``'s shape and block size whose stored blocks are ``dense``'s
+    (same), partly ``dense``'s (overlap), or none of ``dense``'s (disjoint)."""
+    generator = torch.Generator().manual_seed(seed)
+    values = torch.randn(dense.shape, generator=generator, dtype=torch.float64)
+    values = values.to(dense.dtype)
+    if pattern == "same":
+        return values * (dense != 0)
+    other = torch.rand(dense.shape, generator=generator) < 0.5
+    if pattern == "disjoint":
+        return values * (dense == 0) * other
+    return values * other
+
+
+def _without_sum_kernel(monkeypatch, call):
+    """``call()`` with blocked.block_sum declining every pair, so the sum takes the
+    route through the unblocked counterparts."""
+    with monkeypatch.context() as patched:
+        patched.setattr(blocked, "block_sum", lambda *args: None)
+        return call()
+
+
+class TestBlockSum:
+    @pytest.mark.parametrize("operation", ["add", "subtract", "add alpha"])
+    @pytest.mark.parametrize("pattern", ["same", "overlap", "disjoint"])
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=str)
+    @pytest.mark.parametrize("form", SUM_FORMS)
+    @pytest.mark.parametrize("block", KERNEL_BLOCKS, ids=str)
+    def test_sum_matches_the_reference(
+        self, block, form, dtype, pattern, operation, kernel_calls, monkeypatch
+    ):
+        first_dense = _block_matrix(block, 6, 5, dtype, seed=sum(block) + 2)
+        # The second matrix stores whole blocks: its pattern, read block by block.
+        br, bc = block
+        blocks = _second_operand(first_dense, pattern, seed=br * 7 + bc)
+        keep = blocks.reshape(6, br, 5, bc).ne(0).any(3).any(1)
+        generator = torch.Generator().manual_seed(br + 3 * bc)
+        values = torch.randn(first_dense.shape, generator=generator).to(dtype)
+        second_dense = values * keep.repeat_interleave(br, 0).repeat_interleave(bc, 1)
+        first = _block_operand(form, first_dense, block)
+        second = _block_operand(form, second_dense, block)
+        call = {
+            "add": lambda: first + second,
+            "subtract": lambda: first - second,
+            "add alpha": lambda: first.add(second, alpha=2.5),
+        }[operation]
+        coefficient = {"add": 1.0, "subtract": -1.0, "add alpha": 2.5}[operation]
+        result = call()
+        plain = block == (1, 1)  # scorch.bsr((1, 1)) is CSR: no blocks
+        assert kernel_calls == ([] if plain else ["block_sum"])
+        assert isinstance(result, STensor) and result.format == first.format
+        assert result.dtype is dtype
+        tolerance = 1e-5 if dtype is torch.float32 else 1e-12
+        reference = first_dense.double() + coefficient * second_dense.double()
+        assert torch.allclose(
+            _dense(result).double(), reference, rtol=tolerance, atol=tolerance
+        )
+        other_route = _without_sum_kernel(monkeypatch, call)
+        assert other_route.format == result.format
+        assert torch.allclose(
+            _dense(other_route).double(),
+            _dense(result).double(),
+            rtol=tolerance,
+            atol=tolerance,
+        )
+
+    @pytest.mark.parametrize("form", SUM_FORMS)
+    def test_the_same_blocks_share_the_index_arrays(self, form, kernel_calls):
+        dense = _block_matrix((2, 3), 6, 5, torch.float64, seed=21)
+        first = _block_operand(form, dense, (2, 3))
+        second = _block_operand(form, _second_operand(dense, "same", 22), (2, 3))
+        result = first + second
+        assert kernel_calls == ["block_sum"]
+        for level, given in zip(
+            result._storage._mode_indices, first._storage._mode_indices
+        ):
+            assert [array.data_ptr() for array in level] == [
+                array.data_ptr() for array in given
+            ]
+        assert torch.allclose(_dense(result), dense + _dense(second))
+
+    def test_a_block_both_store_that_sums_to_zero_stays_stored(self, kernel_calls):
+        # As torch keeps it: the sum's blocks are the union of the operands'.
+        dense = _block_matrix((2, 2), 4, 4, torch.float64, seed=23)
+        first = _block_operand("bsr", dense, (2, 2))
+        result = first - first
+        assert kernel_calls == ["block_sum"]
+        assert result._storage._value.numel() == first._storage._value.numel()
+        assert not _dense(result).any()
+
+
+class TestBlockSumLeavesToOtherRoutes:
+    """Pairs the sum kernel does not take keep the route through the unblocked
+    counterparts, with its result."""
+
+    def test_pairs_of_other_storage(self, kernel_calls):
+        dense = _block_matrix((2, 2), 4, 6, torch.float64, seed=24)
+        other = _second_operand(dense, "overlap", 25)
+        pairs = [
+            (
+                _block_operand("bsr", dense, (2, 2)),
+                _block_operand("bsc", other, (2, 2)),
+            ),
+            (
+                _block_operand("bsr", dense, (2, 2)),
+                scorch.from_torch(other).to_sparse(scorch.bsr((4, 2))),
+            ),
+            (
+                _block_operand("bsr", dense, (2, 2)),
+                _block_operand("bsr", other.float(), (2, 2)),
+            ),
+            (_block_operand("bsr", dense, (2, 2)), other),
+            (_block_operand("bsr", dense, (2, 2)), scorch.from_torch(other)),
+        ]
+        for first, second in pairs:
+            result = first + second
+            assert torch.allclose(_dense(result).double(), dense + other, atol=1e-6)
+        assert not kernel_calls
+
+    def test_a_gradient_and_keywords(self, kernel_calls):
+        dense = _block_matrix((2, 2), 4, 4, torch.float64, seed=26)
+        other = _second_operand(dense, "overlap", 27)
+        first = _block_operand("bsr", dense, (2, 2))
+        second = _block_operand("bsr", other, (2, 2))
+        formatted = first.add(second, format="ds")
+        assert formatted.format == TensorFormat("ds")
+        assert torch.allclose(_dense(formatted), dense + other)
+        first.requires_grad_(True)
+        result = first + second
+        assert result.requires_grad
+        assert torch.allclose(_dense(result.detach()), dense + other)
         assert not kernel_calls

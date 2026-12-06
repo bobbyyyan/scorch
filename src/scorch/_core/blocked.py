@@ -15,8 +15,9 @@ are the reference against which generated conversion kernels are checked.
 
 from __future__ import annotations
 
+import functools
 import math
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -428,7 +429,16 @@ def torch_block_form(
 ) -> Optional[Tuple[torch.layout, Tuple[int, int], int, int, str]]:
     """The PyTorch layout, block size, batch and dense dimension counts, and order inside
     a block, of a format that is one of PyTorch's block layouts for ``shape``; ``None``
-    when it is not one of them."""
+    when it is not one of them. Formats are immutable, so the answer is kept per
+    (format, shape): it costs a dictionary lookup, against about 7 us for the
+    comparison with the four candidate formats."""
+    return _torch_block_form(tensor_format, tuple(int(size) for size in shape))
+
+
+@functools.lru_cache(maxsize=256)
+def _torch_block_form(
+    tensor_format: TensorFormat, shape: Tuple[int, ...]
+) -> Optional[Tuple[torch.layout, Tuple[int, int], int, int, str]]:
     level_map = tensor_format.level_map
     if level_map is None or not level_map.is_blocked:
         return None
@@ -553,25 +563,20 @@ def to_torch_block(
 # The value dtypes scorch_blocked's kernels compute in.
 KERNEL_DTYPES = (torch.float32, torch.float64)
 
-# scorch_blocked's block_matmul and dense_block_matmul and scorch_ops's thread_ceiling,
-# once a product has loaded them.
-_block_matmul: Optional[Callable[..., torch.Tensor]] = None
-_dense_block_matmul: Optional[Callable[..., torch.Tensor]] = None
+# The scorch_blocked module and scorch_ops's thread_ceiling, once a kernel has loaded
+# them.
+_module: Optional[Any] = None
 _thread_ceiling: Optional[Callable[[], int]] = None
 
 
-def _kernels() -> (
-    Tuple[Callable[..., torch.Tensor], Callable[..., torch.Tensor], Callable[[], int]]
-):
-    global _block_matmul, _dense_block_matmul, _thread_ceiling
-    if _block_matmul is None or _dense_block_matmul is None or _thread_ceiling is None:
+def _kernels() -> Tuple[Any, Callable[[], int]]:
+    global _module, _thread_ceiling
+    if _module is None or _thread_ceiling is None:
         from . import _native
 
-        module = _native.load_blocked()
-        _block_matmul = module.block_matmul
-        _dense_block_matmul = module.dense_block_matmul
+        _module = _native.load_blocked()
         _thread_ceiling = _native.load().thread_ceiling
-    return _block_matmul, _dense_block_matmul, _thread_ceiling
+    return _module, _thread_ceiling
 
 
 def block_product(
@@ -581,18 +586,21 @@ def block_product(
     shape: Tuple[int, int],
     by_columns: bool,
     dense: torch.Tensor,
+    method: int = 0,
 ) -> torch.Tensor:
     """``A @ dense`` for a BSR matrix A (``by_columns=False``: ``compressed`` holds the
     block rows' positions, ``indices`` each block's block column) or a BSC one
     (``by_columns=True``: block columns' positions and block rows), with ``blocks`` its
     values as a ``(blocks, br, bc)`` tensor, row- or column-major within a block. Computed
     by scorch_blocked's kernel (bsr.h), reading the arrays where they are; ``dense`` is a
-    strided vector or matrix of A's dtype (KERNEL_DTYPES) with ``shape[1]`` rows. Returns
-    a new strided tensor."""
-    block_matmul, _, thread_ceiling = _kernels()
+    strided vector or matrix of A's dtype (KERNEL_DTYPES) with ``shape[1]`` rows.
+    ``method`` is how a BSC operand is read: 0 chooses, 1 sorts its blocks into block-row
+    order (gather), 2 reads them in stored order (scatter). Returns a new strided
+    tensor."""
+    module, thread_ceiling = _kernels()
     if compressed.dtype != indices.dtype:
         compressed, indices = compressed.long(), indices.long()
-    return block_matmul(
+    return module.block_matmul(
         compressed,
         indices,
         blocks,
@@ -601,6 +609,7 @@ def block_product(
         by_columns,
         dense,
         thread_ceiling(),
+        method,
     )
 
 
@@ -611,15 +620,17 @@ def dense_block_product(
     blocks: torch.Tensor,
     shape: Tuple[int, int],
     by_columns: bool,
+    method: int = 0,
 ) -> torch.Tensor:
     """``dense @ A`` for A as :func:`block_product` takes it and a strided vector or
     matrix ``dense`` of A's dtype with ``shape[0]`` entries in its last dimension.
-    Computed by scorch_blocked as ``(A^T @ dense^T)^T`` from A's own arrays. Returns a
-    new strided tensor."""
-    _, dense_block_matmul, thread_ceiling = _kernels()
+    Computed by scorch_blocked as ``(A^T @ dense^T)^T`` from A's own arrays; ``method``
+    is how a BSR operand, read as its transpose, is read (as :func:`block_product`'s).
+    Returns a new strided tensor."""
+    module, thread_ceiling = _kernels()
     if compressed.dtype != indices.dtype:
         compressed, indices = compressed.long(), indices.long()
-    return dense_block_matmul(
+    return module.dense_block_matmul(
         dense,
         compressed,
         indices,
@@ -628,7 +639,31 @@ def dense_block_product(
         int(shape[1]),
         by_columns,
         thread_ceiling(),
+        method,
     )
+
+
+def block_sum(
+    first: Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    second: Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    alpha: float,
+    beta: float,
+    extent: int,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    """``alpha * A + beta * B`` for two block matrices of one shape, block size and
+    storage (both BSR or both BSC), each given as (compressed, indices, blocks) as
+    :func:`block_product` takes them, by scorch_blocked: the (compressed, indices,
+    blocks) of the sum, whose blocks are the union of A's and B's, in A's order inside
+    the blocks; A's own index arrays when A and B store the same blocks. ``extent`` is the
+    number of block columns (BSR) or block rows (BSC). ``None`` when an index array is
+    not ascending and distinct within a block row (block column), which the kernel
+    needs."""
+    module, thread_ceiling = _kernels()
+    summed = module.block_sum(*first, *second, alpha, beta, extent, thread_ceiling())
+    if not len(summed):
+        return None
+    compressed, indices, blocks = summed
+    return compressed, indices, blocks
 
 
 def _torch_block_arrays_of(

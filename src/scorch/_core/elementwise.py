@@ -130,6 +130,7 @@ from .layout import SUPPORTED_VALUE_DTYPES, TensorMetadata, common_value_dtype
 from . import result_bound as _result_bound
 from . import stensor as _stensor
 from .result_bound import EntryBound, entry_bound
+from . import blocked as _blocked
 from .blocked import padding_mask
 from .stensor import (
     STensor,
@@ -1197,6 +1198,10 @@ def _sum(
     )
     if not shape:
         return _scalar_sum(operands, coefficients, dtype, stensor_result)
+    if not kwargs:
+        summed = _blocked_kernel_sum(first, second, coefficients[1])
+        if summed is not None:
+            return summed
     # An STensor operand in a blocked format is computed through its unblocked
     # counterpart (ops._blocked_entry); the format's field, read in place.
     if (
@@ -1220,6 +1225,70 @@ def _sum(
         )
     layout = None if stensor_result else _torch_layout(operands, len(shape), False)
     return _summed(entry, operands, coefficients, shape, dtype, kwargs, layout)
+
+
+def _blocked_kernel_sum(first: Any, second: Any, beta: Any) -> Optional[STensor]:
+    """``first + beta * second`` by scorch_blocked's block sum (``blocked.block_sum``)
+    for two blocked STensors stored in one of PyTorch's block layouts with no batch or
+    dense dimensions (``ops._kernel_block_arrays``), of one shape, dtype, index dtype,
+    block size and storage (both BSR or both BSC), with no gradient to record: an STensor
+    of ``first``'s format, as the route through the unblocked counterparts gives, whose
+    blocks are the union of the operands'. It shares ``first``'s index arrays when both
+    store the same blocks. ``None`` for every other pair, and for index arrays that are
+    not ascending within a block row, which that route answers."""
+
+    a = _ops._kernel_block_arrays(first)
+    if a is None:
+        return None
+    b = _ops._kernel_block_arrays(second)
+    if b is None:
+        return None
+    compressed_a, indices_a, blocks_a, shape_a, by_columns_a = a
+    compressed_b, indices_b, blocks_b, shape_b, by_columns_b = b
+    if (
+        shape_a != shape_b
+        or by_columns_a != by_columns_b
+        or blocks_a.shape[1:] != blocks_b.shape[1:]
+        or blocks_a.dtype is not blocks_b.dtype
+        or compressed_a.dtype is not compressed_b.dtype
+        or isinstance(beta, complex)
+    ):
+        return None
+    if torch.is_grad_enabled() and (
+        _ops._operand_requires_grad(first) or _ops._operand_requires_grad(second)
+    ):
+        return None
+    br, bc = blocks_a.shape[1], blocks_a.shape[2]
+    summed = _blocked.block_sum(
+        (compressed_a, indices_a, blocks_a),
+        (compressed_b, indices_b, blocks_b),
+        1.0,
+        float(beta),
+        shape_a[0] // br if by_columns_a else shape_a[1] // bc,
+    )
+    if summed is None:
+        return None
+    compressed, indices, blocks = summed
+    # The stored values in storage order: blocks is row-major, or the transpose of a
+    # row-major (blocks, bc, br) for column-major blocks.
+    if blocks.is_contiguous():
+        values = blocks.reshape(-1)
+    else:
+        values = blocks.transpose(1, 2).reshape(-1)
+    storage = first._storage
+    layout = storage.layout
+    arrays = tuple(tuple(level) for level in storage._mode_indices)
+    arrays = arrays[:1] + ((compressed, indices),) + arrays[2:]
+    built = SparseStorage(
+        layout,
+        values,
+        _trusted_index=True,
+        _audited_index=(layout.format, arrays, layout.permutation, layout.index_dtype),
+    )
+    metadata = TensorMetadata._from_owned_layout(
+        first._metadata.name, values.dtype, values.device, layout, False
+    )
+    return STensor._from_validated(metadata, built)
 
 
 def _summed(

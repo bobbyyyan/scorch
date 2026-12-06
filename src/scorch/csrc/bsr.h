@@ -419,6 +419,486 @@ void bsr_matvec(const I* crow, const I* col, const I* perm, const T* values, lon
   }
 }
 
+// ---------------------------------------------------------------------------------------
+// The transposed product read in storage order (scatter).
+//
+// C = A^T @ B for an A stored as segments (comp, nseg + 1 entries) of blocks whose other
+// index is idx: segment s holds the blocks of A's block row s (BSR) and block p sits in
+// block column idx[p]. So C's rows are A's columns: block p adds its transpose times B's
+// rows s * in_size .. into C's rows idx[p] * out_size ... Element (a, b) of a block, a
+// along C's rows (out_size) and b along B's rows (in_size), is v[a * in_size + b]
+// (OutMajor) or v[b * out_size + a]. A is read once, in the order it is stored: no sort and
+// no permutation, at the cost of a read and a write of C's rows for every block, where the
+// gather (bsr_matmul through bsc_block_rows) writes each row of C once.
+//
+// Matrices: each thread owns a range of C's columns (whole strips of NW) and walks every
+// block, so no two threads write one entry. Vectors: each thread takes a range of segments
+// into a private copy of C, and the copies are summed.
+
+template <typename T, int OUT, int IN, bool OutMajor>
+static inline T scatter_element(const T* v, int out_size, int in_size, int a, int b) {
+  const int o = OUT ? OUT : out_size;
+  const int i = IN ? IN : in_size;
+  return OutMajor ? v[(long)a * i + b] : v[(long)b * o + a];
+}
+
+// Columns n0 .. n0 + width of C's rows out .. out + out_size, plus block v's transpose
+// times B's rows in .. in + in_size.
+template <typename T, int MR, int OUT, int IN, bool OutMajor, bool Tail>
+static inline void scatter_strip(const T* SCORCH_BSR_RESTRICT v, int out_size, int in_size,
+                                 const T* SCORCH_BSR_RESTRICT B_rows, long ldb,
+                                 T* SCORCH_BSR_RESTRICT C_rows, long ldc, long n0, int width) {
+  constexpr int NW = strip_width<T>();
+  const int o = OUT ? OUT : out_size;
+  const int in = IN ? IN : in_size;
+  const int w = Tail ? width : NW;
+  for (int a0 = 0; a0 < o; a0 += MR) {
+    T acc[MR][NW];
+    for (int a = 0; a < MR; ++a) {
+      const T* c = C_rows + (long)(a0 + a) * ldc + n0;
+      for (int n = 0; n < w; ++n) acc[a][n] = c[n];
+    }
+    for (int b = 0; b < in; ++b) {
+      const T* brow = B_rows + (long)b * ldb + n0;
+      for (int a = 0; a < MR; ++a) {
+        const T x = scatter_element<T, OUT, IN, OutMajor>(v, o, in, a0 + a, b);
+        if constexpr (Tail) {
+          for (int n = 0; n < w; ++n) acc[a][n] += x * brow[n];
+        } else {
+#pragma omp simd
+          for (int n = 0; n < NW; ++n) acc[a][n] += x * brow[n];
+        }
+      }
+    }
+    for (int a = 0; a < MR; ++a) {
+      T* c = C_rows + (long)(a0 + a) * ldc + n0;
+      for (int n = 0; n < w; ++n) c[n] = acc[a][n];
+    }
+  }
+}
+
+// C (zeroed) += A^T @ B over columns [c0, c1) of every row.
+template <typename T, typename I, int MR, int OUT, int IN, bool OutMajor>
+static void scatter_columns(const I* comp, const I* idx, const T* values, long nseg,
+                            int out_size, int in_size, const T* B, long ldb, T* C, long ldc,
+                            long c0, long c1) {
+  constexpr int NW = strip_width<T>();
+  const int o = OUT ? OUT : out_size;
+  const int in = IN ? IN : in_size;
+  const long block_values = (long)o * in;
+  const long base = (long)comp[0];
+  for (long s = 0; s < nseg; ++s) {
+    const T* B_rows = B + s * in * ldb;
+    for (long p = (long)comp[s]; p < (long)comp[s + 1]; ++p) {
+      const T* v = values + (p - base) * block_values;
+      T* C_rows = C + (long)idx[p] * o * ldc;
+      long n0 = c0;
+      for (; n0 + NW <= c1; n0 += NW)
+        scatter_strip<T, MR, OUT, IN, OutMajor, false>(v, o, in, B_rows, ldb, C_rows, ldc, n0,
+                                                       NW);
+      if (n0 < c1)
+        scatter_strip<T, MR, OUT, IN, OutMajor, true>(v, o, in, B_rows, ldb, C_rows, ldc, n0,
+                                                      (int)(c1 - n0));
+    }
+  }
+}
+
+// y (zeroed) += A^T @ x over segments [s0, s1).
+template <typename T, typename I, int OUT, int IN, bool OutMajor>
+static void scatter_vector(const I* comp, const I* idx, const T* values, int out_size,
+                           int in_size, const T* x, T* y, long s0, long s1) {
+  const int o = OUT ? OUT : out_size;
+  const int in = IN ? IN : in_size;
+  const long block_values = (long)o * in;
+  const long base = (long)comp[0];
+  for (long s = s0; s < s1; ++s) {
+    const T* xs = x + s * in;
+    for (long p = (long)comp[s]; p < (long)comp[s + 1]; ++p) {
+      const T* v = values + (p - base) * block_values;
+      T* ys = y + (long)idx[p] * o;
+      if constexpr (OutMajor) {
+        // v[a * in + b]: each output entry is a dot product with a contiguous row.
+        for (int a = 0; a < o; ++a) {
+          const T* va = v + (long)a * in;
+          T sum = T(0);
+#pragma omp simd reduction(+ : sum)
+          for (int b = 0; b < in; ++b) sum += va[b] * xs[b];
+          ys[a] += sum;
+        }
+      } else {
+        // v[b * o + a]: each input entry scales a contiguous column into the outputs.
+        for (int b = 0; b < in; ++b) {
+          const T* vb = v + (long)b * o;
+          const T xb = xs[b];
+#pragma omp simd
+          for (int a = 0; a < o; ++a) ys[a] += vb[a] * xb;
+        }
+      }
+    }
+  }
+}
+
+template <typename T, typename I, int OUT, int IN, bool OutMajor>
+static void scatter_run(const I* comp, const I* idx, const T* values, long nseg, long out_rows,
+                        int out_size, int in_size, const T* B, long ldb, long k, T* C, long ldc,
+                        int nthreads) {
+  constexpr int NW = strip_width<T>();
+  const int o = OUT ? OUT : out_size;
+  if (k == 0 || out_rows == 0) return;
+  if (ldb >= 0) {
+    // Matrices: one zeroed range of whole strips of columns per thread.
+    const long strips = (k + NW - 1) / NW;
+    int parts = nthreads < strips ? nthreads : (int)strips;
+    if (parts < 1) parts = 1;
+    auto body = [&](long c0, long c1) {
+      for (long r = 0; r < out_rows; ++r)
+        std::memset(C + r * ldc + c0, 0, sizeof(T) * (size_t)(c1 - c0));
+      auto run = [&](auto mr) {
+        scatter_columns<T, I, decltype(mr)::value, OUT, IN, OutMajor>(
+            comp, idx, values, nseg, out_size, in_size, B, ldb, C, ldc, c0, c1);
+      };
+      if (o % 4 == 0)
+        run(std::integral_constant<int, 4>{});
+      else if (o % 2 == 0)
+        run(std::integral_constant<int, 2>{});
+      else
+        run(std::integral_constant<int, 1>{});
+    };
+    if (parts == 1) {
+      body(0, k);
+      return;
+    }
+#pragma omp parallel num_threads(parts)
+    {
+      const int t = omp_get_thread_num();
+      const long s0 = strips / parts * t + std::min<long>(t, strips % parts);
+      const long s1 = s0 + strips / parts + (t < strips % parts ? 1 : 0);
+      const long c0 = s0 * NW, c1 = std::min<long>(s1 * NW, k);
+      if (c0 < c1) body(c0, c1);
+    }
+    return;
+  }
+  // A vector: private copies of y over ranges of segments, then their sum.
+  int parts = nthreads;
+  if ((long)parts * out_rows > (1L << 24)) parts = (int)std::max<long>(1, (1L << 24) / out_rows);
+  if (parts <= 1 || nseg <= 1) {
+    std::memset(C, 0, sizeof(T) * (size_t)out_rows);
+    scatter_vector<T, I, OUT, IN, OutMajor>(comp, idx, values, out_size, in_size, B, C, 0, nseg);
+    return;
+  }
+  std::vector<long> bounds;
+  block_row_bounds(comp, nseg, (long)in_size, parts, bounds);
+  std::vector<T> copies((size_t)(parts - 1) * (size_t)out_rows);
+#pragma omp parallel num_threads(parts)
+  {
+    const int t = omp_get_thread_num();
+    T* y = t == 0 ? C : copies.data() + (size_t)(t - 1) * (size_t)out_rows;
+    std::memset(y, 0, sizeof(T) * (size_t)out_rows);
+    if (bounds[t] < bounds[t + 1])
+      scatter_vector<T, I, OUT, IN, OutMajor>(comp, idx, values, out_size, in_size, B, y,
+                                              bounds[t], bounds[t + 1]);
+#pragma omp barrier
+#pragma omp for schedule(static)
+    for (long r = 0; r < out_rows; ++r) {
+      T sum = C[r];
+      for (int u = 1; u < parts; ++u) sum += copies[(size_t)(u - 1) * (size_t)out_rows + r];
+      C[r] = sum;
+    }
+  }
+}
+
+// C = A^T @ B (the scatter above). For a vector B (k = 1) pass ldb = -1: then B and C are
+// vectors. nseg segments of in_size rows of B each; C has out_rows rows (a multiple of
+// out_size).
+template <typename T, typename I>
+void scatter_matmul(const I* comp, const I* idx, const T* values, long nseg, long out_rows,
+                    int out_size, int in_size, bool out_major, const T* B, long ldb, long k,
+                    T* C, long ldc, int nthreads) {
+  auto run = [&](auto out, auto in, auto major) {
+    scatter_run<T, I, decltype(out)::value, decltype(in)::value, decltype(major)::value>(
+        comp, idx, values, nseg, out_rows, out_size, in_size, B, ldb, k, C, ldc, nthreads);
+  };
+  auto sized = [&](auto major) {
+    if (out_size == in_size) {
+      switch (out_size) {
+        case 2: run(std::integral_constant<int, 2>{}, std::integral_constant<int, 2>{}, major); return;
+        case 4: run(std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{}, major); return;
+        case 8: run(std::integral_constant<int, 8>{}, std::integral_constant<int, 8>{}, major); return;
+        case 16: run(std::integral_constant<int, 16>{}, std::integral_constant<int, 16>{}, major); return;
+        case 32: run(std::integral_constant<int, 32>{}, std::integral_constant<int, 32>{}, major); return;
+        default: break;
+      }
+    }
+    run(std::integral_constant<int, 0>{}, std::integral_constant<int, 0>{}, major);
+  };
+  if (out_major)
+    sized(std::true_type{});
+  else
+    sized(std::false_type{});
+}
+
+// ---------------------------------------------------------------------------------------
+// The sum of two block matrices of one block size: C = alpha * A + beta * B.
+//
+// A and B are given as segments (BSR: block rows; BSC: block columns): comp has nseg + 1
+// entries, idx the other block index of each stored block, ascending and distinct within a
+// segment, and each block's bv values are contiguous in one order shared by A and B. C's
+// blocks are the union of A's and B's: a block both store is alpha * a + beta * b, a block
+// one stores is that one's scaled values.
+//
+// block_sum_counts writes the number of C's blocks in each segment to counts[s] and
+// returns false when an index array is not ascending and distinct in a segment, which the
+// merge needs; block_sum_fill then writes C's index and values arrays at the offsets
+// cc (the prefix sums of counts, nseg + 1 entries).
+
+// Per-thread scratch for one segment at a time: bitmaps of A's and B's block indices over
+// the segment's span of 64-index words, and the number of the union's indices before each
+// word, so that a block's slot in the sum is a rank: no step waits on the one before, as a
+// merge's does.
+struct SegmentBits {
+  std::vector<std::uint64_t> a, b;
+  std::vector<long> before;
+  explicit SegmentBits(long words)
+      : a((size_t)words, 0), b((size_t)words, 0), before((size_t)words, 0) {}
+};
+
+// The most words a segment's bitmaps may span: 2^16 words (4,194,304 indices) per thread.
+constexpr long kSumBitWords = 1L << 16;
+
+// Bitmaps, rather than a merge, for a segment whose span is at most four words per stored
+// block (plus eight): scanning the span then costs no more than the blocks do.
+inline bool bits_chosen(long span_words, long entries, long words_cap) {
+  return span_words <= words_cap && span_words <= 4 * entries + 8;
+}
+
+template <typename I>
+static inline bool ascending(const I* idx, long p, long pe) {
+  bool ok = true;
+  for (long u = p + 1; u < pe; ++u) ok &= idx[u - 1] < idx[u];
+  return ok;
+}
+
+// Sets A's and B's bits for one segment over words lo .. lo + span; returns the number of
+// indices both store.
+template <typename I>
+static long segment_bits(const I* ia, long p, long pe, const I* ib, long q, long qe, long lo,
+                         long span, SegmentBits& bits) {
+  std::uint64_t* A = bits.a.data();
+  std::uint64_t* B = bits.b.data();
+  std::memset(A, 0, sizeof(std::uint64_t) * (size_t)span);
+  std::memset(B, 0, sizeof(std::uint64_t) * (size_t)span);
+  for (long u = p; u < pe; ++u) A[((long)ia[u] >> 6) - lo] |= std::uint64_t(1) << (ia[u] & 63);
+  for (long u = q; u < qe; ++u) B[((long)ib[u] >> 6) - lo] |= std::uint64_t(1) << (ib[u] & 63);
+  long both = 0;
+  for (long w = 0; w < span; ++w) both += __builtin_popcountll(A[w] & B[w]);
+  return both;
+}
+
+template <typename I>
+bool block_sum_counts(const I* ca, const I* ia, const I* cb, const I* ib, long nseg,
+                      long block_cols, I* counts, int nthreads) {
+  const long base_a = (long)ca[0], base_b = (long)cb[0];
+  const long words_cap = std::min<long>(kSumBitWords, block_cols / 64 + 1);
+  int ordered = 1;
+#pragma omp parallel num_threads(nthreads) if (nthreads > 1) reduction(& : ordered)
+  {
+    SegmentBits bits(words_cap);
+#pragma omp for schedule(static)
+    for (long s = 0; s < nseg; ++s) {
+      long p = (long)ca[s] - base_a;
+      const long pe = (long)ca[s + 1] - base_a;
+      long q = (long)cb[s] - base_b;
+      const long qe = (long)cb[s + 1] - base_b;
+      if (!ascending(ia, p, pe) || !ascending(ib, q, qe)) {
+        ordered = 0;
+        counts[s] = 0;
+        continue;
+      }
+      if (p == pe || q == qe) {
+        counts[s] = (I)((pe - p) + (qe - q));
+        continue;
+      }
+      const long lo = std::min<long>((long)ia[p], (long)ib[q]) >> 6;
+      const long hi = std::max<long>((long)ia[pe - 1], (long)ib[qe - 1]) >> 6;
+      if (bits_chosen(hi - lo + 1, (pe - p) + (qe - q), words_cap)) {
+        const long both = segment_bits(ia, p, pe, ib, q, qe, lo, hi - lo + 1, bits);
+        counts[s] = (I)((pe - p) + (qe - q) - both);
+        continue;
+      }
+      long n = 0;
+      while (p < pe && q < qe) {
+        const I x = ia[p], y = ib[q];
+        p += x <= y;
+        q += y <= x;
+        ++n;
+      }
+      counts[s] = (I)(n + (pe - p) + (qe - q));
+    }
+  }
+  return ordered != 0;
+}
+
+// The fill for segments [s0, s1). BV is bv when it is fixed at compile time (0: run time).
+// Branch-free: each step takes A's block, B's block or both, by the order of their
+// indices, and reads a missing one as the zero block `zero` (bv zeros), so a random
+// pattern costs no mispredicted branch per block.
+template <typename T, typename I, int BV>
+static void block_sum_fill_range(const I* ca, const I* ia, const T* va, const I* cb,
+                                 const I* ib, const T* vb, long bv_runtime, T alpha, T beta,
+                                 const I* cc, I* ic, T* vc, const T* zero, long s0, long s1,
+                                 SegmentBits& bits, long words_cap) {
+  const long bv = BV ? BV : bv_runtime;
+  const long base_a = (long)ca[0], base_b = (long)cb[0];
+  for (long s = s0; s < s1; ++s) {
+    long p = (long)ca[s] - base_a;
+    const long pe = (long)ca[s + 1] - base_a;
+    long q = (long)cb[s] - base_b;
+    const long qe = (long)cb[s + 1] - base_b;
+    long r = (long)cc[s];
+    if (p < pe && q < qe) {
+      const long lo = std::min<long>((long)ia[p], (long)ib[q]) >> 6;
+      const long hi = std::max<long>((long)ia[pe - 1], (long)ib[qe - 1]) >> 6;
+      const long span = hi - lo + 1;
+      if (bits_chosen(span, (pe - p) + (qe - q), words_cap)) {
+        // Each block's slot is r plus the rank of its index among the union's.
+        segment_bits(ia, p, pe, ib, q, qe, lo, span, bits);
+        const std::uint64_t* A = bits.a.data();
+        const std::uint64_t* B = bits.b.data();
+        long* before = bits.before.data();
+        long run = 0;
+        for (long w = 0; w < span; ++w) {
+          before[w] = run;
+          run += __builtin_popcountll(A[w] | B[w]);
+        }
+        auto slot = [&](long index) {
+          const long w = (index >> 6) - lo;
+          const std::uint64_t below = (std::uint64_t(1) << (index & 63)) - 1;
+          return r + before[w] + __builtin_popcountll((A[w] | B[w]) & below);
+        };
+        for (long u = p; u < pe; ++u) {
+          const long at = slot((long)ia[u]);
+          const T* x = va + u * bv;
+          T* out = vc + at * bv;
+#pragma omp simd
+          for (long e = 0; e < bv; ++e) out[e] = alpha * x[e];
+          ic[at] = ia[u];
+        }
+        for (long u = q; u < qe; ++u) {
+          const long index = (long)ib[u];
+          const long at = slot(index);
+          const bool in_a = (A[(index >> 6) - lo] >> (index & 63)) & 1;
+          const T* y = vb + u * bv;
+          T* out = vc + at * bv;
+          // A's scaled block is already in the slot when A stores this index too.
+          const T* base = in_a ? out : zero;
+#pragma omp simd
+          for (long e = 0; e < bv; ++e) out[e] = base[e] + beta * y[e];
+          ic[at] = (I)index;
+        }
+        continue;
+      }
+    }
+    // Both segments have blocks left.
+    while (p < pe && q < qe) {
+      const I x = ia[p], y = ib[q];
+      const bool take_a = x <= y, take_b = y <= x;
+      const T* a = take_a ? va + p * bv : zero;
+      const T* b = take_b ? vb + q * bv : zero;
+      T* out = vc + r * bv;
+#pragma omp simd
+      for (long e = 0; e < bv; ++e) out[e] = alpha * a[e] + beta * b[e];
+      ic[r] = take_a ? x : y;
+      p += take_a;
+      q += take_b;
+      ++r;
+    }
+    for (; p < pe; ++p, ++r) {
+      const T* a = va + p * bv;
+      T* out = vc + r * bv;
+#pragma omp simd
+      for (long e = 0; e < bv; ++e) out[e] = alpha * a[e];
+      ic[r] = ia[p];
+    }
+    for (; q < qe; ++q, ++r) {
+      const T* b = vb + q * bv;
+      T* out = vc + r * bv;
+#pragma omp simd
+      for (long e = 0; e < bv; ++e) out[e] = beta * b[e];
+      ic[r] = ib[q];
+    }
+  }
+}
+
+template <typename T, typename I, int BV>
+static void block_sum_fill_sized(const I* ca, const I* ia, const T* va, const I* cb,
+                                 const I* ib, const T* vb, long nseg, long bv, T alpha, T beta,
+                                 const I* cc, I* ic, T* vc, long words_cap, int nthreads) {
+  std::vector<T> zero((size_t)bv, T(0));
+  if (nthreads <= 1) {
+    SegmentBits bits(words_cap);
+    block_sum_fill_range<T, I, BV>(ca, ia, va, cb, ib, vb, bv, alpha, beta, cc, ic, vc,
+                                   zero.data(), 0, nseg, bits, words_cap);
+    return;
+  }
+  // Ranges of segments with about equal numbers of the sum's blocks.
+  std::vector<long> bounds;
+  block_row_bounds(cc, nseg, 1L, nthreads, bounds);
+#pragma omp parallel num_threads(nthreads)
+  {
+    const int t = omp_get_thread_num();
+    if (bounds[t] < bounds[t + 1]) {
+      SegmentBits bits(words_cap);
+      block_sum_fill_range<T, I, BV>(ca, ia, va, cb, ib, vb, bv, alpha, beta, cc, ic, vc,
+                                     zero.data(), bounds[t], bounds[t + 1], bits, words_cap);
+    }
+  }
+}
+
+template <typename T, typename I>
+void block_sum_fill(const I* ca, const I* ia, const T* va, const I* cb, const I* ib,
+                    const T* vb, long nseg, long block_cols, long bv, T alpha, T beta,
+                    const I* cc, I* ic, T* vc, int nthreads) {
+  const long words_cap = std::min<long>(kSumBitWords, block_cols / 64 + 1);
+  auto run = [&](auto size) {
+    block_sum_fill_sized<T, I, decltype(size)::value>(ca, ia, va, cb, ib, vb, nseg, bv, alpha,
+                                                      beta, cc, ic, vc, words_cap, nthreads);
+  };
+  switch (bv) {
+    case 1: run(std::integral_constant<int, 1>{}); return;
+    case 4: run(std::integral_constant<int, 4>{}); return;
+    case 9: run(std::integral_constant<int, 9>{}); return;
+    case 16: run(std::integral_constant<int, 16>{}); return;
+    case 64: run(std::integral_constant<int, 64>{}); return;
+    case 256: run(std::integral_constant<int, 256>{}); return;
+    case 1024: run(std::integral_constant<int, 1024>{}); return;
+    default: run(std::integral_constant<int, 0>{}); return;
+  }
+}
+
+// Whether A and B store the same blocks: equal compressed arrays (relative to their first
+// entry) and equal index arrays.
+template <typename I>
+bool same_blocks(const I* ca, const I* ia, const I* cb, const I* ib, long nseg) {
+  const long base_a = (long)ca[0], base_b = (long)cb[0];
+  const long blocks = (long)ca[nseg] - base_a;
+  if ((long)cb[nseg] - base_b != blocks) return false;
+  if (base_a == base_b) {
+    if (std::memcmp(ca, cb, sizeof(I) * (size_t)(nseg + 1)) != 0) return false;
+  } else {
+    for (long s = 0; s <= nseg; ++s)
+      if ((long)ca[s] - base_a != (long)cb[s] - base_b) return false;
+  }
+  return std::memcmp(ia, ib, sizeof(I) * (size_t)blocks) == 0;
+}
+
+// out = alpha * x + beta * y over n values: the sum of two block matrices that store the
+// same blocks, whose index arrays C shares.
+template <typename T>
+void scaled_sum(const T* x, const T* y, T alpha, T beta, long n, T* out, int nthreads) {
+#pragma omp parallel for simd schedule(static) num_threads(nthreads) if (nthreads > 1)
+  for (long e = 0; e < n; ++e) out[e] = alpha * x[e] + beta * y[e];
+}
+
 }  // namespace scorch_blocked
 
 #endif  // SCORCH_BSR_H
