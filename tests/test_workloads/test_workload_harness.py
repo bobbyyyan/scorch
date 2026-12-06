@@ -135,3 +135,11 @@ def test_report_computes_speedups_and_noise(tmp_path):
     assert report.main([str(tmp_path), "--no-figures"]) == 0
     text = (tmp_path / "summary.md").read_text()
     assert "### unit, inference" in text and "×" in text and "A/A" in text
+
+
+def test_environment_outside_a_git_checkout(tmp_path, monkeypatch):
+    monkeypatch.setattr(harness, "REPO", tmp_path)
+    env = harness.environment(["x"])
+    assert env["git_commit"] is None and env["git_tree_modified"] is None
+    report = bench_module("report")
+    assert "unknown commit" in report._commit(env)

@@ -60,6 +60,13 @@ def read_run(path: Path) -> Tuple[Dict[str, Any], List[Dict[str, str]]]:
     return env, rows
 
 
+def _commit(env: Dict[str, Any]) -> str:
+    commit = env.get("git_commit")
+    if not commit:
+        return "an unknown commit (not a git checkout)"
+    return commit[:10] + (" (modified)" if env.get("git_tree_modified") else "")
+
+
 def cell_label(key: Tuple[str, ...]) -> str:
     d = dict(zip(CELL, key))
     parts = [d["dataset"] or d["config"]]
@@ -133,8 +140,7 @@ def markdown(runs: List[Tuple[Path, Dict[str, Any], Dict[str, Any]]]) -> str:
             f"## {env['cpu']}",
             "",
             f"{env['torch_threads']} threads, PyTorch {env['torch']}, Scorch "
-            f"{env['scorch']} at {env['git_commit'][:10]}"
-            f"{' (modified)' if env['git_tree_modified'] else ''}, "
+            f"{env['scorch']} at {_commit(env)}, "
             f"{env['start_utc']}. Results: `{path}`.",
             "",
         ]

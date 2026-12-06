@@ -347,10 +347,19 @@ def _versions() -> Dict[str, Optional[str]]:
 def environment(argv: Sequence[str]) -> Dict[str, Any]:
     import scorch
 
-    def git(*args: str) -> str:
-        return subprocess.run(
-            ["git", "-C", str(REPO), *args], capture_output=True, text=True
-        ).stdout.strip()
+    def git(*args: str) -> Optional[str]:
+        """The output of a git command in the repository, or None when the tree is
+        not a git checkout (an exported copy) or git is not installed."""
+        try:
+            done = subprocess.run(
+                ["git", "-C", str(REPO), *args], capture_output=True, text=True
+            )
+        except OSError:
+            return None
+        return done.stdout.strip() if done.returncode == 0 else None
+
+    commit = git("rev-parse", "HEAD")
+    status = git("status", "--porcelain", "--untracked-files=no") if commit else None
 
     return {
         "cpu": _cpu_model(),
@@ -365,8 +374,8 @@ def environment(argv: Sequence[str]) -> Dict[str, Any]:
         "torch_mkl": bool(torch.backends.mkl.is_available()),
         "scorch": getattr(scorch, "__version__", "unknown"),
         "scorch_file": scorch.__file__,
-        "git_commit": git("rev-parse", "HEAD"),
-        "git_tree_modified": bool(git("status", "--porcelain", "--untracked-files=no")),
+        "git_commit": commit,
+        "git_tree_modified": None if status is None else bool(status),
         "libraries": _versions(),
         "argv": list(argv),
         "start_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
