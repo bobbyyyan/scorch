@@ -30,8 +30,8 @@ author = "Bobby Yan"
 copyright = f"{datetime.date.today().year}, {author}"
 
 # Keep in sync with ``src/scorch/__init__.py``'s ``__version__``.
-release = "0.0.1"
-version = "0.0.1"
+release = "0.1.0"
+version = "0.1.0"
 
 # -- General configuration ---------------------------------------------------
 
@@ -216,7 +216,7 @@ html_theme_options = {
     "footer_start": ["copyright"],
     "footer_end": ["theme-version"],
     "announcement": (
-        "Scorch is research software (v0.0.1) accompanying the "
+        "Scorch is research software (v0.1.0) accompanying the "
         f'<a href="{PAPER_URL}">CGO&nbsp;2026 paper</a> — APIs may change.'
     ),
 }

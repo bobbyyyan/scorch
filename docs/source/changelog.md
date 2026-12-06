@@ -5,11 +5,22 @@ Scorch is research software. Versions follow the source `__version__` in
 
 ```{admonition} Research software
 :class: warning
-Scorch is at version **0.0.1**. The public API may change between releases as the
+Scorch is at version **0.1.0**. The public API may change between releases as the
 compiler and kernel set evolve.
 ```
 
-## Unreleased
+## 0.1.0
+
+- **Install from PyPI with `pip install scorchpy`** (in a uv project, `uv add scorchpy`).
+  The package is still imported as `scorch`. The install compiles nothing; the first
+  `import scorch` compiles Scorch's prebuilt kernels for the machine and caches them.
+- **Generated kernels compile faster.** Each is now a plain shared library built
+  without PyTorch's or Python's headers, which took about 26 s of a 32 s kernel compile
+  with GCC 13 on x86.
+- **Calls that differ only in shape reuse one compiled kernel.** Generated kernels no
+  longer contain the operands' extents; they read them from the call.
+
+Changes that can break code written for 0.0.1:
 
 - **`@scorch.compile` is now `@scorch.fuse`.** `scorch.compile` is PyTorch's
   `torch.compile`, so under `import scorch as torch` the name means what it means in
@@ -19,6 +30,16 @@ compiler and kernel set evolve.
   `torch.autograd`, `torch.ops`, `torch.trace`, `torch.compiler`, `torch.layout` and
   `torch.storage` no longer resolve to Scorch modules of the same name. The error
   classes stay public in `scorch.exceptions`.
+
+Fixes:
+
+- `x @ A` (dense `x`, sparse `A`) with a keyword such as `time_dict=` or
+  `use_cache=False` returns a dense tensor and keeps its gradient, as it does without
+  the keyword. It returned a CSR tensor.
+- {func}`~scorch.sparse_softmax_csr` and {func}`~scorch.sparse_attention` accept
+  float64, float16 and bfloat16 inputs. They raised a dtype error.
+- The `learned` autotune level reads its model only from `$SCORCH_AUTOTUNE_MODEL` or
+  the user's cache directory, not from a directory beside a source checkout.
 
 ## 0.0.1
 
@@ -39,6 +60,6 @@ Highlights:
   {func}`~scorch.sparse_softmax_csr`, and {func}`~scorch.fast_transpose`.
 - **Autotuning** — the `off` / `analytic` / `balanced` / `max` / `learned`
   optimization-level ladder over a no-regression SpMM tiling selector.
-- **`@scorch.fuse`** — an FX-based decorator that fuses contraction +
+- **`@scorch.compile`** — an FX-based decorator that fuses contraction +
   elementwise chains.
 ```

@@ -28,7 +28,7 @@ To cite the software implementation specifically:
   title  = {Scorch: A compiler-based sparse tensor library for PyTorch},
   author = {Yan, Bobby},
   url    = {https://github.com/bobbyyyan/scorch},
-  note   = {Version 0.0.1},
+  note   = {Version 0.1.0},
 }
 ```
 

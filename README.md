@@ -58,7 +58,7 @@ Y = scorch.einsum("ij,jk->ik", A, X, format="dd")    # first call compiles a DCS
   dense operand and to a sparse operand that requires grad.
 
 > [!NOTE]
-> Scorch is research software (version 0.0.1). Its kernels run on the CPU and are
+> Scorch is research software (version 0.1.0). Its kernels run on the CPU and are
 > tested on Linux and macOS. See [Current scope](#current-scope).
 
 ## Installation
