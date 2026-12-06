@@ -16,12 +16,14 @@ on:
     paths:
       - "website/**"
       - "docs/source/**"
+      - "examples/**"
       - "src/scorch/**"
       - ".github/workflows/website.yml"
   pull_request:
     paths:
       - "website/**"
       - "docs/source/**"
+      - "examples/**"
       - "src/scorch/**"
       - ".github/workflows/website.yml"
   workflow_dispatch:

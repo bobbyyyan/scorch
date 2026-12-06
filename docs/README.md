@@ -29,13 +29,22 @@ contains a path from a maintainer's machine.
 - Directives: the admonitions (`note`, `tip`, `warning`, `important`, `caution`,
   `seealso`, `attention`, `danger`, `hint`, `error`, `admonition`), `toctree`,
   `mermaid`, `code-block`, `math`, `glossary`, `contents`, `grid` and
-  `grid-item-card`, and `eval-rst` holding `autofunction`, `autoclass`, `automethod`
-  or `autodata` (with `:members:`, `:special-members:` and `:undoc-members:`).
+  `grid-item-card`, `literalinclude`, and `eval-rst` holding `autofunction`,
+  `autoclass`, `automethod` or `autodata` (with `:members:`, `:special-members:` and
+  `:undoc-members:`).
+- `literalinclude` shows a file of the repository, as Sphinx does: the path is relative
+  to the page (or to `source/` when it starts with `/`), with the options `:language:`,
+  `:start-after:`, `:end-before:` and `:lines:` (for example `1-20,25`, numbered within
+  what the two markers keep). A missing file, a marker that is not found or a line
+  number past the end stops the build. The tutorials include the examples' `model.py`
+  files this way, so the code on the page is the code that is tested.
 - Roles: `func`, `class`, `meth`, `attr`, `mod`, `data`, `obj`, `exc`, `doc`, `term`,
   `ref` and `math`. A `(name)=` line before a heading makes a target for `{ref}`.
 - Docstrings are NumPy style (Parameters, Returns, Raises, See Also, Notes, Examples).
   To document a new public object, add an `autofunction` or `autoclass` entry to the
   matching page in `source/api/`.
+- When a page moves, add its old and new path to `REDIRECTS` in `website/build.py`;
+  the build writes a permanent redirect for each.
 - Make every code example runnable, and check sparse results against a PyTorch
   reference with `torch.allclose(..., atol=1e-3, rtol=1e-3)`, as the tests do.
 

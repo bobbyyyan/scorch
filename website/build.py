@@ -610,6 +610,8 @@ class Renderer:
             return f'<figure class="diagram"><pre class="mermaid">{esc(body)}</pre></figure>\n'
         if name in ("code-block", "code", "sourcecode"):
             return code_block(body, arg or "python")
+        if name == "literalinclude":
+            return code_block(*self.literalinclude(arg, opts))
         if name == "eval-rst":
             return self.eval_rst(body)
         if name == "grid":
@@ -625,6 +627,56 @@ class Renderer:
             self.has_math = True
             return f'<div class="math math-display" data-tex="{esc(body)}">{esc(body)}</div>\n'
         raise SystemExit(f"{self.page}: unknown directive {{{name}}}; website/build.py renders the directives listed in docs/README.md")
+
+    INCLUDE_OPTIONS = {"language", "lines", "start-after", "end-before"}
+    INCLUDE_LANGUAGE = {".py": "python", ".sh": "bash", ".cpp": "cpp", ".h": "cpp",
+                        ".toml": "toml", ".yaml": "yaml", ".yml": "yaml", ".json": "json"}
+
+    def literalinclude(self, arg, opts):
+        """Sphinx's ``literalinclude`` for the options docs/README.md lists. The file is
+        relative to the page, or to docs/source when it starts with ``/``, and must be in
+        the repository. ``:start-after:`` keeps the lines after the first line containing
+        its text, ``:end-before:`` the lines before the next line containing its text,
+        then ``:lines:`` (``2,4-6,9-``, numbered from 1) selects among those, the order
+        Sphinx applies them in. A missing file, an option not listed, a marker that is
+        not found or a line number past the end stops the build. Returns
+        ``(code, language)``."""
+        where = f"{self.page}: {{literalinclude}} {arg}"
+        unknown = set(opts) - self.INCLUDE_OPTIONS
+        if unknown:
+            raise SystemExit(f"{where}: unsupported option(s) {sorted(unknown)}")
+        base = DOCS if arg.startswith("/") else (DOCS / self.page).parent
+        path = (base / arg.lstrip("/")).resolve()
+        if REPO not in path.parents or not path.is_file():
+            raise SystemExit(f"{where}: no such file in the repository")
+        lines = path.read_text().splitlines()
+        if "start-after" in opts:
+            hit = next((i for i, ln in enumerate(lines) if opts["start-after"] in ln), None)
+            if hit is None:
+                raise SystemExit(f"{where}: start-after text not found: {opts['start-after']!r}")
+            lines = lines[hit + 1:]
+        if "end-before" in opts:
+            hit = next((i for i, ln in enumerate(lines) if opts["end-before"] in ln), None)
+            if hit is None:
+                raise SystemExit(f"{where}: end-before text not found: {opts['end-before']!r}")
+            lines = lines[:hit]
+        if "lines" in opts:
+            keep = []
+            for part in opts["lines"].split(","):
+                m = re.fullmatch(r"\s*(\d*)\s*(-?)\s*(\d*)\s*", part)
+                if not m or not (m.group(1) or m.group(3)) or (m.group(2) == "" and m.group(3)):
+                    raise SystemExit(f"{where}: cannot read :lines: {opts['lines']!r}")
+                a = int(m.group(1) or 1)
+                b = a if not m.group(2) else int(m.group(3) or len(lines))
+                if not 1 <= a <= b <= len(lines):
+                    raise SystemExit(f"{where}: :lines: {part.strip()} is outside the "
+                                     f"{len(lines)} lines selected")
+                keep += lines[a - 1:b]
+            lines = keep
+        if not any(ln.strip() for ln in lines):
+            raise SystemExit(f"{where}: the selection is empty")
+        language = opts.get("language") or self.INCLUDE_LANGUAGE.get(path.suffix, "text")
+        return "\n".join(lines) + "\n", language
 
     def glossary(self, body):
         """A glossary in either form Sphinx accepts: ``term`` then ``: definition``
@@ -1171,6 +1223,26 @@ def check_private() -> list[str]:
     return found
 
 
+# Docs pages that moved: old docs path -> new docs path. Each becomes a permanent redirect
+# in dist/_redirects, which Workers static assets apply before serving a file, for the
+# clean URL and for the ``.html`` one. The build stops if an old page still exists or a
+# new one does not.
+REDIRECTS: dict = {}
+
+
+def write_redirects():
+    lines = []
+    for old, new in REDIRECTS.items():
+        if (DOCS / f"{old}.md").exists():
+            raise SystemExit(f"redirect from {old}: that page still exists")
+        if not (DOCS / f"{new}.md").exists():
+            raise SystemExit(f"redirect from {old} to {new}: no such page")
+        for source in (page_url(old), f"docs/{old}.html"):
+            lines.append(f"/{source} /{page_url(new)} 301")
+    if lines:
+        (OUT / "_redirects").write_text("\n".join(lines) + "\n")
+
+
 def write_robots():
     """robots.txt, and sitemap.xml when the site address is known."""
     lines = ["User-agent: *", "Allow: /"]
@@ -1207,6 +1279,7 @@ def main():
     build_404()
     n, s = build_docs()
     clean_urls()
+    write_redirects()
     write_robots()
     private = check_private()
     if private:
