@@ -394,3 +394,6 @@ cython_debug/
 
 # Pulled benchmark artefacts (CSVs, tarballs, stage logs). Run outputs, never committed.
 scratchpad/
+
+# Output of bench/workloads/*.py: per-host measurements, never committed
+bench/results/

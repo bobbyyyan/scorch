@@ -1,0 +1,742 @@
+"""Timing harness shared by the workload benchmarks in ``bench/workloads/``.
+
+A benchmark describes its measurements as *cells*. A cell is one input to one model
+in one phase (inference or a training step); its *arms* are the implementations
+being compared (PyTorch, PyG, Scorch, ...). The harness runs every cell the same way:
+
+1. **Correctness first.** Each arm is prepared (format conversions, building the
+   model; the time is recorded as ``setup_s``) and called once (``first_call_s``,
+   which includes any kernel compilation). Its result is compared elementwise with a
+   float64 reference: ``|y - y_ref| <= atol + rtol * |y_ref|``, by default with
+   ``atol = rtol = 1e-3``, the tolerance Scorch's tests use. An arm that fails gets
+   ``status=wrong_result`` and is not timed, and the run exits with status 1.
+2. **Rounds.** After one more untimed call per arm, every arm runs once per round,
+   in an order shuffled for each round with a seeded random generator, so drift,
+   frequency changes and warm caches fall on all arms alike. Rounds continue until
+   each arm has run ``--min-rounds`` times and for ``--budget`` seconds, or until
+   ``--max-rounds``.
+3. **A/A control.** One arm (normally a Scorch arm) is timed a second time as an
+   independent arm, ``<name>_aa``. The ratio of the two medians measures the noise
+   of the setup; ``report.py`` prints its spread next to every speedup.
+4. **Two passes.** All cells are measured twice, the second time in reverse order.
+   Each pass prepares its arms again. Speedups are computed per pass;
+   ``report.py`` takes their geometric mean.
+5. **Failures are rows.** An exception becomes a row with ``status=error`` and its
+   message, and the run continues with the next arm and cell. An arm the platform
+   cannot run is recorded as ``unsupported``; an arm whose estimated memory exceeds
+   what is available is recorded as ``skipped_memory`` without being run. The run
+   exits with status 1 if any row is ``error`` or ``wrong_result``.
+
+Every run writes ``results.csv`` (one row per cell, arm and pass, flushed as it is
+written) and ``environment.json`` (CPU, cores, threads, library versions, git commit)
+to ``--out``, by default ``bench/results/<workload>/<UTC time>/``. Threads are left at
+PyTorch's default unless ``--threads`` is given; the count used is recorded.
+
+Datasets are read from ``--data-dir``, by default ``$SCORCH_DATA_DIR`` or else
+``~/.cache/scorch/data``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import gc
+import importlib.util
+import json
+import math
+import os
+import platform
+import random
+import statistics
+import subprocess
+import sys
+import time
+import traceback
+import warnings
+import zlib
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import ModuleType
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+
+import torch
+
+# PyTorch warns once per process that its sparse CSR support is in beta; every arm
+# uses CSR tensors, so the warning would only interleave with the results.
+warnings.filterwarnings("ignore", message="Sparse CSR tensor support is in beta state")
+
+REPO = Path(__file__).resolve().parents[2]
+RESULTS_ROOT = REPO / "bench" / "results"
+
+FIELDS = [
+    "workload",
+    "phase",
+    "config",
+    "dataset",
+    "batch",
+    "seq_len",
+    "sparsity",
+    "extra",
+    "arm",
+    "label",
+    "baseline",
+    "pass",
+    "rounds",
+    "median_s",
+    "p25_s",
+    "p75_s",
+    "min_s",
+    "first_call_s",
+    "setup_s",
+    "max_abs_err",
+    "max_rel_err",
+    "status",
+    "detail",
+]
+CELL_KEYS = ("phase", "config", "dataset", "batch", "seq_len", "sparsity")
+
+ATOL = 1e-3
+RTOL = 1e-3
+
+
+# ---------------------------------------------------------------------------
+# Paths and examples
+# ---------------------------------------------------------------------------
+
+
+def data_dir(arg: Optional[str] = None) -> Path:
+    """The dataset directory: ``arg``, else ``$SCORCH_DATA_DIR``, else
+    ``~/.cache/scorch/data``."""
+    if arg:
+        return Path(arg).expanduser()
+    env = os.environ.get("SCORCH_DATA_DIR")
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / ".cache" / "scorch" / "data"
+
+
+def load_example(workload: str, module: str) -> ModuleType:
+    """Import ``examples/<workload>/<module>.py`` by path.
+
+    The benchmarks time the model code the examples ship, so the two cannot differ.
+    Modules are cached in ``sys.modules`` under ``scorch_examples.<workload>.<module>``.
+    """
+    name = f"scorch_examples.{workload}.{module}"
+    if name in sys.modules:
+        return sys.modules[name]
+    path = REPO / "examples" / workload / f"{module}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# ---------------------------------------------------------------------------
+# Cells and arms
+# ---------------------------------------------------------------------------
+
+
+class Unsupported(Exception):
+    """Raised by an arm's ``prepare`` when the platform cannot run the arm."""
+
+
+@dataclass
+class Arm:
+    """One implementation in a cell.
+
+    ``prepare(inputs)`` receives the cell's loaded inputs, builds whatever the arm
+    needs (models, format conversions) and returns the function that is timed. The
+    first call's return value is compared with the cell's reference; for a training
+    step that is the gradients of the step.
+    """
+
+    name: str
+    label: str
+    prepare: Callable[[Any], Callable[[], Any]]
+    baseline: bool = False
+    memory_bytes: Optional[int] = None
+
+
+@dataclass
+class Cell:
+    """One input to one model in one phase.
+
+    ``load()`` returns the inputs every arm shares (a graph, a batch, weights); it is
+    called once per pass and released after the cell. ``reference(inputs)`` returns
+    the float64 result the arms are compared with.
+    """
+
+    workload: str
+    params: Dict[str, Any]
+    arms: List[Arm]
+    reference: Callable[[Any], Any]
+    load: Callable[[], Any] = lambda: None
+    aa_of: Optional[str] = None
+    atol: float = ATOL
+    rtol: float = RTOL
+
+    def key(self) -> Dict[str, Any]:
+        row = {k: self.params.get(k, "") for k in CELL_KEYS}
+        extra = {k: v for k, v in self.params.items() if k not in CELL_KEYS}
+        row["extra"] = json.dumps(extra, sort_keys=True) if extra else ""
+        row["workload"] = self.workload
+        return row
+
+    def describe(self) -> str:
+        parts = [f"{k}={v}" for k, v in self.params.items() if v not in ("", None)]
+        return f"{self.workload} " + " ".join(parts)
+
+
+@dataclass
+class Options:
+    out: Path
+    passes: int = 2
+    min_rounds: int = 5
+    max_rounds: int = 200
+    budget: float = 2.0
+    seed: int = 2026
+    arms: Optional[List[str]] = None
+    memory_fraction: float = 0.8
+    extra_env: Dict[str, Any] = field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Correctness
+# ---------------------------------------------------------------------------
+
+
+def _flatten(x: Any) -> List[torch.Tensor]:
+    if isinstance(x, torch.Tensor):
+        return [x]
+    if isinstance(x, (list, tuple)):
+        out: List[torch.Tensor] = []
+        for v in x:
+            out.extend(_flatten(v))
+        return out
+    if isinstance(x, dict):
+        out = []
+        for k in sorted(x):
+            out.extend(_flatten(x[k]))
+        return out
+    raise TypeError(f"cannot compare a result of type {type(x).__name__}")
+
+
+def compare(
+    result: Any, reference: Any, atol: float = ATOL, rtol: float = RTOL
+) -> Tuple[bool, float, float, str]:
+    """Elementwise ``|y - y_ref| <= atol + rtol * |y_ref|`` over every tensor.
+
+    Returns ``(ok, max_abs_err, max_rel_err, detail)``. ``max_rel_err`` is the
+    largest ``|y - y_ref| / (atol + rtol * |y_ref|)``: at most 1 when ``ok``.
+    """
+    ys, refs = _flatten(result), _flatten(reference)
+    if len(ys) != len(refs):
+        return (
+            False,
+            math.inf,
+            math.inf,
+            f"{len(ys)} tensors, reference has {len(refs)}",
+        )
+    worst_abs, worst_rel = 0.0, 0.0
+    for i, (y, r) in enumerate(zip(ys, refs)):
+        if y.layout != torch.strided:
+            y = y.to_dense()
+        if tuple(y.shape) != tuple(r.shape):
+            return (
+                False,
+                math.inf,
+                math.inf,
+                f"tensor {i}: shape {tuple(y.shape)}, reference {tuple(r.shape)}",
+            )
+        y64 = y.detach().to(torch.float64)
+        r64 = r.detach().to(torch.float64)
+        if not torch.isfinite(y64).all():
+            return False, math.inf, math.inf, f"tensor {i}: non-finite values"
+        err = (y64 - r64).abs()
+        bound = atol + rtol * r64.abs()
+        if err.numel():
+            worst_abs = max(worst_abs, float(err.max()))
+            worst_rel = max(worst_rel, float((err / bound).max()))
+    ok = worst_rel <= 1.0
+    return ok, worst_abs, worst_rel, "" if ok else f"max |y - y_ref| = {worst_abs:.3g}"
+
+
+# ---------------------------------------------------------------------------
+# Environment
+# ---------------------------------------------------------------------------
+
+
+def _cpu_model() -> str:
+    try:
+        if sys.platform == "darwin":
+            return subprocess.run(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                if line.startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return platform.processor()
+
+
+def _physical_cores() -> Optional[int]:
+    try:
+        if sys.platform == "darwin":
+            out = subprocess.run(
+                ["sysctl", "-n", "hw.physicalcpu"], capture_output=True, text=True
+            ).stdout.strip()
+            return int(out)
+        cores = set()
+        phys = core = None
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                if line.startswith("physical id"):
+                    phys = line.split(":", 1)[1].strip()
+                elif line.startswith("core id"):
+                    core = line.split(":", 1)[1].strip()
+                    cores.add((phys, core))
+        return len(cores) or None
+    except (OSError, ValueError):
+        return None
+
+
+def available_memory() -> Optional[int]:
+    """Bytes of memory available to a new allocation, or None if unknown."""
+    try:
+        import psutil  # type: ignore[import-untyped]
+
+        return int(psutil.virtual_memory().available)
+    except ImportError:
+        pass
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return None
+
+
+def _versions() -> Dict[str, Optional[str]]:
+    out: Dict[str, Optional[str]] = {}
+    for mod in (
+        "numpy",
+        "scipy",
+        "torch_geometric",
+        "torch_sparse",
+        "ogb",
+        "torchvision",
+        "transformers",
+    ):
+        try:
+            m = __import__(mod)
+            out[mod] = getattr(m, "__version__", "unknown")
+        except Exception:
+            out[mod] = None
+    return out
+
+
+def environment(argv: Sequence[str]) -> Dict[str, Any]:
+    import scorch
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(REPO), *args], capture_output=True, text=True
+        ).stdout.strip()
+
+    return {
+        "cpu": _cpu_model(),
+        "machine": platform.machine(),
+        "os": platform.platform(),
+        "physical_cores": _physical_cores(),
+        "logical_cores": os.cpu_count(),
+        "torch_threads": torch.get_num_threads(),
+        "omp_num_threads_env": os.environ.get("OMP_NUM_THREADS"),
+        "python": platform.python_version(),
+        "torch": torch.__version__,
+        "torch_mkl": bool(torch.backends.mkl.is_available()),
+        "scorch": getattr(scorch, "__version__", "unknown"),
+        "scorch_file": scorch.__file__,
+        "git_commit": git("rev-parse", "HEAD"),
+        "git_tree_modified": bool(git("status", "--porcelain", "--untracked-files=no")),
+        "libraries": _versions(),
+        "argv": list(argv),
+        "start_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Timing
+# ---------------------------------------------------------------------------
+
+
+def _summary(times: List[float]) -> Dict[str, float]:
+    if len(times) > 1:
+        q = statistics.quantiles(times, n=4, method="inclusive")
+    else:
+        q = [times[0]] * 3
+    return {
+        "rounds": len(times),
+        "median_s": statistics.median(times),
+        "p25_s": q[0],
+        "p75_s": q[2],
+        "min_s": min(times),
+    }
+
+
+class Writer:
+    """Appends rows to ``results.csv`` and flushes each one, so an interrupted run
+    keeps every finished row."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._f = open(path, "w", newline="", buffering=1)
+        self._w = csv.DictWriter(self._f, fieldnames=FIELDS)
+        self._w.writeheader()
+        self.statuses: List[str] = []
+
+    def row(
+        self,
+        cell: Cell,
+        arm_name: str,
+        label: str,
+        baseline: bool,
+        pass_no: int,
+        **values: Any,
+    ) -> None:
+        r: Dict[str, Any] = {k: "" for k in FIELDS}
+        r.update(cell.key())
+        r.update(arm=arm_name, label=label, baseline=int(baseline), **{"pass": pass_no})
+        r.update(values)
+        self._w.writerow(r)
+        self._f.flush()
+        self.statuses.append(str(r["status"]))
+
+    def close(self) -> None:
+        self._f.close()
+
+
+def _message(exc: BaseException) -> str:
+    text = f"{type(exc).__name__}: {exc}".replace("\n", " ")
+    return text[:500]
+
+
+def _run_cell(
+    cell: Cell,
+    pass_no: int,
+    opts: Options,
+    writer: Writer,
+    checked: Dict[Tuple[str, str], Tuple[str, float, float, str]],
+) -> None:
+    arms = [a for a in cell.arms if opts.arms is None or a.name in opts.arms]
+    if not arms:
+        return
+    print(f"[pass {pass_no}] {cell.describe()}", flush=True)
+    try:
+        t0 = time.perf_counter()
+        inputs = cell.load()
+        print(f"  inputs loaded in {time.perf_counter() - t0:.2f} s", flush=True)
+    except Exception as exc:  # noqa: BLE001 - recorded as rows
+        for arm in arms:
+            writer.row(
+                cell,
+                arm.name,
+                arm.label,
+                arm.baseline,
+                pass_no,
+                status="error",
+                detail="loading inputs: " + _message(exc),
+            )
+        print(f"  ERROR loading inputs: {_message(exc)}", flush=True)
+        traceback.print_exc()
+        return
+    avail = available_memory()
+    ready: Dict[str, Callable[[], Any]] = {}
+    info: Dict[str, Dict[str, Any]] = {}
+    labels = {a.name: (a.label, a.baseline) for a in arms}
+    reference: Any = None
+    ref_error: Optional[str] = None
+    cell_id = json.dumps(cell.key(), sort_keys=True)
+
+    for arm in arms:
+        if (
+            arm.memory_bytes is not None
+            and avail is not None
+            and arm.memory_bytes > opts.memory_fraction * avail
+        ):
+            writer.row(
+                cell,
+                arm.name,
+                arm.label,
+                arm.baseline,
+                pass_no,
+                status="skipped_memory",
+                detail=f"needs about {arm.memory_bytes / 2**30:.1f} GiB, "
+                f"{avail / 2**30:.1f} GiB available",
+            )
+            print(f"  {arm.label}: skipped (memory)", flush=True)
+            continue
+        try:
+            t0 = time.perf_counter()
+            fn = arm.prepare(inputs)
+            setup = time.perf_counter() - t0
+            t0 = time.perf_counter()
+            out = fn()
+            first = time.perf_counter() - t0
+        except Unsupported as exc:
+            writer.row(
+                cell,
+                arm.name,
+                arm.label,
+                arm.baseline,
+                pass_no,
+                status="unsupported",
+                detail=str(exc)[:500],
+            )
+            print(f"  {arm.label}: unsupported ({exc})", flush=True)
+            continue
+        except Exception as exc:  # noqa: BLE001 - recorded as a row
+            writer.row(
+                cell,
+                arm.name,
+                arm.label,
+                arm.baseline,
+                pass_no,
+                status="error",
+                detail=_message(exc),
+            )
+            print(f"  {arm.label}: ERROR {_message(exc)}", flush=True)
+            traceback.print_exc()
+            continue
+
+        key = (cell_id, arm.name)
+        if key not in checked:
+            if reference is None and ref_error is None:
+                try:
+                    reference = cell.reference(inputs)
+                except Exception as exc:  # noqa: BLE001
+                    ref_error = _message(exc)
+                    traceback.print_exc()
+            if ref_error is not None:
+                checked[key] = ("error", math.nan, math.nan, "reference: " + ref_error)
+            else:
+                ok, aerr, rerr, detail = compare(out, reference, cell.atol, cell.rtol)
+                checked[key] = ("ok" if ok else "wrong_result", aerr, rerr, detail)
+        status, aerr, rerr, detail = checked[key]
+        del out
+        if status != "ok":
+            writer.row(
+                cell,
+                arm.name,
+                arm.label,
+                arm.baseline,
+                pass_no,
+                status=status,
+                detail=detail,
+                first_call_s=first,
+                setup_s=setup,
+                max_abs_err=aerr,
+                max_rel_err=rerr,
+            )
+            print(f"  {arm.label}: {status.upper()} {detail}", flush=True)
+            continue
+        ready[arm.name] = fn
+        info[arm.name] = {
+            "first_call_s": first,
+            "setup_s": setup,
+            "max_abs_err": aerr,
+            "max_rel_err": rerr,
+        }
+    reference = None
+
+    if cell.aa_of is not None and cell.aa_of in ready:
+        aa = f"{cell.aa_of}_aa"
+        ready[aa] = ready[cell.aa_of]
+        info[aa] = dict(info[cell.aa_of])
+        label, _ = labels[cell.aa_of]
+        labels[aa] = (f"{label} (A/A)", False)
+
+    times = {name: [] for name in ready}
+    failed: Dict[str, str] = {}
+    try:
+        for name, fn in list(ready.items()):
+            try:
+                fn()
+            except Exception as exc:  # noqa: BLE001
+                failed[name] = _message(exc)
+                del ready[name]
+        seed = zlib.crc32(f"{opts.seed}|{pass_no}|{cell_id}".encode())
+        rng = random.Random(seed)
+        order = list(ready)
+        rounds = 0
+        while ready and rounds < opts.max_rounds:
+            if rounds >= opts.min_rounds and all(
+                sum(times[n]) >= opts.budget for n in ready
+            ):
+                break
+            rng.shuffle(order)
+            for name in list(order):
+                if name not in ready:
+                    continue
+                t0 = time.perf_counter()
+                try:
+                    ready[name]()
+                except Exception as exc:  # noqa: BLE001
+                    failed[name] = _message(exc)
+                    del ready[name]
+                    order.remove(name)
+                    continue
+                times[name].append(time.perf_counter() - t0)
+            rounds += 1
+    finally:
+        for name in times:
+            label, baseline = labels[name]
+            if name in failed:
+                writer.row(
+                    cell,
+                    name,
+                    label,
+                    baseline,
+                    pass_no,
+                    status="error",
+                    detail=failed[name],
+                    **info[name],
+                )
+                print(f"  {label}: ERROR {failed[name]}", flush=True)
+            elif times[name]:
+                s = _summary(times[name])
+                writer.row(
+                    cell, name, label, baseline, pass_no, status="ok", **info[name], **s
+                )
+                print(
+                    f"  {label:<28} median {s['median_s'] * 1e3:10.3f} ms  "
+                    f"({s['rounds']} rounds)",
+                    flush=True,
+                )
+        ready.clear()
+        del inputs
+        gc.collect()
+
+
+# ---------------------------------------------------------------------------
+# Command line
+# ---------------------------------------------------------------------------
+
+
+def add_arguments(parser: argparse.ArgumentParser) -> None:
+    g = parser.add_argument_group("measurement")
+    g.add_argument(
+        "--out",
+        help="result directory (default: bench/results/" "<workload>/<UTC time>)",
+    )
+    g.add_argument(
+        "--data-dir",
+        help="dataset directory (default: $SCORCH_DATA_DIR " "or ~/.cache/scorch/data)",
+    )
+    g.add_argument("--passes", type=int, default=2)
+    g.add_argument("--min-rounds", type=int, default=5)
+    g.add_argument("--max-rounds", type=int, default=200)
+    g.add_argument(
+        "--budget",
+        type=float,
+        default=2.0,
+        help="seconds of timed calls per arm and cell (default 2)",
+    )
+    g.add_argument("--seed", type=int, default=2026)
+    g.add_argument(
+        "--threads",
+        type=int,
+        help="threads for PyTorch and Scorch (default: PyTorch's default)",
+    )
+    g.add_argument("--arms", nargs="+", help="run only these arms")
+    g.add_argument(
+        "--smoke",
+        action="store_true",
+        help="small synthetic inputs, one pass of one round: checks that "
+        "every arm runs and agrees with the reference",
+    )
+
+
+def options(args: argparse.Namespace, workload: str) -> Options:
+    if args.threads:
+        import scorch
+
+        scorch.set_num_threads(args.threads)
+    if args.out:
+        out = Path(args.out)
+    else:
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+        out = RESULTS_ROOT / workload / stamp
+    if args.smoke:
+        return Options(
+            out=out,
+            passes=1,
+            min_rounds=1,
+            max_rounds=1,
+            budget=0.0,
+            seed=args.seed,
+            arms=args.arms,
+        )
+    return Options(
+        out=out,
+        passes=args.passes,
+        min_rounds=args.min_rounds,
+        max_rounds=args.max_rounds,
+        budget=args.budget,
+        seed=args.seed,
+        arms=args.arms,
+    )
+
+
+def run(
+    cells: Sequence[Cell] | Callable[[], Iterator[Cell]],
+    opts: Options,
+    argv: Optional[Sequence[str]] = None,
+) -> int:
+    """Measure ``cells`` and return the process exit status (0, or 1 if any row
+    is ``error`` or ``wrong_result``).
+
+    ``cells`` may be a function returning a fresh iterator of cells, so that each
+    pass builds its inputs again and a cell's data is released before the next.
+    """
+    opts.out.mkdir(parents=True, exist_ok=True)
+    env = environment(sys.argv if argv is None else argv)
+    env.update(opts.extra_env)
+    env_path = opts.out / "environment.json"
+    env_path.write_text(json.dumps(env, indent=2) + "\n")
+    writer = Writer(opts.out / "results.csv")
+    print(
+        f"Writing {opts.out}  ({env['cpu']}, {env['torch_threads']} threads)",
+        flush=True,
+    )
+    checked: Dict[Tuple[str, str], Tuple[str, float, float, str]] = {}
+
+    def cell_list() -> List[Cell]:
+        return list(cells() if callable(cells) else cells)
+
+    try:
+        for pass_no in range(1, opts.passes + 1):
+            listed = cell_list()
+            if pass_no % 2 == 0:
+                listed.reverse()
+            for cell in listed:
+                _run_cell(cell, pass_no, opts, writer, checked)
+    finally:
+        writer.close()
+        env["end_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        env_path.write_text(json.dumps(env, indent=2) + "\n")
+    bad = [s for s in writer.statuses if s in ("error", "wrong_result")]
+    print(
+        f"Done: {len(writer.statuses)} rows, {len(bad)} error or wrong_result. "
+        f"Results in {opts.out}",
+        flush=True,
+    )
+    return 1 if bad else 0
