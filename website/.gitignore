@@ -1,3 +1,6 @@
 node_modules/
 dist/
 .wrangler/
+# The repository's .gitignore ignores every directory named figures; these scripts
+# write the landing page's data files and belong in the repository.
+!figures/
