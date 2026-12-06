@@ -171,12 +171,17 @@ def m_reddit_direct():
 def m_gcn(name):
     if name == "reddit":
         return m_reddit_direct()
-    import bench_gcn as G
-    ds = G.load_dataset(name)
-    a = G.compute_normalized_adj(ds.edge_index, ds.num_nodes)[0]
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "scorch_examples.gcn.data", os.path.join(REPO, "examples", "gcn", "data.py"))
+    G = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = G
+    spec.loader.exec_module(G)
+    g = G.load_graph(name)
+    a = G.normalized_adjacency(g.edge_index, g.num_nodes)
     x = scipy.sparse.csr_matrix(
         (a.values().numpy().astype(np.float32), a.col_indices().numpy(),
-         a.crow_indices().numpy().astype(np.int64)), shape=(ds.num_nodes, ds.num_nodes))
+         a.crow_indices().numpy().astype(np.int64)), shape=(g.num_nodes, g.num_nodes))
     x.sort_indices(); return x
 
 

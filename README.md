@@ -281,7 +281,7 @@ paper's version of Scorch.
 | Example | Contents |
 |---|---|
 | [Kernels](examples/kernels/README.md) | SpMV, SpMM, SpGEMM and SDDMM on SuiteSparse matrices |
-| [Graph convolutional network](examples/gcn/README.md) | GCN training and inference on Cora, Citeseer, PubMed and ogbn-arxiv, with PyTorch, PyG and DGL versions for comparison |
+| [Graph convolutional network](examples/gcn/README.md) | Node classification with the GCN of Kipf and Welling, trained on Scorch, on Cora, CiteSeer, PubMed, ogbn-arxiv, Reddit and ogbn-products |
 | [Sparse autoencoder](examples/sparse_autoencoder/README.md) | Autoencoders with sparse weights on MNIST, CIFAR-10, CIFAR-100 and CelebA |
 | [Sparse transformer](examples/sparse_transformer/README.md) | BigBird-style sparse attention on IMDB, AG News and Yahoo Answers |
 
