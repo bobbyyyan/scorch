@@ -3574,7 +3574,10 @@ def test_types_the_preamble_defines_name_no_packaged_header() -> None:
         for member in llir.DataType
         if member.value.startswith("std::vector<coo_workspace_owner_1d<")
     }
-    assert len(pool_types) == 6
+    # One pool type per type a kernel computes values in: float32, float64, int32,
+    # int64, int8, uint8, complex64 and complex128 (float16 and bfloat16 values are
+    # computed in float32, and accumulate in its pool).
+    assert len(pool_types) == 8
     for member in llir.DataType:
         if member not in pool_types:
             assert member.packaged_header() is None, member
