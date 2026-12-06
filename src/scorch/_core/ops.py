@@ -86,6 +86,7 @@ from .compiler.compilation_context import (
 )
 from ..exceptions import (
     CompileSpecError,
+    ComplexValuesUnsupportedError,
     EinsumOperandCountError,
     EinsumRepeatedIndexError,
     EinsumResultLabelError,
@@ -3765,6 +3766,11 @@ def sparse_softmax_csr(
     """
     import scorch_ops as _native
 
+    if values.dtype.is_complex:
+        raise ComplexValuesUnsupportedError(
+            f"sparse_softmax_csr: softmax is not defined for complex values "
+            f"({values.dtype}), as torch.softmax refuses them"
+        )
     fn = getattr(_native, "scorch_sparse_softmax_csr_float", None)
     if fn is None or values.dtype != torch.float32:
         _check_scale("sparse_softmax_csr", scale)
@@ -3890,6 +3896,11 @@ def _check_attention_arguments(
             f"Q {Q.dtype}, K {K.dtype}, V {V.dtype}",
             code="attention_dtype_mismatch",
         )
+    if Q.dtype.is_complex:
+        raise ComplexValuesUnsupportedError(
+            f"sparse_attention: the softmax of its logits is not defined for complex "
+            f"values ({Q.dtype}), as torch.softmax refuses them"
+        )
     if Q.dim() != 3 or Q.shape != K.shape or Q.shape != V.shape:
         raise ScorchValueError(
             "sparse_attention: Q, K and V must have one shape (S, H, D), got "
@@ -3970,6 +3981,9 @@ def sparse_attention(
         ``(S, S)`` matrix (code ``attention_mask_invalid``), or if ``scale`` is not
         finite or is outside float32's range (code ``scale_invalid``). A column index
         outside ``[0, S)`` or a decreasing ``crow_indices`` is refused by the kernel.
+    ComplexValuesUnsupportedError
+        If ``Q``, ``K`` and ``V`` are complex (code ``complex_values_unsupported``):
+        the softmax of the logits is not defined for complex values.
     ScorchRuntimeError
         If the native extension lacks the kernel (code
         ``attention_kernel_missing``). There is no PyTorch fallback.
@@ -4166,6 +4180,11 @@ def sparse_linear_fm(
     act = _ACT_CODES.get(activation, None)
     if act is None:
         raise ValueError(f"unsupported activation {activation!r}")
+    if act == 1 and weight.dtype.is_complex:
+        raise ComplexValuesUnsupportedError(
+            f"sparse_linear: relu is not defined for complex values ({weight.dtype}), "
+            "as torch.relu refuses them"
+        )
 
     # Extract the dense feature-major operand [in, batch] WITHOUT wrapping it in an
     # STensor — a dense operand needs only its shape, empty mode-indices, and flat
@@ -4193,15 +4212,20 @@ def sparse_linear_fm(
         # feature-major layout so the op still produces the right result.  Torch
         # operations throughout, so torch records its gradient: ``to_torch`` and
         # ``values`` read the tensor autograd tracks for an STensor's values, and a
-        # torch weight enters as F.linear takes it, with F.linear's gradient.
+        # dense torch weight enters as F.linear takes it, with F.linear's gradient.
+        # A sparse torch weight is Scorch's product, which gives it the same dense
+        # gradient (autograd.py) in every dtype, where torch's sparse product refuses
+        # float16 and bfloat16.
         x_dense = x_vals.reshape(in_dim, batch)
-        if torch_weight is not None:
+        if torch_weight is not None and torch_weight.layout is torch.strided:
             y = torch.nn.functional.linear(x_dense.t(), torch_weight).t()
+        elif torch_weight is not None:
+            y = matmul(torch_weight, x_dense)
         else:
             y = torch.matmul(weight.to_torch(), x_dense)
         if bias is not None:
-            # In the product's dtype, so the result keeps the operands' dtype (float64;
-            # float16 and bfloat16 weights are refused earlier), as F.linear's does.
+            # In the product's dtype, so the result keeps the operands' dtype, as
+            # F.linear's does.
             # .to() only on a dtype change: a same-dtype .to() returns the bias itself
             # but still goes through the dispatcher on every call.
             if bias.dtype != y.dtype:

@@ -38,6 +38,8 @@ _COO_WORKSPACE_ELEMENT_NAMES = {
     "int64_t": "INT64",
     "int8_t": "INT8",
     "uint8_t": "UINT8",
+    "scorch_complex64": "COMPLEX64",
+    "scorch_complex128": "COMPLEX128",
 }
 _COO_WORKSPACE_RANK_N = re.compile(
     "coo_workspace<("
@@ -101,6 +103,12 @@ class DataType(Enum):
     SIZE_T = "size_t"
     FLOAT32 = "float"
     FLOAT64 = "double"
+    # csrc/kernel_support.h: float16 and bfloat16 values as a kernel reads them, 16 bits
+    # that convert exactly to float. A kernel computes these dtypes in float.
+    FLOAT16_STORAGE = "scorch_float16"
+    BFLOAT16_STORAGE = "scorch_bfloat16"
+    COMPLEX64 = "scorch_complex64"
+    COMPLEX128 = "scorch_complex128"
     VOID = "void"
     STRING = "std::string"
     # csrc/kernel_runtime.h and kernel_abi.h: the call a generated kernel receives, one
@@ -152,6 +160,16 @@ class DataType(Enum):
     COO_WORKSPACE_UINT8_3 = "coo_workspace<uint8_t, 3>"
     COO_WORKSPACE_UINT8_4 = "coo_workspace<uint8_t, 4>"
     COO_WORKSPACE_UINT8_5 = "coo_workspace<uint8_t, 5>"
+    COO_WORKSPACE_COMPLEX64_1 = "coo_workspace<scorch_complex64, 1>"
+    COO_WORKSPACE_COMPLEX64_2 = "coo_workspace<scorch_complex64, 2>"
+    COO_WORKSPACE_COMPLEX64_3 = "coo_workspace<scorch_complex64, 3>"
+    COO_WORKSPACE_COMPLEX64_4 = "coo_workspace<scorch_complex64, 4>"
+    COO_WORKSPACE_COMPLEX64_5 = "coo_workspace<scorch_complex64, 5>"
+    COO_WORKSPACE_COMPLEX128_1 = "coo_workspace<scorch_complex128, 1>"
+    COO_WORKSPACE_COMPLEX128_2 = "coo_workspace<scorch_complex128, 2>"
+    COO_WORKSPACE_COMPLEX128_3 = "coo_workspace<scorch_complex128, 3>"
+    COO_WORKSPACE_COMPLEX128_4 = "coo_workspace<scorch_complex128, 4>"
+    COO_WORKSPACE_COMPLEX128_5 = "coo_workspace<scorch_complex128, 5>"
 
     STD_VECTOR_INT = "std::vector<int64_t>"
     STD_VECTOR_C_INT = "std::vector<int>"
@@ -160,6 +178,8 @@ class DataType(Enum):
     STD_VECTOR_FLOAT64 = "std::vector<double>"
     STD_VECTOR_INT8 = "std::vector<int8_t>"
     STD_VECTOR_UINT8 = "std::vector<uint8_t>"
+    STD_VECTOR_COMPLEX64 = "std::vector<scorch_complex64>"
+    STD_VECTOR_COMPLEX128 = "std::vector<scorch_complex128>"
     ARRAY_INT = "int[]"
 
     # Owned per-worker sparse workspace pools, one member per recognized
@@ -188,6 +208,12 @@ class DataType(Enum):
     STD_VECTOR_LINKED_LIST_WORKSPACE_1D_UINT8 = (
         "std::vector<linked_list_workspace_1d<uint8_t>>"
     )
+    STD_VECTOR_LINKED_LIST_WORKSPACE_1D_COMPLEX64 = (
+        "std::vector<linked_list_workspace_1d<scorch_complex64>>"
+    )
+    STD_VECTOR_LINKED_LIST_WORKSPACE_1D_COMPLEX128 = (
+        "std::vector<linked_list_workspace_1d<scorch_complex128>>"
+    )
 
     # Owned per-worker coordinate-list workspace pools (one owner per worker,
     # each worker's view taken from it), one member per scalar type a
@@ -210,6 +236,12 @@ class DataType(Enum):
     STD_VECTOR_COO_WORKSPACE_OWNER_1D_UINT8 = (
         "std::vector<coo_workspace_owner_1d<uint8_t>>"
     )
+    STD_VECTOR_COO_WORKSPACE_OWNER_1D_COMPLEX64 = (
+        "std::vector<coo_workspace_owner_1d<scorch_complex64>>"
+    )
+    STD_VECTOR_COO_WORKSPACE_OWNER_1D_COMPLEX128 = (
+        "std::vector<coo_workspace_owner_1d<scorch_complex128>>"
+    )
 
     # Pointer types
     PTR_INT = "int*"
@@ -219,6 +251,10 @@ class DataType(Enum):
     PTR_UINT8 = "uint8_t*"
     PTR_FLOAT32 = "float*"
     PTR_FLOAT64 = "double*"
+    PTR_FLOAT16_STORAGE = "scorch_float16*"
+    PTR_BFLOAT16_STORAGE = "scorch_bfloat16*"
+    PTR_COMPLEX64 = "scorch_complex64*"
+    PTR_COMPLEX128 = "scorch_complex128*"
 
     # Const-qualified pointers to the recognized production scalar
     # spellings, for read-only input borrows (the D1 hoisted declarations).
@@ -229,6 +265,10 @@ class DataType(Enum):
     CONST_PTR_UINT8 = "const uint8_t*"
     CONST_PTR_FLOAT32 = "const float*"
     CONST_PTR_FLOAT64 = "const double*"
+    CONST_PTR_FLOAT16_STORAGE = "const scorch_float16*"
+    CONST_PTR_BFLOAT16_STORAGE = "const scorch_bfloat16*"
+    CONST_PTR_COMPLEX64 = "const scorch_complex64*"
+    CONST_PTR_COMPLEX128 = "const scorch_complex128*"
     PTR_VOID = "void*"
 
     # CONSTEXPR types
@@ -383,6 +423,14 @@ class DataType(Enum):
             return cls.INT8
         elif dtype == torch.uint8:
             return cls.UINT8
+        elif dtype in (torch.float16, torch.bfloat16):
+            # The type a kernel computes them in (utils.dtype_to_c_datatype); an input's
+            # stored values are read through utils.dtype_to_storage_c_datatype's type.
+            return cls.FLOAT32
+        elif dtype == torch.complex64:
+            return cls.COMPLEX64
+        elif dtype == torch.complex128:
+            return cls.COMPLEX128
         else:
             raise ScorchNotImplementedError(
                 f"Unsupported dtype: {dtype}", code="dtype_unsupported"
@@ -413,6 +461,8 @@ _DIRECT_INIT_DATA_TYPES = frozenset(
         DataType.STD_VECTOR_FLOAT64,
         DataType.STD_VECTOR_INT8,
         DataType.STD_VECTOR_UINT8,
+        DataType.STD_VECTOR_COMPLEX64,
+        DataType.STD_VECTOR_COMPLEX128,
     }
 )
 
@@ -427,6 +477,8 @@ _PACKAGED_HEADER_OF_TYPE = {
     DataType.STD_VECTOR_COO_WORKSPACE_OWNER_1D_INT64: "workspace_pool.h",
     DataType.STD_VECTOR_COO_WORKSPACE_OWNER_1D_INT8: "workspace_pool.h",
     DataType.STD_VECTOR_COO_WORKSPACE_OWNER_1D_UINT8: "workspace_pool.h",
+    DataType.STD_VECTOR_COO_WORKSPACE_OWNER_1D_COMPLEX64: "workspace_pool.h",
+    DataType.STD_VECTOR_COO_WORKSPACE_OWNER_1D_COMPLEX128: "workspace_pool.h",
 }
 
 #: Every packaged header a kernel's source can hold (``DataType.packaged_header``).
@@ -1107,7 +1159,10 @@ class KernelInterface:
     scorch_ops reads to validate and call it (csrc/kernel_abi.h,
     ``ScorchKernelInterface``).
 
-    ``result_level_types`` are ``ScorchKernelLevelType`` codes, which fix the result's
+    ``result_dtype`` is the ``ScorchKernelDtype`` enumerator name of the result's values
+    as the caller receives them (a float16 or bfloat16 result is computed in float and
+    rounded after the call).  ``result_level_types`` are ``ScorchKernelLevelType`` codes,
+    which fix the result's
     array slots; ``result_level_kinds`` are the validator's codes for the result
     (``DenseBoundedInKernel`` included).  ``extra_dtype`` is a ``ScorchKernelDtype``
     enumerator name, or None without post-op tensors.  ``extent_bindings`` holds the
@@ -1116,6 +1171,7 @@ class KernelInterface:
     """
 
     function_name: str
+    result_dtype: str
     result_level_types: Tuple[int, ...]
     result_level_kinds: Tuple[int, ...]
     result_shape: Tuple[int, ...]
@@ -1376,6 +1432,8 @@ _FIXED_STACK_ARRAY_ELEMENT_TYPES = frozenset(
         DataType.INT64,
         DataType.INT8,
         DataType.UINT8,
+        DataType.COMPLEX64,
+        DataType.COMPLEX128,
     }
 )
 _FIXED_STACK_ARRAY_LITERAL_EXTENT_TYPES = frozenset(

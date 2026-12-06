@@ -31,7 +31,7 @@ from ...exceptions import (
     shape_capacity_error,
 )
 from ..format import MAX_INDEX_POSITION, LevelType
-from ..utils import dtype_to_c_datatype
+from ..utils import dtype_to_c_datatype, dtype_to_storage_c_datatype
 
 _MAX_INT64 = (1 << 63) - 1
 _MAX_KERNEL_RANK = 64
@@ -42,6 +42,10 @@ _SUPPORTED_KERNEL_DTYPES = (
     torch.int64,
     torch.int8,
     torch.uint8,
+    torch.float16,
+    torch.bfloat16,
+    torch.complex64,
+    torch.complex128,
 )
 #: csrc/native_abi.h, ``LevelKind``: the level kinds a kernel's entry checks know.
 _LEVEL_KIND_CODE = {
@@ -411,6 +415,10 @@ _KERNEL_DTYPE_NAME = {
     torch.int64: "SCORCH_KERNEL_INT64",
     torch.int8: "SCORCH_KERNEL_INT8",
     torch.uint8: "SCORCH_KERNEL_UINT8",
+    torch.float16: "SCORCH_KERNEL_FLOAT16",
+    torch.bfloat16: "SCORCH_KERNEL_BFLOAT16",
+    torch.complex64: "SCORCH_KERNEL_COMPLEX64",
+    torch.complex128: "SCORCH_KERNEL_COMPLEX128",
 }
 
 #: The parameter of every generated kernel's function: the call scorch_ops passes
@@ -728,16 +736,18 @@ class KernelTensorABI:
         return stmts
 
     def emit_value_pointer(self, input_index: int) -> llir.VarInit:
-        """Build a fresh typed pointer binding for this tensor's values."""
+        """Build a fresh typed pointer binding for this tensor's values, of the type the
+        kernel reads them through (``utils.dtype_to_storage_c_datatype``)."""
 
         self._validate()
+        storage = dtype_to_storage_c_datatype(self.dtype)
         return llir.VarInit(
             var=llir.Var(
                 name=f"{self.name}_val",
-                type=llir.DataType.ptr_type(self.dtype),
+                type=llir.DataType.ptr_type(storage),
                 is_restrict=True,
             ),
-            value=input_values(input_index, dtype_to_c_datatype(self.dtype)),
+            value=input_values(input_index, storage),
         )
 
     def interface(self) -> llir.KernelTensorInterface:
@@ -803,6 +813,10 @@ class TorchCppKernelABI:
     result_shape: Tuple[int, ...]
     result_level_types: Tuple[LevelType, ...]
     input_tensors: Tuple[KernelTensorABI, ...]
+    #: The dtype of the result's values as the caller receives them.  A float16 or
+    #: bfloat16 result is computed in float (``utils.dtype_to_c_datatype``) and rounded by
+    #: scorch_ops after the call.
+    result_dtype: torch.dtype
     extra_tensor_names: Tuple[str, ...] = ()
     extra_tensor_dtype: Optional[torch.dtype] = None
     function_name: str = "evaluate"
@@ -1020,6 +1034,16 @@ class TorchCppKernelABI:
                 f"kernel result rank must not exceed {_MAX_KERNEL_RANK}",
                 code="kernel_rank_exceeds_limit",
             )
+        if type(self.result_dtype) is not torch.dtype:
+            raise ScorchTypeError(
+                "kernel result dtype must be an exact torch.dtype",
+                code="internal_argument_type_invalid",
+            )
+        if self.result_dtype not in _SUPPORTED_KERNEL_DTYPES:
+            raise ScorchValueError(
+                f"unsupported result dtype {self.result_dtype}",
+                code="dtype_unsupported",
+            )
         unsupported_level = next(
             (
                 level_type
@@ -1206,6 +1230,7 @@ class TorchCppKernelABI:
             )
         return llir.KernelInterface(
             function_name=self.function_name,
+            result_dtype=_KERNEL_DTYPE_NAME[self.result_dtype],
             result_level_types=tuple(
                 _LEVEL_KIND_CODE[level_type] for level_type in self.result_level_types
             ),
@@ -1274,8 +1299,9 @@ class TorchCppKernelABI:
             raise ScorchAssertionError(
                 "self.extra_tensor_dtype is not None", code="extra_tensor_dtype_missing"
             )
-        c_dtype = dtype_to_c_datatype(self.extra_tensor_dtype)
-        ptr_type = llir.DataType.ptr_type(self.extra_tensor_dtype)
+        # Read, as an input's values are, through the type they are stored as.
+        c_dtype = dtype_to_storage_c_datatype(self.extra_tensor_dtype)
+        ptr_type = llir.DataType.ptr_type(c_dtype)
         return [
             llir.VarInit(
                 var=llir.Var(

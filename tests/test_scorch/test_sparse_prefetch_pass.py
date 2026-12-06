@@ -1457,14 +1457,17 @@ def test_production_routes_the_detached_list_at_the_original_optimization_seam(
     # its length and restored after it (#pragma push_macro, #undef, #pragma
     # pop_macro) and its declarator on a line of its own; without those lines the
     # text is the 4009 above, byte for byte.
-    assert len(cpp) == 8759
+    # 8786 (4036 without the push_macro and pop_macro lines) with the result's dtype in
+    # the interface table, a line after the function name; without that line the
+    # texts are the 8759 and 4009 above, byte for byte.
+    assert len(cpp) == 8786
     assert hashlib.sha256(cpp.encode()).hexdigest() == (
-        "179e53842e63b02687f7bd3ac6ee393ea0f7052cfac15042f4086c602a370c42"
+        "3922359917ea9891cce7ea74a1980c860ff5c566ffc5e835285d203d8e2cbefa"
     )
     code = without_push_pop_macro(cpp)
-    assert len(code) == 4009
+    assert len(code) == 4036
     assert hashlib.sha256(code.encode()).hexdigest() == (
-        "bfa55ef20a6169ab1fe590ff156dd67291ba5db568d4ea0f40bf6f9acee8b784"
+        "fc86f70b764f91f0dfc012ec871f7efff3560362cd0dae432e2134647ad62e0f"
     )
     assert "int pA1_end = A1_pos[pA0 + 1];" in cpp
     assert "pA1 < pA1_end; pA1++" in cpp
@@ -1626,14 +1629,17 @@ def test_production_all_coo_sddmm_activates_single_iteration_and_factor_hoist() 
     # its length and restored after it (#pragma push_macro, #undef, #pragma
     # pop_macro) and its declarator on a line of its own; without those lines the
     # text is the 4976 above, byte for byte.
-    assert len(cpp) == 10979
+    # 11006 (5003 without the push_macro and pop_macro lines) with the result's dtype in
+    # the interface table, a line after the function name; without that line the
+    # texts are the 10979 and 4976 above, byte for byte.
+    assert len(cpp) == 11006
     assert hashlib.sha256(cpp.encode()).hexdigest() == (
-        "02d4d5756f893a53280865aa47507fb14956c196b4f5f6552b0a640874758933"
+        "3707865ff5c69325cf8c1d08cc1a88f9a515181e8d817e5b8ebdc23f0486cac6"
     )
     code = without_push_pop_macro(cpp)
-    assert len(code) == 4976
+    assert len(code) == 5003
     assert hashlib.sha256(code.encode()).hexdigest() == (
-        "a1ea5534c4a7ea6c742684a64bcb4da2d8fa9fde83005e5062ae68eb992b3cd3"
+        "6af856fe1832102c6f734a1261b1259a06e63f67981afa9168337ea5fabf0dab"
     )
     assert shared_scalar_writes(cpp) == []
     assert "pMask1_end" not in cpp

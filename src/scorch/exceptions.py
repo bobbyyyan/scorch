@@ -648,6 +648,20 @@ class InplaceLeafError(ScorchRuntimeError):
     code = "stensor_inplace_leaf_requires_grad"
 
 
+class ImaginaryPartOfRealError(ScorchRuntimeError):
+    """``imag`` of an STensor whose values are real, which torch refuses too ("imag is
+    not implemented for tensors with non-complex dtypes")."""
+
+    code = "stensor_imag_of_real_dtype"
+
+
+class ComplexValuesUnsupportedError(ScorchNotImplementedError):
+    """An operation with no definition for complex values -- an order or a maximum
+    (``relu``, a softmax) -- given complex values, which torch refuses too."""
+
+    code = "complex_values_unsupported"
+
+
 class InplaceDtypeError(ScorchRuntimeError):
     """An in-place operation whose result dtype cannot be cast to the dtype of the
     tensor it writes (``torch.can_cast``), which torch refuses too."""

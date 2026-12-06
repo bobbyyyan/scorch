@@ -12,6 +12,10 @@
 
 #include <omp.h>
 
+#if !defined(__FLT16_MANT_DIG__) && defined(__F16C__)
+#include <immintrin.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -344,6 +348,253 @@ inline std::unique_ptr<T[]> scorch_make_unique_array_pool(
       scorch_checked_size_product(worker_count, elements_per_worker);
   return std::unique_ptr<T[]>(new T[std::max<size_t>(count, 1)]);
 }
+
+// float16 and bfloat16 values as a kernel reads them (kernel_abi.h, SCORCH_KERNEL_FLOAT16 and
+// SCORCH_KERNEL_BFLOAT16): the 16 bits torch stores, converted exactly to float wherever an
+// expression uses one. A kernel computes and accumulates in float and never writes one of
+// these: its result's values are float, and scorch_ops rounds them once, to the nearest
+// float16 or bfloat16 value, after the call. The types therefore have no conversion from
+// float and no compound assignment, so code that would round an intermediate value to 16
+// bits, or accumulate in 16 bits, does not compile.
+//
+// float16 to float uses the compiler's _Float16 where it has one (clang, gcc 12 and later on
+// x86, gcc on Arm), then F16C's vcvtph2ps, and otherwise the integer conversion below, which
+// gives the same float for each of the 65536 encodings.
+SCORCH_FORCE_INLINE float scorch_float16_bits_to_float_integer(uint16_t bits) {
+  const uint32_t sign = static_cast<uint32_t>(bits & 0x8000u) << 16;
+  const uint32_t exponent = (bits >> 10) & 0x1Fu;
+  const uint32_t mantissa = bits & 0x3FFu;
+  uint32_t widened;
+  if (exponent == 0x1Fu) {
+    widened = sign | 0x7F800000u | (mantissa << 13);  // infinity, or NaN with its payload
+  } else if (exponent != 0) {
+    widened = sign | ((exponent + 112u) << 23) | (mantissa << 13);
+  } else if (mantissa == 0) {
+    widened = sign;
+  } else {
+    // A subnormal float16 is mantissa * 2^-24; with its highest set bit p (0..9) that is
+    // 2^(p - 24) * (mantissa / 2^p), a normal float with exponent field p - 24 + 127.
+    const uint32_t p = 31u - static_cast<uint32_t>(__builtin_clz(mantissa));
+    widened = sign | ((p + 103u) << 23) | ((mantissa ^ (1u << p)) << (23u - p));
+  }
+  float value;
+  std::memcpy(&value, &widened, sizeof value);
+  return value;
+}
+
+SCORCH_FORCE_INLINE float scorch_float16_bits_to_float(uint16_t bits) {
+#if defined(__FLT16_MANT_DIG__) && !defined(SCORCH_FLOAT16_INTEGER_CONVERSION)
+  _Float16 value;
+  std::memcpy(&value, &bits, sizeof value);
+  return static_cast<float>(value);
+#elif defined(__F16C__) && !defined(SCORCH_FLOAT16_INTEGER_CONVERSION)
+  return _cvtsh_ss(bits);
+#else
+  return scorch_float16_bits_to_float_integer(bits);
+#endif
+}
+
+struct scorch_float16 {
+  uint16_t bits;
+  SCORCH_FORCE_INLINE operator float() const { return scorch_float16_bits_to_float(bits); }
+};
+
+struct scorch_bfloat16 {
+  uint16_t bits;
+  SCORCH_FORCE_INLINE operator float() const {
+    const uint32_t widened = static_cast<uint32_t>(bits) << 16;
+    float value;
+    std::memcpy(&value, &widened, sizeof value);
+    return value;
+  }
+};
+
+static_assert(sizeof(scorch_float16) == 2 && alignof(scorch_float16) == 2,
+              "scorch_float16 must have torch's float16 layout");
+static_assert(sizeof(scorch_bfloat16) == 2 && alignof(scorch_bfloat16) == 2,
+              "scorch_bfloat16 must have torch's bfloat16 layout");
+// complex64 and complex128 values (kernel_abi.h, SCORCH_KERNEL_COMPLEX64 and
+// SCORCH_KERNEL_COMPLEX128): the real and the imaginary part, in torch's layout. Not
+// std::complex, whose default constructor zeroes the value (so it cannot be the element of
+// the uninitialized worker arrays above), which compares only with a std::complex or its
+// own component type (a kernel compares values with 0) and multiplies only by its own
+// component type (a kernel's literals may be of another). This type is trivial, as float
+// is, has c10::complex's alignment, converts from every real value type (arithmetic types
+// and the 16-bit types above) and from the other complex type, and computes as torch's
+// c10::complex does: (a + bi)(c + di) = (ac - bd) + (ad + bc)i.
+template <typename T>
+struct alignas(2 * sizeof(T)) scorch_complex {
+  T re;
+  T im;
+
+  scorch_complex() = default;
+  constexpr scorch_complex(T real, T imaginary) : re(real), im(imaginary) {}
+  // A real value: an arithmetic type, scorch_float16 or scorch_bfloat16.
+  template <typename U,
+            typename = std::enable_if_t<std::is_convertible<U, T>::value>>
+  constexpr scorch_complex(const U& real) : re(static_cast<T>(real)), im(T(0)) {}
+  template <typename U>
+  constexpr scorch_complex(const scorch_complex<U>& other)
+      : re(static_cast<T>(other.re)), im(static_cast<T>(other.im)) {}
+
+  SCORCH_FORCE_INLINE scorch_complex& operator+=(const scorch_complex& other) {
+    re += other.re;
+    im += other.im;
+    return *this;
+  }
+  SCORCH_FORCE_INLINE scorch_complex& operator-=(const scorch_complex& other) {
+    re -= other.re;
+    im -= other.im;
+    return *this;
+  }
+  SCORCH_FORCE_INLINE scorch_complex& operator*=(const scorch_complex& other) {
+    const T real = re * other.re - im * other.im;
+    im = re * other.im + im * other.re;
+    re = real;
+    return *this;
+  }
+  // Smith's method (R. L. Smith, Algorithm 116, CACM 1962), as c10::complex and NumPy divide:
+  // scaling by the larger part of the divisor keeps c^2 + d^2 from overflowing or
+  // underflowing. A zero divisor gives the infinities or NaNs of a real division by zero.
+  SCORCH_FORCE_INLINE scorch_complex& operator/=(const scorch_complex& other) {
+    const T a = re;
+    const T b = im;
+    const T abs_c = other.re < T(0) ? -other.re : other.re;
+    const T abs_d = other.im < T(0) ? -other.im : other.im;
+    if (abs_c >= abs_d) {
+      if (abs_c == T(0) && abs_d == T(0)) {
+        re = a / abs_c;
+        im = b / abs_d;
+      } else {
+        const T ratio = other.im / other.re;
+        const T scale = T(1) / (other.re + other.im * ratio);
+        re = (a + b * ratio) * scale;
+        im = (b - a * ratio) * scale;
+      }
+    } else {
+      const T ratio = other.re / other.im;
+      const T scale = T(1) / (other.im + other.re * ratio);
+      re = (a * ratio + b) * scale;
+      im = (b * ratio - a) * scale;
+    }
+    return *this;
+  }
+};
+
+template <typename T>
+struct scorch_is_complex : std::false_type {};
+template <typename T>
+struct scorch_is_complex<scorch_complex<T>> : std::true_type {};
+
+// The real type a value computes in: its own for an arithmetic type, float for the 16-bit
+// types (as torch's opmath type), the component type for a complex one. No member for
+// any other type, so the operators below do not take it.
+template <typename T, typename = void>
+struct scorch_real_of {};
+template <typename T>
+struct scorch_real_of<T, std::enable_if_t<std::is_arithmetic<T>::value>> {
+  using type = T;
+};
+template <>
+struct scorch_real_of<scorch_float16> {
+  using type = float;
+};
+template <>
+struct scorch_real_of<scorch_bfloat16> {
+  using type = float;
+};
+template <typename T>
+struct scorch_real_of<scorch_complex<T>> {
+  using type = T;
+};
+
+// The type an operation of X and Y computes in when either is complex: the complex type of
+// the common type of their real types, which is torch's promotion of the two (complex64
+// with float64 is complex128, with int64 or float16 complex64). The usual arithmetic
+// conversions give the same for two real operands, so a kernel mixing dtypes computes as
+// one of real values does.
+template <typename X, typename Y>
+using scorch_complex_result_t =
+    std::enable_if_t<scorch_is_complex<X>::value || scorch_is_complex<Y>::value,
+                     scorch_complex<std::common_type_t<typename scorch_real_of<X>::type,
+                                                       typename scorch_real_of<Y>::type>>>;
+
+template <typename X, typename Y>
+SCORCH_FORCE_INLINE scorch_complex_result_t<X, Y> operator+(const X& a, const Y& b) {
+  using R = scorch_complex_result_t<X, Y>;
+  R result(a);
+  return result += R(b);
+}
+template <typename X, typename Y>
+SCORCH_FORCE_INLINE scorch_complex_result_t<X, Y> operator-(const X& a, const Y& b) {
+  using R = scorch_complex_result_t<X, Y>;
+  R result(a);
+  return result -= R(b);
+}
+// A real factor scales both parts (no products of a zero imaginary part): 2 * z.
+template <typename X, typename Y>
+SCORCH_FORCE_INLINE scorch_complex_result_t<X, Y> operator*(const X& a, const Y& b) {
+  using R = scorch_complex_result_t<X, Y>;
+  using C = typename scorch_real_of<R>::type;
+  if constexpr (!scorch_is_complex<X>::value) {
+    const C scale = static_cast<C>(a);
+    const R z(b);
+    return R(scale * z.re, scale * z.im);
+  } else if constexpr (!scorch_is_complex<Y>::value) {
+    const C scale = static_cast<C>(b);
+    const R z(a);
+    return R(z.re * scale, z.im * scale);
+  } else {
+    R result(a);
+    return result *= R(b);
+  }
+}
+template <typename X, typename Y>
+SCORCH_FORCE_INLINE scorch_complex_result_t<X, Y> operator/(const X& a, const Y& b) {
+  using R = scorch_complex_result_t<X, Y>;
+  using C = typename scorch_real_of<R>::type;
+  if constexpr (!scorch_is_complex<Y>::value) {
+    const C scale = static_cast<C>(b);
+    const R z(a);
+    return R(z.re / scale, z.im / scale);
+  } else {
+    R result(a);
+    return result /= R(b);
+  }
+}
+template <typename X, typename Y>
+SCORCH_FORCE_INLINE std::enable_if_t<scorch_is_complex<X>::value || scorch_is_complex<Y>::value,
+                                     bool>
+operator==(const X& a, const Y& b) {
+  using R = scorch_complex_result_t<X, Y>;
+  const R x(a);
+  const R y(b);
+  return x.re == y.re && x.im == y.im;
+}
+template <typename X, typename Y>
+SCORCH_FORCE_INLINE std::enable_if_t<scorch_is_complex<X>::value || scorch_is_complex<Y>::value,
+                                     bool>
+operator!=(const X& a, const Y& b) {
+  return !(a == b);
+}
+template <typename T>
+SCORCH_FORCE_INLINE scorch_complex<T> operator-(const scorch_complex<T>& a) {
+  return scorch_complex<T>(-a.re, -a.im);
+}
+template <typename T>
+SCORCH_FORCE_INLINE scorch_complex<T> operator+(const scorch_complex<T>& a) {
+  return a;
+}
+
+using scorch_complex64 = scorch_complex<float>;
+using scorch_complex128 = scorch_complex<double>;
+
+static_assert(std::is_trivial<scorch_complex64>::value &&
+                  std::is_trivial<scorch_complex128>::value,
+              "complex values must be trivial, as float is");
+static_assert(sizeof(scorch_complex64) == 8 && alignof(scorch_complex64) == 8 &&
+                  sizeof(scorch_complex128) == 16 && alignof(scorch_complex128) == 16,
+              "complex values must have torch's complex layout");
 
 template <typename T>
 inline T scorch_relu(T x) {

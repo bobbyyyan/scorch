@@ -56,6 +56,14 @@
 #undef SCORCH_KERNEL_INT8
 #pragma push_macro("SCORCH_KERNEL_UINT8")
 #undef SCORCH_KERNEL_UINT8
+#pragma push_macro("SCORCH_KERNEL_FLOAT16")
+#undef SCORCH_KERNEL_FLOAT16
+#pragma push_macro("SCORCH_KERNEL_BFLOAT16")
+#undef SCORCH_KERNEL_BFLOAT16
+#pragma push_macro("SCORCH_KERNEL_COMPLEX64")
+#undef SCORCH_KERNEL_COMPLEX64
+#pragma push_macro("SCORCH_KERNEL_COMPLEX128")
+#undef SCORCH_KERNEL_COMPLEX128
 #pragma push_macro("SCORCH_KERNEL_DENSE")
 #undef SCORCH_KERNEL_DENSE
 #pragma push_macro("SCORCH_KERNEL_COMPRESSED")
@@ -133,6 +141,14 @@ inline constexpr int32_t scorch_dtype_code() {
     return SCORCH_KERNEL_INT8;
   } else if constexpr (std::is_same_v<T, uint8_t>) {
     return SCORCH_KERNEL_UINT8;
+  } else if constexpr (std::is_same_v<T, scorch_float16>) {
+    return SCORCH_KERNEL_FLOAT16;
+  } else if constexpr (std::is_same_v<T, scorch_bfloat16>) {
+    return SCORCH_KERNEL_BFLOAT16;
+  } else if constexpr (std::is_same_v<T, scorch_complex64>) {
+    return SCORCH_KERNEL_COMPLEX64;
+  } else if constexpr (std::is_same_v<T, scorch_complex128>) {
+    return SCORCH_KERNEL_COMPLEX128;
   } else {
     static_assert(sizeof(T) == 0, "no result array holds this element type");
     return 0;
@@ -364,6 +380,10 @@ inline int32_t run(const ScorchKernelCall* call) noexcept {
 #pragma pop_macro("SCORCH_KERNEL_COORDINATE")
 #pragma pop_macro("SCORCH_KERNEL_COMPRESSED")
 #pragma pop_macro("SCORCH_KERNEL_DENSE")
+#pragma pop_macro("SCORCH_KERNEL_COMPLEX128")
+#pragma pop_macro("SCORCH_KERNEL_COMPLEX64")
+#pragma pop_macro("SCORCH_KERNEL_BFLOAT16")
+#pragma pop_macro("SCORCH_KERNEL_FLOAT16")
 #pragma pop_macro("SCORCH_KERNEL_UINT8")
 #pragma pop_macro("SCORCH_KERNEL_INT8")
 #pragma pop_macro("SCORCH_KERNEL_INT64")

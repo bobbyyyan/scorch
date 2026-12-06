@@ -54,6 +54,11 @@ SUPPORTED_VALUE_DTYPES = (
     torch.int64,
     torch.int8,
     torch.uint8,
+    # Computed in float32 and rounded once per result value (utils.dtype_to_c_datatype).
+    torch.float16,
+    torch.bfloat16,
+    torch.complex64,
+    torch.complex128,
 )
 
 

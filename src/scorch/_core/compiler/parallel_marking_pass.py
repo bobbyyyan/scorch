@@ -55,6 +55,8 @@ _PARALLEL_POOL_SCALAR_TYPES = frozenset(
         llir.DataType.INT64,
         llir.DataType.INT8,
         llir.DataType.UINT8,
+        llir.DataType.COMPLEX64,
+        llir.DataType.COMPLEX128,
     }
 )
 _ATOMIC_BOUND_TYPES = frozenset(

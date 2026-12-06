@@ -10,6 +10,13 @@ Scorch is at version **0.1.0**. The API can change between releases.
 
 ## Unreleased
 
+- **float16, bfloat16, complex64 and complex128 values.** Every operation takes them:
+  products, sums, reductions, element-wise arithmetic, conversions and gradients.
+  float16 and bfloat16 are computed and accumulated in float32 and each result value
+  is rounded once; complex values are computed in their own precision, with PyTorch's
+  gradients (conjugated). `STensor.to(dtype)` converts the stored values, with the
+  shorthands `half()`, `bfloat16()`, `float()`, `double()`, `cfloat()` and
+  `cdouble()`; `conj()`, `conj_physical()`, `abs()`, `.real` and `.imag` map them.
 - **A `scale` that is not finite is refused.** `scorch.sparse_softmax_csr` and
   `scorch.sparse_attention` raise `ScorchValueError` (code `scale_invalid`) for a NaN
   or infinite `scale`, or one outside float32's range. The native check was compiled

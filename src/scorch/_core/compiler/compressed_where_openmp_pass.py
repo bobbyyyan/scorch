@@ -147,6 +147,8 @@ _RECOGNIZED_WORKSPACE_CTYPE_DATATYPES: Dict[str, str] = {
     "int64_t": "int64_t",
     "int8_t": "int8_t",
     "uint8_t": "uint8_t",
+    "scorch_complex64": "scorch_complex64",
+    "scorch_complex128": "scorch_complex128",
 }
 
 
@@ -289,6 +291,10 @@ def _value_pointer_type(workspace_ctype: str) -> llir.DataType:
         return llir.DataType.PTR_INT8
     if workspace_ctype == "uint8_t":
         return llir.DataType.PTR_UINT8
+    if workspace_ctype == "scorch_complex64":
+        return llir.DataType.PTR_COMPLEX64
+    if workspace_ctype == "scorch_complex128":
+        return llir.DataType.PTR_COMPLEX128
     # Preserve direct-pass compatibility for free-form legacy C type spellings
     # without pretending that they have a precise DataType member.
     return llir.DataType.NO_TYPE

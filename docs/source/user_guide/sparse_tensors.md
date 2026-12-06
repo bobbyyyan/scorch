@@ -12,9 +12,11 @@ contents, gradients, and returning to PyTorch. {doc}`The format system
 COO), and {doc}`operations </user_guide/operations>` covers `matmul` and `einsum`.
 
 :::{note}
-`STensor` is CPU only: `to(device)` raises `NotImplementedError`. Values can be
-float32, float64, int32, int64, int8 or uint8; any other dtype raises
-`TensorValidationError` (code `dtype_unsupported`). Index arrays are int32 or int64.
+`STensor` is CPU only: `to(device)` for another device raises
+`NotImplementedError`. Values can be float32, float64, float16, bfloat16, complex64,
+complex128, int32, int64, int8 or uint8 ([Value dtypes](#value-dtypes)); any other
+dtype raises `TensorValidationError` (code `dtype_unsupported`). Index arrays are
+int32 or int64.
 :::
 
 ## A quick tour
@@ -249,6 +251,35 @@ a = scorch.from_torch(t, "A")
 a.change_mode_order([1, 0])
 assert a.shape == (3, 2)
 assert torch.equal(a.to_torch(), t) # to_torch returns the original order
+```
+
+## Value dtypes
+
+Every operation takes values of float32, float64, float16, bfloat16, complex64,
+complex128, int32, int64, int8 and uint8.
+
+- **float16 and bfloat16** are computed and accumulated in float32, and each value of
+  the result is rounded once to the nearest float16 or bfloat16 value (ties to even),
+  as PyTorch computes its dense CPU kernels. A sum of 4096 float16 ones is 4096, where
+  a float16 accumulator would stop at 2048.
+- **complex64 and complex128** are computed in their own precision. Gradients follow
+  PyTorch's convention for complex values: for `C = A @ B`, `B` receives
+  $A^{\mathsf H} G$, the conjugate transpose of `A` times the gradient of `C`.
+
+`to(dtype)` converts the stored values as `torch.Tensor.to` does and keeps the
+structure; `half()`, `bfloat16()`, `float()`, `double()`, `cfloat()` and `cdouble()`
+are its shorthands. `conj()`, `conj_physical()`, `abs()`, `.real` and `.imag` map the
+stored values as PyTorch's methods of the same names do (`abs()`, `.real` and `.imag`
+of complex values are real). Operations with no definition for complex values (a
+softmax, `relu`) raise `ComplexValuesUnsupportedError`.
+
+```python
+A = scorch.from_torch(torch.rand(64, 64) * (torch.rand(64, 64) < 0.1), "A").to_sparse("ds")
+H = A.half()                              # float16 values, same structure
+y = scorch.matmul(H, torch.rand(64, dtype=torch.float16))   # float16 result
+
+Z = A.cfloat() * (1 + 2j)                 # complex64 values
+assert torch.equal(Z.conj().imag.to_torch(), -Z.imag.to_torch())
 ```
 
 ## Inspection

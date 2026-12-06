@@ -3069,6 +3069,7 @@ def test_the_signature_reference_is_the_abis_own_authority():
                 dtype=_F32,
             ),
         ),
+        result_dtype=_F32,
     )
     return_type, name, args = abi.signature()
     assembled = abi.assemble_function([])

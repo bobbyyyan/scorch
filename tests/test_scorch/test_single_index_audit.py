@@ -441,7 +441,7 @@ MALFORMED = {
         ],
     ),
     "value type the runtime does not store": lambda: dict(
-        csr_parts(), value=floats(3, torch.float16)
+        csr_parts(), value=torch.ones(3, dtype=torch.int16)
     ),
     # Two defects at once: the one reported shows the order the checks run in.
     "bad index and bad requires_grad": lambda: dict(

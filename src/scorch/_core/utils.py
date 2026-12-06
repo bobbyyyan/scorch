@@ -4074,6 +4074,10 @@ def resolve_cycles(nodes, graph, in_degree, substrings, tensors):
     return False
 
 
+#: The C++ type a kernel computes values of each dtype in: its scalars, workspaces,
+#: accumulators and result arrays. float16 and bfloat16 values are computed in float, as
+#: torch computes them (``at::opmath_type``), and the result is rounded once, after the
+#: kernel (csrc/generated_kernel.cpp, ``result_values``).
 PYTORCH_DTYPE_TO_C_DATATYPE: Dict[torch.dtype, DataType] = {
     torch.float32: DataType.FLOAT32,
     torch.float64: DataType.FLOAT64,
@@ -4081,19 +4085,34 @@ PYTORCH_DTYPE_TO_C_DATATYPE: Dict[torch.dtype, DataType] = {
     torch.int64: DataType.INT64,
     torch.int8: DataType.INT8,
     torch.uint8: DataType.UINT8,
+    torch.float16: DataType.FLOAT32,
+    torch.bfloat16: DataType.FLOAT32,
+    torch.complex64: DataType.COMPLEX64,
+    torch.complex128: DataType.COMPLEX128,
+}
+
+#: The C++ type a kernel reads stored values of each dtype through, where it differs from
+#: the type it computes in: 16 bits that convert exactly to float (csrc/kernel_support.h).
+_STORAGE_C_DATATYPE: Dict[torch.dtype, DataType] = {
+    torch.float16: DataType.FLOAT16_STORAGE,
+    torch.bfloat16: DataType.BFLOAT16_STORAGE,
 }
 
 
 def dtype_to_c_datatype(dtype: torch.dtype) -> DataType:
-    """Convert a pytorch dtype to a C++ DataType.
+    """The C++ type a kernel computes values of ``dtype`` in
+    (``PYTORCH_DTYPE_TO_C_DATATYPE``)."""
 
-    Args:
-        dtype (torch.dtype): Pytorch dtype.
-
-    Returns:
-        DataType: C++ DataType object.
-    """
     return PYTORCH_DTYPE_TO_C_DATATYPE[dtype]
+
+
+def dtype_to_storage_c_datatype(dtype: torch.dtype) -> DataType:
+    """The C++ type a kernel reads an input's stored values of ``dtype`` through: the type
+    it computes in, except for float16 and bfloat16, whose 16-bit types convert to float
+    where an expression reads them."""
+
+    storage = _STORAGE_C_DATATYPE.get(dtype)
+    return storage if storage is not None else PYTORCH_DTYPE_TO_C_DATATYPE[dtype]
 
 
 def flatten_2d_list(lst: Iterable[List[Any]]) -> List[Any]:

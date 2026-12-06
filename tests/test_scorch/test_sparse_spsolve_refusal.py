@@ -19,7 +19,6 @@ import scorch.sparse
 from scorch.exceptions import (
     SparseSolveUnsupportedError,
     TensorTypeError,
-    TensorValidationError,
     defect_code,
 )
 
@@ -92,7 +91,18 @@ def test_torch_layouts_are_refused_where_torch_has_no_kernel(layout, dtype):
     torch.testing.assert_close(scorch.sparse.spsolve(matrix, rhs), expected)
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.int64], ids=str)
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        torch.float32,
+        torch.float64,
+        torch.int64,
+        torch.float16,
+        torch.bfloat16,
+        torch.complex64,
+    ],
+    ids=str,
+)
 @pytest.mark.parametrize("layout", ["csr", "coo"])
 def test_an_stensor_operand_is_refused(layout, dtype):
     dense, rhs = _system(dtype)
@@ -103,18 +113,6 @@ def test_an_stensor_operand_is_refused(layout, dtype):
         lambda: scorch.sparse.spsolve(LAYOUTS[layout](dense), scorch.from_torch(rhs))
     )
     assert "other is an STensor" in str(error)
-
-
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
-@pytest.mark.parametrize("layout", ["csr", "coo"])
-def test_a_16_bit_stensor_is_still_refused_when_it_is_built(layout, dtype):
-    """A float16 or bfloat16 STensor is refused where it is constructed, before any
-    spsolve call, as before (dtype_unsupported)."""
-
-    dense, _ = _system(dtype)
-    with pytest.raises(TensorValidationError) as caught:
-        scorch.from_torch(LAYOUTS[layout](dense))
-    assert defect_code(caught.value) == "dtype_unsupported"
 
 
 @pytest.mark.parametrize("bad", [[[1.0]], 2.0, None], ids=["list", "float", "none"])

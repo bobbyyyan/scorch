@@ -118,9 +118,10 @@ def _fails_after(seconds: int) -> Iterator[None]:
 
 def _library(**interface: str) -> str:
     """A kernel library's text with an interface table whose named members hold these
-    C++ expressions (the members not named are zero) and an entry point that does
-    nothing."""
+    C++ expressions (``result_dtype`` float32 unless named, the other members not named
+    zero) and an entry point that does nothing."""
 
+    interface = {"result_dtype": "SCORCH_KERNEL_FLOAT32", **interface}
     return (
         "SCORCH_KERNEL_EXPORT const ScorchKernelInterface scorch_kernel_interface = "
         f"{interface_initializer(**interface)};\n"
@@ -425,6 +426,8 @@ def test_a_library_for_another_interface_version_is_refused(tmp_path):
             "result level types is missing",
         ),
         ({"function_name": "nullptr"}, "no function name"),
+        ({"function_name": '"evaluate"', "result_dtype": "0"}, "result dtype"),
+        ({"function_name": '"evaluate"', "result_dtype": "11"}, "result dtype"),
         ({"function_name": '"evaluate"', "input_count": "1"}, "inputs"),
     ],
 )

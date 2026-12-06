@@ -38,7 +38,7 @@ constexpr int32_t kMaxKernelArguments = 1024;
 }
 
 bool known_dtype(int32_t dtype) {
-  return dtype >= SCORCH_KERNEL_FLOAT32 && dtype <= SCORCH_KERNEL_UINT8;
+  return dtype >= SCORCH_KERNEL_FLOAT32 && dtype <= SCORCH_KERNEL_COMPLEX128;
 }
 
 torch::ScalarType scalar_type_of(int32_t dtype) {
@@ -55,6 +55,14 @@ torch::ScalarType scalar_type_of(int32_t dtype) {
       return torch::kInt8;
     case SCORCH_KERNEL_UINT8:
       return torch::kUInt8;
+    case SCORCH_KERNEL_FLOAT16:
+      return torch::kFloat16;
+    case SCORCH_KERNEL_BFLOAT16:
+      return torch::kBFloat16;
+    case SCORCH_KERNEL_COMPLEX64:
+      return torch::kComplexFloat;
+    case SCORCH_KERNEL_COMPLEX128:
+      return torch::kComplexDouble;
     default:
       throw std::invalid_argument("unknown generated-kernel dtype code " +
                                   std::to_string(dtype));
@@ -198,6 +206,8 @@ class GeneratedKernel {
     const ScorchKernelInterface& in = *interface_;
     if (in.function_name == nullptr) invalid("no function name");
     op_ = in.function_name;
+    if (!known_dtype(in.result_dtype)) invalid("result dtype");
+    result_dtype_ = scalar_type_of(in.result_dtype);
     if (in.result_rank < 0 || in.result_rank > kMaxKernelRank) invalid("result rank");
     result_level_types_ = read_ints<int>(in.result_level_types, in.result_rank,
                                          "result level types");
@@ -276,6 +286,25 @@ class GeneratedKernel {
   std::vector<InputContract> inputs_;
   std::vector<std::string> extra_names_;
   torch::ScalarType extra_dtype_ = torch::kFloat32;
+  torch::ScalarType result_dtype_ = torch::kFloat32;
+
+ public:
+  // The result's values as the caller receives them: the kernel's array, or, for a float16 or
+  // bfloat16 result the kernel computed in float, that array rounded once to the nearest
+  // float16 or bfloat16 value (torch's conversion: ties to even).
+  at::Tensor result_values(const at::Tensor& values) const {
+    if (values.scalar_type() == result_dtype_) return values;
+    const bool computed_in_float =
+        (result_dtype_ == torch::kFloat16 || result_dtype_ == torch::kBFloat16) &&
+        values.scalar_type() == torch::kFloat32;
+    if (!computed_in_float) {
+      throw std::logic_error(op_ + ": a generated kernel returned values of dtype " +
+                             std::string(c10::toString(values.scalar_type())) +
+                             " for a result of dtype " +
+                             std::string(c10::toString(result_dtype_)));
+    }
+    return values.to(result_dtype_);
+  }
 };
 
 int32_t assign_result(void* context, const int64_t* level_arrays, int64_t values) noexcept {
@@ -467,7 +496,7 @@ py::object GeneratedKernel::evaluate(const py::args& args) const {
       }
     }
   }
-  result.storage.value = array_at(state.values);
+  result.storage.value = result_values(array_at(state.values));
   return py::cast(std::move(result));
 }
 

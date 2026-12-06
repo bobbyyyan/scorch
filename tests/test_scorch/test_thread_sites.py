@@ -36,7 +36,7 @@ SITES = {
     ("native_abi.h", "return at::parallel_reduce(begin, end, split, ident, body, combine);"): (1, POOL),
     ("sparse_grad.h", "#pragma omp parallel num_threads(nthreads)"): (2, CEILING),
     ("sparse_grad.h", "at::parallel_for(0, (int64_t)nthreads, 1, [&](int64_t wbeg, int64_t wend) {"): (1, POOL),
-    ("sparse_grad.h", "at::parallel_for(0, n, (n + pool - 1) / pool,"): (1, POOL),
+    ("sparse_grad.h", "at::parallel_for(0, n, (n + pool - 1) / pool,"): (2, POOL),
     ("spmm.h", "#pragma omp parallel"): (3, RUNTIME),
     ("spmm.h", "#pragma omp parallel for"): (3, RUNTIME),
     ("spmm.h", "#pragma omp parallel for schedule(dynamic)"): (1, RUNTIME),

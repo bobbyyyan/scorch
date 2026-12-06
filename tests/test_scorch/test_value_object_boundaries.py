@@ -494,7 +494,7 @@ def test_tensor_spec_wraps_invalid_device_as_compile_domain_error():
 
 def test_tensor_spec_rejects_unsupported_compile_contracts():
     with pytest.raises(CompileSpecError):
-        TensorSpec("d", (1,), dtype=torch.complex64)
+        TensorSpec("d", (1,), dtype=torch.int16)
     with pytest.raises(CompileSpecError):
         TensorSpec("singleton", (1,))
 
@@ -594,7 +594,7 @@ def test_storage_owns_structural_indices_and_protects_tensor_metadata():
 
 def test_runtime_rejects_contracts_the_compiler_cannot_execute():
     with pytest.raises(TensorValidationError, match="dtype"):
-        STensor.from_torch(torch.ones(2, dtype=torch.float16))
+        STensor.from_torch(torch.ones(2, dtype=torch.int16))
     with pytest.raises(TensorLayoutError, match="singleton"):
         STensor.from_components(
             (3,),
@@ -602,11 +602,11 @@ def test_runtime_rejects_contracts_the_compiler_cannot_execute():
             [[torch.tensor([1], dtype=torch.int64)]],
             torch.tensor([2.0]),
         )
-    complex_layout = TensorLayout.from_physical_shape((1,), "d")
+    layout = TensorLayout.from_physical_shape((1,), "d")
     with pytest.raises(TensorValidationError, match="dtype"):
         SparseStorage(
-            complex_layout,
-            torch.tensor([1 + 2j]),
+            layout,
+            torch.tensor([1], dtype=torch.int16),
             mode_indices=[[]],
         )
 

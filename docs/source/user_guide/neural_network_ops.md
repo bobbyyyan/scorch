@@ -17,15 +17,18 @@ These functions do not go through the compiler that serves
 The kernels take float32 tensors. For other dtypes the functions fall back to
 PyTorch operations:
 
-- `sparse_linear` and `sparse_linear_fm` compute a float64 layer as a dense
-  PyTorch product. A float16 or bfloat16 weight raises
-  `TensorValidationError` when it is converted to an `STensor`.
+- `sparse_linear` and `sparse_linear_fm` compute a layer of any other dtype
+  (float64, float16, bfloat16, complex64, complex128) as a dense PyTorch product,
+  except that a PyTorch sparse weight's product is Scorch's `matmul`. A complex
+  layer with `activation="relu"` raises `ComplexValuesUnsupportedError`.
 - `fast_transpose` returns `x.T.contiguous()` for any dtype.
 - `sparse_softmax_csr` computes float64 in float64, and float16 and bfloat16 in
   float32 with the result rounded to their dtype once at the end.
 - `sparse_attention` does not fall back: it has native kernels for float32 and
   float64, and computes float16 and bfloat16 in float32 with the result rounded to
   their dtype once at the end.
+- Complex values raise `ComplexValuesUnsupportedError` in `sparse_softmax_csr` and
+  `sparse_attention`, as `torch.softmax` refuses them.
 :::
 
 The examples import PyTorch and Scorch under their own names:

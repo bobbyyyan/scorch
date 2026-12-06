@@ -115,6 +115,42 @@ static void gather_values_range(const T* SCORCH_RESTRICT values,
   for (int64_t q = begin; q < end; ++q) out[q] = values[perm[q]];
 }
 
+// gather_values for float16, bfloat16, complex64 and complex128: a gather computes nothing, so
+// each value moves as an integer (or two) of its width, exactly, NaN payloads included.
+struct alignas(16) GatheredBits128 {
+  uint64_t low;
+  uint64_t high;
+};
+
+template <typename T>
+static void gather_bits_as(const torch::Tensor& values, const int64_t* perm, torch::Tensor& out,
+                           int64_t n, int64_t pool, int64_t nthreads_override) {
+  const T* v = static_cast<const T*>(values.data_ptr());
+  T* o = static_cast<T*>(out.data_ptr());
+  if (nthreads_override > 0 && pool > 1 && n >= SCORCH_POOL_SPLIT_MIN_ELEMS) {
+    at::parallel_for(0, n, (n + pool - 1) / pool,
+                     [&](int64_t b, int64_t e) { gather_values_range(v, perm, o, b, e); });
+  } else {
+    gather_values_range(v, perm, o, 0, n);
+  }
+}
+
+static void gather_value_bits(const torch::Tensor& values, const int64_t* perm,
+                              torch::Tensor& out, int64_t n, int64_t pool,
+                              int64_t nthreads_override) {
+  switch (values.element_size()) {
+    case 2:  // float16, bfloat16
+      gather_bits_as<uint16_t>(values, perm, out, n, pool, nthreads_override);
+      break;
+    case 8:  // complex64
+      gather_bits_as<uint64_t>(values, perm, out, n, pool, nthreads_override);
+      break;
+    default:  // 16: complex128
+      gather_bits_as<GatheredBits128>(values, perm, out, n, pool, nthreads_override);
+      break;
+  }
+}
+
 inline void gather_values(const torch::Tensor& values, const torch::Tensor& perm,
                           torch::Tensor& out, int64_t nthreads_override = -1) {
   TORCH_CHECK(values.dim() == 1 && perm.dim() == 1 && out.dim() == 1,
@@ -122,10 +158,12 @@ inline void gather_values(const torch::Tensor& values, const torch::Tensor& perm
   TORCH_CHECK(values.numel() == perm.numel() && out.numel() == perm.numel(),
               "gather_values: values, perm and out must have one length");
   TORCH_CHECK(perm.scalar_type() == torch::kInt64, "gather_values: perm must be int64");
-  TORCH_CHECK(values.scalar_type() == out.scalar_type() &&
-                  (values.scalar_type() == torch::kFloat32 ||
-                   values.scalar_type() == torch::kFloat64),
-              "gather_values: values and out must both be float32 or both float64");
+  const auto dtype = values.scalar_type();
+  TORCH_CHECK(dtype == out.scalar_type() &&
+                  (dtype == torch::kFloat32 || dtype == torch::kFloat64 ||
+                   dtype == torch::kFloat16 || dtype == torch::kBFloat16 ||
+                   dtype == torch::kComplexFloat || dtype == torch::kComplexDouble),
+              "gather_values: values and out must have one floating or complex dtype");
   TORCH_CHECK(values.is_contiguous() && perm.is_contiguous() && out.is_contiguous() &&
                   values.device().is_cpu() && perm.device().is_cpu() && out.device().is_cpu(),
               "gather_values: values, perm and out must be contiguous CPU tensors");
@@ -133,6 +171,10 @@ inline void gather_values(const torch::Tensor& values, const torch::Tensor& perm
   const int64_t n = perm.numel();
   const int64_t pool = at::get_num_threads();
   const int64_t* p = perm.data_ptr<int64_t>();
+  if (dtype != torch::kFloat32 && dtype != torch::kFloat64) {
+    gather_value_bits(values, p, out, n, pool, nthreads_override);
+    return;
+  }
   AT_DISPATCH_FLOATING_TYPES(values.scalar_type(), "gather_values", [&] {
     const scalar_t* v = values.data_ptr<scalar_t>();
     scalar_t* o = out.data_ptr<scalar_t>();

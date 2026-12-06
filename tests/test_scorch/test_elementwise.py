@@ -815,7 +815,8 @@ def _sparse(shape=(5, 6)):
             "unsupported_dtype_promotion",
         ),
         (
-            lambda: _sparse() + 1j,
+            # torch's type of float16 values plus a complex number is complex32
+            lambda: _sparse().half() + 1j,
             UnsupportedDtypePromotionError,
             "unsupported_dtype_promotion",
         ),

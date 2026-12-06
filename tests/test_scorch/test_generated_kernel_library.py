@@ -46,6 +46,7 @@ _RANK_ONE_INTERFACE = (
     + interface_initializer(
         abi_version="SCORCH_KERNEL_ABI_VERSION",
         function_name='"evaluate"',
+        result_dtype="SCORCH_KERNEL_FLOAT32",
         result_rank="1",
         result_level_types="test_level_types",
         result_level_kinds="test_level_kinds",

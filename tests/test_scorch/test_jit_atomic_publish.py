@@ -44,10 +44,12 @@ namespace {
 const int32_t publish_level_types[] = {SCORCH_KERNEL_DENSE};
 const int32_t publish_level_kinds[] = {0};
 }  // namespace
-// abi_version, function_name, result_rank, result_level_types, result_level_kinds; the
-// other members are zero. Positional: designated initializers are C++20.
+// abi_version, function_name, result_dtype, result_rank, result_level_types,
+// result_level_kinds; the other members are zero. Positional: designated initializers
+// are C++20.
 SCORCH_KERNEL_EXPORT const ScorchKernelInterface scorch_kernel_interface = {
-    SCORCH_KERNEL_ABI_VERSION, "evaluate", 1, publish_level_types, publish_level_kinds,
+    SCORCH_KERNEL_ABI_VERSION, "evaluate", SCORCH_KERNEL_FLOAT32, 1, publish_level_types,
+    publish_level_kinds,
 };
 SCORCH_KERNEL_EXPORT int32_t scorch_kernel_run(const ScorchKernelCall* call) noexcept {
   return scorch_kernel::run<&evaluate>(call);

@@ -92,6 +92,10 @@ _KERNEL_DTYPE_NAMES = frozenset(
         "SCORCH_KERNEL_INT64",
         "SCORCH_KERNEL_INT8",
         "SCORCH_KERNEL_UINT8",
+        "SCORCH_KERNEL_FLOAT16",
+        "SCORCH_KERNEL_BFLOAT16",
+        "SCORCH_KERNEL_COMPLEX64",
+        "SCORCH_KERNEL_COMPLEX128",
     }
 )
 
@@ -1742,6 +1746,7 @@ def _kernel_interface_text(
         if extra_names
         else "0"
     )
+    result_dtype = _interface_dtype(interface.result_dtype, "result dtype")
     bindings = _interface_ints(interface.extent_bindings, "index-extent bindings")
     if len(bindings) % 3:
         raise CodegenError(
@@ -1759,6 +1764,7 @@ def _kernel_interface_text(
     fields = (
         "SCORCH_KERNEL_ABI_VERSION",
         _interface_identifier(interface.function_name, "function name"),
+        result_dtype,
         str(len(level_types)),
         ints("scorch_interface_result_level_types", "int32_t", level_types),
         ints("scorch_interface_result_level_kinds", "int32_t", level_kinds),
@@ -1794,8 +1800,10 @@ def _kernel_interface_text(
         ]
     )
     text, own = _spell_temporaries("\n".join(lines), macros)
-    # The element type tags the text spells: its inputs' and its post-op tensors'.
+    # The element type tags the text spells: its inputs', its result's and its post-op
+    # tensors'.
     tags = {tensor.dtype for tensor in interface.inputs}
+    tags.add(result_dtype)
     if extra_names:
         tags.add(extra_dtype)
     guarded = {function, *KERNEL_INTERFACE_NAMES, *tags, *own}

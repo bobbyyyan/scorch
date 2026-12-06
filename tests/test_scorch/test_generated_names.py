@@ -1507,6 +1507,7 @@ def test_a_renamed_index_keeps_the_caller_s_name_in_the_kernel_interface() -> No
 
     interface = llir.KernelInterface(
         function_name="evaluate",
+        result_dtype="SCORCH_KERNEL_FLOAT32",
         result_level_types=(0,),
         result_level_kinds=(0,),
         result_shape=(),
@@ -2877,7 +2878,7 @@ def _entry_point_output(
         args=[llir.Var(llir.KERNEL_CALL, llir.DataType.CONST_PTR_SCORCH_KERNEL_CALL)],
         body=body,
         return_type=llir.DataType.VOID,
-        interface=llir.KernelInterface("evaluate", (), (), (), ()),
+        interface=llir.KernelInterface("evaluate", "SCORCH_KERNEL_FLOAT32", (), (), (), ()),
     )
     if compiler == "missing":
         monkeypatch.setenv("CXX", "/nonexistent/scorch-test-compiler")

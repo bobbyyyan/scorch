@@ -283,6 +283,33 @@ class _Program:
                 rebuilt.append(snapshot)
         return rebuilt
 
+    def conjugated(self, operands: List[Any]) -> List[Any]:
+        """``operands`` as the backward multiplies ``G`` by them: each complex one
+        conjugated, every other one as it is.
+
+        The program is holomorphic in each operand, and torch's gradient of a holomorphic
+        function multiplies ``G`` by the conjugate of its derivative (torch's
+        ``mm`` backward is ``grad.mm(mat2.mH())``), so for complex values
+        ``dL/dX_k = einsum("o,s_j (j != k)->s_k", G, conj(X_j) ...)``.  A real operand is
+        its own conjugate and is passed through untouched.  Each conjugate is recorded
+        (``conj`` of a torch tensor, ``conj_physical`` of an STensor's values), so a
+        gradient computed under ``create_graph`` is a function of the operands.
+        """
+
+        if not any(x.dtype.is_complex for x in operands):
+            return operands
+        conjugates: List[Any] = []
+        for x in operands:
+            if not x.dtype.is_complex:
+                conjugates.append(x)
+            elif type(x) is STensor:
+                conjugates.append(x._over_structure(torch.conj_physical(_values_of(x))))
+            elif x.layout is torch.strided:
+                conjugates.append(x.conj())
+            else:
+                conjugates.append(torch.conj_physical(x))
+        return conjugates
+
     def _with(self, k: int, operands: List[Any], values: torch.Tensor) -> List[Any]:
         """``operands`` with operand ``k`` replaced by ``values`` in its layout: a torch
         sparse operand's tangent is a torch sparse tensor of its own structure, used as
@@ -507,7 +534,7 @@ class _EinsumValues(torch.autograd.Function):
     @staticmethod
     def backward(ctx: Any, g: torch.Tensor) -> Tuple[Any, ...]:  # type: ignore[override]
         program: _Program = ctx.program
-        operands = program.operands(ctx.saved_tensors)
+        operands = program.conjugated(program.operands(ctx.saved_tensors))
         grad_output = program.output_gradient(g)
         grads: List[Optional[torch.Tensor]] = [None, None]
         for k, needed in enumerate(ctx.needs_input_grad[2:]):
@@ -520,6 +547,13 @@ class _EinsumValues(torch.autograd.Function):
     ) -> torch.Tensor:
         program: _Program = ctx.program
         return program.tangent(program.operands(ctx.saved_tensors), tangents)
+
+
+def _values_of(operand: STensor) -> torch.Tensor:
+    """The values an STensor operand of the backward holds: the tensor autograd tracks
+    for them when they carry history (``_Program.operands``), else the stored ones."""
+
+    return operand.__dict__.get(AUTOGRAD_VALUES, operand._storage._value)
 
 
 def _torch_sparse_layout(operand: Any) -> Optional[torch.layout]:

@@ -108,6 +108,7 @@ from .torch_cpp_abi import (
     KernelTensorABI,
     ResultTensorAssembler,
     TorchCppKernelABI,
+    UNARY_POST_OPS,
     ZERO_PRESERVING_POST_OPS,
     dense_block_check,
     drained_entries_check,
@@ -116,6 +117,7 @@ from .torch_cpp_abi import (
 from ..format import LevelType, TensorFormat, LevelFormat
 from ..utils import (
     dtype_to_c_datatype,
+    dtype_to_storage_c_datatype,
 )
 from ...exceptions import (
     ScorchAssertionError,
@@ -262,6 +264,7 @@ def _torch_cpp_kernel_abi(
         result_shape=tuple(result_tensor_var.shape or ()),
         result_level_types=tuple(result_tensor_var.get_level_types()),
         input_tensors=tuple(_kernel_tensor_abi(tensor) for tensor in input_tensor_vars),
+        result_dtype=result_tensor_var.dtype,
         extra_tensor_names=extra_tensor_names,
         extra_tensor_dtype=(result_tensor_var.dtype if extra_tensor_names else None),
         result_levels_bounded_in_kernel=result_levels_bounded_in_kernel,
@@ -811,7 +814,9 @@ class CINLowerer:
 
         value_array = llir.Var(
             name=f"{tensor_access.tensor.name}_val",
-            type=llir.DataType.ptr_type(tensor_access.tensor.dtype),
+            type=llir.DataType.ptr_type(
+                dtype_to_storage_c_datatype(tensor_access.tensor.dtype)
+            ),
         )
         if not tensor_access.indices:
             # A rank-0 tensor holds one value, at position 0: the root of its
@@ -2621,12 +2626,32 @@ class CINLowerer:
         """
 
         result = self.final_result_tensor_var
-        if (
-            self.post_ops is None
-            or result is None
-            or all(
-                level_type == LevelType.DENSE for level_type in result.get_level_types()
-            )
+        if self.post_ops is None or result is None:
+            return
+        if result.dtype.is_complex:
+            # csrc/kernel_support.h's scorch_<kind> compare (relu) or take std::tanh and
+            # std::exp of a real value; relu and gelu have no complex definition (torch
+            # refuses them too), and the kernels define none of the four for complex.
+            unary = [op.kind for op in self.post_ops.ops if op.kind in UNARY_POST_OPS]
+            if unary:
+                diagnostic = CINDiagnostic(
+                    code="post_op_complex_result_unsupported",
+                    message=(
+                        f"post-op {unary[0]!r} is not computed for the complex result "
+                        f"{result.get_name()!r}"
+                    ),
+                    path=("post_ops",),
+                    entity_id=result.symbol_id,
+                    stage="legacy_cin_lowering",
+                    pass_name="lower_IndexStmt",
+                )
+                raise UnsupportedFeature(
+                    "stage=legacy CIN lowering: post_op_complex_result_unsupported "
+                    f"for post-op {unary[0]!r} and tensor {result.get_name()!r}",
+                    diagnostics=(diagnostic,),
+                )
+        if all(
+            level_type == LevelType.DENSE for level_type in result.get_level_types()
         ):
             return
         for op in self.post_ops.ops:
@@ -4997,7 +5022,7 @@ class CINLowerer:
         # The ABI snapshot is the fail-closed dtype/rank boundary.  Do not
         # index the raw dtype mapping before it has validated every input.
         self._value_array_ctypes = {
-            f"{tensor.name}_val": dtype_to_c_datatype(tensor.dtype).value
+            f"{tensor.name}_val": dtype_to_storage_c_datatype(tensor.dtype).value
             for tensor in rhs_tensor_vars
         }
         self._bound_position_arrays = kernel_abi.bound_position_arrays()

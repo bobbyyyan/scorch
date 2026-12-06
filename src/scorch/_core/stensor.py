@@ -967,6 +967,39 @@ _CHECK_GENERATED_KERNEL_HITS = [
 _ELEMENTWISE_MODULE: List[Any] = []
 
 
+def _to_arguments(
+    tensor: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]
+) -> Tuple[Optional[torch.dtype], Any, bool]:
+    """``(dtype, device, copy)`` of a call ``tensor.to(*args, **kwargs)``, in the forms
+    ``Tensor.to`` takes."""
+
+    unknown = set(kwargs) - {"dtype", "device", "copy", "non_blocking", "memory_format"}
+    if unknown:
+        raise TensorTypeError(
+            f"to() got unexpected keyword arguments {sorted(unknown)}"
+        )
+    dtype = kwargs.get("dtype")
+    device = kwargs.get("device")
+    positional = list(args)
+    if positional and isinstance(positional[0], (STensor, torch.Tensor)):
+        other = positional.pop(0)
+        dtype, device = other.dtype, other.device
+    elif positional and not isinstance(positional[0], torch.dtype):
+        device = positional.pop(0)
+    if positional and isinstance(positional[0], torch.dtype):
+        dtype = positional.pop(0)
+    # non_blocking and copy may follow positionally, as Tensor.to takes them.
+    flags = positional
+    if len(flags) > 2 or not all(isinstance(flag, bool) for flag in flags):
+        raise TensorTypeError(
+            f"to() received an invalid combination of arguments {args}"
+        )
+    copy = bool(kwargs.get("copy", flags[1] if len(flags) > 1 else False))
+    if dtype is not None and not isinstance(dtype, torch.dtype):
+        raise TensorTypeError(f"to(): dtype must be a torch.dtype, got {dtype!r}")
+    return dtype, device, copy
+
+
 def _elementwise() -> Any:
     """``scorch._core.elementwise``, read at call time: it imports this module."""
 
@@ -2051,24 +2084,78 @@ class STensor:
         """
         self._set_state(self._metadata, self._storage, recheck_storage=True)
 
-    def to(self, device):
-        """Move the tensor to a device.
+    def to(self, *args, **kwargs):
+        """The tensor with its stored values converted to a dtype, as ``Tensor.to``.
 
-        Parameters
-        ----------
-        device
-            Target device.
+        Takes torch's forms: ``to(dtype)``, ``to(device, dtype)``, ``to(other)`` (its
+        dtype and device), and the keywords ``dtype``, ``device``, ``copy`` and
+        ``non_blocking``. The structure is kept; the values are converted as torch
+        converts them, and their history is recorded. Returns ``self`` when nothing
+        changes and ``copy`` is false.
 
         Raises
         ------
         NotImplementedError
-            Always. Scorch is a CPU-only compiler library; there is no device
-            transfer.
+            For a device other than the CPU: Scorch is a CPU-only library and has no
+            device transfer.
+        TensorValidationError
+            For a dtype Scorch does not store (``dtype_unsupported``).
         """
-        raise ScorchNotImplementedError(
-            "STensor is CPU-only and does not support transfer",
-            code="device_not_cpu_unsupported",
+        dtype, device, copy = _to_arguments(self, args, kwargs)
+        if device is not None and torch.device(device).type != "cpu":
+            raise ScorchNotImplementedError(
+                "STensor is CPU-only and does not support transfer",
+                code="device_not_cpu_unsupported",
+            )
+        return _elementwise().to_dtype(
+            self, self.dtype if dtype is None else dtype, copy=copy
         )
+
+    def half(self) -> STensor:
+        """``self.to(torch.float16)``."""
+        return self.to(torch.float16)
+
+    def bfloat16(self) -> STensor:
+        """``self.to(torch.bfloat16)``."""
+        return self.to(torch.bfloat16)
+
+    def float(self) -> STensor:
+        """``self.to(torch.float32)``."""
+        return self.to(torch.float32)
+
+    def double(self) -> STensor:
+        """``self.to(torch.float64)``."""
+        return self.to(torch.float64)
+
+    def cfloat(self) -> STensor:
+        """``self.to(torch.complex64)``."""
+        return self.to(torch.complex64)
+
+    def cdouble(self) -> STensor:
+        """``self.to(torch.complex128)``."""
+        return self.to(torch.complex128)
+
+    def conj(self) -> STensor:
+        """The stored values conjugated, as ``Tensor.conj``: ``self`` for a real dtype."""
+        return _elementwise().conj(self)
+
+    def conj_physical(self) -> STensor:
+        """The stored values conjugated, as ``Tensor.conj_physical``."""
+        return _elementwise().conj_physical(self)
+
+    def abs(self) -> STensor:
+        """The magnitude of each stored value, as ``Tensor.abs``."""
+        return _elementwise().absolute(self)
+
+    @property
+    def real(self) -> STensor:
+        """The real part of each stored value, as ``Tensor.real``."""
+        return _elementwise().real(self)
+
+    @property
+    def imag(self) -> STensor:
+        """The imaginary part of each stored value, as ``Tensor.imag``."""
+        return _elementwise().imag(self)
 
     def cuda(self):
         """Move the tensor to the GPU.

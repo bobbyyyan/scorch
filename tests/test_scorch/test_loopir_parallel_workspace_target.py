@@ -207,6 +207,7 @@ _CURRENT_RESULT = (
     "SCORCH_KERNEL_EXPORT const ScorchKernelInterface scorch_kernel_interface = {\n"
     "    SCORCH_KERNEL_ABI_VERSION,\n"
     '    "evaluate",\n'
+    "    SCORCH_KERNEL_FLOAT32,\n"
     "    2,\n"
     "    scorch_interface_result_level_types,\n"
     "    scorch_interface_result_level_kinds,\n"
@@ -239,10 +240,11 @@ _ABI_REWRITES = (
 # f718fa51... with 0038's result check alone; 5302541f... with 0038c's check as well;
 # 1b6800d8... with row 15b's team too; 96ff9de2... with the kernel library's boundary;
 # 7f7fd5cf... with the kernel-runtime helpers and result array type named from the global
-# namespace and scorch_native::span for std::span (C++17); this one with no extents
-# compiled into the interface table and every bound index's extents compared at the entry.
+# namespace and scorch_native::span for std::span (C++17); 6422b036... with no extents
+# compiled into the interface table and every bound index's extents compared at the entry;
+# this one with the result's dtype in the interface table, a line after the function name.
 _CURRENT_SPGEMM_SHA256 = (
-    "6422b036bfa8d2ddb33a2611bb82c34b3acaaaf807f9ca2058e80aae183fbbb0"
+    "8f0b9cd7cd98ed4956d0ca3440adf1a6c2934c4fb49eb1cbee282adc5c1ad5c5"
 )
 
 

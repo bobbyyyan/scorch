@@ -28,7 +28,7 @@ _SHELL_VARIABLES = {"PWD", "OLDPWD", "SHLVL", "_"}
 
 _LIBRARY = (
     "SCORCH_KERNEL_EXPORT const ScorchKernelInterface scorch_kernel_interface = "
-    '{SCORCH_KERNEL_ABI_VERSION, "evaluate"};\n'
+    '{SCORCH_KERNEL_ABI_VERSION, "evaluate", SCORCH_KERNEL_FLOAT32};\n'
     "SCORCH_KERNEL_EXPORT int32_t scorch_kernel_run(const ScorchKernelCall*) "
     "noexcept { return 0; }\n"
 )

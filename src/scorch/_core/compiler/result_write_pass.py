@@ -245,6 +245,8 @@ def _validate_context(context: object) -> ResultWriteContext:
         llir.DataType.PTR_UINT8,
         llir.DataType.PTR_FLOAT32,
         llir.DataType.PTR_FLOAT64,
+        llir.DataType.PTR_COMPLEX64,
+        llir.DataType.PTR_COMPLEX128,
         llir.DataType.PTR_VOID,
     }:
         _raise_result_write_error(

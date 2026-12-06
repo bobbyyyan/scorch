@@ -111,6 +111,7 @@ from ..exceptions import (
     ElementwiseOperandTypeError,
     ElementwiseOutError,
     ExpandSizeError,
+    ImaginaryPartOfRealError,
     InplaceDtypeError,
     InplaceLeafError,
     ScorchAssertionError,
@@ -328,7 +329,11 @@ def _checked_alpha(alpha: Any, dtype: torch.dtype, entry: str) -> Any:
             f"{entry}(): for non-complex input tensors, alpha must not be a complex "
             "number"
         )
-    if not dtype.is_floating_point and not isinstance(alpha, numbers.Integral):
+    if (
+        not dtype.is_floating_point
+        and not dtype.is_complex
+        and not isinstance(alpha, numbers.Integral)
+    ):
         raise ElementwiseAlphaError(
             f"{entry}(): for integral input tensors, alpha must not be a floating "
             "point number"
@@ -950,7 +955,12 @@ class _SumProgram:
         else:
             grad = self._torch_sparse(record, grad_output)
         if record.coefficient != 1:
-            grad = grad * record.coefficient
+            # ``alpha * x`` is holomorphic in x, and torch's gradient of it is
+            # ``conj(alpha) * G`` (its derivative of add: ``grad * alpha.conj()``).
+            coefficient = record.coefficient
+            if isinstance(coefficient, complex):
+                coefficient = coefficient.conjugate()
+            grad = grad * coefficient
         return grad
 
     def _sampled(self, record: _TermRecord, grad_output: Any) -> torch.Tensor:
@@ -1574,6 +1584,70 @@ def neg(input: Any, *, out: Any = None) -> Any:
 
 
 negative = neg
+
+
+def _value_map_operand(input: Any, entry: str) -> _Operand:
+    if not isinstance(input, STensor):
+        raise ElementwiseOperandTypeError(
+            f"{entry}() takes an STensor, got {type(input).__name__}"
+        )
+    return _Operand(input, entry)
+
+
+def conj_physical(input: STensor) -> STensor:
+    """``input`` with its stored values conjugated, as ``torch.conj_physical``: a new
+    tensor of the same values for a real dtype."""
+
+    return _mapped(_value_map_operand(input, "conj_physical"), torch.conj_physical)
+
+
+def conj(input: STensor) -> STensor:
+    """``input`` with its stored values conjugated, as ``torch.conj``: ``input`` itself
+    for a real dtype, as torch returns a real tensor itself. An STensor's values are
+    stored as they are read, so a complex one's conjugate is computed rather than kept as
+    torch's lazy conjugate bit."""
+
+    if not input.dtype.is_complex:
+        return input
+    return conj_physical(input)
+
+
+def absolute(input: STensor) -> STensor:
+    """``input`` with the magnitude of each stored value, as ``torch.abs``: of the
+    component dtype for a complex ``input`` (float32 for complex64)."""
+
+    return _mapped(_value_map_operand(input, "abs"), torch.abs)
+
+
+def real(input: STensor) -> STensor:
+    """The real part of each stored value, as ``Tensor.real``: ``input`` itself for a
+    real dtype."""
+
+    if not input.dtype.is_complex:
+        return input
+    return _mapped(_value_map_operand(input, "real"), torch.real)
+
+
+def imag(input: STensor) -> STensor:
+    """The imaginary part of each stored value, as ``Tensor.imag``, which torch refuses
+    for a real dtype."""
+
+    if not input.dtype.is_complex:
+        raise ImaginaryPartOfRealError(
+            f"imag is not defined for an STensor of real dtype {input.dtype}"
+        )
+    return _mapped(_value_map_operand(input, "imag"), torch.imag)
+
+
+def to_dtype(input: STensor, dtype: torch.dtype, copy: bool = False) -> STensor:
+    """``input`` with its stored values converted to ``dtype``, as ``Tensor.to(dtype)``
+    converts them (a complex value to a real dtype keeps its real part, as torch does):
+    ``input`` itself when it has that dtype already and ``copy`` is false. A dtype Scorch
+    does not store is refused (``dtype_unsupported``)."""
+
+    if input.dtype == dtype and not copy:
+        return input
+    return _mapped(_value_map_operand(input, "to"), lambda values: values.to(dtype))
 
 
 # --------------------------------------------------------------------------- #

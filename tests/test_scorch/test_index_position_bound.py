@@ -206,6 +206,7 @@ def test_the_emitted_result_check_carries_the_result_layout():
         result_shape=(64000, 64000),
         result_level_types=_levels("ds"),
         input_tensors=(_operand("ds", (64000, 64000)),),
+        result_dtype=torch.float64,
     )
     assert abi.result_rank == 2
     interface = abi.interface()
@@ -221,7 +222,8 @@ def test_the_emitted_result_check_carries_the_result_layout():
         "const int32_t scorch_interface_result_level_kinds[] = {0, 1};"
     )
     unknown = TorchCppKernelABI(
-        result_shape=(), result_level_types=_levels("oo"), input_tensors=()
+        result_shape=(), result_level_types=_levels("oo"), input_tensors=(),
+        result_dtype=torch.float64,
     )
     assert unknown.interface().result_shape == ()
     assert unknown.interface().result_level_kinds == (2, 2)
@@ -236,7 +238,8 @@ def test_the_emitted_result_check_carries_the_result_layout():
 def test_a_kernel_abi_refuses_an_unaddressable_known_result(letters, shape, refused):
     def build():
         return TorchCppKernelABI(
-            result_shape=shape, result_level_types=_levels(letters), input_tensors=()
+            result_shape=shape, result_level_types=_levels(letters), input_tensors=(),
+            result_dtype=torch.float64,
         )
 
     if not refused:
@@ -254,6 +257,7 @@ def test_a_kernel_abi_refuses_an_unaddressable_known_operand(letters, shape, ref
             result_shape=(3,),
             result_level_types=_levels("d"),
             input_tensors=(_operand(letters, shape),),
+            result_dtype=torch.float64,
         )
 
     if not refused:
@@ -270,6 +274,7 @@ def test_a_kernel_abi_of_unknown_shapes_leaves_the_bound_to_the_kernel():
         result_shape=(),
         result_level_types=_levels("dd"),
         input_tensors=(_operand("dd", ()),),
+        result_dtype=torch.float64,
     )
     assert abi.result_shape == ()
 

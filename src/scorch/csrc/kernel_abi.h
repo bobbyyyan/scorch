@@ -55,6 +55,14 @@
 #undef SCORCH_KERNEL_INT8
 #pragma push_macro("SCORCH_KERNEL_UINT8")
 #undef SCORCH_KERNEL_UINT8
+#pragma push_macro("SCORCH_KERNEL_FLOAT16")
+#undef SCORCH_KERNEL_FLOAT16
+#pragma push_macro("SCORCH_KERNEL_BFLOAT16")
+#undef SCORCH_KERNEL_BFLOAT16
+#pragma push_macro("SCORCH_KERNEL_COMPLEX64")
+#undef SCORCH_KERNEL_COMPLEX64
+#pragma push_macro("SCORCH_KERNEL_COMPLEX128")
+#undef SCORCH_KERNEL_COMPLEX128
 #pragma push_macro("SCORCH_KERNEL_DENSE")
 #undef SCORCH_KERNEL_DENSE
 #pragma push_macro("SCORCH_KERNEL_COMPRESSED")
@@ -82,7 +90,7 @@
 extern "C" {
 #endif
 
-#define SCORCH_KERNEL_ABI_VERSION 1
+#define SCORCH_KERNEL_ABI_VERSION 2
 
 // Element types of input values, post-op values and result arrays.
 enum ScorchKernelDtype {
@@ -92,6 +100,13 @@ enum ScorchKernelDtype {
   SCORCH_KERNEL_INT64 = 4,
   SCORCH_KERNEL_INT8 = 5,
   SCORCH_KERNEL_UINT8 = 6,
+  // A kernel reads float16 and bfloat16 values through scorch_float16 and scorch_bfloat16
+  // (kernel_support.h) and computes with them in float.
+  SCORCH_KERNEL_FLOAT16 = 7,
+  SCORCH_KERNEL_BFLOAT16 = 8,
+  // scorch_complex64 and scorch_complex128 (kernel_support.h), laid out as torch's complex values.
+  SCORCH_KERNEL_COMPLEX64 = 9,
+  SCORCH_KERNEL_COMPLEX128 = 10,
 };
 
 // Storage level types, for the slots of a level's arrays.
@@ -131,6 +146,11 @@ typedef struct ScorchKernelTensorInterface {
 typedef struct ScorchKernelInterface {
   int32_t abi_version;          // SCORCH_KERNEL_ABI_VERSION
   const char* function_name;    // the operation's name in messages ("evaluate")
+
+  // The dtype of the result's values (ScorchKernelDtype). A kernel whose result is float16
+  // or bfloat16 computes and returns its values in float; scorch_ops rounds them to
+  // result_dtype once, after the call. Every other kernel returns values of result_dtype.
+  int32_t result_dtype;
 
   int32_t result_rank;
   const int32_t* result_level_types;     // result_rank entries: ScorchKernelLevelType
@@ -216,6 +236,10 @@ typedef int32_t (*ScorchKernelEntry)(const ScorchKernelCall* call);
 #pragma pop_macro("SCORCH_KERNEL_COORDINATE")
 #pragma pop_macro("SCORCH_KERNEL_COMPRESSED")
 #pragma pop_macro("SCORCH_KERNEL_DENSE")
+#pragma pop_macro("SCORCH_KERNEL_COMPLEX128")
+#pragma pop_macro("SCORCH_KERNEL_COMPLEX64")
+#pragma pop_macro("SCORCH_KERNEL_BFLOAT16")
+#pragma pop_macro("SCORCH_KERNEL_FLOAT16")
 #pragma pop_macro("SCORCH_KERNEL_UINT8")
 #pragma pop_macro("SCORCH_KERNEL_INT8")
 #pragma pop_macro("SCORCH_KERNEL_INT64")

@@ -636,13 +636,14 @@ def test_kernel_abi_contracts_reject_malformed_and_forged_fields() -> None:
     with pytest.raises(TypeError, match="kernel tensor dtype"):
         KernelTensorABI(**{**valid_tensor, "dtype": "float32"})  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="unsupported kernel tensor dtype"):
-        KernelTensorABI(**{**valid_tensor, "dtype": torch.float16})
+        KernelTensorABI(**{**valid_tensor, "dtype": torch.int16})
 
     tensor = KernelTensorABI(**valid_tensor)
     valid_kernel = {
         "result_shape": (3, 5),
         "result_level_types": (LevelType.DENSE, LevelType.DENSE),
         "input_tensors": (tensor,),
+        "result_dtype": tensor.dtype,
     }
     for function_name in ("", "scorch.evaluate", 1):
         with pytest.raises(TypeError, match="function name"):
@@ -681,6 +682,12 @@ def test_kernel_abi_contracts_reject_malformed_and_forged_fields() -> None:
             }
         )
     assert TorchCppKernelABI(**valid_kernel).result_rank == 2
+    with pytest.raises(TypeError, match="kernel result dtype"):
+        TorchCppKernelABI(  # type: ignore[arg-type]
+            **{**valid_kernel, "result_dtype": "float32"}
+        )
+    with pytest.raises(ValueError, match="unsupported result dtype"):
+        TorchCppKernelABI(**{**valid_kernel, "result_dtype": torch.int16})
     with pytest.raises(ValueError, match="shape must match the result rank"):
         TorchCppKernelABI(**{**valid_kernel, "result_shape": (3,)})
     with pytest.raises(ValueError, match="extents must be non-negative"):
@@ -716,7 +723,7 @@ def test_kernel_abi_contracts_reject_malformed_and_forged_fields() -> None:
         TorchCppKernelABI(
             **valid_kernel,
             extra_tensor_names=("bias",),
-            extra_tensor_dtype=torch.float16,
+            extra_tensor_dtype=torch.int16,
         )
     with pytest.raises(ValueError, match="argument names must be unique"):
         TorchCppKernelABI(**{**valid_kernel, "input_tensors": (tensor, tensor)})
@@ -738,6 +745,7 @@ def test_kernel_abi_contracts_reject_malformed_and_forged_fields() -> None:
             result_shape=(),
             result_level_types=(LevelType.DENSE,),
             input_tensors=(result_name_collision,),
+            result_dtype=torch.float32,
         )
 
     forged_tensor = KernelTensorABI(**valid_tensor)
@@ -796,6 +804,7 @@ def test_kernel_abi_owns_one_frozen_semantic_snapshot() -> None:
         ),
         extra_tensor_names=("bias",),
         extra_tensor_dtype=torch.float64,
+        result_dtype=torch.float64,
     )
 
     assert abi == equal
@@ -860,6 +869,7 @@ def _two_input_kernel_abi(extra_tensor_names: tuple[str, ...]) -> TorchCppKernel
         ),
         extra_tensor_names=extra_tensor_names,
         extra_tensor_dtype=torch.float64,
+        result_dtype=torch.float64,
     )
 
 
@@ -894,6 +904,7 @@ def test_kernel_abi_arguments_validation_and_function_are_fresh_and_byte_exact()
     second_interface = abi.interface()
     assert first_interface == llir.KernelInterface(
         function_name="evaluate",
+        result_dtype="SCORCH_KERNEL_FLOAT64",
         result_level_types=(0, 0),
         result_level_kinds=(0, 0),
         result_shape=(),
@@ -1097,6 +1108,7 @@ def test_kernel_abi_interface_is_structured_frozen_and_byte_exact() -> None:
         "SCORCH_KERNEL_EXPORT const ScorchKernelInterface scorch_kernel_interface = {",
         "    SCORCH_KERNEL_ABI_VERSION,",
         '    "evaluate",',
+        "    SCORCH_KERNEL_FLOAT64,",
         "    2,",
         "    scorch_interface_result_level_types,",
         "    scorch_interface_result_level_kinds,",
@@ -1146,6 +1158,7 @@ def test_kernel_abi_interface_handles_empty_shapes_and_unknown_extents() -> None
                 torch.float32,
             ),
         ),
+        result_dtype=torch.float32,
     )
     interface = abi.interface()
     assert interface.result_shape == ()
@@ -1189,6 +1202,7 @@ def test_kernel_abi_interface_preserves_unicode_identifiers() -> None:
         extra_tensor_names=("β",),
         extra_tensor_dtype=torch.float32,
         function_name="évaluate",
+        result_dtype=torch.float32,
     )
     function_cpp = without_push_pop_macro(
         LLIRLowerer().lower_llir(

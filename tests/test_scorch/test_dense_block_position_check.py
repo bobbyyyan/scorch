@@ -316,6 +316,7 @@ def _abi(letters, shape, bounded=()):
         result_level_types=_levels(letters),
         input_tensors=(),
         result_levels_bounded_in_kernel=bounded,
+        result_dtype=torch.float32,
     )
 
 

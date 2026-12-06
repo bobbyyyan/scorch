@@ -83,6 +83,7 @@ def _matvec_abi(x_shape, result_shape=(5,), a_shape=(5, 4)):
             KernelTensorABI("A", (D, S), (0, 1), a_shape, torch.float64),
             KernelTensorABI("x", (D,), (0,), x_shape, torch.float64),
         ),
+        result_dtype=torch.float64,
         index_names=("i", "j"),
         index_bindings=((0, 0, 0), (0, 1, 0), (1, 1, 1), (1, 2, 0)),
     )
@@ -198,6 +199,7 @@ def test_malformed_bindings_are_refused(bindings) -> None:
                 KernelTensorABI("A", (D, S), (0, 1), (), torch.float64),
                 KernelTensorABI("x", (D,), (0,), (), torch.float64),
             ),
+            result_dtype=torch.float64,
             index_names=("i", "j"),
             index_bindings=bindings,
         )
@@ -212,6 +214,7 @@ def test_an_extra_tensor_on_a_sparse_result_is_refused() -> None:
             result_shape=(),
             result_level_types=(D, S),
             input_tensors=(KernelTensorABI("A", (D, S), (0, 1), (), torch.float64),),
+            result_dtype=torch.float64,
             extra_tensor_names=("bias",),
             extra_tensor_dtype=torch.float64,
         )

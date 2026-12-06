@@ -9,14 +9,14 @@ caller's bias in the product's dtype; step 28 builds the float32 copy only on th
 kernel's path. These tests hold every float64 result, values and gradients, to
 1e-12 of the elementwise bound ``|W| |x| + |b|`` (the float64 forward error is about
 ``(k + 2) * eps``, near 4e-15 of it here; a float32-rounded bias is near 6e-8).
-float16 and bfloat16 weights are refused with a structured code.
+float16, bfloat16 and complex weights run the same fallback in their own dtype.
 """
 
 import pytest
 import torch
 
 import scorch
-from scorch.exceptions import TensorValidationError, defect_code
+
 from scorch._core.stensor import STensor
 
 REL = 1e-12
@@ -158,20 +158,50 @@ def test_empty_row_returns_the_float64_bias_exactly(entry):
         assert torch.equal(got[r], bias[r].expand(7)), r
 
 
-@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+# The relative spacing of each dtype (machine epsilon).
+_EPSILON = {torch.float16: 2.0**-10, torch.bfloat16: 2.0**-7, torch.complex64: 2.0**-23}
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.complex64])
 @pytest.mark.parametrize("kind", ["torch_csr", "dense"])
 @pytest.mark.parametrize("entry", ["fm", "natural"])
-def test_half_precision_weights_are_refused(entry, kind, dtype):
-    """No float32 copy stands in for a float16 or bfloat16 weight: both entries refuse
-    it with a structured code. torch's own CPU sparse products refuse these dtypes too
-    ("addmm_sparse_dense" is not implemented for Half or BFloat16)."""
+def test_other_dtypes_run_the_fallback_in_their_own_dtype(entry, kind, dtype):
+    """float16, bfloat16 and complex64 layers run the dense fallback as float64 does,
+    in the operands' dtype. The product is rounded to the dtype once (torch's CPU
+    products accumulate float16 and bfloat16 in float32) and adding the bias rounds
+    again, so each entry is within ``eps (|W| |x| + |b|)`` of a float64 reference of the
+    same values, plus the float32 accumulation term ``(k + 2) 2^-24 |W| |x|``; doubled
+    for complex values. relu has no complex definition, so the complex layer has
+    none."""
+
     csr64 = _csr64(40, 32, 0.25, seed=41)
+    g = torch.Generator().manual_seed(42)
+    x64 = torch.randn(32, 5, generator=g, dtype=torch.float64)
+    b64 = torch.randn(40, generator=g, dtype=torch.float64)
+    if dtype.is_complex:
+        csr64 = torch.sparse_csr_tensor(
+            csr64.crow_indices(),
+            csr64.col_indices(),
+            torch.complex(csr64.values(), csr64.values().flip(0)),
+            size=csr64.shape,
+        )
+        x64 = torch.complex(x64, x64.flip(0))
+        b64 = torch.complex(b64, b64.flip(0))
+    activation = None if dtype.is_complex else "relu"
     weight = csr64.to_dense().to(dtype)
+    x, bias = x64.to(dtype), b64.to(dtype)
+    wide = torch.complex128 if dtype.is_complex else torch.float64
+    W, X, B = weight.to(wide), x.to(wide), bias.to(wide)
     if kind == "torch_csr":
         weight = weight.to_sparse_csr()
-    g = torch.Generator().manual_seed(42)
-    x = torch.randn(32, 5, generator=g).to(dtype)
-    bias = torch.randn(40, generator=g).to(dtype)
-    with pytest.raises(TensorValidationError) as caught:
-        _call(entry, x, weight, bias, "relu")
-    assert defect_code(caught.value) == "dtype_unsupported", caught.value
+    got = _call(entry, x, weight, bias, activation)
+    assert got.dtype == dtype
+    reference = W @ X + B[:, None]
+    if activation == "relu":
+        reference = torch.relu(reference)
+    product = W.abs() @ X.abs()
+    bound = (2.0 if dtype.is_complex else 1.0) * (
+        _EPSILON[dtype] * (product + B.abs()[:, None]) + 34 * 2.0**-24 * product
+    )
+    err = (got.to(wide) - reference).abs()
+    assert bool((err <= bound).all()), float((err / bound).max())

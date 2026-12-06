@@ -4104,14 +4104,17 @@ def test_production_ds_generated_cpp_locks_typed_offset_family(
     # its length and restored after it (#pragma push_macro, #undef, #pragma
     # pop_macro) and its declarator on a line of its own; without those lines the
     # text is the 8345 above, byte for byte.
-    assert len(cpp) == 15360
+    # 15387 (8372 without the push_macro and pop_macro lines) with the result's dtype in
+    # the interface table, a line after the function name; without that line the
+    # texts are the 15360 and 8345 above, byte for byte.
+    assert len(cpp) == 15387
     assert hashlib.sha256(cpp.encode()).hexdigest() == (
-        "c16ffc6922a85ceb60ded7e38feb2112f673f049c68c4b50c424a3fc627f83d2"
+        "a6198020bdb34a74f9427f6312247df72682663a7035effcfd9f1d80b8a7cc82"
     )
     code = without_push_pop_macro(cpp)
-    assert len(code) == 8345
+    assert len(code) == 8372
     assert hashlib.sha256(code.encode()).hexdigest() == (
-        "b138c75325c38c2b084ca56c112572ea821aadad17795717b31b69d216b0ac04"
+        "d2aa34c5e09070249d9f2492dd063ac085f0735326b4c65b3934f3f7080b7fb6"
     )
     assert cpp.count("wksp.insert_unchecked(") == 2
     assert "wksp.insert(" not in cpp
@@ -4263,14 +4266,17 @@ def test_production_dss_generated_cpp_locks_typed_offset_family() -> None:
     # its length and restored after it (#pragma push_macro, #undef, #pragma
     # pop_macro) and its declarator on a line of its own; without those lines the
     # text is the 11105 above, byte for byte.
-    assert len(cpp) == 19603
+    # 19630 (11132 without the push_macro and pop_macro lines) with the result's dtype in
+    # the interface table, a line after the function name; without that line the
+    # texts are the 19603 and 11105 above, byte for byte.
+    assert len(cpp) == 19630
     assert hashlib.sha256(cpp.encode()).hexdigest() == (
-        "0a16f367427fe13f6e19582fa3a9a1b6331dbf8a2efc55d8161582381a4c0803"
+        "a25795fe26a52b9bc70f96e1ff87006da445737a2dcab9f0143a0d0b102899a6"
     )
     code = without_push_pop_macro(cpp)
-    assert len(code) == 11105
+    assert len(code) == 11132
     assert hashlib.sha256(code.encode()).hexdigest() == (
-        "1af9ea3dc203875f35791b2e8369cb74af4178437c3b1c03f88edaf6280883bc"
+        "5043eb0efd3de6b0b1e73ac5d9c6a214dd84f30fb7864c1c9f4aa33ffae75e2e"
     )
     assert cpp.count("wksp.insert(") == 2
     assert "wksp.insert_unchecked(" not in cpp
@@ -4341,14 +4347,17 @@ def test_production_ds_float64_locks_typed_value_source() -> None:
     # its length and restored after it (#pragma push_macro, #undef, #pragma
     # pop_macro) and its declarator on a line of its own; without those lines the
     # text is the 7693 above, byte for byte.
-    assert len(cpp) == 14225
+    # 14252 (7720 without the push_macro and pop_macro lines) with the result's dtype in
+    # the interface table, a line after the function name; without that line the
+    # texts are the 14225 and 7693 above, byte for byte.
+    assert len(cpp) == 14252
     assert hashlib.sha256(cpp.encode()).hexdigest() == (
-        "28ddab5e516b9dea16cae9d37a87f316a93e4a8a8b4df1ae94fcaf1ea0f8a851"
+        "506f3353585b6cedefd2d3b7af80cd02a7275f5f5cf0d20df8e1abf0584cf7c3"
     )
     code = without_push_pop_macro(cpp)
-    assert len(code) == 7693
+    assert len(code) == 7720
     assert hashlib.sha256(code.encode()).hexdigest() == (
-        "67b3df448c829dc9bbdbb2844627dc1d62dd1ed282339074b6ea775644cc6f8f"
+        "df1a29a64bdcd45d19d0c3e1d5b20f829002ea8de4173cbc48175de37194855e"
     )
 
 

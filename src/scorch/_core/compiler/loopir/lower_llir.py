@@ -6924,6 +6924,7 @@ class _TargetLowering:
             result_levels_bounded_in_kernel=self._levels_bounded_in_kernel(),
             result_shape=self.shapes[self.result_symbol],
             result_level_types=self._result_level_types(),
+            result_dtype=_SCALAR_TO_TORCH[self.decls[self.result_symbol].dtype],
             input_tensors=tuple(
                 KernelTensorABI(
                     name=self.decls[symbol].name,

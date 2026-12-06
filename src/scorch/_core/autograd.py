@@ -100,8 +100,17 @@ from .storage import (
 
 _Stamp = Tuple[int, int, int, int]
 
-# The value types scorch's SpMM kernels serve.
-_DTYPES = (torch.float32, torch.float64)
+# The value types this module computes products of: every floating and complex type an
+# STensor stores. float16 and bfloat16 products accumulate in float32 (the kernels round
+# each result value once); complex gradients are conjugated (_conj).
+_DTYPES = (
+    torch.float32,
+    torch.float64,
+    torch.float16,
+    torch.bfloat16,
+    torch.complex64,
+    torch.complex128,
+)
 
 # ops.matmul, the public binding (the C entry point where it is built), bound on first use:
 # ops imports this module, so it cannot be imported here at load time.
@@ -654,6 +663,22 @@ def _record(ctx: Any, op: _Operand, first: torch.Tensor, second: torch.Tensor) -
     ctx.save_for_forward(first, second)
 
 
+def _conj(t: torch.Tensor) -> torch.Tensor:
+    """``t`` with its values conjugated for a complex dtype, ``t`` itself otherwise.
+
+    torch's gradient of a product multiplies the output's gradient by the conjugate of the
+    other factor (``mm``'s backward is ``grad.mm(mat2.mH())`` and ``mat1.mH().mm(grad)``),
+    so each backward below conjugates the factor it reads and never the gradient. A sparse
+    operand's own values are conjugated through ``A^H g = conj(A^T conj(g))``, which keeps
+    every product on the Functions that compute it. ``conj_physical``, not ``conj``: the
+    kernels read the values' memory, which a lazy conjugate does not change; and it is
+    recorded under grad mode, so a gradient built with ``create_graph`` stays a function
+    of the operands. Real values pass through as the same object, so their gradients are
+    unchanged bit for bit."""
+
+    return torch.conj_physical(t) if t.is_complex() else t
+
+
 def _add(
     x: Optional[torch.Tensor], y: Optional[torch.Tensor]
 ) -> Optional[torch.Tensor]:
@@ -720,9 +745,10 @@ def _mm_backward(
     b_transposed: bool,
 ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
     """The gradients of ``A(values) @ b`` given the output's gradient ``g``: of the values,
-    ``SDDMM(g, b)``, and of ``b``, ``A^T @ g``. Under grad mode (a backward asked to build
-    its own graph) each is recorded as the Function computing it, so the set is closed
-    under differentiation. ``b`` and ``g`` are vectors for a matrix x vector product."""
+    ``SDDMM(g, conj(b))``, and of ``b``, ``A^H @ g`` (``conj``: :func:`_conj`, the identity
+    for real values). Under grad mode (a backward asked to build its own graph) each is
+    recorded as the Function computing it, so the set is closed under differentiation.
+    ``b`` and ``g`` are vectors for a matrix x vector product."""
     graph = torch.is_grad_enabled()
     gv = gb = None
     if want_values:
@@ -731,6 +757,7 @@ def _mm_backward(
             raise ScorchAssertionError(
                 "b is not None", code="autograd_saved_tensor_missing"
             )
+        b = _conj(b)
         gv = _SparseSDDMM.apply(op, g, b) if graph else op.sddmm(g, b)
     if want_b:
         # and the values whenever b's is
@@ -738,6 +765,7 @@ def _mm_backward(
             raise ScorchAssertionError(
                 "values is not None", code="autograd_saved_tensor_missing"
             )
+        values = _conj(values)
         if graph:
             gb = _SparseMMT.apply(op, values, g)
         else:
@@ -755,7 +783,7 @@ def _mm_t_backward(
     b_transposed: bool,
 ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
     """The gradients of ``A(values)^T @ b`` given the output's gradient ``g``: of the values,
-    ``SDDMM(b, g)``, and of ``b``, ``A @ g``; recorded under grad mode, as in
+    ``SDDMM(conj(b), g)``, and of ``b``, ``conj(A) @ g``; recorded under grad mode, as in
     :func:`_mm_backward`."""
     graph = torch.is_grad_enabled()
     gv = gb = None
@@ -765,12 +793,14 @@ def _mm_t_backward(
                 "b is not None", code="autograd_saved_tensor_missing"
             )
         # d/dA[i, j] of sum_j (A^T b)[j, :] . g[j, :] is b[i, :] . g[j, :].
+        b = _conj(b)
         gv = _SparseSDDMM.apply(op, b, g) if graph else op.sddmm(b, g)
     if want_b:
         if values is None:
             raise ScorchAssertionError(
                 "values is not None", code="autograd_saved_tensor_missing"
             )
+        values = _conj(values)
         if graph:
             gb = _SparseMM.apply(op, values, g)
         else:
@@ -952,8 +982,9 @@ def _torch_mm_backward(
     b_transposed: bool,
 ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
     """The gradients of ``A @ b`` for a torch sparse ``A``, given the output's gradient ``g``:
-    of ``A``, ``g @ b^T``, by the torch.mm call torch makes, so the same values bit for bit
-    in the same layout; of ``b``, ``A^T @ g``, as :func:`_mm_backward` computes it. Under grad
+    of ``A``, ``g @ b^H``, by the torch.mm call torch makes, so the same values bit for bit
+    in the same layout for real values; of ``b``, ``A^H @ g``, as :func:`_mm_backward`
+    computes it (``^H`` is the transpose for real values, :func:`_conj`). Under grad
     mode torch records its own call, and ``A^T @ g`` is recorded as :class:`_TorchSparseMMT`,
     whose input is ``A`` again, so a second derivative also reaches ``A`` as torch's would.
     ``op`` is read only for ``b``'s gradient. ``b`` and ``g`` are vectors for a matrix x
@@ -965,6 +996,7 @@ def _torch_mm_backward(
             raise ScorchAssertionError(
                 "b is not None", code="autograd_saved_tensor_missing"
             )
+        b = _conj(b)
         ga = torch.mm(
             g if g.dim() == 2 else g.unsqueeze(1),
             (b if b.dim() == 2 else b.unsqueeze(1)).t(),
@@ -974,10 +1006,11 @@ def _torch_mm_backward(
             raise ScorchAssertionError(
                 "a is not None", code="autograd_saved_tensor_missing"
             )
+        # A^H @ g = conj(A^T @ conj(g)): the identity for real values.
         if torch.is_grad_enabled():
-            gb = _TorchSparseMMT.apply(op, a, g)
+            gb = _conj(_TorchSparseMMT.apply(op, a, _conj(g)))
         else:
-            gb = _in_layout(op.mm_t(op.owner_values, g), b_transposed)
+            gb = _in_layout(_conj(op.mm_t(op.owner_values, _conj(g))), b_transposed)
     return ga, gb
 
 
@@ -990,8 +1023,8 @@ def _torch_mm_t_backward(
     want_b: bool,
     b_transposed: bool,
 ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
-    """The gradients of ``A^T @ b`` for a torch sparse ``A``: of ``A``, ``b @ g^T``, and of
-    ``b``, ``A @ g``, as :func:`_torch_mm_backward` computes them. For ``x @ A``, computed as
+    """The gradients of ``A^T @ b`` for a torch sparse ``A``: of ``A``, ``conj(b) @ g^T``,
+    and of ``b``, ``conj(A) @ g``, as :func:`_torch_mm_backward` computes them. For ``x @ A``, computed as
     ``(A^T @ x^T)^T`` (:class:`_TorchSparseXA`), ``b`` is ``x^T`` and ``g`` the transpose of
     the output's gradient ``G``, so ``b @ g^T`` is torch's own ``x^T @ G``, bit for bit. For
     ``v @ A``, ``b`` and ``g`` are vectors and ``A``'s gradient their outer product."""
@@ -1001,6 +1034,7 @@ def _torch_mm_t_backward(
             raise ScorchAssertionError(
                 "b is not None", code="autograd_saved_tensor_missing"
             )
+        b = _conj(b)
         ga = torch.mm(
             b if b.dim() == 2 else b.unsqueeze(1),
             (g if g.dim() == 2 else g.unsqueeze(1)).t(),
@@ -1010,10 +1044,11 @@ def _torch_mm_t_backward(
             raise ScorchAssertionError(
                 "a is not None", code="autograd_saved_tensor_missing"
             )
+        # conj(A) @ g = conj(A @ conj(g)): the identity for real values.
         if torch.is_grad_enabled():
-            gb = _TorchSparseMM.apply(op, a, g)
+            gb = _conj(_TorchSparseMM.apply(op, a, _conj(g)))
         else:
-            gb = _in_layout(op.mm(op.owner_values, g), b_transposed)
+            gb = _in_layout(_conj(op.mm(op.owner_values, _conj(g))), b_transposed)
     return ga, gb
 
 
@@ -1182,12 +1217,15 @@ class _SparseSDDMM(torch.autograd.Function):
         op = ctx.op
         graph = torch.is_grad_enabled()
         gx = gy = None
+        # x's gradient is A(g) @ conj(y), y's is A(g)^T @ conj(x) (_conj).
         if ctx.needs_input_grad[1]:
+            y = _conj(y)
             if graph:
                 gx = _SparseMM.apply(op, g, y)
             else:
                 gx = _in_layout(op.mm(g, y), ctx.x_transposed)
         if ctx.needs_input_grad[2]:
+            x = _conj(x)
             if graph:
                 gy = _SparseMMT.apply(op, g, x)
             else:
