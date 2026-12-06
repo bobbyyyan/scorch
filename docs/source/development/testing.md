@@ -31,6 +31,14 @@ Performance tests carry the `perf` marker. Skip them with:
 pytest -m "not perf"
 ```
 
+They assert that one kernel's time stays within a bound of another's, so run them
+on an otherwise idle machine, or skip them. When other processes occupy cores, a
+kernel whose OpenMP team has more threads than there are free cores waits on
+threads the operating system has descheduled. On an Intel Core i9-14900K with
+about 16 of its 32 hardware threads busy, the generated kernel that
+`test_perf_large.py` times took 18 ms with 24 threads, against 0.9 ms with the
+machine idle, and the test failed.
+
 `pytest.ini` declares the marker and hides PyTorch's warning that sparse CSR
 support is in beta:
 
