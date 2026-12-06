@@ -766,6 +766,30 @@ void bind_experimental_spmm_variants(py::module_& m) {
         "Row-wise softmax over CSR value spans (softmax of scale*values)",
         py::arg("crow_indices"), py::arg("values"), py::arg("scale") = 1.0,
         py::arg("nthreads_override") = -1);
+  // The gradient of the row softmax above: scale * y * (g - sum(g y)) over each
+  // row span, with y the forward kernel's output and g = dL/dy. The Jacobian is
+  // symmetric, so the same call on a tangent gives the forward-mode derivative.
+  m.def("scorch_sparse_softmax_csr_float_backward",
+        [](torch::Tensor crow_indices, torch::Tensor out, torch::Tensor grad_out,
+           double scale, int nthreads_override) {
+          constexpr const char* op = "scorch_sparse_softmax_csr_float_backward";
+          scorch_native::validate_csr_segments(op, crow_indices, out);
+          scorch_native::check_tensor_common(grad_out, torch::kFloat32, op,
+                                             "grad_out", 1);
+          TORCH_CHECK(grad_out.numel() == out.numel(), op,
+                      ": grad_out must hold as many entries as out (",
+                      out.numel(), "), got ", grad_out.numel());
+          scorch_native::validate_finite_scale(scale, op);
+          scorch_native::validate_thread_override(nthreads_override, op);
+          py::gil_scoped_release release;
+          scorch_timing::Scope timed(scorch_timing::Kind::Prebuilt, op);
+          return scorch_sparse_softmax_csr_float_backward(
+              crow_indices, out, grad_out, scale, nthreads_override);
+        },
+        "Gradient of the row-wise CSR softmax: scale * y * (g - sum(g * y)) per "
+        "row span",
+        py::arg("crow_indices"), py::arg("out"), py::arg("grad_out"),
+        py::arg("scale") = 1.0, py::arg("nthreads_override") = -1);
   // Sparse (masked) multi-head attention over a shared CSR mask, float32
   // inference: one pass computes softmax(scale * Q.K) . V over each row's stored
   // columns for every head, taking Q/K/V as [S,H,D] and the CSR mask once. Pass
@@ -803,6 +827,8 @@ void bind_experimental_spmm_variants(py::module_& m) {
                                                    Q, K, V, dtype);
           scorch_native::validate_finite_scale(scale, op);
           scorch_native::validate_thread_override(nthreads_override, op);
+          py::gil_scoped_release release;
+          scorch_timing::Scope timed(scorch_timing::Kind::Prebuilt, op);
           const int64_t S = Q.size(0), H = Q.size(1), D = Q.size(2);
           torch::Tensor out = torch::empty({S, H, D}, Q.options());
           torch::Tensor lse;
@@ -852,6 +878,8 @@ void bind_experimental_spmm_variants(py::module_& m) {
                       ": lse must have shape [S, H]");
           scorch_native::validate_finite_scale(scale, op);
           scorch_native::validate_thread_override(nthreads_override, op);
+          py::gil_scoped_release release;
+          scorch_timing::Scope timed(scorch_timing::Kind::Prebuilt, op);
           const int64_t S = Q.size(0), H = Q.size(1), D = Q.size(2);
           torch::Tensor dQ, dK, dV;
           if (need_dq) dQ = torch::empty({S, H, D}, Q.options());

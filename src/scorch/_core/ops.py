@@ -3740,6 +3740,14 @@ def sparse_softmax_csr(
     float16 and bfloat16 in float32, rounded once at the end, as ``torch.softmax``
     does on CPU.
 
+    The result is differentiable with respect to ``values``. For float32 a native
+    kernel computes the gradient from the output, ``scale * y * (g - sum(g * y))``
+    over each row, and the same kernel gives the forward-mode derivative; other
+    dtypes get PyTorch's derivative of the scatter operations. A second derivative
+    of the float32 kernel (``create_graph=True``) raises
+    ``SparseSoftmaxDerivativeError`` (code ``sparse_softmax_derivative_unsupported``)
+    when it is computed.
+
     Examples
     --------
     >>> import torch
@@ -3755,6 +3763,12 @@ def sparse_softmax_csr(
     if fn is None or values.dtype != torch.float32:
         return _sparse_softmax_csr_fallback(crow_indices, values, scale)
     nthreads = torch.get_num_threads() if _MATCH_HOST_THREADS else -1
+    if (values.requires_grad and torch.is_grad_enabled()) or (
+        _fwad._current_level >= 0 and _autograd.wanted_for(values)
+    ):
+        return _autograd.sparse_softmax_csr(
+            crow_indices, values.contiguous(), float(scale), nthreads, fn
+        )
     return fn(crow_indices, values.contiguous(), float(scale), nthreads)
 
 
@@ -3872,59 +3886,6 @@ def _check_attention_arguments(
         )
 
 
-class _SparseAttentionFunction(torch.autograd.Function):
-    """``sparse_attention`` with gradients for Q, K and V, all computed natively.
-
-    The forward pass also returns the log-sum-exp of each row's logits; the backward
-    pass recomputes the attention weights from it rather than storing them, so the
-    memory kept for the backward pass is O(S * H), not O(nnz * H).
-    """
-
-    @staticmethod
-    def forward(  # type: ignore[override]
-        ctx: Any,
-        crow_indices: torch.Tensor,
-        col_indices: torch.Tensor,
-        Q: torch.Tensor,
-        K: torch.Tensor,
-        V: torch.Tensor,
-        scale: float,
-        nthreads: int,
-    ) -> torch.Tensor:
-        forward = _attention_kernel(_ATTENTION_FORWARD)
-        out, lse = _call_attention_kernel(
-            forward, crow_indices, col_indices, Q, K, V, scale, True, nthreads
-        )
-        ctx.save_for_backward(crow_indices, col_indices, Q, K, V, out, lse)
-        ctx.scale = scale
-        ctx.nthreads = nthreads
-        return out
-
-    @staticmethod
-    @torch.autograd.function.once_differentiable
-    def backward(ctx: Any, grad_out: torch.Tensor) -> Tuple[Any, ...]:
-        crow_indices, col_indices, Q, K, V, out, lse = ctx.saved_tensors
-        need_dq, need_dk, need_dv = ctx.needs_input_grad[2:5]
-        backward = _attention_kernel(_ATTENTION_BACKWARD)
-        dQ, dK, dV = _call_attention_kernel(
-            backward,
-            crow_indices,
-            col_indices,
-            Q,
-            K,
-            V,
-            out,
-            grad_out.contiguous(),
-            lse,
-            ctx.scale,
-            need_dq,
-            need_dk,
-            need_dv,
-            ctx.nthreads,
-        )
-        return None, None, dQ, dK, dV, None, None
-
-
 def sparse_attention(
     crow_indices: torch.Tensor,
     col_indices: torch.Tensor,
@@ -3950,7 +3911,8 @@ def sparse_attention(
     log-sum-exp, computes the gradient of ``Q`` in a pass over the rows of the mask
     and those of ``K`` and ``V`` in a pass over the rows of its transpose, without
     atomic updates, so gradients are the same for every thread count. Only the
-    gradients autograd asks for are computed. Second derivatives are not supported.
+    gradients autograd asks for are computed. A repeated or unsorted column of a mask
+    row is attended as stored, in the gradients as in the output.
 
     Parameters
     ----------
@@ -3984,6 +3946,11 @@ def sparse_attention(
     ScorchRuntimeError
         If the native extension lacks the kernel (code
         ``attention_kernel_missing``). There is no PyTorch fallback.
+    SparseAttentionDerivativeError
+        When a derivative the kernels do not give is asked for (code
+        ``sparse_attention_derivative_unsupported``): a forward-mode tangent
+        (``torch.autograd.forward_ad``), raised by the call, or a second derivative
+        (``create_graph=True``), raised when a gradient of a gradient is computed.
 
     Notes
     -----
@@ -4005,21 +3972,80 @@ def sparse_attention(
     >>> tuple(out.shape)
     (128, 4, 32)
     """
-    _check_attention_arguments(crow_indices, col_indices, Q, K, V)
-    out_dtype = Q.dtype if Q.is_floating_point() else torch.float32
-    compute_dtype = Q.dtype if Q.dtype in (torch.float32, torch.float64) else None
-    if compute_dtype is None:
-        compute_dtype = torch.float32
-        Q, K, V = Q.to(compute_dtype), K.to(compute_dtype), V.to(compute_dtype)
-    Q, K, V = Q.contiguous(), K.contiguous(), V.contiguous()
     nthreads = torch.get_num_threads() if _MATCH_HOST_THREADS else -1
+    # The common call, float32 inference, goes straight to its kernel, whose binding
+    # validates every argument. Only a call the kernel refuses, or one it does not
+    # serve, takes the path that checks the arguments in Python and gives each
+    # refusal its code: those checks would cost more than the kernel on a short
+    # sequence.
+    try:
+        if Q.dtype is torch.float32 and not _attention_wants_derivative(Q, K, V):
+            return cast(
+                torch.Tensor,
+                _scorch_ops.scorch_sparse_attention_csr_float(
+                    crow_indices,
+                    col_indices,
+                    Q.contiguous(),
+                    K.contiguous(),
+                    V.contiguous(),
+                    float(scale),
+                    nthreads,
+                ),
+            )
+    except (AttributeError, RuntimeError, TypeError, ValueError):
+        pass
+    return _sparse_attention_checked(
+        crow_indices, col_indices, Q, K, V, scale, nthreads
+    )
+
+
+def _attention_wants_derivative(Q: Any, K: Any, V: Any) -> bool:
+    """Whether autograd, in reverse or forward mode, asks a derivative of the
+    attention of ``Q``, ``K`` and ``V``."""
     if torch.is_grad_enabled() and (
         Q.requires_grad or K.requires_grad or V.requires_grad
     ):
-        out = _SparseAttentionFunction.apply(
-            crow_indices, col_indices, Q, K, V, float(scale), nthreads
+        return True
+    return _fwad._current_level >= 0 and _autograd.wanted_by_any((Q, K, V))
+
+
+def _sparse_attention_checked(
+    crow_indices: Any,
+    col_indices: Any,
+    Q: Any,
+    K: Any,
+    V: Any,
+    scale: float,
+    nthreads: int,
+) -> torch.Tensor:
+    """``sparse_attention`` for every call: arguments checked in Python, float16 and
+    bfloat16 computed in float32, and the derivative recorded when one is wanted."""
+    _check_attention_arguments(crow_indices, col_indices, Q, K, V)
+    out_dtype = Q.dtype if Q.is_floating_point() else torch.float32
+    if Q.dtype not in (torch.float32, torch.float64):
+        Q, K, V = Q.to(torch.float32), K.to(torch.float32), V.to(torch.float32)
+    # resolve_neg: the kernels read the stored values, so a lazily negated view is
+    # negated first (the result still records autograd through it).
+    Q, K, V = (t.resolve_neg().contiguous() for t in (Q, K, V))
+    if _attention_wants_derivative(Q, K, V):
+        forward = functools.partial(
+            _call_attention_kernel, _attention_kernel(_ATTENTION_FORWARD)
         )
-    elif compute_dtype == torch.float32:
+        backward = functools.partial(
+            _call_attention_kernel, _attention_kernel(_ATTENTION_BACKWARD)
+        )
+        out = _autograd.sparse_attention(
+            crow_indices,
+            col_indices,
+            Q,
+            K,
+            V,
+            float(scale),
+            nthreads,
+            forward,
+            backward,
+        )
+    elif Q.dtype == torch.float32:
         inference = _attention_kernel(_ATTENTION_INFERENCE_FLOAT)
         out = _call_attention_kernel(
             inference, crow_indices, col_indices, Q, K, V, float(scale), nthreads

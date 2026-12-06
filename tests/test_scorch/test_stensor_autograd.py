@@ -27,7 +27,9 @@ from scorch.exceptions import (
     EinsumDerivativeError,
     MatmulDerivativeError,
     ScorchError,
+    SparseAttentionDerivativeError,
     SparseLinearDerivativeError,
+    SparseSoftmaxDerivativeError,
 )
 from scorch._core.plan import GRAD_ATTR
 from scorch._core.stensor import STensor
@@ -686,6 +688,8 @@ def test_sparse_linear_fm_refuses_the_derivative_of_a_csc_weight():
         ("matmul_derivative_unsupported", MatmulDerivativeError),
         ("einsum_derivative_unsupported", EinsumDerivativeError),
         ("sparse_linear_derivative_unsupported", SparseLinearDerivativeError),
+        ("sparse_softmax_derivative_unsupported", SparseSoftmaxDerivativeError),
+        ("sparse_attention_derivative_unsupported", SparseAttentionDerivativeError),
     ],
 )
 def test_a_result_with_no_derivative_raises_its_operations_class(code, error):

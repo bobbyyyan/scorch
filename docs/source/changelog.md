@@ -33,9 +33,18 @@ Scorch is at version **0.1.0**. The API can change between releases.
   records every kernel they run, prebuilt, generated or PyTorch's, with its time;
   `t.seconds` replaces `time_dict["eval_time"]`, and a generated kernel's
   `record.path` replaces `time_dict["kernel_path"]`.
-- **`scorch.sparse_attention` is differentiable.** Gradients with respect to `Q`, `K`
-  and `V` are computed by native kernels, so a model with sparse attention trains in
-  Scorch. A call that needs no gradient runs the same inference kernel as before.
+- **`scorch.sparse_attention` and `scorch.sparse_softmax_csr` are differentiable.**
+  Their float32 kernels used to return a tensor with no gradient function, so a model
+  trained through them got no gradient for any layer below them, and no error.
+  Gradients with respect to `Q`, `K` and `V`, and to the softmax's values, are now
+  computed by native kernels. A call that needs no gradient runs the same inference
+  kernel as before. A derivative the kernels do not give (forward mode through the
+  attention, a second derivative through either) raises
+  `SparseAttentionDerivativeError` or `SparseSoftmaxDerivativeError` with a code.
+- **float64 `scorch.sparse_attention` gradients are right for every mask.** They
+  were computed by PyTorch's CSR product, which takes each mask row's columns as
+  sorted and distinct: on an unsorted row the gradients of `Q` and `K` were wrong,
+  with no error, and a repeated column raised a shape error.
 - **`scorch.sparse_attention` has no PyTorch fallback.** float64 runs on a native
   kernel; float16 and bfloat16 are computed natively in float32. A build without the
   kernels raises `ScorchRuntimeError` with code `attention_kernel_missing`, and

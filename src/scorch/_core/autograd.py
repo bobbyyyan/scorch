@@ -51,6 +51,10 @@ raises when a gradient is actually asked of it -- on the result itself, or, for 
 result, on the tensor autograd tracks for its values. That is torch's own convention for an
 operation with no derivative, and it keeps a forward pass that never calls ``backward`` --
 inference with parameters that require grad, say -- working.
+
+The fused layers record themselves here too: ``sparse_linear_fm`` on the product's
+derivative, and ``sparse_softmax_csr`` and ``sparse_attention``, whose gradients native
+kernels compute (csrc/spmm.h).
 """
 
 from __future__ import annotations
@@ -75,7 +79,9 @@ from ..exceptions import (
     EinsumDerivativeError,
     MatmulDerivativeError,
     ScorchAssertionError,
+    SparseAttentionDerivativeError,
     SparseLinearDerivativeError,
+    SparseSoftmaxDerivativeError,
     TensorIndexError,
 )
 from .format import LevelType
@@ -1717,12 +1723,223 @@ def linear_fm(
     )
 
 
+# --------------------------------------------------------------------------- #
+# Sparse attention: the row softmax over CSR spans and masked multi-head attention
+# over a CSR mask (ops.sparse_softmax_csr, ops.sparse_attention)
+# --------------------------------------------------------------------------- #
+
+
+def _kernel_operand(t: torch.Tensor) -> torch.Tensor:
+    """``t`` as a native binding reads it: detached, contiguous, with no lazy
+    negation (an incoming gradient can be an expanded or a negated view)."""
+    t = t.detach()
+    if t.is_neg():
+        t = t.resolve_neg()
+    return t.contiguous()
+
+
+_SOFTMAX_SECOND_DERIVATIVE = (
+    "scorch.sparse_softmax_csr's gradient is computed by a native kernel and has no "
+    "derivative of its own: a second derivative through the softmax is not supported"
+)
+
+
+class _SparseSoftmaxCsr(torch.autograd.Function):
+    """``sparse_softmax_csr(crow, values, scale)`` for float32, computed by the native
+    kernel and recorded for autograd. With ``y = softmax(scale * v)`` over a row span,
+    the vector-Jacobian product is ``scale * y * (g - sum(g * y))``, computed by
+    ``scorch_sparse_softmax_csr_float_backward`` from the output. The Jacobian
+    ``scale * (diag(y) - y y^T)`` is symmetric, so the forward-mode derivative is the
+    same kernel applied to the tangent.
+
+    Under ``create_graph=True`` the gradient is returned with a node that raises
+    ``sparse_softmax_derivative_unsupported`` when a gradient is asked of it: the kernel
+    is not recorded, so a second derivative is refused where it is asked for, not
+    computed wrong."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        crow: torch.Tensor,
+        values: torch.Tensor,
+        scale: float,
+        nthreads: int,
+        kernel: Callable[..., torch.Tensor],
+    ) -> torch.Tensor:
+        out = kernel(crow, values.detach(), scale, nthreads)
+        ctx.scale = scale
+        ctx.nthreads = nthreads
+        ctx.save_for_backward(crow, out)
+        ctx.save_for_forward(crow, out)
+        return out
+
+    @staticmethod
+    def _jacobian_product(ctx: Any, g: torch.Tensor) -> torch.Tensor:
+        crow, out = ctx.saved_tensors
+        return cast(
+            torch.Tensor,
+            _native.scorch_sparse_softmax_csr_float_backward(
+                crow, _kernel_operand(out), _kernel_operand(g), ctx.scale, ctx.nthreads
+            ),
+        )
+
+    @staticmethod
+    def backward(ctx: Any, g: torch.Tensor):  # type: ignore[override]
+        grad = _SparseSoftmaxCsr._jacobian_product(ctx, g)
+        if torch.is_grad_enabled():
+            _, out = ctx.saved_tensors
+            grad = not_differentiable(
+                grad,
+                _SOFTMAX_SECOND_DERIVATIVE,
+                SparseSoftmaxDerivativeError.code,
+                (out, g),
+            )
+        return None, grad, None, None, None
+
+    @staticmethod
+    def jvp(  # type: ignore[override]
+        ctx: Any,
+        _crow: Any,
+        dv: torch.Tensor,
+        _scale: Any,
+        _nthreads: Any,
+        _kernel: Any,
+    ) -> torch.Tensor:
+        return _SparseSoftmaxCsr._jacobian_product(ctx, dv)
+
+
+def sparse_softmax_csr(
+    crow: torch.Tensor,
+    values: torch.Tensor,
+    scale: float,
+    nthreads: int,
+    kernel: Callable[..., torch.Tensor],
+) -> torch.Tensor:
+    """``ops.sparse_softmax_csr`` for float32 values through which a derivative is
+    wanted: ``kernel`` -- the call the same function makes without autograd --
+    recorded as :class:`_SparseSoftmaxCsr`, so the result is the same in every grad
+    mode."""
+    return cast(
+        torch.Tensor, _SparseSoftmaxCsr.apply(crow, values, scale, nthreads, kernel)
+    )
+
+
+_ATTENTION_SECOND_DERIVATIVE = (
+    "scorch.sparse_attention's gradients are computed by a native kernel and have no "
+    "derivative of their own: a second derivative through the attention is not supported"
+)
+_ATTENTION_FORWARD_MODE = (
+    "(forward mode) scorch.sparse_attention has no forward-mode derivative; its "
+    "gradients are computed in reverse mode (backward) only"
+)
+
+
+class _SparseAttention(torch.autograd.Function):
+    """``sparse_attention(crow, col, Q, K, V, scale)`` for float32 or float64, computed
+    by native kernels and recorded for autograd. The forward kernel also returns the
+    log-sum-exp of each row's scaled logits for each head. The backward kernel
+    recomputes the attention weights from it rather than storing them, so the memory
+    kept for the backward pass is O(S * H), not O(nnz * H), and computes only the
+    gradients autograd asks for: dQ in a pass over the rows of the mask, dK and dV in a
+    pass over the rows of its transpose, with no atomic updates.
+
+    Under ``create_graph=True`` each gradient is returned with a node that raises
+    ``sparse_attention_derivative_unsupported`` when a gradient is asked of it, and a
+    forward-mode tangent is refused with the same code: the native kernels are not
+    recorded, so a derivative they do not give is refused, not computed wrong."""
+
+    @staticmethod
+    def forward(  # type: ignore[override]
+        ctx: Any,
+        crow: torch.Tensor,
+        col: torch.Tensor,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        scale: float,
+        nthreads: int,
+        kernels: Tuple[Callable[..., Any], Callable[..., Any]],
+    ) -> torch.Tensor:
+        forward, backward = kernels
+        out, lse = forward(crow, col, q, k, v, scale, True, nthreads)
+        ctx.scale = scale
+        ctx.nthreads = nthreads
+        ctx.backward_kernel = backward
+        ctx.save_for_backward(crow, col, q, k, v, out, lse)
+        return cast(torch.Tensor, out)
+
+    @staticmethod
+    def backward(ctx: Any, g: torch.Tensor):  # type: ignore[override]
+        crow, col, q, k, v, out, lse = ctx.saved_tensors
+        need = ctx.needs_input_grad[2:5]
+        grads = list(
+            ctx.backward_kernel(
+                crow,
+                col,
+                _kernel_operand(q),
+                _kernel_operand(k),
+                _kernel_operand(v),
+                _kernel_operand(out),
+                _kernel_operand(g),
+                lse,
+                ctx.scale,
+                *need,
+                ctx.nthreads,
+            )
+        )
+        if torch.is_grad_enabled():
+            grads = [
+                (
+                    None
+                    if t is None
+                    else not_differentiable(
+                        t,
+                        _ATTENTION_SECOND_DERIVATIVE,
+                        SparseAttentionDerivativeError.code,
+                        (q, k, v, g),
+                    )
+                )
+                for t in grads
+            ]
+        return (None, None, *grads, None, None, None)
+
+    @staticmethod
+    def jvp(ctx: Any, *tangents: Any) -> torch.Tensor:  # type: ignore[override]
+        raise SparseAttentionDerivativeError(_ATTENTION_FORWARD_MODE)
+
+
+def sparse_attention(
+    crow: torch.Tensor,
+    col: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    scale: float,
+    nthreads: int,
+    forward: Callable[..., Any],
+    backward: Callable[..., Any],
+) -> torch.Tensor:
+    """``ops.sparse_attention`` for float32 or float64 inputs through which a
+    derivative is wanted, recorded as :class:`_SparseAttention`. ``forward(crow, col,
+    q, k, v, scale, with_lse, nthreads)`` returns the output and the log-sum-exp;
+    ``backward(crow, col, q, k, v, out, grad_out, lse, scale, need_dq, need_dk,
+    need_dv, nthreads)`` returns the three gradients, None for one not asked for."""
+    return cast(
+        torch.Tensor,
+        _SparseAttention.apply(
+            crow, col, q, k, v, scale, nthreads, (forward, backward)
+        ),
+    )
+
+
 # The refusal a result with no derivative raises, by the code of its operation: a table
 # of the classes, so that every class ``_NotDifferentiable`` can raise is named here.
 _DERIVATIVE_REFUSALS: Dict[str, Type[DerivativeUnsupportedError]] = {
     MatmulDerivativeError.code: MatmulDerivativeError,
     EinsumDerivativeError.code: EinsumDerivativeError,
     SparseLinearDerivativeError.code: SparseLinearDerivativeError,
+    SparseSoftmaxDerivativeError.code: SparseSoftmaxDerivativeError,
+    SparseAttentionDerivativeError.code: SparseAttentionDerivativeError,
 }
 
 

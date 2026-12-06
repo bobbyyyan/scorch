@@ -449,6 +449,23 @@ class SparseLinearDerivativeError(DerivativeUnsupportedError):
     code = "sparse_linear_derivative_unsupported"
 
 
+class SparseSoftmaxDerivativeError(DerivativeUnsupportedError):
+    """``scorch.sparse_softmax_csr``'s gradient, computed by a native kernel, has no
+    derivative of its own: a second derivative (``create_graph=True``) through the
+    softmax is refused when it is asked for."""
+
+    code = "sparse_softmax_derivative_unsupported"
+
+
+class SparseAttentionDerivativeError(DerivativeUnsupportedError):
+    """A derivative ``scorch.sparse_attention`` does not give was asked for: a
+    forward-mode tangent, or a second derivative (``create_graph=True``). Its
+    gradients are computed by a native kernel in reverse mode and have no derivative
+    of their own."""
+
+    code = "sparse_attention_derivative_unsupported"
+
+
 class RepeatedCoordinateError(TensorIndexError):
     """A COO tensor stores one coordinate tuple at two positions.
 

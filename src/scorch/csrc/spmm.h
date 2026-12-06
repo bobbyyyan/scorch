@@ -8003,6 +8003,75 @@ torch::Tensor scorch_sparse_softmax_csr_float(torch::Tensor crow_indices,
   return out;
 }
 
+// body(r0, r1, worker) for one range of rows, compiled once for each body. The
+// kernels below run their rows either on torch's intra-op pool or serially, and
+// call their body through this function from both places. Inlined into each
+// place, the body is a separate copy, and under the build's -ffast-math a
+// compiler can vectorize the copies differently: GCC did, and the pooled and
+// serial runs of one kernel rounded differently. Out of line, and on GCC out of
+// interprocedural analysis (which can clone a function for each call site), there
+// is one copy, so a row's arithmetic does not depend on how the rows are split.
+#if defined(__clang__)
+#define SCORCH_ONE_COPY __attribute__((noinline))
+#elif defined(__GNUC__)
+#define SCORCH_ONE_COPY __attribute__((noipa))
+#else
+#define SCORCH_ONE_COPY
+#endif
+template <typename F>
+SCORCH_ONE_COPY void scorch_run_rows(const F& body, int64_t r0, int64_t r1,
+                                     int worker) {
+  body(r0, r1, worker);
+}
+#undef SCORCH_ONE_COPY
+
+// body(r0, r1, worker) over the rows [0, nrows): on torch's intra-op pool, in
+// ranges of at least `grain` rows with worker = at::get_thread_num(), when
+// `parallel` and there are two rows or more; otherwise as one range with worker 0.
+template <typename F>
+void scorch_for_row_ranges(int64_t nrows, int64_t grain, bool parallel,
+                           const F& body) {
+  if (parallel && nrows > 1) {
+    at::parallel_for(0, nrows, grain, [&](int64_t r0, int64_t r1) {
+      scorch_run_rows(body, r0, r1, at::get_thread_num());
+    });
+  } else {
+    scorch_run_rows(body, int64_t{0}, nrows, 0);
+  }
+}
+
+// scorch_sparse_softmax_csr_float_backward — the gradient of the row softmax
+// above. With y = softmax(scale * v) over a row's span and g = dL/dy,
+//   dL/dv_j = scale * y_j * (g_j - sum_k g_k y_k),
+// the product of g with the Jacobian scale * (diag(y) - y y^T). The Jacobian is
+// symmetric, so the same kernel applied to a tangent of v gives the forward-mode
+// derivative. Two passes over each span: the dot product, then the gradient. y is
+// the forward kernel's output. The binding has validated the spans (they cover
+// [0, nnz)), so every entry of the result is written. Parallel over rows, with the
+// forward kernel's grain, when the caller passes the host thread count.
+torch::Tensor scorch_sparse_softmax_csr_float_backward(
+    const torch::Tensor& positions, const torch::Tensor& out,
+    const torch::Tensor& grad_out, double scale, int nthreads_override) {
+  torch::Tensor grad = torch::empty_like(out);
+  const int64_t nrows = positions.numel() - 1;
+  if (nrows <= 0 || out.numel() == 0) return grad;
+  const int32_t* SCORCH_RESTRICT rp = positions.data_ptr<int32_t>();
+  const float* SCORCH_RESTRICT y = out.data_ptr<float>();
+  const float* SCORCH_RESTRICT g = grad_out.data_ptr<float>();
+  float* SCORCH_RESTRICT dv = grad.data_ptr<float>();
+  const float sc = static_cast<float>(scale);
+  scorch_for_row_ranges(
+      nrows, 128, nthreads_override > 0, [&](int64_t r0, int64_t r1, int) {
+        for (int64_t i = r0; i < r1; ++i) {
+          const int64_t s = rp[i], e = rp[i + 1];
+          float dot = 0.0f;
+          for (int64_t j = s; j < e; ++j) dot += g[j] * y[j];
+          for (int64_t j = s; j < e; ++j) dv[j] = sc * y[j] * (g[j] - dot);
+        }
+      });
+  return grad;
+}
+
 // scorch_sparse_attention_csr_float — sparse (masked) multi-head attention over a
 // CSR mask shared by all heads, for float32 inference. One native pass computes the
 // whole attention output; the alternative is a sampled dense-dense product (SDDMM),
@@ -8180,7 +8249,8 @@ torch::Tensor scorch_sparse_attention_csr_float(torch::Tensor crow_indices,
 //   dV[j,h] = sum_i P[i,j] dO[i,h].
 // A row with no stored columns has output 0, contributes nothing to dK and dV, and
 // gets dQ = 0. Every pass is parallel over rows on torch's intra-op pool when the
-// caller passes a thread count, with the forward kernel's row grain.
+// caller passes a thread count, with the forward kernel's row grain, and runs its
+// rows through scorch_run_rows, so the pooled and serial results are the same.
 // ---------------------------------------------------------------------------
 
 template <typename T>
@@ -8265,13 +8335,7 @@ void scorch_sparse_attention_forward_impl(const int32_t* SCORCH_RESTRICT rp,
     }
   };
 
-  if (nthreads_override > 0 && S > 1) {
-    at::parallel_for(0, S, 8, [&](int64_t r0, int64_t r1) {
-      do_rows(r0, r1, at::get_thread_num());
-    });
-  } else {
-    do_rows(0, S, 0);
-  }
+  scorch_for_row_ranges(S, 8, nthreads_override > 0, do_rows);
 }
 
 // CSR structure of the transpose of an (nrows x ncols) pattern: tp[ncols + 1] and
@@ -8348,15 +8412,8 @@ void scorch_sparse_attention_backward_impl(
     T* SCORCH_RESTRICT dKp, T* SCORCH_RESTRICT dVp, int nthreads_override) {
   if (S == 0) return;
   const int64_t HD = H * D;
-  const bool parallel = nthreads_override > 0 && S > 1;
-  auto for_rows = [&](auto&& body) {
-    if (parallel) {
-      at::parallel_for(0, S, 8, [&](int64_t r0, int64_t r1) {
-        body(r0, r1, at::get_thread_num());
-      });
-    } else {
-      body(0, S, 0);
-    }
+  auto for_rows = [&](const auto& body) {
+    scorch_for_row_ranges(S, 8, nthreads_override > 0, body);
   };
   const size_t scratch_stride = (static_cast<size_t>(2 * D) + 15) & ~size_t{15};
   const int scratch_workers = std::max(1, at::get_num_threads());

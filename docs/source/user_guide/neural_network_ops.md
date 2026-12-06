@@ -245,8 +245,16 @@ PyTorch's intra-op thread pool.
 : Factor applied to the values before the softmax, for example `1/sqrt(d)` in
   attention. Default `1.0`.
 
-**Returns** a dense tensor the same length as `values`. The kernel records no
-gradient: the result does not require grad even when `values` does.
+**Returns** a dense tensor the same length as `values`.
+
+**Gradients:** the result is differentiable with respect to `values`. For float32
+a native kernel computes the gradient from the output `y` and the incoming
+gradient `g`: `scale * y * (g - sum(g * y))` over each row. The same kernel gives
+the forward-mode derivative (`torch.autograd.forward_ad`). A second derivative
+(`create_graph=True`, then a gradient of the gradient) raises
+`SparseSoftmaxDerivativeError` (code `sparse_softmax_derivative_unsupported`) when
+it is computed. Other dtypes get PyTorch's derivative of the PyTorch operations
+that compute them.
 
 ### Example
 
@@ -324,8 +332,12 @@ each attention weight from its row's log-sum-exp, which the forward pass keeps
 (`[S, H]` values, not one per stored position), computes the gradient of `Q` in a
 pass over the rows of the mask and those of `K` and `V` in a pass over the rows of
 its transpose. It uses no atomic updates, so the gradients are the same for every
-thread count. Only the gradients autograd needs are computed. Second derivatives
-are not supported. A call that needs no gradient runs the inference kernel alone.
+thread count. Only the gradients autograd needs are computed. A call that needs no
+gradient runs the inference kernel alone. A forward-mode derivative
+(`torch.autograd.forward_ad`) and a second derivative (`create_graph=True`, then a
+gradient of the gradient) raise `SparseAttentionDerivativeError` (code
+`sparse_attention_derivative_unsupported`): the first at the call, the second
+when it is computed.
 
 ### Example
 

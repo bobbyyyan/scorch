@@ -21,6 +21,7 @@ from scorch.exceptions import (  # type: ignore[import-untyped]
     ScorchRuntimeError,
     ScorchTypeError,
     ScorchValueError,
+    SparseAttentionDerivativeError,
 )
 
 INFERENCE_KERNEL = "scorch_sparse_attention_csr_float"
@@ -314,8 +315,9 @@ def test_second_derivatives_are_refused() -> None:
     Q, K, V = (t.requires_grad_() for t in _qkv(8, 1, 2, torch.float64, 0))
     out = scorch.sparse_attention(crow, col, Q, K, V)
     (dQ,) = torch.autograd.grad(out.sum(), (Q,), create_graph=True)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(SparseAttentionDerivativeError) as caught:
         dQ.sum().backward()
+    assert caught.value.code == "sparse_attention_derivative_unsupported"
 
 
 def _valid_inputs() -> Tuple[torch.Tensor, ...]:

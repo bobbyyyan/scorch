@@ -139,9 +139,13 @@ kernels. See {ref}`where compiled kernels are stored <jit-kernel-cache-and-rebui
 
 ## Can I train models with Scorch?
 
-Yes. Gradients flow through {func}`~scorch.matmul` for sparse × dense products and
-through {func}`~scorch.einsum`. The dense operand gets its gradient as under
-PyTorch. A PyTorch sparse operand that requires grad gets a dense gradient, as
+Yes. Gradients flow through {func}`~scorch.matmul` for sparse × dense products,
+through {func}`~scorch.einsum`, and through the neural-network functions
+{func}`~scorch.sparse_linear`, {func}`~scorch.sparse_linear_fm`,
+{func}`~scorch.sparse_softmax_csr` and {func}`~scorch.sparse_attention`. A
+derivative a function does not give, such as a second derivative through
+`sparse_attention`, raises an error with a `code`; it is never returned missing or
+wrong. The dense operand gets its gradient as under PyTorch. A PyTorch sparse operand that requires grad gets a dense gradient, as
 `torch.matmul` gives it. An `STensor` whose `requires_grad` is set gets an
 `STensor` gradient over its stored entries.
 

@@ -49,11 +49,12 @@ SITES = {
     ("spmm.h", "#pragma omp parallel num_threads(num_threads)"): (2, TORCH_COUNT),
     ("spmm.h", "at::parallel_for(0, (int64_t)C1_size, fold_grain, [&](int64_t j0, int64_t j1) {"): (1, POOL),
     ("spmm.h", "at::parallel_for(0, (int64_t)nthreads, 1, [&](int64_t wbeg, int64_t wend) {"): (2, POOL),
-    ("spmm.h", "at::parallel_for(0, S, 8, [&](int64_t r0, int64_t r1) {"): (3, POOL),
+    ("spmm.h", "at::parallel_for(0, S, 8, [&](int64_t r0, int64_t r1) {"): (1, POOL),
     ("spmm.h", "at::parallel_for(0, chunks, 1, [&](int64_t c0, int64_t c1) {"): (1, POOL),
     ("spmm.h", "at::parallel_for(0, ncblk * nbands, 1, [&](int64_t t0, int64_t t1) {"): (1, POOL),
     ("spmm.h", "at::parallel_for(0, ncblk, grain_blocks,"): (1, POOL),
     ("spmm.h", "at::parallel_for(0, nrows, 128,"): (1, POOL),
+    ("spmm.h", "at::parallel_for(0, nrows, grain, [&](int64_t r0, int64_t r1) {"): (1, POOL),
     ("torch_sparse_operators.cpp", "at::parallel_for(0, parts, 1, [&](int64_t t0, int64_t t1) {"): (1, POOL),
 }
 
