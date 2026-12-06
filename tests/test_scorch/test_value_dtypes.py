@@ -397,6 +397,25 @@ def test_to_forms_and_shorthands():
         assert torch.equal(as_torch(converted), A.to(dtype))
 
 
+@pytest.mark.parametrize(
+    "call, code",
+    [
+        (lambda S: S.to(torch.float64, layout=torch.strided), "to_keyword_unknown"),
+        (lambda S: S.to(torch.float64, False, True, True), "to_arguments_invalid"),
+        (lambda S: S.to(dtype="float64"), "to_dtype_type_invalid"),
+    ],
+    ids=["unknown keyword", "too many flags", "dtype not a torch.dtype"],
+)
+def test_to_refuses_arguments_tensor_to_refuses_with_a_code(call, code):
+    """``STensor.to`` takes the forms ``Tensor.to`` takes and refuses the others with a
+    ``TypeError``, as torch does, carrying a code."""
+
+    S = stored(matrix(torch.float32, (4, 3)), "ds")
+    with pytest.raises(TypeError) as raised:
+        call(S)
+    assert raised.value.code == code
+
+
 def test_to_refuses_a_dtype_scorch_does_not_store():
     S = stored(matrix(torch.float32, (6, 5)), "ds")
     with pytest.raises(TensorValidationError) as refusal:

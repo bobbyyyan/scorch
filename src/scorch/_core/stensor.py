@@ -976,7 +976,8 @@ def _to_arguments(
     unknown = set(kwargs) - {"dtype", "device", "copy", "non_blocking", "memory_format"}
     if unknown:
         raise TensorTypeError(
-            f"to() got unexpected keyword arguments {sorted(unknown)}"
+            f"to() got unexpected keyword arguments {sorted(unknown)}",
+            code="to_keyword_unknown",
         )
     dtype = kwargs.get("dtype")
     device = kwargs.get("device")
@@ -992,11 +993,15 @@ def _to_arguments(
     flags = positional
     if len(flags) > 2 or not all(isinstance(flag, bool) for flag in flags):
         raise TensorTypeError(
-            f"to() received an invalid combination of arguments {args}"
+            f"to() received an invalid combination of arguments {args}",
+            code="to_arguments_invalid",
         )
     copy = bool(kwargs.get("copy", flags[1] if len(flags) > 1 else False))
     if dtype is not None and not isinstance(dtype, torch.dtype):
-        raise TensorTypeError(f"to(): dtype must be a torch.dtype, got {dtype!r}")
+        raise TensorTypeError(
+            f"to(): dtype must be a torch.dtype, got {dtype!r}",
+            code="to_dtype_type_invalid",
+        )
     return dtype, device, copy
 
 
