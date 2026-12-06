@@ -255,7 +255,9 @@ def test_csc_natural_order_and_explicit_orders():
     assert list(row_major.storage.index.mode_order or [0, 1]) == [0, 1]
     assert tuple(row_major.shape) == (ROWS, INNER)
     for s in (natural, explicit, row_major):
-        torch.testing.assert_close(s.to_torch(layout=torch.strided), dense, rtol=0, atol=0)
+        torch.testing.assert_close(
+            s.to_torch(layout=torch.strided), dense, rtol=0, atol=0
+        )
 
 
 @pytest.mark.parametrize("kind", ["batched", "hybrid"])
@@ -271,16 +273,38 @@ def test_csc_of_another_rank_is_refused_by_code(kind):
 
 
 # --------------------------------------------------------------------------- #
-# Pairs with no COO or CSR operand: torch's product, as always
+# Pairs with no COO or CSR operand: torch's product, except a block matrix times a
+# strided vector or matrix, which scorch_blocked computes
 # --------------------------------------------------------------------------- #
 
+SCORCH_BLOCK_PAIRS = [
+    (left, right) for left in ("bsr", "bsc") for right in ("dense", "vector")
+]
 TORCH_PAIRS = [
     (left, right)
     for left in ("dense", "vector", "csc", "csc32", "bsr", "bsc")
     for right in ("dense", "vector", "batch", "csc", "csc32", "bsr", "bsc")
     if {left, right} & {"csc", "csc32", "bsr", "bsc"}
     and not (left == "vector" and right in ("vector", "batch", "dense"))
+    and (left, right) not in SCORCH_BLOCK_PAIRS
 ]
+
+
+@pytest.mark.parametrize("left,right", SCORCH_BLOCK_PAIRS, ids=lambda p: str(p))
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_a_block_matrix_times_a_strided_operand_is_scorchs(
+    left, right, dtype, matmul_calls
+):
+    """scorch_blocked computes it from the operands' arrays, where torch without MKL
+    refuses the product: torch.matmul is not called, and the result is the strided
+    tensor torch returns where it computes the product."""
+    calls, _ = matmul_calls
+    a, b, a64, b64 = _operands(left, right, dtype, 30)
+    got = scorch.matmul(a, b)
+    assert not calls
+    assert type(got) is torch.Tensor and got.layout is torch.strided
+    assert got.dtype is dtype and got.shape == (a64 @ b64).shape
+    _assert_within_bound(got, a64, b64, dtype)
 
 
 @pytest.mark.parametrize("left,right", TORCH_PAIRS, ids=lambda p: str(p))
@@ -539,9 +563,9 @@ def test_einsum_gives_a_csc_operand_a_dense_gradient(result, csc_side):
     a, b, a64, b64 = _operands(left, right, torch.float64, 14)
     a.requires_grad_()
     b.requires_grad_()
-    out = scorch.einsum(
-        result, a, b, format="d" * len(result.split("->")[1])
-    ).to_torch(layout=torch.strided)
+    out = scorch.einsum(result, a, b, format="d" * len(result.split("->")[1])).to_torch(
+        layout=torch.strided
+    )
     upstream = torch.ones_like(out)
     out.backward(upstream)
     full = upstream

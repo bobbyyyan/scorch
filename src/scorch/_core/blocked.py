@@ -461,7 +461,7 @@ def torch_block_form(
     return None
 
 
-def _torch_block_arrays(layout: TensorLayout, mode_indices: IndexModes) -> Optional[
+def torch_block_arrays(layout: TensorLayout, mode_indices: IndexModes) -> Optional[
     Tuple[
         Tuple[torch.layout, Tuple[int, int], int, int, str],
         torch.Tensor,
@@ -509,7 +509,7 @@ def torch_block_layout(
 ) -> Optional[torch.layout]:
     """``torch.sparse_bsr`` or ``torch.sparse_bsc`` when :func:`to_torch_block` returns
     this storage as that layout, ``None`` when PyTorch cannot hold it."""
-    arrays = _torch_block_arrays(layout, mode_indices)
+    arrays = torch_block_arrays(layout, mode_indices)
     return None if arrays is None else arrays[0][0]
 
 
@@ -520,7 +520,7 @@ def to_torch_block(
     (:func:`torch_block_layout`), sharing its arrays. Raises
     ``torch_block_layout_unrepresentable`` for every other storage."""
     shape = tuple(layout.logical_shape)
-    arrays = _torch_block_arrays(layout, mode_indices)
+    arrays = torch_block_arrays(layout, mode_indices)
     if arrays is None:
         raise TensorLayoutError(
             f"format {layout.format} of shape {shape} is not a PyTorch block layout: "
@@ -547,4 +547,83 @@ def to_torch_block(
         )
     return torch.sparse_bsc_tensor(
         positions, coordinates, blocks, shape, check_invariants=False
+    )
+
+
+# The value dtypes scorch_blocked's kernels compute in.
+KERNEL_DTYPES = (torch.float32, torch.float64)
+
+# scorch_blocked's block_matmul and scorch_ops's thread_ceiling, once block_product
+# has loaded them.
+_block_matmul: Optional[Callable[..., torch.Tensor]] = None
+_thread_ceiling: Optional[Callable[[], int]] = None
+
+
+def _kernels() -> Tuple[Callable[..., torch.Tensor], Callable[[], int]]:
+    global _block_matmul, _thread_ceiling
+    if _block_matmul is None or _thread_ceiling is None:
+        from . import _native
+
+        _block_matmul = _native.load_blocked().block_matmul
+        _thread_ceiling = _native.load().thread_ceiling
+    return _block_matmul, _thread_ceiling
+
+
+def block_product(
+    compressed: torch.Tensor,
+    indices: torch.Tensor,
+    blocks: torch.Tensor,
+    shape: Tuple[int, int],
+    by_columns: bool,
+    dense: torch.Tensor,
+) -> torch.Tensor:
+    """``A @ dense`` for a BSR matrix A (``by_columns=False``: ``compressed`` holds the
+    block rows' positions, ``indices`` each block's block column) or a BSC one
+    (``by_columns=True``: block columns' positions and block rows), with ``blocks`` its
+    values as a ``(blocks, br, bc)`` tensor, row- or column-major within a block. Computed
+    by scorch_blocked's kernel (bsr.h), reading the arrays where they are; ``dense`` is a
+    strided vector or matrix of A's dtype (KERNEL_DTYPES) with ``shape[1]`` rows. Returns
+    a new strided tensor."""
+    block_matmul, thread_ceiling = _kernels()
+    if compressed.dtype != indices.dtype:
+        compressed, indices = compressed.long(), indices.long()
+    return block_matmul(
+        compressed,
+        indices,
+        blocks,
+        int(shape[0]),
+        int(shape[1]),
+        by_columns,
+        dense,
+        thread_ceiling(),
+    )
+
+
+def torch_block_product(a: torch.Tensor, b: torch.Tensor) -> Optional[torch.Tensor]:
+    """``a @ b`` for a torch BSR or BSC matrix ``a`` (no batch or dense dimensions) and a
+    strided vector or matrix ``b`` of its dtype, by :func:`block_product`; ``None`` when
+    the kernel does not take the call (another layout, dtype or device, a shape torch
+    refuses, or a gradient to record), for the caller's other routes to answer."""
+    layout = a.layout
+    if layout is torch.sparse_bsr:
+        compressed, indices, by_columns = a.crow_indices(), a.col_indices(), False
+    elif layout is torch.sparse_bsc:
+        compressed, indices, by_columns = a.ccol_indices(), a.row_indices(), True
+    else:
+        return None
+    if (
+        b.layout is not torch.strided
+        or b.dim() not in (1, 2)
+        or a.dim() != 2
+        or a.dense_dim() != 0
+        or a.dtype is not b.dtype
+        or a.dtype not in KERNEL_DTYPES
+        or a.device.type != "cpu"
+        or b.device.type != "cpu"
+        or b.shape[0] != a.shape[1]
+        or (torch.is_grad_enabled() and (a.requires_grad or b.requires_grad))
+    ):
+        return None
+    return block_product(
+        compressed, indices, a.values(), (a.shape[0], a.shape[1]), by_columns, b
     )

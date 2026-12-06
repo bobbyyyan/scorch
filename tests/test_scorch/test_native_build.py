@@ -150,6 +150,60 @@ def test_scorch_torch_sparse_is_the_build_its_identity_names() -> None:
     assert "-ffast-math" not in recorded["extra_compile_args"]
 
 
+def test_scorch_blocked_is_the_build_its_identity_names() -> None:
+    module = _native.load_blocked()
+    override = os.environ.get(_native.BLOCKED_LIBRARY_VARIABLE)
+    if override and not os.path.samefile(override, module.__file__):
+        pytest.skip(f"{_native.BLOCKED_LIBRARY_VARIABLE} names another build")
+    assert module is _native.load_blocked()
+    files = _native.native_files(_native.BLOCKED)
+    identity = _native.build_identity(files, _native.BLOCKED)
+    directory = (
+        Path(_native.cache_directory())
+        / "native"
+        / _native.build_directory_name(identity)
+    )
+    if override and Path(override) != directory / _native.BLOCKED.library_name():
+        pytest.skip(
+            f"{_native.BLOCKED_LIBRARY_VARIABLE} names a build outside the cache"
+        )
+    recorded = json.loads((directory / "build.json").read_text(encoding="utf-8"))
+    assert recorded == json.loads(json.dumps(identity))
+    assert recorded["extension"] == "scorch_blocked"
+
+
+def test_scorch_blocked_is_compiled_only_for_a_blocked_operand(tmp_path: Path) -> None:
+    """Importing Scorch and computing with unblocked tensors leaves scorch_blocked
+    uncompiled and unloaded; the first product of a torch BSR matrix compiles it."""
+
+    environment = _python_environment()
+    environment[LIBRARY_VARIABLE] = scorch_ops.__file__
+    environment.pop(_native.BLOCKED_LIBRARY_VARIABLE, None)
+    environment["SCORCH_CACHE_DIR"] = str(tmp_path / "cache")
+    program = (
+        "import glob, os, torch, scorch\n"
+        "from scorch._core import _native\n"
+        "a = torch.eye(4).to_sparse_csr()\n"
+        "scorch.matmul(a, torch.ones(4, 2))\n"
+        "native = os.path.join(os.environ['SCORCH_CACHE_DIR'], 'native')\n"
+        "assert _native._blocked is None\n"
+        "assert not glob.glob(os.path.join(native, 'scorch_blocked-*'))\n"
+        "b = torch.eye(4).to_sparse_bsr((2, 2))\n"
+        "assert torch.equal(scorch.matmul(b, torch.ones(4, 2)), torch.ones(4, 2))\n"
+        "assert _native._blocked is not None\n"
+        "print('ok')\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", program],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert completed.stdout.strip() == "ok", completed.stderr
+
+
 def test_scorch_torch_sparse_is_not_compiled_when_torch_keeps_its_kernels(
     tmp_path: Path,
 ) -> None:
@@ -201,13 +255,17 @@ def test_every_source_and_header_is_part_of_the_identity() -> None:
         if path.is_file() and path.suffix in {".h", ".hpp", ".cpp", ".cc", ".inc"}
     }
     assert {name for name, _ in _native.native_files()} == on_disk
-    # Each translation unit in csrc is one of scorch_ops' or scorch_torch_sparse's but
-    # the legacy pybind.cpp, so a new one cannot be left out of an extension.
+    # Each translation unit in csrc is one of scorch_ops', scorch_torch_sparse's or
+    # scorch_blocked's but the legacy pybind.cpp, so a new one cannot be left out of an
+    # extension, and none is in two.
     units = {name for name in on_disk if name.endswith((".cpp", ".cc"))}
-    assert units - {"pybind.cpp"} == set(_native.SOURCES) | set(
-        _native.TORCH_SPARSE.sources
-    )
-    assert not set(_native.SOURCES) & set(_native.TORCH_SPARSE.sources)
+    modules = [
+        set(_native.SOURCES),
+        set(_native.TORCH_SPARSE.sources),
+        set(_native.BLOCKED.sources),
+    ]
+    assert units - {"pybind.cpp"} == set().union(*modules)
+    assert sum(len(m) for m in modules) == len(set().union(*modules))
 
 
 @pytest.mark.parametrize("first", ["scorch", "scorch_ops"])

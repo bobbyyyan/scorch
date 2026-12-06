@@ -893,3 +893,190 @@ def test_a_traced_call_rebuilds_a_blocked_format_object(tensor_format):
         result = module(scorch.from_torch(a.to_sparse_csr()), scorch.from_torch(b))
         assert result.format == tensor_format
         assert torch.allclose(_dense(result), a @ b)
+
+
+# scorch_blocked's kernel (bsr.h) for a BSR or BSC matrix times a dense vector or matrix.
+KERNEL_BLOCKS = [
+    (1, 1),
+    (2, 2),
+    (3, 2),
+    (4, 4),
+    (5, 7),
+    (8, 8),
+    (16, 16),
+    (32, 32),
+    (1, 8),
+]
+KERNEL_FORMS = ["torch bsr", "torch bsc", "bsr", "bsc", "bsr column-major"]
+
+
+def _block_matrix(block, block_rows, block_cols, dtype, seed, density=0.4):
+    generator = torch.Generator().manual_seed(seed)
+    br, bc = block
+    keep = torch.rand(block_rows, block_cols, generator=generator) < density
+    if block_rows > 2:
+        keep[1] = False  # a block row with no block
+    mask = keep.repeat_interleave(br, 0).repeat_interleave(bc, 1)
+    values = torch.randn(block_rows * br, block_cols * bc, generator=generator)
+    return (values.to(torch.float64) * mask).to(dtype)
+
+
+def _block_operand(form, dense, block, index_dtype=torch.int64):
+    if form == "torch bsr":
+        source = dense.to_sparse_bsr(block)
+        return torch.sparse_bsr_tensor(
+            source.crow_indices().to(index_dtype),
+            source.col_indices().to(index_dtype),
+            source.values(),
+            source.shape,
+        )
+    if form == "torch bsc":
+        source = dense.to_sparse_bsc(block)
+        return torch.sparse_bsc_tensor(
+            source.ccol_indices().to(index_dtype),
+            source.row_indices().to(index_dtype),
+            source.values(),
+            source.shape,
+        )
+    tensor_format = {
+        "bsr": scorch.bsr(block),
+        "bsc": scorch.bsc(block),
+        "bsr column-major": scorch.bsr(block, inner="column"),
+    }[form]
+    return scorch.from_torch(dense).to_sparse(tensor_format)
+
+
+@pytest.fixture
+def kernel_calls(monkeypatch):
+    calls = []
+    product = blocked.block_product
+
+    def counted(*args, **kwargs):
+        calls.append(args)
+        return product(*args, **kwargs)
+
+    monkeypatch.setattr(blocked, "block_product", counted)
+    return calls
+
+
+class TestBlockKernel:
+    @pytest.mark.parametrize("width", [None, 1, 7, 33])
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=str)
+    @pytest.mark.parametrize("form", KERNEL_FORMS)
+    @pytest.mark.parametrize("block", KERNEL_BLOCKS, ids=str)
+    def test_product_matches_the_reference(
+        self, block, form, dtype, width, kernel_calls
+    ):
+        dense = _block_matrix(block, 6, 5, dtype, seed=sum(block))
+        operand = _block_operand(form, dense, block)
+        cols = dense.shape[1]
+        generator = torch.Generator().manual_seed(3)
+        shape = (cols,) if width is None else (cols, width)
+        rhs = torch.randn(shape, generator=generator, dtype=torch.float64).to(dtype)
+        result = scorch.matmul(operand, rhs)
+        # 1 x 1 blocks are no blocks: scorch.bsr((1, 1)) is CSR, which the CSR kernels
+        # compute; torch's BSR with 1 x 1 blocks is still a block layout.
+        plain = block == (1, 1) and not form.startswith("torch")
+        assert len(kernel_calls) == (0 if plain else 1)
+        assert isinstance(result, torch.Tensor) and result.layout is torch.strided
+        assert result.dtype is dtype and result.shape == (dense.shape[0], *shape[1:])
+        tolerance = 1e-4 if dtype is torch.float32 else 1e-12
+        reference = dense.to(torch.float64) @ rhs.to(torch.float64)
+        assert torch.allclose(
+            result.to(torch.float64), reference, rtol=tolerance, atol=tolerance
+        )
+
+    @pytest.mark.parametrize("form", ["torch bsr", "torch bsc"])
+    def test_int32_indices(self, form, kernel_calls):
+        dense = _block_matrix((2, 3), 5, 4, torch.float64, seed=4)
+        operand = _block_operand(form, dense, (2, 3), index_dtype=torch.int32)
+        rhs = torch.randn(12, 6, dtype=torch.float64)
+        assert torch.allclose(scorch.matmul(operand, rhs), dense @ rhs)
+        assert len(kernel_calls) == 1
+
+    @pytest.mark.parametrize("form", KERNEL_FORMS)
+    def test_no_stored_block_and_no_columns(self, form, kernel_calls):
+        dense = torch.zeros(6, 8, dtype=torch.float64)
+        operand = _block_operand(form, dense, (2, 2))
+        assert torch.equal(
+            scorch.matmul(operand, torch.ones(8, 3, dtype=torch.float64)),
+            torch.zeros(6, 3, dtype=torch.float64),
+        )
+        empty = scorch.matmul(operand, torch.ones(8, 0, dtype=torch.float64))
+        assert empty.shape == (6, 0)
+
+    def test_a_right_operand_in_any_stride(self, kernel_calls):
+        dense = _block_matrix((2, 2), 4, 4, torch.float64, seed=5)
+        rhs = torch.randn(9, 8, dtype=torch.float64).t()  # 8 x 9, not row-major
+        assert torch.allclose(
+            scorch.matmul(dense.to_sparse_bsr((2, 2)), rhs), dense @ rhs
+        )
+        column = torch.randn(8, 2, dtype=torch.float64)[:, 1]  # a strided vector
+        assert torch.allclose(
+            scorch.matmul(dense.to_sparse_bsr((2, 2)), column), dense @ column
+        )
+        assert len(kernel_calls) == 2
+
+    def test_the_operands_are_not_changed(self, kernel_calls):
+        dense = _block_matrix((2, 2), 4, 4, torch.float64, seed=6)
+        operand = _block_operand("bsr", dense, (2, 2))
+        before = [a.clone() for level in operand._storage._mode_indices for a in level]
+        values = operand._storage._value.clone()
+        rhs = torch.randn(8, 3, dtype=torch.float64)
+        kept = rhs.clone()
+        scorch.matmul(operand, rhs)
+        after = [a for level in operand._storage._mode_indices for a in level]
+        assert all(torch.equal(x, y) for x, y in zip(before, after))
+        assert torch.equal(operand._storage._value, values) and torch.equal(rhs, kept)
+
+
+class TestBlockKernelLeavesToOtherRoutes:
+    """Calls the kernel does not take keep the route they had: the unblocked
+    counterpart for a blocked STensor, torch for a pair of torch tensors."""
+
+    def test_a_gradient(self, kernel_calls):
+        dense = _block_matrix((2, 2), 4, 4, torch.float64, seed=7)
+        operand = _block_operand("bsr", dense, (2, 2))
+        rhs = torch.randn(8, 3, dtype=torch.float64, requires_grad=True)
+        result = scorch.matmul(operand, rhs)
+        result.sum().backward()
+        assert not kernel_calls
+        assert torch.allclose(
+            rhs.grad, dense.t() @ torch.ones(8, 3, dtype=torch.float64)
+        )
+
+    def test_padding_keywords_and_other_dtypes(self, kernel_calls):
+        ragged = _sparse((13, 17))
+        padded = scorch.from_torch(ragged).to_sparse(scorch.bsr((2, 3)))
+        rhs = torch.randn(17, 4, dtype=torch.float64)
+        assert torch.allclose(_dense(scorch.matmul(padded, rhs)), ragged @ rhs)
+        dense = _block_matrix((2, 2), 4, 4, torch.float64, seed=8)
+        operand = _block_operand("bsr", dense, (2, 2))
+        rhs = torch.randn(8, 3, dtype=torch.float64)
+        sparse_result = scorch.matmul(operand, rhs, format="ds")
+        assert sparse_result.format == TensorFormat("ds")
+        assert torch.allclose(_dense(sparse_result), dense @ rhs)
+        half = _block_operand("bsr", dense.to(torch.float16), (2, 2))
+        result = scorch.matmul(half, rhs.to(torch.float16))
+        assert torch.allclose(
+            _dense(result).double(), dense @ rhs, atol=5e-2, rtol=5e-2
+        )
+        assert not kernel_calls
+
+    def test_keywords_that_name_a_dense_result_are_the_plain_call(self, kernel_calls):
+        # matmul's keyword rule drops format="dd" and computes out= from the plain call.
+        dense = _block_matrix((2, 2), 4, 4, torch.float64, seed=9)
+        operand = _block_operand("bsr", dense, (2, 2))
+        rhs = torch.randn(8, 3, dtype=torch.float64)
+        assert torch.allclose(
+            _dense(scorch.matmul(operand, rhs, format="dd")), dense @ rhs
+        )
+        out = torch.empty(8, 3, dtype=torch.float64)
+        returned = scorch.matmul(operand, rhs, out=out)
+        assert returned is out and torch.allclose(out, dense @ rhs)
+        assert len(kernel_calls) == 2
+
+    def test_dense_pairs_never_reach_it(self, kernel_calls):
+        a, b = torch.randn(4, 5), torch.randn(5, 3)
+        assert torch.equal(scorch.matmul(a, b), torch.matmul(a, b))
+        assert not kernel_calls

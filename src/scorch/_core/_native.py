@@ -113,6 +113,16 @@ TORCH_SPARSE = NativeExtension(
     ),
 )
 
+# Scorch's kernels for block-sparse operands (blocked_ops.cpp, bsr.h). A module of its
+# own, compiled the first time a blocked operand needs it (``load_blocked``), so
+# scorch_ops's code, and where its kernels sit in memory, is unchanged. The flags are
+# scorch_ops's, without its ABI-watch definition.
+BLOCKED = NativeExtension(
+    "scorch_blocked",
+    ("blocked_ops.cpp",),
+    ("-O3", "-march=native", "-ffast-math", "-funroll-loops"),
+)
+
 # Files under scorch/csrc that a build copies and its identity covers: every source and
 # header, not only the ones a translation unit names today, so a header added later
 # can never be left out of the identity.
@@ -193,6 +203,9 @@ LIBRARY_VARIABLE = "SCORCH_OPS_LIBRARY"
 # ``load_torch_sparse``.
 TORCH_SPARSE_LIBRARY_VARIABLE = "SCORCH_TORCH_SPARSE_LIBRARY"
 
+# A compiled scorch_blocked to load in place of the cache's; see ``load_blocked``.
+BLOCKED_LIBRARY_VARIABLE = "SCORCH_BLOCKED_LIBRARY"
+
 # Where the build looks for Homebrew's OpenMP header on macOS (``_native_build.py``).
 _HOMEBREW_OPENMP = ("/opt/homebrew/opt/libomp", "/usr/local/opt/libomp")
 
@@ -225,6 +238,9 @@ _module: Optional[ModuleType] = None
 
 # The module ``load_torch_sparse`` returned, once it has.
 _torch_sparse: Optional[ModuleType] = None
+
+# The module ``load_blocked`` returned, once it has.
+_blocked: Optional[ModuleType] = None
 
 
 def _say(text: str) -> None:
@@ -887,6 +903,22 @@ def loaded_torch_sparse() -> Optional[ModuleType]:
     """The module ``load_torch_sparse`` returned, or None before it has been called."""
 
     return _torch_sparse
+
+
+def load_blocked() -> ModuleType:
+    """The scorch_blocked module for this installation, compiled first if it has to be.
+
+    It is loaded the first time a blocked operand needs one of its kernels, and it is
+    not put in ``sys.modules``: nothing imports it by name. With
+    ``$SCORCH_BLOCKED_LIBRARY`` set, it is loaded from that file and nothing is
+    compiled, as ``load`` does with ``$SCORCH_OPS_LIBRARY``.
+    """
+
+    global _blocked
+    if _blocked is None:
+        library = _compiled_library(BLOCKED, BLOCKED_LIBRARY_VARIABLE)
+        _blocked = load_extension_file(BLOCKED.name, library)
+    return _blocked
 
 
 def ensure_loaded() -> None:

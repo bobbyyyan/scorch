@@ -1373,6 +1373,8 @@ _PLAN_ATPARALLEL = _ATPARALLEL_PIPELINE and _MATCH_HOST_THREADS
 # it through the module is a global lookup plus an attribute lookup each time.
 _TENSOR = torch.Tensor
 _SPARSE_CSR = torch.sparse_csr
+_STRIDED = torch.strided
+_SPARSE_COO = torch.sparse_coo
 _SPARSE_CSC = torch.sparse_csc
 
 # start_time = time.time()
@@ -3251,6 +3253,109 @@ def _inherited_block_format(
     return TensorFormat(letters, LevelMap(rank, digits))
 
 
+# What _torch_tensors_product returns for a pair it leaves to the routes after it.
+_NOT_TORCHS = object()
+
+
+def _torch_tensors_product(
+    a: torch.Tensor, b: torch.Tensor, kwargs: Dict[str, Any]
+) -> Any:
+    """matmul of two torch tensors that are not the plain call of two strided ones.
+
+    Two strided tensors with keywords, a forced schedule or a timing context, and a pair
+    whose sparse operands are all CSC, BSR or BSC, are torch's product, as they have been
+    since May 2024: what torch computes of those is computed as before, and what it
+    refuses is refused by torch as before. The exception is a BSR or BSC matrix times a
+    strided vector or matrix in the plain call, which scorch_blocked computes from the
+    operands' arrays (bsr.h), where torch without MKL refuses the product. A pair with a
+    COO or CSR operand returns ``_NOT_TORCHS``: Scorch's routes after this one take it,
+    and from_torch adopts a CSC, BSR or BSC operand there
+    (stensor.TORCH_ADOPTED_LAYOUTS, _block_from_torch). Sending CSC pairs to scorch's
+    own kernels waits for a measurement against torch's.
+    """
+    a_layout = a.layout
+    b_layout = b.layout
+    if a_layout is not _STRIDED or b_layout is not _STRIDED:
+        if (
+            a_layout is _SPARSE_COO
+            or a_layout is _SPARSE_CSR
+            or b_layout is _SPARSE_COO
+            or b_layout is _SPARSE_CSR
+        ):
+            return _NOT_TORCHS
+        if not kwargs:
+            product = _blocked.torch_block_product(a, b)
+            if product is not None:
+                return product
+    # Keywords are honoured as on every other route (_dense_product).  Without them the
+    # policy is the context's forced schedule alone.
+    if kwargs:
+        return _dense_tensors_product(a, b, kwargs)
+    if get_forced_schedule() is not None:
+        raise ScheduleWithoutSparseOperandError()
+    if _TIMING_OPEN[0]:
+        return _timed_torch_product("torch.matmul", torch.matmul, a, b)
+    return torch.matmul(a, b)
+
+
+def _blocked_kernel_product(
+    a: Any, b: Any, kwargs: Dict[str, Any]
+) -> Optional[torch.Tensor]:
+    """``a @ b`` by scorch_blocked's kernel (``blocked.block_product``) for the plain
+    call (no keywords) when ``a`` is a blocked STensor stored in one of PyTorch's block
+    layouts with no batch or dense dimensions (``blocked.torch_block_arrays``) and ``b``
+    a dense vector or matrix of its dtype (a strided torch tensor, or an unblocked dense
+    STensor); a strided torch tensor, as the route through the unblocked counterpart
+    returns. ``None`` for every other call, and for one with a gradient to record, which
+    that route answers."""
+    if kwargs or type(a) is not STensor:
+        return None
+    if type(b) is STensor:
+        if b._metadata.layout.format._level_map is not None or not b.format.is_dense():
+            return None
+        b = b.to_torch(layout=torch.strided)
+    elif not isinstance(b, torch.Tensor) or b.layout is not _STRIDED:
+        return None
+    storage = a._storage
+    arrays = _blocked.torch_block_arrays(storage.layout, storage._mode_indices)
+    if arrays is None:
+        return None
+    (
+        (torch_layout, (br, bc), batch_dim, dense_dim, inner),
+        positions,
+        coordinates,
+        count,
+    ) = arrays
+    values = storage._value
+    dtype = values.dtype
+    if (
+        batch_dim
+        or dense_dim
+        or b.dim() not in (1, 2)
+        or dtype is not b.dtype
+        or a.dtype is not dtype
+        or dtype not in _blocked.KERNEL_DTYPES
+        or b.device.type != "cpu"
+        or (torch.is_grad_enabled() and (a.requires_grad or b.requires_grad))
+    ):
+        return None
+    rows, cols = (int(n) for n in a.logical_shape)
+    if b.shape[0] != cols:
+        return None
+    if inner == "row":
+        blocks = values.view(count, br, bc)
+    else:
+        blocks = values.view(count, bc, br).transpose(1, 2)
+    return _blocked.block_product(
+        positions,
+        coordinates,
+        blocks,
+        (rows, cols),
+        torch_layout is torch.sparse_bsc,
+        b,
+    )
+
+
 def _blocked_entry(
     compute: Callable[..., Any],
     operands: Tuple[Any, ...],
@@ -3476,33 +3581,25 @@ def matmul(
                 "contraction",
             )
     plan_a, plan_b, plan_key = probed
-    # Tier 1 first: two dense torch tensors are torch's product. Testing for them before
-    # anything else keeps every test below off the path of a dense model's products, all
-    # of which `import scorch as torch` sends here.  torch sets `is_sparse` only for COO
-    # and `is_sparse_csr` only for CSR, so this also sends torch every pair of torch
-    # tensors whose sparse operands are all CSC, BSR or BSC, keywords included, as it has
-    # since May 2024: what torch computes of those is computed as before, and what it
-    # refuses is refused by torch as before.  CSC with a COO or CSR operand comes past
-    # here, and from_torch adopts the CSC (stensor.TORCH_ADOPTED_LAYOUTS); BSR and BSC
-    # there are refused by from_torch's code.  Sending CSC pairs to scorch's own kernels
-    # waits for a measurement against torch's.
-    if (
-        isinstance(a, torch.Tensor)
-        and isinstance(b, torch.Tensor)
-        and not (a.is_sparse or a.is_sparse_csr or b.is_sparse or b.is_sparse_csr)
-    ):
-        # Keywords are honoured as on every other route (_dense_product).  Without them
-        # the policy is the context's forced schedule alone, read here directly: every
-        # dense product a dense model makes comes this way.
-        if kwargs:
-            return _dense_tensors_product(a, b, kwargs)
-        if get_forced_schedule() is not None:
-            raise ScheduleWithoutSparseOperandError()
-        # Read inline, as the schedule above is: a timing context costs every dense
-        # product one list index, not a call (_torch_matmul).
-        if _TIMING_OPEN[0]:
-            return _timed_torch_product("torch.matmul", torch.matmul, a, b)
-        return torch.matmul(a, b)
+    # Tier 1 first: two torch tensors. The plain call of two strided ones is torch's
+    # product, tested before anything else so that every test below stays off the path
+    # of a dense model's products, all of which `import scorch as torch` sends here.
+    # Every other pair is _torch_tensors_product's.
+    if isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor):
+        # The plain call of two strided tensors inline: every dense product a dense model
+        # makes comes this way. Read inline, as the schedule is: a timing context costs
+        # every dense product one list index, not a call.
+        if (
+            a.layout is _STRIDED
+            and b.layout is _STRIDED
+            and not kwargs
+            and not _TIMING_OPEN[0]
+            and get_forced_schedule() is None
+        ):
+            return torch.matmul(a, b)
+        routed = _torch_tensors_product(a, b, kwargs)
+        if routed is not _NOT_TORCHS:
+            return routed
     # ``scorch.fuse`` traces user functions with torch.fx.  Keep the leaf
     # behavior on the function itself so tracing never has to replace the
     # public ``scorch.matmul`` binding (or aliases in user globals).  A Proxy
@@ -3522,6 +3619,8 @@ def matmul(
             else _blocked_stensor(b)
         )
     ):
+        if (product := _blocked_kernel_product(a, b, kwargs)) is not None:
+            return product
         return _blocked_entry(
             matmul,
             (a, b),
