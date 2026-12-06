@@ -461,52 +461,81 @@ def torch_block_form(
     return None
 
 
-def to_torch_block(
-    layout: TensorLayout, mode_indices: IndexModes, values: torch.Tensor
-) -> torch.Tensor:
-    """A PyTorch BSR or BSC tensor over a blocked storage whose format is one of
-    PyTorch's block layouts (``torch_block_form``), sharing its arrays. Raises
-    ``torch_block_layout_unrepresentable`` for every other format."""
+def _torch_block_arrays(layout: TensorLayout, mode_indices: IndexModes) -> Optional[
+    Tuple[
+        Tuple[torch.layout, Tuple[int, int], int, int, str],
+        torch.Tensor,
+        torch.Tensor,
+        int,
+    ]
+]:
+    """The PyTorch block layout of a blocked storage (``torch_block_form``) with the
+    compressed level's arrays as PyTorch stores them, or ``None`` when PyTorch cannot
+    hold the storage: its format is not one of PyTorch's block layouts for its shape,
+    or it is batched and stores a different number of blocks in some batch (PyTorch's
+    batched block layouts store the same number in every batch)."""
     shape = tuple(layout.logical_shape)
     form = torch_block_form(layout.format, shape)
     if form is None:
+        return None
+    batch_dim = form[2]
+    positions, coordinates = mode_indices[batch_dim + 1]
+    count = int(coordinates.numel())
+    if not batch_dim:
+        return form, positions, coordinates, count
+    batch_shape = shape[:batch_dim]
+    batches = math.prod(batch_shape)
+    if batches and count % batches:
+        return None
+    per_batch = count // batches if batches else 0
+    local = positions[:-1].reshape(batches, -1)
+    offsets = torch.arange(batches, dtype=local.dtype).unsqueeze(1) * per_batch
+    local = torch.cat(
+        [local - offsets, torch.full((batches, 1), per_batch, dtype=local.dtype)],
+        dim=1,
+    )
+    if bool((local[:, 1:] < local[:, :-1]).any().item()):
+        return None
+    return (
+        form,
+        local.reshape(*batch_shape, -1),
+        coordinates.reshape(*batch_shape, per_batch),
+        per_batch,
+    )
+
+
+def torch_block_layout(
+    layout: TensorLayout, mode_indices: IndexModes
+) -> Optional[torch.layout]:
+    """``torch.sparse_bsr`` or ``torch.sparse_bsc`` when :func:`to_torch_block` returns
+    this storage as that layout, ``None`` when PyTorch cannot hold it."""
+    arrays = _torch_block_arrays(layout, mode_indices)
+    return None if arrays is None else arrays[0][0]
+
+
+def to_torch_block(
+    layout: TensorLayout, mode_indices: IndexModes, values: torch.Tensor
+) -> torch.Tensor:
+    """A PyTorch BSR or BSC tensor over a blocked storage that PyTorch can hold
+    (:func:`torch_block_layout`), sharing its arrays. Raises
+    ``torch_block_layout_unrepresentable`` for every other storage."""
+    shape = tuple(layout.logical_shape)
+    arrays = _torch_block_arrays(layout, mode_indices)
+    if arrays is None:
         raise TensorLayoutError(
             f"format {layout.format} of shape {shape} is not a PyTorch block layout: "
             "PyTorch stores BSR and BSC with dense block rows (or columns), a "
             "compressed level of blocks, dense blocks in row- or column-major order, "
-            "and a shape that is a multiple of the block size. Convert to one of those "
-            "formats, or to CSR or COO, first",
+            "a shape that is a multiple of the block size, and, when batched, the "
+            "same number of blocks in every batch. Convert to one of those formats, "
+            "or to CSR or COO, first",
             code="torch_block_layout_unrepresentable",
         )
-    torch_layout, (rows, cols), batch_dim, dense_dim, inner = form
-    positions, coordinates = mode_indices[batch_dim + 1]
-    count = int(coordinates.numel())
+    (torch_layout, (rows, cols), batch_dim, _, inner), positions, coordinates, count = (
+        arrays
+    )
     batch_shape = shape[:batch_dim]
     dense_shape = shape[batch_dim + 2 :]
-    batches = math.prod(batch_shape)
-    if batch_dim:
-        if batches and count % batches:
-            raise TensorLayoutError(
-                "PyTorch's batched block layouts store the same number of blocks in "
-                "every batch",
-                code="torch_block_layout_unrepresentable",
-            )
-        per_batch = count // batches if batches else 0
-        local = positions[:-1].reshape(batches, -1)
-        offsets = torch.arange(batches, dtype=local.dtype).unsqueeze(1) * per_batch
-        local = torch.cat(
-            [local - offsets, torch.full((batches, 1), per_batch, dtype=local.dtype)],
-            dim=1,
-        )
-        if bool((local[:, 1:] < local[:, :-1]).any().item()):
-            raise TensorLayoutError(
-                "PyTorch's batched block layouts store the same number of blocks in "
-                "every batch",
-                code="torch_block_layout_unrepresentable",
-            )
-        positions = local.reshape(*batch_shape, -1)
-        coordinates = coordinates.reshape(*batch_shape, per_batch)
-        count = per_batch
     if inner == "row":
         blocks = values.reshape(*batch_shape, count, rows, cols, *dense_shape)
     else:

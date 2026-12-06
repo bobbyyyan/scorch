@@ -34,7 +34,7 @@ def _sparse(shape, density=0.3, dtype=torch.float64, seed=0):
 
 def _dense(tensor):
     if isinstance(tensor, STensor):
-        return tensor.to_torch(in_place=False)
+        return tensor.to_torch(layout=torch.strided)
     if isinstance(tensor, torch.Tensor) and tensor.layout != torch.strided:
         return tensor.to_dense()
     return tensor
@@ -734,3 +734,162 @@ def test_random_maps_store_and_convert(seed):
             ),
             dense @ torch.ones(shape[1], 3).double(),
         )
+
+
+def _shares_values(result, tensor):
+    values = result.values() if result.layout is not torch.strided else result
+    return (
+        values.untyped_storage().data_ptr()
+        == tensor._storage._value.untyped_storage().data_ptr()
+    )
+
+
+def _stored_inside(tensor):
+    """How many stored positions of ``tensor`` lie inside its shape."""
+    storage = tensor._storage
+    count = storage._value.numel()
+    mask = blocked.padding_mask(storage.layout, storage._mode_indices, count)
+    return count if mask is None else count - int(mask.sum())
+
+
+# PyTorch's block layout of each format in BLOCKED_FORMATS, with its block size; every
+# other format comes back from to_torch() dense.
+TORCH_HOLDS = {
+    "bsr 2x3": (torch.sparse_bsr, (2, 3)),
+    "bsr 2x3 column-major": (torch.sparse_bsr, (2, 3)),
+    "bsc 3x2": (torch.sparse_bsc, (3, 2)),
+    "row strips 4x1": (torch.sparse_bsr, (4, 1)),
+    "column strips 1x4": (torch.sparse_bsr, (1, 4)),
+}
+
+
+class TestToTorch:
+    """to_torch() returns PyTorch's BSR or BSC for a blocked format PyTorch can hold and
+    a dense tensor for every other blocked format."""
+
+    @pytest.mark.parametrize("make", ["bsr", "bsc", "bsr_t", "batched", "hybrid"])
+    def test_block_layouts_come_back_as_torchs(self, make):
+        dense = _sparse((4, 6))
+        dense[0, 0] = 1.0
+        source = {
+            "bsr": lambda: dense.to_sparse_bsr((2, 3)),
+            "bsc": lambda: dense.to_sparse_bsc((2, 3)),
+            "bsr_t": lambda: dense.to_sparse_bsc((2, 3)).t(),
+            "batched": lambda: torch.stack([dense, 2 * dense]).to_sparse_bsr((2, 3)),
+            "hybrid": lambda: dense.unsqueeze(-1).to_sparse_bsr((2, 3), dense_dim=1),
+        }[make]()
+        adopted = scorch.from_torch(source)
+        result = adopted.to_torch()
+        assert result.layout is source.layout
+        assert torch.equal(result.to_dense(), source.to_dense())
+        assert _shares_values(result, adopted)
+        assert adopted.format.level_map is not None  # unchanged
+
+    @pytest.mark.parametrize(
+        "shape", SHAPES + [(12, 18)], ids=lambda s: "x".join(map(str, s))
+    )
+    @pytest.mark.parametrize("name", list(BLOCKED_FORMATS))
+    def test_each_blocked_format(self, name, shape):
+        dense = _sparse(shape)
+        tensor = scorch.from_torch(dense).to_sparse(BLOCKED_FORMATS[name])
+        held, (rows, cols) = TORCH_HOLDS.get(name, (None, (1, 1)))
+        divides = shape[0] % rows == 0 and shape[1] % cols == 0
+        expected = held if held is not None and divides else torch.strided
+        result = tensor.to_torch()
+        assert result.layout is expected
+        as_dense = result if expected is torch.strided else result.to_dense()
+        assert torch.equal(as_dense, dense)
+        if expected is not torch.strided:
+            assert _shares_values(result, tensor)
+        assert tensor.format == BLOCKED_FORMATS[name]  # unchanged
+
+    def test_batches_with_different_block_counts_come_back_dense(self):
+        dense = torch.zeros(2, 4, 6, dtype=torch.float64)
+        dense[0, 0, 0] = 1.0
+        dense[1, 0, 0], dense[1, 2, 3], dense[1, 3, 5] = 2.0, 3.0, 4.0
+        tensor = scorch.from_torch(dense).to_sparse(scorch.bsr((2, 3), batch_dim=1))
+        result = tensor.to_torch()
+        assert result.layout is torch.strided
+        assert torch.equal(result, dense)
+
+    @pytest.mark.parametrize(
+        "layout", [torch.sparse_coo, torch.sparse_csr, torch.sparse_csc]
+    )
+    @pytest.mark.parametrize("name", list(BLOCKED_FORMATS))
+    def test_sparse_layouts_hold_the_entries_inside_the_shape(self, name, layout):
+        dense = _sparse((13, 17))
+        tensor = scorch.from_torch(dense).to_sparse(BLOCKED_FORMATS[name])
+        result = tensor.to_torch(layout=layout)
+        assert result.layout is layout
+        assert torch.equal(result.to_dense(), dense)
+        assert result._nnz() == _stored_inside(tensor)
+
+    @pytest.mark.parametrize("layout", [None, torch.strided, torch.sparse_coo])
+    def test_values_gradient(self, layout):
+        dense = _sparse((4, 6))
+        dense[0, 0] = 1.0
+        source = dense.to_sparse_bsr((2, 3))
+        weights = torch.rand(4, 6, dtype=torch.float64)
+
+        def leaf():
+            values = source.values().clone().requires_grad_()
+            tracked = torch.sparse_bsr_tensor(
+                source.crow_indices(), source.col_indices(), values, source.shape
+            )
+            return values, tracked
+
+        values, tracked = leaf()
+        result = scorch.from_torch(tracked).to_torch(layout=layout)
+        full = result if result.layout is torch.strided else result.to_dense()
+        (full * weights).sum().backward()
+        reference_values, reference = leaf()
+        (reference.to_dense() * weights).sum().backward()
+        assert torch.equal(values.grad, reference_values.grad)
+
+    @pytest.mark.parametrize(
+        ("build", "layout"),
+        [
+            (lambda d: scorch.from_torch(d).to_sparse("ds"), torch.sparse_bsr),
+            (
+                lambda d: scorch.from_torch(d).to_sparse(
+                    TensorFormat.blocked("ss", (2, 2))
+                ),
+                torch.sparse_bsr,
+            ),
+            (lambda d: scorch.from_torch(d.to_sparse_bsc((2, 2))), torch.sparse_bsr),
+            (lambda d: scorch.from_torch(d.to_sparse_bsr((2, 2))), torch.sparse_bsc),
+        ],
+        ids=["csr", "dcsr of blocks", "bsc as bsr", "bsr as bsc"],
+    )
+    def test_a_block_layout_other_than_the_formats_is_refused(self, build, layout):
+        tensor = build(_sparse((4, 4)))
+        with pytest.raises(scorch.TensorLayoutError) as error:
+            tensor.to_torch(layout=layout)
+        assert _code(error) == "torch_layout_unsupported"
+
+
+@pytest.mark.parametrize(
+    "tensor_format",
+    [scorch.bsr((2, 2)), scorch.bsc((2, 3)), TensorFormat.blocked("ss", (2, 2))],
+    ids=str,
+)
+def test_a_traced_call_rebuilds_a_blocked_format_object(tensor_format):
+    import torch.fx
+
+    from scorch._core.trace import _folded
+
+    def product(x, y):
+        return scorch.matmul(x, y, format=tensor_format)
+
+    graph = torch.fx.symbolic_trace(product)
+    (call,) = [
+        node
+        for node in graph.graph.nodes
+        if node.op == "call_function" and node.target is scorch.matmul
+    ]
+    assert _folded(call.kwargs["format"]) == tensor_format
+    a, b = _sparse((4, 6), seed=1), _sparse((6, 6), seed=2)
+    for module in (graph, pickle.loads(pickle.dumps(graph))):
+        result = module(scorch.from_torch(a.to_sparse_csr()), scorch.from_torch(b))
+        assert result.format == tensor_format
+        assert torch.allclose(_dense(result), a @ b)

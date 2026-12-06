@@ -601,6 +601,7 @@ TORCH_ADOPTED_LAYOUTS = (
 # CSC tensor stores as they are: a dense level over a compressed one, in mode order
 # (0, 1) for CSR and (1, 0) for CSC.
 _TORCH_EXIT_SPARSE_LAYOUTS = (torch.sparse_coo, torch.sparse_csr, torch.sparse_csc)
+_TORCH_BLOCK_LAYOUTS = (torch.sparse_bsr, torch.sparse_bsc)
 _CSR_LEVELS = (LevelType.DENSE, LevelType.COMPRESSED)
 _TORCH_COMPRESSED_LAYOUT: Dict[Tuple[int, ...], torch.layout] = {
     (0, 1): torch.sparse_csr,
@@ -3188,11 +3189,19 @@ class STensor:
           (``"o,o"``) and the formats torch has no layout for, such as DCSR
           (``"s,s"``), CSF (``"s,s,s"``) and any format in a permuted mode order. COO
           holds a tensor of any rank exactly, so the result stays sparse. Every stored
-          entry becomes one COO entry, explicitly stored zeros included.
+          entry becomes one COO entry, explicitly stored zeros included;
+        - a blocked format (a format with a level map) that is one of PyTorch's block
+          layouts for the shape (:func:`scorch.bsr`, :func:`scorch.bsc`, with their
+          batch and dense dimensions) -> ``torch.sparse_bsr`` or ``torch.sparse_bsc``;
+          a batched one only when every batch stores the same number of blocks, as
+          PyTorch's batched layouts require;
+        - every other blocked format -> a strided tensor, since PyTorch has no layout
+          that holds it.
 
         The result is in the logical axis order: a permuted ``mode_order`` is undone.
-        The values are cast to the logical :attr:`dtype`. A dense, CSR or CSC result,
-        and the values of a COO result, share memory with this tensor's storage, as
+        The values are cast to the logical :attr:`dtype`. A dense, CSR, CSC, BSR or BSC
+        result, and the values of a COO result, share memory with this tensor's
+        storage, as
         :meth:`from_torch` shares a torch tensor's arrays in the other direction.
         Writing into the result therefore writes into this tensor. When the values
         require grad, the result is built from the tensor autograd tracks for them, so
@@ -3212,7 +3221,9 @@ class STensor:
             densifies (with a generated kernel for a sparse format), and
             ``torch.sparse_coo``, ``torch.sparse_csr`` or ``torch.sparse_csc`` (the
             last two for matrices only) hold every stored entry, a dense format's
-            zeros included. Other layouts are refused with
+            zeros included (a blocked format's padding past the shape is not an
+            entry). ``torch.sparse_bsr`` and ``torch.sparse_bsc`` are returned only by
+            the blocked format that stores them. Other layouts are refused with
             ``torch_layout_unsupported``.
 
         Returns
@@ -3244,10 +3255,16 @@ class STensor:
             )
         if layout is torch.strided:
             return self._to_torch_strided(in_place)
+        if layout is natural and layout in _TORCH_BLOCK_LAYOUTS:
+            return _blocked.to_torch_block(
+                self.layout, self._storage._mode_indices, self._torch_values()
+            )
         if layout not in _TORCH_EXIT_SPARSE_LAYOUTS:
             raise TensorLayoutError(
-                f"to_torch(): layout {layout} is not supported; Scorch has no blocked "
-                "levels to return it from",
+                f"to_torch(): layout {layout} is not supported for format "
+                f"{self.format}: torch.sparse_bsr and torch.sparse_bsc are returned "
+                "only for a blocked format that is PyTorch's block layout (convert "
+                "with to_sparse(scorch.bsr(blocksize)) or scorch.bsc first)",
                 code="torch_layout_unsupported",
             )
         if layout is not torch.sparse_coo and self.dim() != 2:
@@ -3273,7 +3290,13 @@ class STensor:
         """The torch layout that stores what this tensor's format stores (see
         :meth:`to_torch`)."""
 
-        levels = self.format.level_types
+        tensor_format = self.format
+        levels = tensor_format.level_types
+        if tensor_format._level_map is not None:
+            # A blocked format: PyTorch's BSR or BSC when PyTorch can hold the storage,
+            # otherwise a dense tensor.
+            held = _blocked.torch_block_layout(self.layout, self._storage._mode_indices)
+            return torch.strided if held is None else held
         if all(level is LevelType.DENSE for level in levels):
             return torch.strided
         if levels == _CSR_LEVELS:
@@ -3362,6 +3385,20 @@ class STensor:
 
         values = self._torch_values()
         count = values.numel()
+        if self.format._level_map is not None:
+            # A blocked format: each stored entry's coordinates in the tensor's own
+            # dimensions; the padding past the shape (zeros) is not an entry.
+            coordinates, inside = _blocked.stored_entries(
+                self.layout, self._storage._mode_indices, count
+            )
+            if inside is not None:
+                coordinates, values = coordinates[inside], values[inside]
+            return torch.sparse_coo_tensor(
+                coordinates.t(),
+                values,
+                tuple(self.logical_shape),
+                check_invariants=False,
+            ).coalesce()
         per_level = stored_coordinates(self.layout, self._storage._mode_indices, count)
         order = list(self.mode_order)
         logical: List[torch.Tensor] = list(per_level)
