@@ -89,6 +89,7 @@ from . import result_bound
 # Autograd for the stored values. It imports storage, layout and exceptions only, so
 # there is no cycle.
 from . import stensor_grad as _grad
+from . import blocked as _blocked
 from .stensor_grad import AUTOGRAD_VALUES as _AUTOGRAD_VALUES
 from .result_bound import EntryBound, entry_bound
 from .utils import (
@@ -581,17 +582,19 @@ except Exception:
     _NATIVE_SCREEN_LEX = None
 
 
-# The torch layouts from_torch adopts. The block layouts, BSR and BSC, are refused by
-# code: they need blocked levels TensorFormat does not have. A module-level tuple in
-# this order, so a dense, COO or CSR tensor matches at the position it did in the tuple
-# this replaces, which from_torch built on every call. ops.matmul hands torch every pair
-# of torch tensors with no COO or CSR operand (its tier 1), so of matmul's torch pairs
-# only those with a COO or CSR operand reach from_torch.
+# The torch layouts from_torch adopts. A module-level tuple in this order, so a dense,
+# COO or CSR tensor matches at the position it did in the tuple this replaces, which
+# from_torch built on every call. ops.matmul hands torch every pair of torch tensors with
+# no COO or CSR operand (its tier 1), so of matmul's torch pairs only those with a COO or
+# CSR operand reach from_torch. The block layouts are stored in blocked formats
+# (``blocked.torch_block_parts``).
 TORCH_ADOPTED_LAYOUTS = (
     torch.strided,
     torch.sparse_coo,
     torch.sparse_csr,
     torch.sparse_csc,
+    torch.sparse_bsr,
+    torch.sparse_bsc,
 )
 
 # The sparse torch layouts to_torch returns, and the format whose arrays a torch CSR or
@@ -606,8 +609,8 @@ _TORCH_COMPRESSED_LAYOUT: Dict[Tuple[int, ...], torch.layout] = {
 
 
 def _torch_index_members(tensor: torch.Tensor) -> Tuple[torch.Tensor, ...]:
-    """A torch sparse tensor's index arrays as every cache must key them: (crow, col) for CSR,
-    (ccol, row) for CSC, (indices,) for COO.
+    """A torch sparse tensor's index arrays as every cache must key them: (crow, col) for CSR
+    and BSR, (ccol, row) for CSC and BSC, (indices,) for COO.
 
     Not ``crow_indices()``/``col_indices()``/``indices()``: torch gives those aliases the sparse
     tensor's own version counter, so caches keyed on them never saw a write through the caller's
@@ -619,9 +622,9 @@ def _torch_index_members(tensor: torch.Tensor) -> Tuple[torch.Tensor, ...]:
     """
     if _NATIVE_INDEX_MEMBERS is not None:
         return tuple(_NATIVE_INDEX_MEMBERS(tensor))
-    if tensor.layout == torch.sparse_csr:
+    if tensor.layout in (torch.sparse_csr, torch.sparse_bsr):
         return tensor.crow_indices(), tensor.col_indices()
-    if tensor.layout == torch.sparse_csc:
+    if tensor.layout in (torch.sparse_csc, torch.sparse_bsc):
         return tensor.ccol_indices(), tensor.row_indices()
     return (tensor.indices(),)
 
@@ -800,6 +803,47 @@ def _csc_from_torch(
         adopt=True,  # shared with `tensor`, as torch shares them
     )
     return _linked(built, csc_values, csc_indices)
+
+
+def _blocked_request_of(fmt: Any) -> Optional[TensorFormat]:
+    """The format ``fmt`` names when it is a blocked one, else ``None``. A format that
+    cannot be read is ``None`` here: the conversion that reads it refuses it with its
+    own code, as it did before blocked formats."""
+
+    if fmt is None:
+        return None
+    try:
+        requested = owned_format(parse_format(fmt))
+    except Exception:
+        return None
+    return requested if requested.is_blocked else None
+
+
+def _block_from_torch(
+    tensor: torch.Tensor, name: Optional[str], natural_order: bool, identity: bool
+) -> "STensor":
+    """A torch BSR or BSC tensor as a blocked STensor, its arrays adopted
+    (``from_torch``; ``blocked.torch_block_parts`` gives the format). The order of the
+    levels is the format's, so the only mode order taken is the identity, as for CSR."""
+
+    if not (natural_order or identity):
+        raise TensorStorageError(
+            f"{tensor.layout} tensors only support the identity mode_order: the order "
+            "of their levels is part of the format. Permute the result instead",
+            code="blocked_mode_order_unsupported",
+        )
+    tensor_format, mode_indices, values = _blocked.torch_block_parts(
+        tensor, _torch_index_members
+    )
+    built = STensor._from_parts(
+        name,
+        tuple(tensor.shape),
+        tensor_format,
+        mode_indices,
+        values,
+        adopt=True,  # shared with `tensor`, as torch shares them
+    )
+    return _linked(built, values, mode_indices)
 
 
 def _dense_from_torch(
@@ -2828,14 +2872,17 @@ class STensor:
         - ``torch.sparse_csc`` (2-D): format ``"d,s"`` in mode order ``[1, 0]``, that
           is, the CSC arrays read as the CSR arrays of the transpose, shared without a
           copy. An explicit ``mode_order=[0, 1]`` converts it to CSR (a copy).
-
-        The block layouts ``torch.sparse_bsr`` and ``torch.sparse_bsc`` raise
-        ``TensorStorageError`` (code ``torch_layout_unsupported``).
+        - ``torch.sparse_bsr`` and ``torch.sparse_bsc``, with any batch and dense
+          dimensions: a blocked format whose compressed level holds torch's row (or
+          column) offsets and block indices, followed by dense levels inside each
+          block, in the order of the values in memory (row-major, or column-major for a
+          view made by ``t()``). The arrays are shared; a batched tensor's offsets are
+          rebuilt to run over every batch. Only the identity ``mode_order`` is taken.
 
         Parameters
         ----------
         tensor : torch.Tensor
-            The source tensor: dense, COO, CSR or CSC.
+            The source tensor: dense, COO, CSR, CSC, BSR or BSC.
         name : str, optional
             Name of the tensor. Defaults to ``"tensor"``.
         mode_order : list of int, optional
@@ -2925,6 +2972,10 @@ class STensor:
         mode_order = list(mode_order)
         if layout == torch.sparse_csc:
             return _csc_from_torch(tensor, name, mode_order, natural_order)
+        if layout == torch.sparse_bsr or layout == torch.sparse_bsc:
+            return _block_from_torch(
+                tensor, name, natural_order, mode_order == identity_order
+            )
         if layout == torch.sparse_csr and mode_order != identity_order:
             raise TensorLayoutError(
                 "CSR tensors only support the identity mode_order; convert to COO "
@@ -3256,6 +3307,25 @@ class STensor:
                     "_deferred_options": _deferred_options,
                 },
             )
+        requested_dense = _blocked_request_of(fmt)
+        if self.format.is_blocked or requested_dense is not None:
+            # A blocked source or target: read through the level map. The target's
+            # levels must all be dense; a blocked one stores its blocks in level order.
+            if requested_dense is None:
+                requested_dense = (
+                    TensorFormat(["d"] * len(self.shape))
+                    if fmt is None
+                    else owned_format(parse_format(fmt))
+                )
+            if any(kind != LevelType.DENSE for kind in requested_dense.level_types):
+                raise TensorFormatError(
+                    f"to_dense needs a format whose levels are all dense, not "
+                    f"{requested_dense}",
+                    code="to_dense_format_not_dense",
+                )
+            return self._converted_to(
+                requested_dense, None, keep_zeros=True, in_place=in_place
+            )
         # If self is already dense at every level, return self
         if self.format.is_dense():
             if in_place:
@@ -3395,6 +3465,95 @@ class STensor:
 
         return new_tensor
 
+    def _converted_to(
+        self,
+        target_format: TensorFormat,
+        mode_order: Optional[Sequence[int]],
+        *,
+        keep_zeros: bool,
+        in_place: bool = False,
+    ) -> STensor:
+        """This tensor in ``target_format`` (and ``mode_order``, for an unblocked
+        target), by the reference conversion over stored coordinates
+        (``blocked.converted_storage``); every conversion that involves a blocked
+        format comes here. ``keep_zeros`` keeps explicitly stored zeros as entries.
+        The values keep their history (``stensor_grad.converted``)."""
+
+        if _AUTOGRAD_VALUES in self.__dict__:
+            return _grad.converted(
+                self,
+                STensor._converted_to,
+                (target_format, mode_order),
+                {"keep_zeros": keep_zeros, "in_place": in_place},
+            )
+        storage = self._storage
+        layout = storage.layout
+        target = TensorLayout.from_logical_shape(
+            layout.logical_shape, target_format, mode_order, layout.index_dtype
+        )
+        arrays, values = _blocked.converted_storage(
+            layout, storage._mode_indices, storage._value, target, keep_zeros=keep_zeros
+        )
+        converted = STensor._from_parts(
+            self.name,
+            target.physical_shape,
+            target.format,
+            [list(level) for level in arrays],
+            values,
+            mode_order=target.permutation,
+            index_dtype=target.index_dtype,
+            adopt=True,  # new arrays, made for this tensor
+        )
+        if in_place:
+            self._set_state(converted.metadata, converted.storage)
+            return self
+        return converted
+
+    def to_sparse_bsr(
+        self, blocksize: Sequence[int], dense_dim: Optional[int] = None
+    ) -> STensor:
+        """A new tensor in PyTorch's BSR layout with blocks of ``blocksize``.
+
+        As ``torch.Tensor.to_sparse_bsr``: the last ``dense_dim`` dimensions are dense
+        and the dimensions before the two sparse ones are batch dimensions. Every block
+        that holds a nonzero is stored, zeros included. Unlike PyTorch, a shape that is
+        not a multiple of the block size is taken: the last blocks are padded with
+        zeros, which are not entries. Out of place, as PyTorch's method is.
+
+        Examples
+        --------
+        >>> import torch
+        >>> import scorch
+        >>> a = scorch.from_torch(torch.eye(4))
+        >>> print(a.to_sparse_bsr((2, 2)).format)
+        (d0, d1) -> (d0 // 2 : d, d1 // 2 : s, d0 % 2 : d, d1 % 2 : d)
+        """
+        return self._to_torch_block_format(torch.sparse_bsr, blocksize, dense_dim)
+
+    def to_sparse_bsc(
+        self, blocksize: Sequence[int], dense_dim: Optional[int] = None
+    ) -> STensor:
+        """A new tensor in PyTorch's BSC layout with blocks of ``blocksize``: the block
+        columns outermost, then the block rows of each, then each block row-major. See
+        :meth:`to_sparse_bsr`."""
+        return self._to_torch_block_format(torch.sparse_bsc, blocksize, dense_dim)
+
+    def _to_torch_block_format(
+        self, layout: torch.layout, blocksize: Sequence[int], dense_dim: Optional[int]
+    ) -> STensor:
+        dense = 0 if dense_dim is None else int(dense_dim)
+        batch = len(self.shape) - 2 - dense
+        if dense < 0 or batch < 0:
+            raise TensorLayoutError(
+                f"a tensor of rank {len(self.shape)} has no two sparse dimensions "
+                f"before {dense} dense ones",
+                code="block_dimensions_invalid",
+            )
+        target = _blocked.torch_block_format(
+            layout, blocksize, batch_dim=batch, dense_dim=dense
+        )
+        return self._converted_to(target, None, keep_zeros=False)
+
     def to_sparse(
         self,
         fmt: Optional[Union[TensorFormat, str, List[str]]] = None,
@@ -3451,6 +3610,25 @@ class STensor:
                     "_compilation_context": _compilation_context,
                     "_deferred_options": _deferred_options,
                 },
+            )
+        requested_sparse = _blocked_request_of(fmt)
+        if self.format.is_blocked or requested_sparse is not None:
+            # A blocked source or target: the stored nonzeros, read through the
+            # level maps. A blocked target stores every block that holds one.
+            if requested_sparse is None:
+                requested_sparse = (
+                    TensorFormat(["s"] * len(self.shape))
+                    if fmt is None
+                    else owned_format(parse_format(fmt))
+                )
+            if LevelType.SINGLETON in requested_sparse.level_types:
+                raise TensorStorageError(
+                    "to_sparse does not support singleton levels; "
+                    "'singleton' requests no supported sparse materialization",
+                    code="singleton_level_unsupported",
+                )
+            return self._converted_to(
+                requested_sparse, None, keep_zeros=False, in_place=True
             )
         if len(self.shape) == 1:
             parsed_rank_one_format = None if fmt is None else parse_format(fmt)
@@ -3920,6 +4098,14 @@ class STensor:
                 f"mode_order must be a permutation of range({dim})",
                 code="mode_order_not_permutation",
             )
+        if self.format.is_blocked:
+            # The order of the blocks: the outermost digit of each dimension, at the
+            # levels that hold them, follows ``mode_order``; the levels inside a block
+            # and every level type stay where they are. BSR becomes BSC.
+            reordered = _blocked.with_block_order(self.format, mode_order)
+            if reordered == self.format:
+                return self
+            return self._converted_to(reordered, None, keep_zeros=True, in_place=True)
 
         old_mode_order = (
             self.storage.index.mode_order[:]

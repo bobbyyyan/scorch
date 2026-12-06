@@ -1,0 +1,514 @@
+"""Blocked formats: level maps, storage, PyTorch's BSR and BSC, conversions, operations.
+
+A blocked format stores each digit of a dimension's coordinate (``x // s % b``) at one
+level of an ordinary level format; BSR is ``(i, j) -> (i // r : d, j // c : s, i % r :
+d, j % c : d)``. These tests check the format value itself, the storage it describes
+(padding of ragged shapes included), adoption of PyTorch's block tensors without copies,
+conversions between every pair of blocked and unblocked layouts against a dense
+reference, and the operations that compute through a blocked tensor's unblocked
+counterpart, gradients included.
+"""
+
+import pickle
+
+import pytest
+import torch
+
+import scorch
+from scorch import LevelMap, TensorFormat
+from scorch._core import blocked
+from scorch._core.layout import TensorLayout
+from scorch._core.stensor import STensor
+
+
+def _code(error):
+    return getattr(error.value, "code", None)
+
+
+def _sparse(shape, density=0.3, dtype=torch.float64, seed=0):
+    generator = torch.Generator().manual_seed(seed)
+    mask = torch.rand(shape, generator=generator) < density
+    values = torch.randn(shape, generator=generator, dtype=torch.float64)
+    return (mask * values).to(dtype)
+
+
+def _dense(tensor):
+    if isinstance(tensor, STensor):
+        return tensor.to_torch(in_place=False)
+    if isinstance(tensor, torch.Tensor) and tensor.layout != torch.strided:
+        return tensor.to_dense()
+    return tensor
+
+
+def _padding_is_zero(tensor):
+    storage = tensor._storage
+    mask = blocked.padding_mask(
+        storage.layout, storage._mode_indices, storage._value.numel()
+    )
+    return mask is None or bool((storage._value[mask] == 0).all())
+
+
+# --------------------------------------------------------------------- level maps
+class TestLevelMap:
+    def test_bsr_digits_and_extents(self):
+        level_map = LevelMap.blocked((2, 3))
+        assert level_map.digits == ((0, 2, 0), (1, 3, 0), (0, 1, 2), (1, 1, 3))
+        assert level_map.level_extents((4, 6)) == (2, 2, 2, 3)
+        assert level_map.level_extents((5, 7)) == (3, 3, 2, 3)
+        assert level_map.has_padding((5, 7)) and not level_map.has_padding((4, 6))
+        assert level_map.block_shape() == (2, 3)
+        assert level_map.is_blocked and not level_map.is_identity
+
+    def test_coordinates_round_trip(self):
+        level_map = LevelMap(
+            2, [(0, 8, 0), (1, 8, 0), (0, 2, 4), (1, 2, 4), (0, 1, 2), (1, 1, 2)]
+        )
+        points = torch.cartesian_prod(torch.arange(20), torch.arange(17))
+        levels = level_map.level_coordinates(points)
+        assert torch.equal(level_map.dimension_coordinates(levels), points)
+
+    def test_unit_blocks_are_dropped(self):
+        assert not LevelMap.blocked((1, 1)).is_blocked
+        assert LevelMap.blocked((1, 4)).digits == ((0, 1, 0), (1, 4, 0), (1, 1, 4))
+
+    @pytest.mark.parametrize(
+        "digits, code",
+        [
+            ([(0, 2, 0), (1, 1, 0)], "level_map_digits_not_a_split"),
+            ([(0, 2, 0), (0, 1, 4), (1, 1, 0)], "level_map_digits_not_a_split"),
+            ([(0, 1, 0)], "level_map_dimension_missing"),
+            ([(0, 1, 0), (2, 1, 0)], "level_map_dimension_out_of_range"),
+            ([(0, 1, 0), (0, 1, 0), (1, 1, 0)], "level_map_digit_repeated"),
+            ([(0, 0, 0), (1, 1, 0)], "level_map_divisor_invalid"),
+            ([(0, 2, 0), (0, 1, 1), (1, 1, 0)], "level_map_extent_one"),
+            ([(0, 2, 2), (0, 1, 2), (1, 1, 0)], "level_map_digits_not_a_split"),
+        ],
+    )
+    def test_invalid_maps_are_refused(self, digits, code):
+        with pytest.raises(scorch.TensorFormatError) as error:
+            LevelMap(2, digits)
+        assert _code(error) == code
+
+    def test_permute_dimensions(self):
+        level_map = LevelMap.blocked((2, 3)).permute_dimensions([1, 0])
+        assert level_map.digits == ((1, 2, 0), (0, 3, 0), (1, 1, 2), (0, 1, 3))
+
+    def test_pickle_and_dict(self):
+        level_map = LevelMap.blocked((4, 2), inner_order=[1, 0])
+        assert pickle.loads(pickle.dumps(level_map)) == level_map
+        assert LevelMap.from_dict(level_map.to_dict()) == level_map
+
+
+# ------------------------------------------------------------------------ formats
+class TestBlockedFormat:
+    def test_three_spellings_are_one_format(self):
+        text = TensorFormat(
+            "(i, j) -> (i // 4 : dense, j // 4 : compressed, i % 4 : dense, j % 4 : dense)"
+        )
+        mlir = TensorFormat(
+            "(i, j) -> (i floordiv 4 : dense, j floordiv 4 : compressed, "
+            "i mod 4 : dense, j mod 4 : dense)"
+        )
+        assert text == mlir == TensorFormat.blocked("ds", (4, 4)) == scorch.bsr((4, 4))
+        assert hash(text) == hash(scorch.bsr((4, 4)))
+        assert TensorFormat(str(text)) == text
+
+    def test_order_counts(self):
+        tensor_format = scorch.bsr((2, 2))
+        assert tensor_format.get_order() == 4
+        assert tensor_format.dimension_count == 2
+        assert tensor_format.is_blocked
+        assert not TensorFormat.blocked("dd", (2, 2)).is_dense()
+
+    def test_unit_blocks_and_identity_maps_are_letters(self):
+        assert TensorFormat.blocked("ds", (1, 1)) == TensorFormat("ds")
+        assert TensorFormat("(i, j) -> (i : d, j : s)") == TensorFormat("ds")
+        assert TensorFormat("ds").to_dict() == {
+            "levels": [
+                {"type": "dense", "bit_width": None},
+                {"type": "compressed", "bit_width": None},
+            ],
+            "fill_value": 0.0,
+        }
+
+    def test_serialization(self):
+        tensor_format = TensorFormat.blocked("ss", (2, 8), inner="column")
+        assert pickle.loads(pickle.dumps(tensor_format)) == tensor_format
+        assert TensorFormat.from_dict(tensor_format.to_dict()) == tensor_format
+
+    def test_bsc_and_column_major(self):
+        assert str(scorch.bsc((2, 3))) == (
+            "(d0, d1) -> (d1 // 3 : d, d0 // 2 : s, d0 % 2 : d, d1 % 3 : d)"
+        )
+        column = TensorFormat.blocked("ds", (2, 3), inner="column")
+        assert column.level_map.digits[2:] == ((1, 1, 3), (0, 1, 2))
+
+    @pytest.mark.parametrize(
+        "text, code",
+        [
+            ("(i, j) -> (i // 2 : d, j : s)", "level_map_digits_not_a_split"),
+            ("(i, j) -> (i : d, k : s)", "level_map_dimension_unknown"),
+            ("(i, j) -> (i // 1 : d, j : s)", "level_map_divisor_invalid"),
+            ("(i, j) -> (i : d, j * 2 : s)", "level_map_syntax_invalid"),
+            ("(i, j) -> (i : d, j)", "level_map_syntax_invalid"),
+            ("(i, j) -> (i : q, j : s)", "level_format_unknown"),
+        ],
+    )
+    def test_invalid_text(self, text, code):
+        with pytest.raises(scorch.TensorFormatError) as error:
+            TensorFormat(text)
+        assert _code(error) == code
+
+
+# ------------------------------------------------------------------------ layouts
+class TestBlockedLayout:
+    def test_level_extents(self):
+        layout = TensorLayout.from_logical_shape((5, 7), scorch.bsr((2, 3)))
+        assert layout.level_extents == (3, 3, 2, 3)
+        assert layout.physical_shape == (5, 7) and layout.permutation == (0, 1)
+
+    def test_permutation_map_is_letters_and_mode_order(self):
+        layout = TensorLayout.from_logical_shape((3, 4), "(i, j) -> (j : d, i : s)")
+        assert layout.format == TensorFormat("ds") and layout.permutation == (1, 0)
+
+    def test_mode_order_of_blocked_layout_is_refused(self):
+        with pytest.raises(scorch.TensorLayoutError) as error:
+            TensorLayout.from_logical_shape((4, 4), scorch.bsr((2, 2)), [1, 0])
+        assert _code(error) == "blocked_layout_mode_order_not_identity"
+
+    def test_coordinate_level_below_dense_is_refused(self):
+        tiles_of_coo = "(i, j) -> (i // 2 : d, j // 2 : d, i % 2 : o, j % 2 : o)"
+        with pytest.raises(scorch.TensorLayoutError) as error:
+            TensorLayout.from_logical_shape((4, 4), tiles_of_coo)
+        assert _code(error) == "blocked_coordinate_level_not_leading"
+
+
+# ------------------------------------------------------------------------ storage
+class TestBlockedStorage:
+    def test_padding_must_be_zero(self):
+        positions = torch.tensor([0, 0, 0, 1])
+        coordinates = torch.tensor([2])
+        values = torch.zeros(6)
+        values[0] = 9.0
+        built = STensor._from_parts(
+            "B",
+            (5, 7),
+            scorch.bsr((2, 3)),
+            [[], [positions, coordinates], [], []],
+            values,
+        )
+        assert _dense(built)[4, 6] == 9.0
+        values[5] = 1.0  # row 5, column 8: past the shape
+        with pytest.raises(scorch.TensorStorageError) as error:
+            STensor._from_parts(
+                "B",
+                (5, 7),
+                scorch.bsr((2, 3)),
+                [[], [positions, coordinates], [], []],
+                values,
+            )
+        assert _code(error) == "blocked_padding_nonzero"
+
+    def test_coo_of_blocks_run_must_ascend(self):
+        coo_of_blocks = TensorFormat.blocked("oo", (2, 2))
+        rows, cols = torch.tensor([1, 0]), torch.tensor([0, 1])
+        with pytest.raises(scorch.TensorIndexError) as error:
+            STensor._from_parts(
+                "B", (4, 4), coo_of_blocks, [[rows], [cols], [], []], torch.ones(8)
+            )
+        assert _code(error) == "coo_coordinates_unordered"
+
+
+# ------------------------------------------------------------------------ PyTorch
+class TestFromTorch:
+    def test_bsr_is_adopted_without_copies(self):
+        source = _sparse((6, 9)).to_sparse_bsr((2, 3))
+        adopted = scorch.from_torch(source)
+        assert adopted.format == scorch.bsr((2, 3))
+        positions, coordinates = adopted._storage._mode_indices[1]
+        assert positions.data_ptr() == source.crow_indices().data_ptr()
+        assert coordinates.data_ptr() == source.col_indices().data_ptr()
+        assert adopted._storage._value.data_ptr() == source.values().data_ptr()
+        assert torch.equal(_dense(adopted), source.to_dense())
+
+    def test_bsc(self):
+        source = _sparse((6, 9)).to_sparse_bsc((2, 3))
+        adopted = scorch.from_torch(source)
+        assert adopted.format == scorch.bsc((2, 3))
+        assert torch.equal(_dense(adopted), source.to_dense())
+
+    @pytest.mark.parametrize("layout", ["bsr", "bsc"])
+    def test_transposed_views_read_column_major_blocks(self, layout):
+        dense = _sparse((6, 8))
+        if layout == "bsr":
+            view = dense.to_sparse_bsc((2, 4)).t()
+        else:
+            view = dense.to_sparse_bsr((2, 4)).t()
+        adopted = scorch.from_torch(view)
+        assert adopted.format.level_map.digits[-1][2] != 0
+        assert adopted._storage._value.data_ptr() == view.values().data_ptr()
+        assert torch.equal(_dense(adopted), dense.t())
+
+    def test_batched_and_hybrid(self):
+        # PyTorch stores the same number of blocks in every batch: one pattern, two sets
+        # of values.
+        first = _sparse((4, 6), seed=1)
+        batch = torch.stack([first, 2 * first])
+        source = batch.to_sparse_bsr((2, 3))
+        adopted = scorch.from_torch(source)
+        assert adopted.shape == (2, 4, 6)
+        assert torch.equal(_dense(adopted), batch)
+        hybrid = torch.zeros(4, 6, 3, dtype=torch.float64)
+        hybrid[0, 0] = torch.tensor([1.0, 2.0, 3.0])
+        hybrid[3, 5] = torch.tensor([4.0, 5.0, 6.0])
+        adopted = scorch.from_torch(hybrid.to_sparse_bsr((2, 3), dense_dim=1))
+        assert torch.equal(_dense(adopted), hybrid)
+
+    def test_mode_order_is_refused(self):
+        with pytest.raises(scorch.TensorStorageError) as error:
+            scorch.from_torch(_sparse((4, 4)).to_sparse_bsr((2, 2)), mode_order=[1, 0])
+        assert _code(error) == "blocked_mode_order_unsupported"
+
+    @pytest.mark.parametrize("make", ["bsr", "bsc", "bsr_t", "batched", "hybrid"])
+    def test_export_round_trip(self, make):
+        dense = _sparse((4, 6))
+        dense[0, 0] = 1.0
+        source = {
+            "bsr": lambda: dense.to_sparse_bsr((2, 3)),
+            "bsc": lambda: dense.to_sparse_bsc((2, 3)),
+            "bsr_t": lambda: dense.to_sparse_bsc((2, 3)).t(),
+            "batched": lambda: torch.stack([dense, 2 * dense]).to_sparse_bsr((2, 3)),
+            "hybrid": lambda: dense.unsqueeze(-1).to_sparse_bsr((2, 3), dense_dim=1),
+        }[make]()
+        adopted = scorch.from_torch(source)
+        storage = adopted._storage
+        exported = blocked.to_torch_block(
+            storage.layout, storage._mode_indices, storage._value
+        )
+        assert exported.layout == source.layout
+        assert torch.equal(exported.to_dense(), source.to_dense())
+
+    def test_unrepresentable_export_is_refused(self):
+        dcsr_blocks = scorch.from_torch(_sparse((4, 4))).to_sparse(
+            TensorFormat.blocked("ss", (2, 2))
+        )
+        storage = dcsr_blocks._storage
+        with pytest.raises(scorch.TensorLayoutError) as error:
+            blocked.to_torch_block(
+                storage.layout, storage._mode_indices, storage._value
+            )
+        assert _code(error) == "torch_block_layout_unrepresentable"
+
+
+# -------------------------------------------------------------------- conversions
+BLOCKED_FORMATS = {
+    "bsr 2x3": scorch.bsr((2, 3)),
+    "bsr 2x3 column-major": scorch.bsr((2, 3), inner="column"),
+    "bsc 3x2": scorch.bsc((3, 2)),
+    "doubly compressed 2x2": TensorFormat.blocked("ss", (2, 2)),
+    "coo of blocks 2x4": TensorFormat.blocked("oo", (2, 4)),
+    "row strips 4x1": TensorFormat.blocked("ds", (4, 1)),
+    "column strips 1x4": TensorFormat("(i, j) -> (i : d, j // 4 : s, j % 4 : d)"),
+    "tiles of csr 4x4": TensorFormat(
+        "(i, j) -> (i // 4 : d, j // 4 : d, i % 4 : d, j % 4 : s)"
+    ),
+    "nested 8x8 of 2x2": TensorFormat(
+        "(i, j) -> (i // 8 : d, j // 8 : s, i // 2 % 4 : d, j // 2 % 4 : s, "
+        "i % 2 : d, j % 2 : d)"
+    ),
+}
+SHAPES = [(12, 16), (13, 17), (1, 5), (0, 4)]
+
+
+class TestConversions:
+    @pytest.mark.parametrize("shape", SHAPES, ids=lambda s: "x".join(map(str, s)))
+    @pytest.mark.parametrize("name", list(BLOCKED_FORMATS))
+    def test_dense_to_blocked_and_back(self, name, shape):
+        dense = _sparse(shape)
+        converted = scorch.from_torch(dense).to_sparse(BLOCKED_FORMATS[name])
+        assert converted.format == BLOCKED_FORMATS[name]
+        assert torch.equal(_dense(converted), dense)
+        assert _padding_is_zero(converted)
+        assert torch.equal(_dense(converted.to_dense()), dense)
+
+    @pytest.mark.parametrize("target", ["ds", "ss", "oo", "dd"])
+    @pytest.mark.parametrize("name", list(BLOCKED_FORMATS))
+    def test_blocked_to_unblocked(self, name, target):
+        dense = _sparse((13, 17))
+        tensor = scorch.from_torch(dense).to_sparse(BLOCKED_FORMATS[name])
+        if target == "dd":
+            tensor = tensor.to_dense("dd")
+        else:
+            tensor.to_sparse(target)
+            assert bool((tensor.values != 0).all())  # to_sparse drops zeros
+        assert tensor.format == TensorFormat(target)
+        assert torch.equal(_dense(tensor), dense)
+
+    @pytest.mark.parametrize("source", list(BLOCKED_FORMATS))
+    @pytest.mark.parametrize("target", list(BLOCKED_FORMATS))
+    def test_blocked_to_blocked(self, source, target):
+        dense = _sparse((13, 17), seed=3)
+        tensor = scorch.from_torch(dense).to_sparse(BLOCKED_FORMATS[source])
+        tensor.to_sparse(BLOCKED_FORMATS[target])
+        assert tensor.format == BLOCKED_FORMATS[target]
+        assert torch.equal(_dense(tensor), dense)
+
+    def test_order_three(self):
+        dense = _sparse((9, 8, 10), density=0.05)
+        blocked_csf = TensorFormat.blocked("sss", (4, 4, 4))
+        tensor = scorch.from_torch(dense).to_sparse(blocked_csf)
+        assert tensor.format == blocked_csf
+        assert torch.equal(_dense(tensor), dense)
+
+    def test_torch_method_names(self):
+        dense = _sparse((6, 9))
+        tensor = scorch.from_torch(dense)
+        bsr = tensor.to_sparse_bsr((2, 3))
+        bsc = tensor.to_sparse_bsc((2, 3))
+        assert bsr.format == scorch.bsr((2, 3)) and bsc.format == scorch.bsc((2, 3))
+        assert torch.equal(_dense(bsr), dense) and torch.equal(_dense(bsc), dense)
+        assert tensor.format == TensorFormat("dd")  # out of place, as in PyTorch
+        reference = dense.to_sparse_bsr((2, 3))
+        assert torch.equal(
+            bsr._storage._mode_indices[1][1].long(), reference.col_indices()
+        )
+
+    @pytest.mark.parametrize(
+        "dtype", [torch.float32, torch.float64, torch.complex64, torch.float16]
+    )
+    def test_value_dtypes(self, dtype):
+        dense = _sparse((6, 9), dtype=dtype)
+        tensor = scorch.from_torch(dense).to_sparse_bsr((2, 3))
+        assert tensor.dtype == dtype
+        assert torch.equal(_dense(tensor), dense)
+
+    def test_change_mode_order_reorders_blocks(self):
+        dense = _sparse((6, 9))
+        tensor = scorch.from_torch(dense).to_sparse_bsr((2, 3))
+        tensor.change_mode_order([1, 0])
+        assert tensor.format == scorch.bsc((2, 3))
+        assert torch.equal(_dense(tensor), dense)
+
+
+# --------------------------------------------------------------------- operations
+class TestOperations:
+    def setup_method(self):
+        self.a = _sparse((6, 9), seed=4)
+        self.b = _sparse((9, 4), seed=5)
+        self.c = _sparse((6, 9), seed=6)
+        self.bsr_a = scorch.from_torch(self.a).to_sparse_bsr((2, 3))
+
+    def test_matmul(self):
+        dense = torch.randn(9, 5, dtype=torch.float64)
+        vector = torch.randn(9, dtype=torch.float64)
+        torch.testing.assert_close(
+            _dense(scorch.matmul(self.bsr_a, scorch.from_torch(dense))), self.a @ dense
+        )
+        torch.testing.assert_close(
+            _dense(scorch.matmul(self.bsr_a, scorch.from_torch(vector))),
+            self.a @ vector,
+        )
+        torch.testing.assert_close(
+            _dense(scorch.matmul(torch.ones(3, 6, dtype=torch.float64), self.bsr_a)),
+            torch.ones(3, 6, dtype=torch.float64) @ self.a,
+        )
+
+    def test_products_inherit_blocks(self):
+        bsr_b = scorch.from_torch(self.b).to_sparse_bsr((3, 2))
+        product = scorch.matmul(self.bsr_a, bsr_b)
+        assert product.format == scorch.bsr((2, 2))
+        torch.testing.assert_close(_dense(product), self.a @ self.b)
+        csr_b = scorch.from_torch(self.b.to_sparse_csr())
+        strips = scorch.matmul(self.bsr_a, csr_b)
+        assert strips.format == TensorFormat.blocked("ds", (2, 1))
+        torch.testing.assert_close(_dense(strips), self.a @ self.b)
+
+    def test_format_keyword(self):
+        csr_a = scorch.from_torch(self.a.to_sparse_csr())
+        csr_b = scorch.from_torch(self.b.to_sparse_csr())
+        product = scorch.matmul(csr_a, csr_b, format=scorch.bsr((2, 2)))
+        assert product.format == scorch.bsr((2, 2))
+        torch.testing.assert_close(_dense(product), self.a @ self.b)
+        einsum = scorch.einsum("ij,jk->ik", csr_a, csr_b, format=scorch.bsc((3, 2)))
+        assert einsum.format == scorch.bsc((3, 2))
+        torch.testing.assert_close(_dense(einsum), self.a @ self.b)
+
+    def test_sums_and_elementwise_products(self):
+        same = scorch.from_torch(self.c).to_sparse_bsr((2, 3))
+        total = self.bsr_a + same
+        assert total.format == scorch.bsr((2, 3))
+        torch.testing.assert_close(_dense(total), self.a + self.c)
+        mixed = self.bsr_a - scorch.from_torch(self.c.to_sparse_csr())
+        assert mixed.format == TensorFormat("ds")
+        torch.testing.assert_close(_dense(mixed), self.a - self.c)
+        product = self.bsr_a * scorch.from_torch(self.c.to_sparse_csr())
+        torch.testing.assert_close(_dense(product), self.a * self.c)
+
+    def test_maps_of_values_keep_blocks_and_zero_padding(self):
+        ragged = scorch.from_torch(_sparse((5, 7))).to_sparse_bsr((2, 3))
+        for result in (
+            ragged * 2.5,
+            ragged / 4,
+            -ragged,
+            ragged.abs(),
+            ragged.double(),
+        ):
+            assert result.format == ragged.format
+            assert _padding_is_zero(result)
+        assert _padding_is_zero(ragged * float("inf"))
+
+    def test_in_place(self):
+        tensor = scorch.from_torch(self.a).to_sparse_bsr((2, 3))
+        tensor.mul_(2.0)
+        tensor.add_(scorch.from_torch(self.a).to_sparse_bsr((2, 3)))
+        assert tensor.format == scorch.bsr((2, 3))
+        torch.testing.assert_close(_dense(tensor), 3 * self.a)
+
+    def test_shape_changes(self):
+        unsqueezed = self.bsr_a.unsqueeze(1)
+        assert unsqueezed.format.is_blocked
+        assert (
+            unsqueezed._storage._value.data_ptr()
+            == self.bsr_a._storage._value.data_ptr()
+        )
+        torch.testing.assert_close(_dense(unsqueezed), self.a.unsqueeze(1))
+        torch.testing.assert_close(_dense(unsqueezed.squeeze(1)), self.a)
+        torch.testing.assert_close(
+            _dense(self.bsr_a.broadcast_to((3, 6, 9))), self.a.broadcast_to((3, 6, 9))
+        )
+        row = scorch.from_torch(self.a[:1]).to_sparse_bsr((2, 3))
+        torch.testing.assert_close(_dense(row.squeeze(0)), self.a[0])
+
+
+# ---------------------------------------------------------------------- gradients
+class TestGradients:
+    def test_matmul_gradient_reaches_torch_bsr_values(self):
+        dense = _sparse((6, 9), seed=7)
+        right = torch.randn(9, 5, dtype=torch.float64)
+        source = dense.to_sparse_bsr((2, 3))
+        values = source.values().clone().requires_grad_(True)
+        operand = torch.sparse_bsr_tensor(
+            source.crow_indices(), source.col_indices(), values, dense.shape
+        )
+        _dense(
+            scorch.matmul(scorch.from_torch(operand), scorch.from_torch(right))
+        ).sum().backward()
+        expected = source.values().clone().requires_grad_(True)
+        reference = torch.sparse_bsr_tensor(
+            source.crow_indices(), source.col_indices(), expected, dense.shape
+        )
+        (reference.to_dense() @ right).sum().backward()
+        torch.testing.assert_close(values.grad, expected.grad)
+
+    def test_conversion_gradient(self):
+        dense = _sparse((5, 7), seed=8)
+        source = dense.to_sparse_csr()
+        values = source.values().clone().requires_grad_(True)
+        operand = scorch.from_torch(
+            torch.sparse_csr_tensor(
+                source.crow_indices(), source.col_indices(), values, dense.shape
+            )
+        )
+        blocked_tensor = operand.to_sparse_bsr((2, 3))
+        (_dense(blocked_tensor) * 3).sum().backward()
+        torch.testing.assert_close(values.grad, torch.full_like(values, 3.0))

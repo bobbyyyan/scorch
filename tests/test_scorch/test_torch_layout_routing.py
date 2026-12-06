@@ -178,6 +178,8 @@ def test_the_adopted_layouts():
         torch.sparse_coo,
         torch.sparse_csr,
         torch.sparse_csc,
+        torch.sparse_bsr,
+        torch.sparse_bsc,
     )
 
 
@@ -194,11 +196,13 @@ def test_tier_one_lets_only_coo_and_csr_past(layout):
 
 
 @pytest.mark.parametrize("layout", ["bsr", "bsc"])
-def test_from_torch_refuses_the_block_layouts_by_code(layout):
+def test_from_torch_adopts_the_block_layouts(layout):
+    """Refused by code (torch_layout_unsupported) until blocked formats existed; now
+    stored in the blocked format whose arrays are torch's (test_block_sparse.py)."""
     x = _as_layout(_dense_matrix(ROWS, INNER, torch.float64, 1), layout)
-    with pytest.raises(ScorchError) as error:
-        scorch.from_torch(x)
-    assert error.value.code == "torch_layout_unsupported"
+    s = scorch.from_torch(x)
+    assert s.format.is_blocked
+    torch.testing.assert_close(_to_dense(s), x.to_dense(), rtol=0, atol=0)
 
 
 # --------------------------------------------------------------------------- #
@@ -331,16 +335,17 @@ def test_keywords_on_those_pairs_do_what_they_do_for_dense_operands(
     and where torch does not multiply the pair, the call raises what torch raises.
 
     The one exception is that route's own: a sparse format with an output mode order is
-    the generated kernel's, on the operands as from_torch makes them. That refused a CSC
-    operand by code (torch_layout_unsupported), and now computes it; a block operand is
-    refused by that code still."""
+    the generated kernel's, on the operands as from_torch makes them. That refused CSC
+    and block operands by code (torch_layout_unsupported), and now computes them: a
+    block operand through its blocked format's unblocked counterpart."""
     calls, real = matmul_calls
     a, b, a64, b64 = _operands(left, right, torch.float64, 31)
     got = _outcome(lambda: scorch.matmul(a, b, **keywords))
     generated = keywords.get("format") == "ds" and "output_mode_order" in keywords
     block = {left, right} & {"bsr", "bsc"}
     if generated and block:
-        assert got[0] == "raises" and got[1][1] == "torch_layout_unsupported"
+        assert got[0] == "value"
+        _assert_within_bound(got[1], a64, b64, torch.float64)
         return
     if not generated:
         torch_calls = list(calls)
@@ -348,9 +353,7 @@ def test_keywords_on_those_pairs_do_what_they_do_for_dense_operands(
             assert got[0] == "raises" and got[1] == _outcome(lambda: real(a, b))[1]
             return
         assert torch_calls and torch_calls[0][0] is a and torch_calls[0][1] is b
-    want = _outcome(
-        lambda: scorch.matmul(_to_dense(a), _to_dense(b), **keywords)
-    )
+    want = _outcome(lambda: scorch.matmul(_to_dense(a), _to_dense(b), **keywords))
     assert got[0] == want[0] == "value"
     out, ref = got[1], want[1]
     assert type(out) is type(ref)
@@ -536,7 +539,9 @@ def test_einsum_gives_a_csc_operand_a_dense_gradient(result, csc_side):
     a, b, a64, b64 = _operands(left, right, torch.float64, 14)
     a.requires_grad_()
     b.requires_grad_()
-    out = scorch.einsum(result, a, b, format="d" * len(result.split("->")[1])).to_torch(layout=torch.strided)
+    out = scorch.einsum(
+        result, a, b, format="d" * len(result.split("->")[1])
+    ).to_torch(layout=torch.strided)
     upstream = torch.ones_like(out)
     out.backward(upstream)
     full = upstream
@@ -563,7 +568,9 @@ FORCED = scorch.Schedule(
 
 @pytest.mark.parametrize("keywords", [{}, {"format": "dd"}], ids=lambda k: str(k))
 @pytest.mark.parametrize(
-    "left,right", MIXED_PAIRS + [("csc", "dense"), ("dense", "csc")], ids=lambda p: str(p)
+    "left,right",
+    MIXED_PAIRS + [("csc", "dense"), ("dense", "csc")],
+    ids=lambda p: str(p),
 )
 def test_a_forced_schedule_treats_csc_as_csr(left, right, keywords):
     """Under schedule_force, a product with an adopted CSC operand is computed or refused

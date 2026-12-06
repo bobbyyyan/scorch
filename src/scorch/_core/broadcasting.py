@@ -51,6 +51,7 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import torch
 
+from . import blocked as _blocked
 from . import stensor_grad as _grad
 from ..exceptions import (
     EinsumEllipsisError,
@@ -385,6 +386,13 @@ def squeeze(operand: Any, modes: Sequence[int]) -> Any:
         return _squeezed_compressed(operand, removed)
     if isinstance(operand, TensorSpec):
         return _squeezed_spec(operand, removed)
+    if operand.format.is_blocked and (
+        _blocked.without_whole_levels(operand.format, removed) is None
+    ):
+        # A removed dimension split into blocks, or stored by a sparse level: squeezed
+        # from the unblocked counterpart, which stores the same entries.
+        plain, order = _blocked.unblocked_format(operand.format)
+        operand = operand._converted_to(plain, order, keep_zeros=True)
     if _grad.history(operand) is not None:
         # The values keep their order, so their derivative is the identity -- unless the
         # result is a scalar made from a tensor that stores nothing, whose one value is
@@ -564,6 +572,34 @@ def _squeezed_layout(layout: TensorLayout, modes: Sequence[int]) -> TensorLayout
     )
 
 
+def _over_arrays(
+    operand: STensor,
+    layout: TensorLayout,
+    arrays: List[List[torch.Tensor]],
+    values: torch.Tensor,
+) -> STensor:
+    """An STensor of ``layout`` over ``arrays`` and ``values`` as they are, named as
+    ``operand``: for a change of layout that moves no array."""
+    mode_indices = tuple(
+        tuple(array.contiguous() for array in level_arrays) for level_arrays in arrays
+    )
+    built = SparseStorage(
+        layout,
+        values,
+        _trusted_index=True,
+        _audited_index=(
+            layout.format,
+            mode_indices,
+            layout.permutation,
+            layout.index_dtype,
+        ),
+    )
+    metadata = TensorMetadata._from_owned_layout(
+        operand._metadata.name, built._value.dtype, built._value.device, layout, False
+    )
+    return STensor._from_validated(metadata, built)
+
+
 def _squeezed_stensor(operand: STensor, modes: Tuple[int, ...]) -> STensor:
     """An STensor without ``modes``, over the same values in the same order: level by
     level (:func:`_squeezed_levels`), or by its stored coordinates, or, at rank 0, its
@@ -574,6 +610,28 @@ def _squeezed_stensor(operand: STensor, modes: Tuple[int, ...]) -> STensor:
     values = storage._value
     arrays: _Arrays = [list(level_arrays) for level_arrays in storage._mode_indices]
     removed = set(modes)
+    whole = _blocked.without_whole_levels(layout.format, modes)
+    if whole is not None:
+        # Dense levels of extent 1, dropped with no array changed.
+        squeezed_format, dropped = whole
+        kept_arrays = [
+            list(level_arrays)
+            for at, level_arrays in enumerate(storage._mode_indices)
+            if at not in dropped
+        ]
+        logical_shape = [
+            extent
+            for mode, extent in enumerate(layout.logical_shape)
+            if mode not in removed
+        ]
+        return _over_arrays(
+            operand,
+            TensorLayout.from_logical_shape(
+                logical_shape, squeezed_format, None, layout.index_dtype
+            ),
+            kept_arrays,
+            values,
+        )
     merged = _squeezed_levels(layout, arrays, modes)
     if merged is not None:
         tensor_format, _, order, arrays = merged
@@ -689,6 +747,25 @@ def _unsqueezed_layout(
     a coordinate level (the arrays are then rebuilt by the caller from the stored
     coordinates, and come back as None)."""
 
+    if layout.format.level_map is not None:
+        # A blocked layout: the new dimension is stored whole by a new first level of
+        # extent 1, which changes no position below it.
+        tensor_format, coordinate = _blocked.with_leading_dimension(layout.format, mode)
+        if arrays is not None:
+            arrays = list(arrays)
+            if coordinate:
+                count = arrays[0][0].numel()
+                arrays.insert(0, [torch.zeros(count, dtype=layout.index_dtype)])
+            else:
+                arrays.insert(0, [])
+        logical = list(layout.logical_shape)
+        logical.insert(mode, 1)
+        return (
+            TensorLayout.from_logical_shape(
+                logical, tensor_format, None, layout.index_dtype
+            ),
+            arrays,
+        )
     kinds = list(layout.format.level_types)
     permutation = list(layout.permutation)
     level = sum(1 for old in permutation if old < mode)

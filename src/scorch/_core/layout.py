@@ -31,6 +31,7 @@ from ..exceptions import (
     shape_capacity_error,
 )
 from .format import (
+    _FORMAT_MAP,
     FormatInput,
     LevelType,
     TensorFormat,
@@ -240,6 +241,31 @@ _LAYOUT_DESCRIPTORS = tuple(
 )
 
 
+def _split_permutation_map(
+    tensor_format: TensorFormat, permutation: Optional[Sequence[int]]
+) -> Tuple[TensorFormat, Optional[Sequence[int]]]:
+    """A format whose level map only permutes the modes, as its letters and the mode
+    order: the form every layout stores, so that CSC written as ``(i, j) -> (j : d, i :
+    s)`` and as ``"ds"`` with mode order ``(1, 0)`` is one layout. Any other format is
+    returned as it is."""
+    try:
+        # Through the base's own field: a format that was never built has none, and the
+        # layout's constructor refuses it with its code (``format.owned_format``).
+        level_map = _FORMAT_MAP.__get__(tensor_format)
+    except (AttributeError, TypeError):
+        return tensor_format, permutation
+    if level_map is None or level_map.is_blocked:
+        return tensor_format, permutation
+    if permutation is not None and tuple(permutation) != tuple(
+        range(len(tuple(permutation)))
+    ):
+        raise TensorLayoutError(
+            "a format whose level map orders the modes takes no other mode order",
+            code="level_map_with_mode_order",
+        )
+    return TensorFormat(tensor_format.get_level_formats()), level_map.permutation
+
+
 @dataclass(frozen=True, init=False)
 class TensorLayout(_TensorLayoutFields):
     """Canonical mapping between logical modes and their physical storage."""
@@ -271,17 +297,61 @@ class TensorLayout(_TensorLayoutFields):
         tensor_format = owned_format(parse_format(format))
         rank = len(logical_shape)
         permutation = _normalize_permutation(permutation, rank)
+        level_map = tensor_format.level_map
+        if level_map is not None and not level_map.is_blocked:
+            # One layout has one form: a map that only permutes the modes is stored as
+            # the letters and the permutation (``_split_permutation_map``).
+            raise TensorLayoutError(
+                "a layout holds a format whose level map only permutes the modes as "
+                "its letters and a mode order",
+                code="level_map_permutation_not_normalized",
+            )
+        if level_map is not None:
+            kinds = tensor_format.level_types
+            run = 0
+            while run < len(kinds) and kinds[run] == LevelType.COORDINATE:
+                run += 1
+            if any(kind == LevelType.COORDINATE for kind in kinds[run:]):
+                # A coordinate level stores one coordinate per stored entry and nothing
+                # that says which parent it belongs to, so it can only start a format.
+                raise TensorLayoutError(
+                    f"format {tensor_format} has a coordinate level below another "
+                    "kind of level; coordinate levels can only form the first levels "
+                    "of a blocked format",
+                    code="blocked_coordinate_level_not_leading",
+                )
+        if level_map is not None and permutation != tuple(range(rank)):
+            raise TensorLayoutError(
+                "a blocked format states the order of its levels in its level map; "
+                f"its layout's mode order must be the identity, got {permutation}",
+                code="blocked_layout_mode_order_not_identity",
+            )
         index_dtype = _parse_dtype(index_dtype, "index_dtype")
         if len(physical_shape) != rank:
             raise TensorLayoutError(
                 "logical_shape and physical_shape must have the same rank",
                 code="physical_shape_mismatch",
             )
-        if tensor_format.get_order() != rank:
+        if tensor_format.dimension_count != rank:
             raise TensorLayoutError(
-                f"format rank {tensor_format.get_order()} does not match shape rank {rank}",
+                f"format rank {tensor_format.dimension_count} does not match shape "
+                f"rank {rank}",
                 code="format_rank_mismatch",
             )
+        if level_map is not None and 0 not in logical_shape:
+            # The levels of a blocked layout hold its shape rounded up to whole blocks,
+            # which every array index and sort key over them must address.
+            padded = level_map.padded_shape(logical_shape)
+            if math.prod(padded) > _MAX_INT64:
+                raise shape_capacity_error(
+                    ShapeCapacityLayoutError,
+                    "logical_shape rounded up to whole blocks has an element count "
+                    "that exceeds signed int64",
+                    "logical_shape",
+                    padded,
+                    None,
+                    math.prod(padded),
+                )
         expected_physical = tuple(logical_shape[mode] for mode in permutation)
         if physical_shape != expected_physical:
             raise TensorLayoutError(
@@ -336,9 +406,12 @@ class TensorLayout(_TensorLayoutFields):
         index_dtype: torch.dtype = torch.int32,
     ) -> "TensorLayout":
         logical = _normalize_shape(logical_shape, "logical_shape")
+        parsed, permutation = _split_permutation_map(
+            parse_format(tensor_format), permutation
+        )
         order = _normalize_permutation(permutation, len(logical))
         physical = tuple(logical[mode] for mode in order)
-        return cls(logical, physical, parse_format(tensor_format), order, index_dtype)
+        return cls(logical, physical, parsed, order, index_dtype)
 
     @classmethod
     def from_physical_shape(
@@ -373,13 +446,14 @@ class TensorLayout(_TensorLayoutFields):
             return cached
 
         physical = _normalize_shape(physical_shape, "physical_shape")
+        parsed, permutation = _split_permutation_map(
+            parse_format(tensor_format), permutation
+        )
         order = _normalize_permutation(permutation, len(physical))
         logical = [0] * len(physical)
         for physical_mode, logical_mode in enumerate(order):
             logical[logical_mode] = physical[physical_mode]
-        layout = cls(
-            tuple(logical), physical, parse_format(tensor_format), order, index_dtype
-        )
+        layout = cls(tuple(logical), physical, parsed, order, index_dtype)
         if key is not None and len(_LAYOUT_CACHE) < _LAYOUT_CACHE_MAX:
             _LAYOUT_CACHE[key] = layout
         return layout
@@ -399,7 +473,26 @@ class TensorLayout(_TensorLayoutFields):
     def element_count(self) -> int:
         return math.prod(self.physical_shape)
 
+    @property
+    def level_extents(self) -> Tuple[int, ...]:
+        """The extent of every storage level.
+
+        The physical shape when no dimension is split into blocks. A blocked format's
+        levels store digits of the dimensions: the outermost digit of a dimension of
+        extent ``n`` split in blocks of ``b`` has extent ``ceil(n / b)``, and every
+        other digit the size of its block.
+        """
+        level_map = self.format.level_map
+        if level_map is None:
+            return self.physical_shape
+        return level_map.level_extents(self.logical_shape)
+
     def with_permutation(self, permutation: Sequence[int]) -> "TensorLayout":
+        if self.format.is_blocked:
+            raise TensorLayoutError(
+                "a blocked layout is permuted by permuting its level map",
+                code="blocked_layout_mode_order_not_identity",
+            )
         return TensorLayout.from_logical_shape(
             self.logical_shape,
             self.format,
@@ -410,10 +503,18 @@ class TensorLayout(_TensorLayoutFields):
     def with_format(
         self, tensor_format: FormatInput, index_dtype: Optional[torch.dtype] = None
     ) -> "TensorLayout":
+        parsed = parse_format(tensor_format)
+        if parsed.level_map is not None:
+            return TensorLayout.from_logical_shape(
+                self.logical_shape,
+                parsed,
+                None,
+                self.index_dtype if index_dtype is None else index_dtype,
+            )
         return TensorLayout(
             self.logical_shape,
             self.physical_shape,
-            parse_format(tensor_format),
+            parsed,
             self.permutation,
             self.index_dtype if index_dtype is None else index_dtype,
         )

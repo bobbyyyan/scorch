@@ -1,0 +1,521 @@
+"""Blocked tensors: their stored entries, conversions between formats, and PyTorch's
+block layouts.
+
+A blocked format's levels store digits of the dimensions (``level_map.LevelMap``), so
+its storage is the storage of a tensor with one mode per level: the level-space tensor.
+Everything here reads a blocked storage through that view: the level coordinates of
+every stored position come from the ordinary level walk (``storage.stored_coordinates``),
+the map turns them into coordinates of the tensor, and the positions of the last blocks
+that lie past the shape (padding) are set apart. A conversion then assembles the entries
+in the target's levels (``storage.assemble_levels``).
+
+These conversions run in PyTorch, one vectorized pass over the stored positions. They
+are the reference against which generated conversion kernels are checked.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Callable, List, Optional, Sequence, Tuple
+
+import torch
+
+from ..exceptions import TensorLayoutError
+from .format import LevelFormat, LevelType, TensorFormat
+from .layout import TensorLayout
+from .level_map import LevelMap
+from .storage import IndexModes, assemble_levels, stored_coordinates
+
+_BLOCK_LAYOUTS = (torch.sparse_bsr, torch.sparse_bsc)
+
+
+# ------------------------------------------------------------------ stored entries
+def stored_entries(
+    layout: TensorLayout, mode_indices: IndexModes, count: int
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """The coordinates (``count x rank``, int64, in the tensor's own dimension order) of
+    every stored position, in storage order, and which of them lie inside the shape.
+
+    The second result is ``None`` when every stored position does: always for an
+    unblocked layout, and for a blocked one whose blocks fit the shape exactly.
+    """
+    rank = len(layout.logical_shape)
+    per_level = stored_coordinates(layout, mode_indices, count)
+    level_map = layout.format.level_map
+    if level_map is None:
+        coordinates = torch.zeros((count, rank), dtype=torch.int64)
+        for level, coordinate in enumerate(per_level):
+            coordinates[:, layout.permutation[level]] = coordinate
+        return coordinates, None
+    if per_level:
+        stacked = torch.stack(per_level, dim=1)
+    else:
+        stacked = torch.zeros((count, 0), dtype=torch.int64)
+    coordinates = level_map.dimension_coordinates(stacked)
+    if not level_map.has_padding(layout.logical_shape):
+        return coordinates, None
+    shape = torch.tensor(layout.logical_shape, dtype=torch.int64)
+    return coordinates, (coordinates < shape).all(dim=1)
+
+
+def padding_mask(
+    layout: TensorLayout, mode_indices: IndexModes, count: int
+) -> Optional[torch.Tensor]:
+    """Which stored positions are padding (past the shape), or ``None`` when none is."""
+    level_map = layout.format.level_map
+    if level_map is None or not level_map.has_padding(layout.logical_shape):
+        return None
+    _, inside = stored_entries(layout, mode_indices, count)
+    return None if inside is None else ~inside
+
+
+def linear_keys(
+    layout: TensorLayout, mode_indices: IndexModes, count: int
+) -> torch.Tensor:
+    """Each stored position's row-major linear index in the logical shape.
+
+    A padding position has no index in the shape: it gets ``-1 - p`` for its storage
+    position ``p``, so keys stay distinct and match no position of the shape.
+    """
+    coordinates, inside = stored_entries(layout, mode_indices, count)
+    key = torch.zeros(count, dtype=torch.int64)
+    for mode, extent in enumerate(layout.logical_shape):
+        key = key * extent + coordinates[:, mode]
+    if inside is not None:
+        key = torch.where(inside, key, -1 - torch.arange(count, dtype=torch.int64))
+    return key
+
+
+# --------------------------------------------------------------------- conversion
+def level_coordinates(
+    layout: TensorLayout, coordinates: torch.Tensor
+) -> List[torch.Tensor]:
+    """The coordinate at every level of ``layout`` of entries given as ``n x rank``."""
+    level_map = layout.format.level_map
+    if level_map is None:
+        return [coordinates[:, mode].contiguous() for mode in layout.permutation]
+    stacked = level_map.level_coordinates(coordinates)
+    return [stacked[:, level].contiguous() for level in range(stacked.shape[1])]
+
+
+def assemble(
+    layout: TensorLayout, coordinates: torch.Tensor, values: torch.Tensor
+) -> Tuple[IndexModes, torch.Tensor]:
+    """Index arrays and values in ``layout`` for distinct entries given by their
+    coordinates (``n x rank``) and values. Positions of the target that no entry
+    reaches (the rest of a block, a dense level) hold zero."""
+    count = int(coordinates.shape[0])
+    per_level = level_coordinates(layout, coordinates)
+    arrays, stored, destination = assemble_levels(
+        layout.format.level_types,
+        layout.level_extents,
+        per_level,
+        count,
+        layout.index_dtype,
+    )
+    assembled = torch.zeros(stored, dtype=values.dtype)
+    if destination is not None:
+        assembled[destination] = values
+    return arrays, assembled
+
+
+def converted_storage(
+    layout: TensorLayout,
+    mode_indices: IndexModes,
+    values: torch.Tensor,
+    target: TensorLayout,
+    *,
+    keep_zeros: bool,
+) -> Tuple[IndexModes, torch.Tensor]:
+    """The arrays and values of a storage, converted to the layout ``target`` of the same
+    shape. Padding is never an entry. ``keep_zeros`` keeps the explicitly stored zeros
+    as entries (as PyTorch's BSR to COO conversion does); otherwise only nonzeros are
+    entries, as ``STensor.to_sparse`` stores them."""
+    if tuple(target.logical_shape) != tuple(layout.logical_shape):
+        raise TensorLayoutError(
+            f"cannot convert shape {tuple(layout.logical_shape)} to "
+            f"{tuple(target.logical_shape)}",
+            code="conversion_shape_mismatch",
+        )
+    coordinates, inside = stored_entries(layout, mode_indices, values.numel())
+    kept = inside
+    if not keep_zeros:
+        nonzero = values != 0
+        kept = nonzero if kept is None else kept & nonzero
+    if kept is not None:
+        coordinates = coordinates[kept]
+        values = values[kept]
+    return assemble(target, coordinates, values)
+
+
+def unblocked_format(
+    tensor_format: TensorFormat,
+) -> Tuple[TensorFormat, Tuple[int, ...]]:
+    """The unblocked format, and mode order, closest to a blocked format.
+
+    The dimensions keep the order of their outermost digits. A dimension is dense when
+    every level that stores one of its digits is dense, and compressed otherwise; a
+    format whose first level is a coordinate level becomes COO. BSR becomes CSR, BSC
+    becomes CSC, doubly compressed blocks DCSR, and a COO list of blocks COO.
+    """
+    level_map = tensor_format.level_map
+    if level_map is None or not level_map.is_blocked:
+        raise TensorLayoutError(
+            "only a blocked format has an unblocked counterpart",
+            code="format_not_blocked",
+        )
+    types = tensor_format.level_types
+    order: List[int] = []
+    for dimension, divisor, modulus in level_map.digits:
+        if modulus == 0:
+            order.append(dimension)
+    if types and types[0] == LevelType.COORDINATE:
+        letters = [LevelType.COORDINATE] * len(order)
+    else:
+        letters = []
+        for dimension in order:
+            dense = all(
+                kind == LevelType.DENSE
+                for kind, digit in zip(types, level_map.digits)
+                if digit[0] == dimension
+            )
+            letters.append(LevelType.DENSE if dense else LevelType.COMPRESSED)
+    return TensorFormat([LevelFormat(kind) for kind in letters]), tuple(order)
+
+
+def with_block_order(
+    tensor_format: TensorFormat, mode_order: Sequence[int]
+) -> TensorFormat:
+    """A blocked format whose outermost digits, at the levels that hold them, belong to
+    the dimensions in ``mode_order``; every other level is kept."""
+    level_map = tensor_format.level_map
+    if level_map is None:
+        raise TensorLayoutError(
+            "only a format with a level map has a block order",
+            code="format_not_blocked",
+        )
+    digits = list(level_map.digits)
+    outer = [level for level, digit in enumerate(digits) if digit[2] == 0]
+    for level, dimension in zip(outer, mode_order):
+        digits[level] = (dimension, level_map.outer_stride(dimension), 0)
+    return TensorFormat(
+        tensor_format.get_level_formats(), LevelMap(level_map.dimension_count, digits)
+    )
+
+
+def with_leading_dimension(
+    tensor_format: TensorFormat, mode: int
+) -> Tuple[TensorFormat, bool]:
+    """A blocked format with a new dimension of extent 1 at ``mode``, stored whole by a
+    new first level, and whether that level is a coordinate level (it joins a leading
+    coordinate run, whose arrays then need one more) rather than a dense one (which
+    changes no array)."""
+    level_map = tensor_format.level_map
+    if level_map is None:
+        raise TensorLayoutError(
+            "only a format with a level map is renumbered here",
+            code="format_not_blocked",
+        )
+    digits = [(mode, 1, 0)] + [
+        (d + 1 if d >= mode else d, divisor, modulus)
+        for d, divisor, modulus in level_map.digits
+    ]
+    coordinate = tensor_format.level_types[0] == LevelType.COORDINATE
+    first = LevelFormat(LevelType.COORDINATE if coordinate else LevelType.DENSE)
+    return (
+        TensorFormat(
+            [first] + list(tensor_format.get_level_formats()),
+            LevelMap(level_map.dimension_count + 1, digits),
+        ),
+        coordinate,
+    )
+
+
+def without_whole_levels(
+    tensor_format: TensorFormat, modes: Sequence[int]
+) -> Optional[Tuple[TensorFormat, List[int]]]:
+    """A blocked format without the dimensions ``modes`` (each of extent 1), and the
+    levels removed, when each of them is stored whole by one dense level: those levels
+    hold one position each, so removing them changes no array. ``None`` otherwise."""
+    level_map = tensor_format.level_map
+    if level_map is None:
+        return None
+    removed = set(modes)
+    levels: List[int] = []
+    for level, (dimension, divisor, modulus) in enumerate(level_map.digits):
+        if dimension in removed:
+            if (
+                divisor != 1
+                or modulus
+                or tensor_format.level_types[level] != LevelType.DENSE
+            ):
+                return None
+            levels.append(level)
+    kept = [
+        (d - sum(1 for gone in removed if gone < d), divisor, modulus)
+        for d, divisor, modulus in level_map.digits
+        if d not in removed
+    ]
+    level_formats = [
+        level_format
+        for level, level_format in enumerate(tensor_format.get_level_formats())
+        if level not in levels
+    ]
+    remaining = level_map.dimension_count - len(removed)
+    if not kept:
+        return None
+    return TensorFormat(level_formats, LevelMap(remaining, kept)), levels
+
+
+# ------------------------------------------------------------------ PyTorch layouts
+def torch_block_format(
+    layout: torch.layout,
+    blocksize: Sequence[int],
+    *,
+    batch_dim: int = 0,
+    dense_dim: int = 0,
+    inner: str = "row",
+) -> TensorFormat:
+    """The format of a PyTorch BSR or BSC tensor: ``batch_dim`` dense levels, the block
+    coordinates (dense then compressed, over block rows for BSR and block columns for
+    BSC), the positions inside a block (row-major, or ``inner="column"``), and
+    ``dense_dim`` dense levels."""
+    if layout not in _BLOCK_LAYOUTS:
+        raise TensorLayoutError(
+            f"{layout} is not a block layout", code="torch_layout_unsupported"
+        )
+    sizes = [int(size) for size in blocksize]
+    if len(sizes) != 2 or any(size < 1 for size in sizes):
+        raise TensorLayoutError(
+            f"blocksize must be two positive integers, got {tuple(blocksize)}",
+            code="block_size_invalid",
+        )
+    if inner not in ("row", "column"):
+        raise TensorLayoutError(
+            f"inner must be 'row' or 'column', got {inner!r}",
+            code="level_map_order_invalid",
+        )
+    rows, cols = sizes
+    i, j = batch_dim, batch_dim + 1
+    digits: List[Tuple[int, int, int]] = [(b, 1, 0) for b in range(batch_dim)]
+    if layout == torch.sparse_bsr:
+        digits += [(i, rows, 0), (j, cols, 0)]
+    else:
+        digits += [(j, cols, 0), (i, rows, 0)]
+    inside = [(i, 1, rows), (j, 1, cols)]
+    if inner == "column":
+        inside.reverse()
+    digits += [digit for digit in inside if digit[2] > 1]
+    digits += [(e, 1, 0) for e in range(j + 1, j + 1 + dense_dim)]
+    kinds = [LevelType.DENSE] * len(digits)
+    kinds[batch_dim + 1] = LevelType.COMPRESSED
+    return TensorFormat(
+        [LevelFormat(kind) for kind in kinds],
+        LevelMap(batch_dim + 2 + dense_dim, digits),
+    )
+
+
+def bsr(
+    blocksize: Sequence[int],
+    *,
+    batch_dim: int = 0,
+    dense_dim: int = 0,
+    inner: str = "row",
+) -> TensorFormat:
+    """PyTorch's BSR layout as a Scorch format: blocks of ``blocksize``, block rows
+    dense, the blocks of each block row compressed, each block dense in row-major order
+    (``inner="column"`` for column-major), with ``batch_dim`` leading dense dimensions
+    and ``dense_dim`` trailing ones.
+
+    Examples
+    --------
+    >>> import scorch
+    >>> print(scorch.bsr((2, 2)))
+    (d0, d1) -> (d0 // 2 : d, d1 // 2 : s, d0 % 2 : d, d1 % 2 : d)
+    """
+    return torch_block_format(
+        torch.sparse_bsr,
+        blocksize,
+        batch_dim=batch_dim,
+        dense_dim=dense_dim,
+        inner=inner,
+    )
+
+
+def bsc(
+    blocksize: Sequence[int],
+    *,
+    batch_dim: int = 0,
+    dense_dim: int = 0,
+    inner: str = "row",
+) -> TensorFormat:
+    """PyTorch's BSC layout as a Scorch format: block columns dense, the blocks of each
+    block column compressed, each block dense (see :func:`bsr`).
+
+    Examples
+    --------
+    >>> import scorch
+    >>> print(scorch.bsc((2, 3)))
+    (d0, d1) -> (d1 // 3 : d, d0 // 2 : s, d0 % 2 : d, d1 % 3 : d)
+    """
+    return torch_block_format(
+        torch.sparse_bsc,
+        blocksize,
+        batch_dim=batch_dim,
+        dense_dim=dense_dim,
+        inner=inner,
+    )
+
+
+def torch_block_parts(
+    tensor: torch.Tensor,
+    index_members: Callable[[torch.Tensor], Tuple[torch.Tensor, ...]],
+) -> Tuple[TensorFormat, List[List[torch.Tensor]], torch.Tensor]:
+    """A PyTorch BSR or BSC tensor's format, level arrays and flat values.
+
+    The arrays are the tensor's own: ``crow_indices`` and ``col_indices`` (BSR) or
+    ``ccol_indices`` and ``row_indices`` (BSC) are the compressed level's, and the
+    values are read in their memory order, which fixes the order of the positions
+    inside a block: row-major for contiguous values, column-major for the values of
+    ``S.t()``. Values in any other order are copied, row-major. A tensor with batch
+    dimensions stores one ``crow_indices`` per batch, each starting at 0; the
+    compressed level's ``pos`` runs over every batch, so it is rebuilt (one integer per
+    block row), and the other arrays are shared.
+    """
+    batch_dim = tensor.dim() - tensor.sparse_dim() - tensor.dense_dim()
+    dense_dim = tensor.dense_dim()
+    # The caller's own arrays, as for CSR (``stensor._torch_index_members``).
+    positions, coordinates = index_members(tensor)
+    values = tensor.values().resolve_conj().resolve_neg()
+    rows, cols = (int(extent) for extent in values.shape[batch_dim + 1 : batch_dim + 3])
+    inner = "row"
+    if not values.is_contiguous():
+        swapped = values.transpose(batch_dim + 1, batch_dim + 2)
+        if (rows > 1 and cols > 1) and swapped.is_contiguous():
+            inner = "column"
+            values = swapped
+        else:
+            values = values.contiguous()
+    flat = values.reshape(-1)
+    if batch_dim:
+        batches = math.prod(int(extent) for extent in positions.shape[:batch_dim])
+        per_batch = int(coordinates.shape[-1])
+        local = positions.reshape(batches, -1)
+        offsets = torch.arange(batches, dtype=local.dtype).unsqueeze(1) * per_batch
+        positions = torch.cat(
+            [
+                (local[:, :-1] + offsets).reshape(-1),
+                torch.tensor([batches * per_batch], dtype=local.dtype),
+            ]
+        )
+        coordinates = coordinates.reshape(-1)
+    tensor_format = torch_block_format(
+        tensor.layout,
+        (rows, cols),
+        batch_dim=batch_dim,
+        dense_dim=dense_dim,
+        inner=inner,
+    )
+    mode_indices: List[List[torch.Tensor]] = [
+        [] for _ in range(tensor_format.get_order())
+    ]
+    mode_indices[batch_dim + 1] = [positions, coordinates]
+    return tensor_format, mode_indices, flat
+
+
+def torch_block_form(
+    tensor_format: TensorFormat, shape: Sequence[int]
+) -> Optional[Tuple[torch.layout, Tuple[int, int], int, int, str]]:
+    """The PyTorch layout, block size, batch and dense dimension counts, and order inside
+    a block, of a format that is one of PyTorch's block layouts for ``shape``; ``None``
+    when it is not one of them."""
+    level_map = tensor_format.level_map
+    if level_map is None or not level_map.is_blocked:
+        return None
+    rank = level_map.dimension_count
+    kinds = tensor_format.level_types
+    compressed = [k for k, kind in enumerate(kinds) if kind == LevelType.COMPRESSED]
+    if len(compressed) != 1 or any(
+        kind not in (LevelType.DENSE, LevelType.COMPRESSED) for kind in kinds
+    ):
+        return None
+    batch_dim = compressed[0] - 1
+    if batch_dim < 0 or rank - batch_dim - 2 < 0:
+        return None
+    dense_dim = rank - batch_dim - 2
+    i, j = batch_dim, batch_dim + 1
+    rows, cols = level_map.outer_stride(i), level_map.outer_stride(j)
+    for layout in _BLOCK_LAYOUTS:
+        for inner in ("row", "column"):
+            candidate = torch_block_format(
+                layout,
+                (rows, cols),
+                batch_dim=batch_dim,
+                dense_dim=dense_dim,
+                inner=inner,
+            )
+            if candidate == tensor_format:
+                if shape[i] % rows or shape[j] % cols:
+                    return None
+                return layout, (rows, cols), batch_dim, dense_dim, inner
+    return None
+
+
+def to_torch_block(
+    layout: TensorLayout, mode_indices: IndexModes, values: torch.Tensor
+) -> torch.Tensor:
+    """A PyTorch BSR or BSC tensor over a blocked storage whose format is one of
+    PyTorch's block layouts (``torch_block_form``), sharing its arrays. Raises
+    ``torch_block_layout_unrepresentable`` for every other format."""
+    shape = tuple(layout.logical_shape)
+    form = torch_block_form(layout.format, shape)
+    if form is None:
+        raise TensorLayoutError(
+            f"format {layout.format} of shape {shape} is not a PyTorch block layout: "
+            "PyTorch stores BSR and BSC with dense block rows (or columns), a "
+            "compressed level of blocks, dense blocks in row- or column-major order, "
+            "and a shape that is a multiple of the block size. Convert to one of those "
+            "formats, or to CSR or COO, first",
+            code="torch_block_layout_unrepresentable",
+        )
+    torch_layout, (rows, cols), batch_dim, dense_dim, inner = form
+    positions, coordinates = mode_indices[batch_dim + 1]
+    count = int(coordinates.numel())
+    batch_shape = shape[:batch_dim]
+    dense_shape = shape[batch_dim + 2 :]
+    batches = math.prod(batch_shape)
+    if batch_dim:
+        if batches and count % batches:
+            raise TensorLayoutError(
+                "PyTorch's batched block layouts store the same number of blocks in "
+                "every batch",
+                code="torch_block_layout_unrepresentable",
+            )
+        per_batch = count // batches if batches else 0
+        local = positions[:-1].reshape(batches, -1)
+        offsets = torch.arange(batches, dtype=local.dtype).unsqueeze(1) * per_batch
+        local = torch.cat(
+            [local - offsets, torch.full((batches, 1), per_batch, dtype=local.dtype)],
+            dim=1,
+        )
+        if bool((local[:, 1:] < local[:, :-1]).any().item()):
+            raise TensorLayoutError(
+                "PyTorch's batched block layouts store the same number of blocks in "
+                "every batch",
+                code="torch_block_layout_unrepresentable",
+            )
+        positions = local.reshape(*batch_shape, -1)
+        coordinates = coordinates.reshape(*batch_shape, per_batch)
+        count = per_batch
+    if inner == "row":
+        blocks = values.reshape(*batch_shape, count, rows, cols, *dense_shape)
+    else:
+        blocks = values.reshape(*batch_shape, count, cols, rows, *dense_shape)
+        blocks = blocks.transpose(batch_dim + 1, batch_dim + 2)
+    if torch_layout == torch.sparse_bsr:
+        return torch.sparse_bsr_tensor(
+            positions, coordinates, blocks, shape, check_invariants=False
+        )
+    return torch.sparse_bsc_tensor(
+        positions, coordinates, blocks, shape, check_invariants=False
+    )

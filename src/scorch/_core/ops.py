@@ -105,6 +105,7 @@ from ..exceptions import (
     ScorchValueError,
     ShapeCapacitySpecError,
     TensorFormatError,
+    TensorLayoutError,
     TensorTypeError,
     _PicklableError,
     defect_code,
@@ -166,6 +167,8 @@ from .stensor import (
 # own line so the suppression covers this name only.
 from .stensor import _finalize_generated_mode_indices  # noqa: F401 - re-export
 from . import autograd as _autograd
+from . import blocked as _blocked
+from .level_map import LevelMap
 from . import broadcasting as _broadcasting
 from . import einsum_grad as _einsum_grad
 from .result_bound import EntryBound, entry_bound, level_totals_in_source
@@ -1447,6 +1450,22 @@ def spmv(
         _entry_keywords(kwargs, _SPMV_KEYWORDS, "spmv")
         if "format" in kwargs:
             output_format = _format_alias("spmv", kwargs.pop("format"), output_format)
+    if (
+        _blocked_stensor(a)
+        or _blocked_stensor(b)
+        or (output_format is not None and _blocked_request({"format": output_format}))
+    ):
+        keywords = dict(kwargs)
+        if output_format is not None:
+            keywords["format"] = output_format
+        return _blocked_entry(
+            spmv,
+            (a, b),
+            keywords,
+            lambda result: [[(0, 0)]] if len(result.shape) == 1 else None,
+            "contraction",
+            takes_mode_order=False,
+        )
     return _spmv_owned(a, b, output_format, kwargs, _DeferredOptions(kwargs))
 
 
@@ -3030,6 +3049,237 @@ def _matmul_options(
     return options
 
 
+# -- blocked operands and results --------------------------------------------------------
+#
+# A blocked format (a level map that splits dimensions into blocks, such as BSR) is
+# computed by this compiler through its unblocked counterpart: each blocked operand is
+# converted with its explicit zeros kept (``blocked.unblocked_format``), the call runs
+# as for any other operands, and a result whose format is blocked, asked for by
+# ``format=`` or inherited from the operands, is converted from the unblocked result.
+# Each entry tests for blocked operands where a call with none pays nothing measurable:
+# after the dense fast paths, and keywords only when there are some.
+
+
+def _blocked_stensor(x: Any) -> bool:
+    return isinstance(x, STensor) and x.format.is_blocked
+
+
+def _blocked_request(kwargs: Dict[str, Any]) -> bool:
+    """Whether the keywords ask for a blocked result format."""
+    requested = kwargs.get("format", kwargs.get("output_format"))
+    if requested is None:
+        return False
+    try:
+        return parse_format(requested).is_blocked
+    except Exception:
+        # Refused where the entry reads it, with the entry's own code.
+        return False
+
+
+def _unblocked_operand(x: Any) -> Any:
+    if not _blocked_stensor(x):
+        return x
+    plain, order = _blocked.unblocked_format(x.format)
+    return x._converted_to(plain, order, keep_zeros=True)
+
+
+def _block_shape_of(x: Any) -> Tuple[int, ...]:
+    """The block size of each dimension of an operand: 1 where it is not blocked."""
+    if _blocked_stensor(x):
+        return tuple(x.format.level_map.block_shape())
+    return tuple(1 for _ in range(len(getattr(x, "shape", ()))))
+
+
+def _is_sparse_operand(x: Any) -> bool:
+    if isinstance(x, STensor):
+        return not x.format.is_dense()
+    return isinstance(x, torch.Tensor) and x.layout is not torch.strided
+
+
+def _stored_count(x: Any) -> int:
+    if isinstance(x, STensor):
+        return int(x._storage._value.numel())
+    if isinstance(x, torch.Tensor) and x.layout is not torch.strided:
+        return int(x._nnz())
+    return int(x.numel()) if isinstance(x, torch.Tensor) else 0
+
+
+def _aligned_sources(operands: Sequence[Any], rank: int) -> List[List[Tuple[int, int]]]:
+    """For each dimension of a broadcast result of ``rank``, the (operand, dimension)
+    pairs that carry it: dimensions aligned from the right, extent-1 dimensions left
+    out, as broadcasting reads them."""
+    sources: List[List[Tuple[int, int]]] = [[] for _ in range(rank)]
+    for k, x in enumerate(operands):
+        shape = tuple(getattr(x, "shape", ()))
+        lead = rank - len(shape)
+        for d, extent in enumerate(shape):
+            if d + lead >= 0 and int(extent) != 1:
+                sources[d + lead].append((k, d))
+    return sources
+
+
+def _matmul_sources(a: Any, b: Any, rank: int) -> List[List[Tuple[int, int]]]:
+    """For each dimension of ``a @ b`` (of ``rank``), the operand dimension it comes
+    from: the rows of ``a``, the columns of ``b``, and broadcast batch dimensions."""
+    ra, rb = len(a.shape), len(b.shape)
+    sources: List[List[Tuple[int, int]]] = [[] for _ in range(rank)]
+    tail: List[List[Tuple[int, int]]] = []
+    if ra >= 2:
+        tail.append([(0, ra - 2)])
+    if rb >= 2:
+        tail.append([(1, rb - 1)])
+    batch = rank - len(tail)
+    for k, (r, x) in enumerate(((ra, a), (rb, b))):
+        if r <= 2:
+            continue
+        lead = batch - (r - 2)
+        for d in range(r - 2):
+            if int(x.shape[d]) != 1 and d + lead >= 0:
+                sources[d + lead].append((k, d))
+    for offset, pairs in enumerate(tail):
+        sources[batch + offset] = pairs
+    return sources
+
+
+def _einsum_sources(
+    expression: Any, operands: Sequence[Any], rank: int
+) -> Optional[List[List[Tuple[int, int]]]]:
+    """For each result dimension of an einsum, the (operand, dimension) pairs whose
+    label it carries; ``None`` for a form whose labels are not read here (an ellipsis,
+    the sublist form)."""
+    if not isinstance(expression, str) or "..." in expression:
+        return None
+    text = expression.replace(" ", "")
+    if "->" in text:
+        inputs, output = text.split("->")
+    else:
+        inputs = text
+        letters = [c for c in inputs if c.isalpha()]
+        output = "".join(sorted(c for c in set(letters) if letters.count(c) == 1))
+    terms = inputs.split(",")
+    if len(terms) != len(operands) or len(output) != rank:
+        return None
+    sources: List[List[Tuple[int, int]]] = [[] for _ in range(rank)]
+    for d, label in enumerate(output):
+        for k, term in enumerate(terms):
+            for position, letter in enumerate(term):
+                if letter == label and int(operands[k].shape[position]) != 1:
+                    sources[d].append((k, position))
+    return sources
+
+
+def _inherited_block_format(
+    result: Any,
+    operands: Sequence[Any],
+    sources: Optional[List[List[Tuple[int, int]]]],
+    rule: str,
+) -> Optional[TensorFormat]:
+    """The blocked format a result takes from its operands when no format is named
+    (the rules of a contraction, a sum and a product), or ``None`` to keep it as it is.
+
+    - ``"contraction"``: a result dimension takes the block size of the blocked
+      operands it comes from, when they agree.
+    - ``"sum"``: a dimension is blocked when every sparse operand carrying it blocks it
+      the same way; when every sparse operand has the result's shape and one blocked
+      format, the result has that format.
+    - ``"product"``: the blocks of the sparse operand with the fewest stored entries.
+
+    A dense result stays dense, as BSR times a dense matrix is dense in PyTorch.
+    """
+    if sources is None:
+        return None
+    if isinstance(result, STensor):
+        if result.format.is_dense():
+            return None
+        plain_format, order = result.format, list(result.mode_order)
+    else:
+        return None
+    rank = len(result.shape)
+    shapes = [_block_shape_of(x) for x in operands]
+    sparse = [k for k, x in enumerate(operands) if _is_sparse_operand(x)]
+    if rule == "product" and sparse:
+        chosen = min(sparse, key=lambda k: _stored_count(operands[k]))
+        x = operands[chosen]
+        if (
+            _blocked_stensor(x)
+            and len(x.shape) == rank
+            and all(any(k == chosen for k, _ in pairs) for pairs in sources)
+        ):
+            return x.format
+        sizes = []
+        for pairs in sources:
+            found = [shapes[k][d] for k, d in pairs if k == chosen]
+            sizes.append(found[0] if found else 1)
+    elif rule == "sum":
+        formats = {operands[k].format for k in sparse if _blocked_stensor(operands[k])}
+        if (
+            sparse
+            and len(formats) == 1
+            and all(
+                _blocked_stensor(operands[k]) and len(operands[k].shape) == rank
+                for k in sparse
+            )
+        ):
+            return next(iter(formats))
+        sizes = []
+        for pairs in sources:
+            carried = [shapes[k][d] for k, d in pairs if k in sparse]
+            sizes.append(carried[0] if carried and len(set(carried)) == 1 else 1)
+    else:
+        sizes = []
+        for pairs in sources:
+            blocked_sizes = {shapes[k][d] for k, d in pairs if shapes[k][d] > 1}
+            sizes.append(blocked_sizes.pop() if len(blocked_sizes) == 1 else 1)
+    if all(size == 1 for size in sizes):
+        return None
+    letters = list(plain_format.get_level_formats())
+    digits = [(mode, sizes[mode], 0) for mode in order]
+    digits += [(d, 1, sizes[d]) for d in range(rank) if sizes[d] > 1]
+    letters += [LevelFormat(LevelType.DENSE)] * (len(digits) - rank)
+    return TensorFormat(letters, LevelMap(rank, digits))
+
+
+def _blocked_entry(
+    compute: Callable[..., Any],
+    operands: Tuple[Any, ...],
+    kwargs: Dict[str, Any],
+    sources: Callable[[Any], Optional[List[List[Tuple[int, int]]]]],
+    rule: str,
+    *,
+    takes_mode_order: bool = True,
+) -> Any:
+    """``compute(*operands, **kwargs)`` for blocked operands or a blocked result format,
+    through their unblocked counterparts (the note above)."""
+    requested = kwargs.get("format", kwargs.get("output_format"))
+    requested_format = None if requested is None else parse_format(requested)
+    call_kwargs = dict(kwargs)
+    target: Optional[TensorFormat] = None
+    if requested_format is not None and requested_format.is_blocked:
+        rank = requested_format.dimension_count
+        given_order = call_kwargs.pop("output_mode_order", None)
+        if given_order is not None and list(given_order) != list(range(rank)):
+            raise TensorLayoutError(
+                "a blocked result format states the order of its levels in its level "
+                f"map; output_mode_order must be the identity, got {list(given_order)}",
+                code="blocked_layout_mode_order_not_identity",
+            )
+        plain, order = _blocked.unblocked_format(requested_format)
+        call_kwargs.pop("output_format", None)
+        call_kwargs["format"] = plain
+        if takes_mode_order:
+            call_kwargs["output_mode_order"] = list(order)
+        target = requested_format
+    plain_operands = tuple(_unblocked_operand(x) for x in operands)
+    result = compute(*plain_operands, **call_kwargs)
+    if target is None and requested_format is None:
+        target = _inherited_block_format(result, operands, sources(result), rule)
+    if target is None:
+        return result
+    if isinstance(result, torch.Tensor):
+        result = STensor.from_torch(result)
+    return result._converted_to(target, None, keep_zeros=True)
+
+
 def matmul(
     a: Union[torch.Tensor, STensor],
     b: Union[torch.Tensor, STensor],
@@ -3181,6 +3431,14 @@ def matmul(
     # The caller's left operand: an STensor, or a torch sparse CSR tensor.
     plan_a: Optional[Union[STensor, torch.Tensor]]
     probed = _NOT_PROBED
+    if kwargs and _blocked_request(kwargs):
+        return _blocked_entry(
+            matmul,
+            (a, b),
+            kwargs,
+            lambda result: _matmul_sources(a, b, len(result.shape)),
+            "contraction",
+        )
     if kwargs:
         # The C entry point's keyword first: a call it handed over has no other.  Then
         # matmul's keyword rule (_matmul_keyword_call), which refuses a name matmul does
@@ -3223,6 +3481,14 @@ def matmul(
     # carries its tracer, which can record this exact call without descending
     # into the eager dispatch below, autograd.py's included.
     proxy = a if isinstance(a, Proxy) else b if isinstance(b, Proxy) else None
+    if proxy is None and (_blocked_stensor(a) or _blocked_stensor(b)):
+        return _blocked_entry(
+            matmul,
+            (a, b),
+            kwargs,
+            lambda result: _matmul_sources(a, b, len(result.shape)),
+            "contraction",
+        )
     if proxy is not None:
         return proxy.tracer.create_proxy(
             "call_function", matmul, (a, b), kwargs
@@ -6025,6 +6291,8 @@ def einsum(
     # alone.
     if kwargs:
         _entry_keywords(kwargs, _EINSUM_KEYWORDS, "einsum")
+        if not compile_only and _blocked_request(kwargs):
+            return _blocked_einsum(expression, tensors, kwargs)
     # Operands and a result that are all dense are torch's computation:
     # ``_dense_einsum``.  Tested before anything else is built, so a dense model pays
     # one pass over its operands.  A sparse result format (``_requests_sparse_result``),
@@ -6055,6 +6323,19 @@ def einsum(
             return _dense_einsum(expression, tensors, kwargs, operands)
     # ``kwargs`` is this call's own dict, so the compiler path takes it as it is.
     return _einsum_compiled(expression, tensors, compile_only, kwargs, operands)
+
+
+def _blocked_einsum(
+    expression: Any, tensors: Tuple[Any, ...], kwargs: Dict[str, Any]
+) -> Any:
+    """``einsum`` with blocked operands or a blocked result format (``_blocked_entry``)."""
+    return _blocked_entry(
+        lambda *operands, **keywords: einsum(expression, *operands, **keywords),
+        tuple(tensors),
+        kwargs,
+        lambda result: _einsum_sources(expression, tensors, len(result.shape)),
+        "contraction",
+    )
 
 
 def _einsum_via_compiler(
@@ -6114,6 +6395,8 @@ def _einsum_compiled(
     (``_einsum_operands``) when the caller has read them, else ``None``.  ``einsum``
     calls it directly, with the operands it chose the route by."""
 
+    if not compile_only and any(_blocked_stensor(x) for x in tensors):
+        return _blocked_einsum(expression, tensors, kwargs)
     if not compile_only and "_deferred_options" not in kwargs:
         # autograd.wanted_by_any written out, grad mode and the operands' flags first and
         # forward-mode AD after, so a call through which no gradient is wanted makes no

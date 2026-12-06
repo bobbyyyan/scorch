@@ -329,7 +329,7 @@ def _index_components(
     tensor_format = owned_format(parse_format(tensor_format))
     normalized = _normalize_mode_indices(mode_indices, tensor_format, copy)
     if mode_order is None:
-        order = tuple(range(tensor_format.get_order()))
+        order = tuple(range(tensor_format.dimension_count))
     else:
         if isinstance(mode_order, (str, bytes)) or not isinstance(mode_order, Sequence):
             raise TensorTypeError(
@@ -345,11 +345,12 @@ def _index_components(
                 "mode_order entries must be integers", code="mode_order_type_invalid"
             )
         order = tuple(int.__int__(mode) for mode in supplied_order)
-    if len(order) != tensor_format.get_order() or sorted(order) != list(
-        range(tensor_format.get_order())
-    ):
+    # A blocked format has more levels than dimensions; the mode order permutes the
+    # dimensions.
+    dimensions = tensor_format.dimension_count
+    if len(order) != dimensions or sorted(order) != list(range(dimensions)):
         raise TensorIndexError(
-            f"mode_order must be a permutation of range({tensor_format.get_order()})",
+            f"mode_order must be a permutation of range({dimensions})",
             code="mode_order_not_permutation",
         )
 
@@ -828,6 +829,9 @@ def _validate_index_storage(
     """
     nnz = values.numel()
     level_types = layout.format.level_types
+    # The extent of each level: the physical shape, or for a blocked format the extents
+    # of its digits (``TensorLayout.level_extents``).
+    extents = layout.level_extents
 
     for mode, arrays in enumerate(mode_indices):
         for slot, index in enumerate(arrays):
@@ -844,13 +848,14 @@ def _validate_index_storage(
                 )
 
     if all(level_type == LevelType.DENSE for level_type in level_types):
-        expected = math.prod(layout.physical_shape)
+        expected = math.prod(extents)
         if nnz != expected:
             raise TensorStorageError(
                 f"dense values contain {nnz} elements, expected {expected} for shape "
                 f"{layout.physical_shape}",
                 code="values_count_mismatch",
             )
+        _check_blocked_padding(layout, mode_indices, values)
         return False
 
     if level_types and all(
@@ -865,14 +870,13 @@ def _validate_index_storage(
                     f"but values has {nnz} elements",
                     code="values_count_mismatch",
                 )
-            _check_coordinate_bounds(
-                coordinate, layout.physical_shape[mode], f"COO mode {mode}"
-            )
+            _check_coordinate_bounds(coordinate, extents[mode], f"COO mode {mode}")
             coordinates_per_mode.append(coordinate)
         if repair_coo:
             return _coo_order_violated(coordinates_per_mode, nnz)
         defect = _first_coo_order_defect(coordinates_per_mode, nnz)
         if defect is None:
+            _check_blocked_padding(layout, mode_indices, values)
             return False
         position, repeated = defect
         if not repeated:
@@ -892,9 +896,38 @@ def _validate_index_storage(
 
     unordered = False
     parent_positions = 1
+    # A blocked format may start with a run of coordinate levels above other levels: a
+    # COO list of blocks, one coordinate tuple per stored block, each block's positions
+    # below it. The run's levels then hold one coordinate per stored block, which must
+    # strictly ascend; an unblocked format's coordinate levels hold one per value.
+    run = 0
+    if layout.format.is_blocked:
+        while run < len(level_types) and level_types[run] == LevelType.COORDINATE:
+            run += 1
+    if 0 < run < len(level_types):
+        run_arrays = [mode_indices[level][0] for level in range(run)]
+        run_count = run_arrays[0].numel()
+        for level, coordinate in enumerate(run_arrays):
+            if coordinate.numel() != run_count:
+                raise TensorStorageError(
+                    f"coordinate level {level} has {coordinate.numel()} entries and "
+                    f"level 0 has {run_count}: a run of coordinate levels stores one "
+                    "coordinate per entry in each level",
+                    code="coordinate_run_count_mismatch",
+                )
+            _check_coordinate_bounds(coordinate, extents[level], f"mode {level}")
+        if _first_coo_order_defect(run_arrays, run_count) is not None:
+            raise TensorIndexError(
+                "the coordinates of a run of coordinate levels must strictly ascend "
+                "lexicographically",
+                code="coo_coordinates_unordered",
+            )
+        parent_positions = run_count
     for mode, (level_type, arrays, extent) in enumerate(
-        zip(level_types, mode_indices, layout.physical_shape)
+        zip(level_types, mode_indices, extents)
     ):
+        if mode < run:
+            continue
         if level_type == LevelType.DENSE:
             parent_positions *= extent
             continue
@@ -980,7 +1013,41 @@ def _validate_index_storage(
             f"layout describes {parent_positions} stored positions, but values has {nnz} elements",
             code="values_count_mismatch",
         )
+    if not unordered:
+        _check_blocked_padding(layout, mode_indices, values)
     return unordered
+
+
+def _check_blocked_padding(
+    layout: TensorLayout, mode_indices: IndexModes, values: torch.Tensor
+) -> None:
+    """Raise unless every stored position outside a blocked tensor's shape holds zero.
+
+    The last block of a dimension whose extent is not a multiple of its block size has
+    positions past the shape. They are padding: never an entry, and zero, so that a
+    kernel may sum a whole block without testing the boundary. Only a blocked layout
+    with such a block has positions to check; for every other layout this returns at
+    once.
+    """
+    level_map = layout.format.level_map
+    if level_map is None or not level_map.has_padding(layout.logical_shape):
+        return
+    count = values.numel()
+    if count == 0:
+        return
+    per_level = stored_coordinates(layout, mode_indices, count)
+    coordinates = level_map.dimension_coordinates(torch.stack(per_level, dim=1))
+    shape = torch.tensor(layout.logical_shape, dtype=torch.int64)
+    outside = (coordinates >= shape).any(dim=1)
+    if bool((values[outside] != 0).any().item()):
+        position = int(torch.nonzero(outside & (values != 0))[0, 0].item())
+        raise TensorStorageError(
+            f"stored position {position} lies outside the shape "
+            f"{tuple(layout.logical_shape)} (at "
+            f"{tuple(int(c) for c in coordinates[position])}) and holds a nonzero value; "
+            "padding in the last block must be zero",
+            code="blocked_padding_nonzero",
+        )
 
 
 def _sorted_distinct(
@@ -1192,6 +1259,11 @@ def structure_of(
     own, not copies: for analyses that only read them (``result_bound``)."""
 
     layout = storage._layout
+    if layout.format.is_blocked:
+        raise TensorStorageError(
+            "the structure of a blocked storage is read in level space, not by mode",
+            code="blocked_structure_unsupported",
+        )
     return (
         tuple(layout.format.level_types),
         storage._mode_indices,
@@ -1285,7 +1357,7 @@ def stored_coordinates(
     """
 
     level_types = layout.format.level_types
-    extents = layout.physical_shape
+    extents = layout.level_extents
     if not _parents_recorded(level_types, len(level_types) - 1, 0):
         raise TensorStorageError(
             f"the stored coordinates of format {layout.format} are not computed: a "
@@ -1326,7 +1398,7 @@ def _canonical_index(
     Only called once a defect has been found, so a well-formed index never pays for it.
     """
     level_types = layout.format.level_types
-    extents = layout.physical_shape
+    extents = layout.level_extents
     index_dtype = layout.index_dtype
     count = value_count
 
@@ -1356,17 +1428,80 @@ def _canonical_index(
         return tuple(empty), parent_count, None
 
     coordinate_at = _walked_coordinates(level_types, mode_indices, extents, count)
+    return assemble_levels(level_types, extents, coordinate_at, count, index_dtype)
 
-    # Sort on the row-major linear index. It cannot overflow: a layout's element count
-    # is checked to fit in a signed int64 (layout._normalize_shape).
+
+def assemble_levels(
+    level_types: Sequence[LevelType],
+    extents: Sequence[int],
+    coordinate_at: Sequence[torch.Tensor],
+    count: int,
+    index_dtype: torch.dtype,
+) -> Tuple[IndexModes, int, Optional[torch.Tensor]]:
+    """Index arrays in the given levels for entries given by their level coordinates.
+
+    ``coordinate_at[k]`` holds every entry's coordinate at level ``k`` (int64, one per
+    entry, in any order, repeats allowed); ``count`` is the number of entries, which a
+    tensor of rank 0 has no level to say. The entries are sorted lexicographically and
+    the levels built from the distinct coordinates: a dense level stores nothing and
+    multiplies the positions below it by its extent, so every position under a stored
+    parent is stored (a block of a blocked format, zeros included); a compressed level
+    stores ``pos`` and ``crd``; a leading run of coordinate levels stores one coordinate
+    array per level, one entry per distinct prefix through the run, as COO does.
+
+    Returns the arrays, the number of stored positions, and the map from each given
+    entry to its stored position (``None`` when no entry is given), so that the values
+    are ``zeros(count).index_add_(0, map, values)``: entries at one coordinate summed,
+    and a position no entry reaches zero.
+    """
+    level_count = len(level_types)
+    run = 0
+    while run < level_count and level_types[run] == LevelType.COORDINATE:
+        run += 1
+    for level_type in level_types[run:]:
+        if level_type not in (LevelType.DENSE, LevelType.COMPRESSED):
+            raise TensorStorageError(
+                "levels are assembled only for dense and compressed levels below an "
+                f"optional leading run of coordinate levels, not {list(level_types)}",
+                code="assembly_format_unsupported",
+            )
+    if count == 0 or any(int(extent) == 0 for extent in extents):
+        # Nothing is stored below some level, so there is nothing to sort or sum: the
+        # canonical form of an empty tensor stores no coordinates at all. (Any extent of
+        # zero leads here, which keeps the divisions below away from it.)
+        empty: List[Tuple[torch.Tensor, ...]] = []
+        parent_count = 1
+        for level, (level_type, extent) in enumerate(zip(level_types, extents)):
+            if level_type == LevelType.DENSE:
+                empty.append(())
+                parent_count *= extent
+            elif level < run:
+                empty.append((torch.zeros(0, dtype=index_dtype),))
+                parent_count = 0
+            else:
+                empty.append(
+                    (
+                        torch.zeros(parent_count + 1, dtype=index_dtype),
+                        torch.zeros(0, dtype=index_dtype),
+                    )
+                )
+                parent_count = 0
+        return tuple(empty), parent_count, None
+
+    def arange(n: int) -> torch.Tensor:
+        return torch.arange(n, dtype=torch.int64)
+
+    # Sort on the row-major linear index of the level coordinates. It cannot overflow: a
+    # layout's element count, and a blocked layout's count with padding, is checked to
+    # fit in a signed int64 (layout.TensorLayout).
     key = torch.zeros(count, dtype=torch.int64)
     for level, extent in enumerate(extents):
         key = key * extent + coordinate_at[level]
     key, order, entry, unique_count = _sorted_distinct(key)
 
     # Rebuild the levels from the sorted, distinct coordinates.
-    unique_at: List[torch.Tensor] = [arange(0)] * len(level_types)
-    for level in reversed(range(len(level_types))):
+    unique_at: List[torch.Tensor] = [arange(0)] * level_count
+    for level in reversed(range(level_count)):
         extent = extents[level]
         unique_at[level] = key % extent
         key = torch.div(key, extent, rounding_mode="floor")
@@ -1375,7 +1510,19 @@ def _canonical_index(
     new_prefix[0] = True
     position = torch.zeros(unique_count, dtype=torch.int64)
     parent_count = 1
-    for level_type, extent, coordinate in zip(level_types, extents, unique_at):
+    if run:
+        # The coordinate run: one stored entry per distinct prefix through its last
+        # level, each level holding that entry's coordinate.
+        for coordinate in unique_at[:run]:
+            if unique_count > 1:
+                new_prefix[1:] |= coordinate[1:] != coordinate[:-1]
+        for coordinate in unique_at[:run]:
+            rebuilt.append((coordinate[new_prefix].to(index_dtype).contiguous(),))
+        position = torch.cumsum(new_prefix.to(torch.int64), 0) - 1
+        parent_count = int(new_prefix.sum().item())
+    for level_type, extent, coordinate in zip(
+        level_types[run:], extents[run:], unique_at[run:]
+    ):
         if unique_count > 1:
             new_prefix[1:] |= coordinate[1:] != coordinate[:-1]
         if level_type == LevelType.DENSE:

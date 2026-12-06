@@ -130,6 +130,7 @@ from .layout import SUPPORTED_VALUE_DTYPES, TensorMetadata, common_value_dtype
 from . import result_bound as _result_bound
 from . import stensor as _stensor
 from .result_bound import EntryBound, entry_bound
+from .blocked import padding_mask
 from .stensor import (
     STensor,
     _call_compilation,
@@ -1196,6 +1197,19 @@ def _sum(
     )
     if not shape:
         return _scalar_sum(operands, coefficients, dtype, stensor_result)
+    if (
+        _ops._blocked_stensor(first)
+        or _ops._blocked_stensor(second)
+        or (kwargs and _ops._blocked_request(kwargs))
+    ):
+        # Through the operands' unblocked counterparts (ops._blocked_entry).
+        return _ops._blocked_entry(
+            lambda x, y, **keywords: _sum(entry, x, y, alpha, negate, None, keywords),
+            (first, second),
+            kwargs,
+            lambda result: _ops._aligned_sources((first, second), len(result.shape)),
+            "sum",
+        )
     layout = None if stensor_result else _torch_layout(operands, len(shape), False)
     return _summed(entry, operands, coefficients, shape, dtype, kwargs, layout)
 
@@ -1306,6 +1320,11 @@ def _with_values(tensor: STensor, values: torch.Tensor) -> STensor:
     values = values.contiguous()
     storage = tensor._storage
     layout = storage.layout
+    if layout.format.is_blocked:
+        # Padding past the shape stays zero whatever the map gives it (0 * inf).
+        padding = padding_mask(layout, storage._mode_indices, values.numel())
+        if padding is not None:
+            values = values.masked_fill(padding, 0)
     arrays = tuple(
         tuple(array.clone() for array in level) for level in storage._mode_indices
     )
@@ -1440,6 +1459,19 @@ def mul(input: Any, other: Any, *, out: Any = None, **kwargs: Any) -> Any:
             if stensor_result and not isinstance(scaled, STensor):
                 scaled = STensor.from_torch(scaled)
             return scaled
+    if (
+        _ops._blocked_stensor(input)
+        or _ops._blocked_stensor(other)
+        or (kwargs and _ops._blocked_request(kwargs))
+    ):
+        # Through the operands' unblocked counterparts (ops._blocked_entry).
+        return _ops._blocked_entry(
+            mul,
+            (input, other),
+            kwargs,
+            lambda result: _ops._aligned_sources((input, other), len(result.shape)),
+            "product",
+        )
     rank = len(shape)
     if rank > len(_LABELS):
         raise BroadcastShapeError(
@@ -1802,6 +1834,15 @@ def broadcast_to(input: Any, size: Any, **kwargs: Any) -> Any:
         return torch.broadcast_to(input, size)
     if kwargs:
         _ops._entry_keywords(kwargs, _KEYWORDS, entry)
+    if _ops._blocked_stensor(input) or (kwargs and _ops._blocked_request(kwargs)):
+        # Through the operand's unblocked counterpart (ops._blocked_entry).
+        return _ops._blocked_entry(
+            lambda x, **keywords: broadcast_to(x, size, **keywords),
+            (input,),
+            kwargs,
+            lambda result: _ops._aligned_sources((input,), len(result.shape)),
+            "sum",
+        )
     operand = _Operand(input, entry)
     if operand.kind == _NUMBER:
         raise ElementwiseOperandTypeError(
