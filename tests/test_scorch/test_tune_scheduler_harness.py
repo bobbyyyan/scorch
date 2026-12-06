@@ -1848,8 +1848,8 @@ def test_an_order_that_failed_its_measurement_does_not_supply_the_constants(
     """A real measurement of the 12x12 CSR-by-dense product, in which the drawn
     constants' order fails: the compiler's refusal of its C++ injected into its build
     in this process, or its kernel faulting in a worker. A second table for the same
-    scheduling input times that order a million times faster than production's: the
-    defaults are kept."""
+    scheduling input times that order 2**20 (about a million) times faster than
+    production's: the defaults are kept."""
 
     monkeypatch.setenv("TORCH_EXTENSIONS_DIR", str(tmp_path / "extensions"))
     spec = _spec("spmm", n=12)
@@ -1882,17 +1882,21 @@ def test_an_order_that_failed_its_measurement_does_not_supply_the_constants(
     assert table.production_perm == default
     assert tune_scheduler._selected_perm_for_stage(table, drawn, "full") == challenger
     runtime = table.candidate_runtimes[default]
+    # A power of two, so that the score's ratio (runtime * factor) / runtime is the
+    # factor exactly for every measured runtime; with 1e6 the product rounds and the
+    # ratio is one ulp off for about a quarter of runtimes.
+    factor = 2.0**20
     second = dataclasses.replace(
         table,
         spec=dataclasses.replace(spec, name=f"{spec.name}_second"),
-        candidate_runtimes={default: runtime * 1e6, challenger: runtime},
+        candidate_runtimes={default: runtime * factor, challenger: runtime},
         failures={},
         oracle_perm=challenger,
         oracle_runtime=runtime,
     )
     result = tune_scheduler._run_random_search([table, second], 1, 4, "full")
     assert result.best_is_default and result.best_params is Scheduler._DEFAULT_COSTS
-    assert result.default_score == (1.0 + 1e6) / 2
+    assert result.default_score == (1.0 + factor) / 2
 
 
 # --- The cost model is scored on production's statement (P2) -------------------------
