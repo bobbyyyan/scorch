@@ -108,6 +108,16 @@ if ! grep -q "ubsan_" <<<"$undefined_symbols"; then
   echo "scorch_ops is not UBSan-instrumented: $extension_path" >&2
   exit 1
 fi
+# scorch_kernels, the library of the hand-written kernels scorch_ops loads, is compiled
+# with the same CXX on the same import, and must be instrumented as well.
+kernel_library_path="$($python_bin -c 'import torch, scorch; from scorch._core import _native; print(_native.kernel_library_file())')"
+kernel_undefined_symbols="$(nm -u "$kernel_library_path")"
+for runtime in asan_ ubsan_; do
+  if ! grep -q "$runtime" <<<"$kernel_undefined_symbols"; then
+    echo "scorch_kernels is not ${runtime%_}-instrumented: $kernel_library_path" >&2
+    exit 1
+  fi
+done
 
 # A JIT kernel is built by the compiler alone and loaded into this process, which has
 # the runtime. On macOS a Python child a test starts gets the runtime through
