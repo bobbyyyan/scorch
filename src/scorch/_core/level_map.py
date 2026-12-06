@@ -44,10 +44,16 @@ Digit = Tuple[int, int, int]
 
 if TYPE_CHECKING:
     _LevelMapFields = object
+
+    def _seal(obj: object, *values: object) -> bool:
+        """``scorch_ops._seal``: set every field of ``obj`` once."""
+        return False
+
 else:
     _LevelMapFields = _native._sealed_type(
         "LevelMapFields", ("_dimension_count", "_digits")
     )
+    _seal = _native._seal
 _MAP_DIMENSIONS = _LevelMapFields.__dict__["_dimension_count"]
 _MAP_DIGITS = _LevelMapFields.__dict__["_digits"]
 
@@ -194,7 +200,7 @@ class LevelMap(_LevelMapFields):
             )
         frozen = tuple(owned)
         _check_digits(count, frozen)
-        if not _native._seal(self, count, frozen):
+        if not _seal(self, count, frozen):
             raise ScorchFrozenInstanceError(
                 "cannot assign to field '_dimension_count'",
                 code="value_object_already_sealed",

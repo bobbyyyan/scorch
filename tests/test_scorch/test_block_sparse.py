@@ -512,3 +512,78 @@ class TestGradients:
         blocked_tensor = operand.to_sparse_bsr((2, 3))
         (_dense(blocked_tensor) * 3).sum().backward()
         torch.testing.assert_close(values.grad, torch.full_like(values, 3.0))
+
+
+# ------------------------------------------------------------------ transposition
+class TestPermute:
+    @pytest.mark.parametrize(
+        "make",
+        ["dense", "csr", "csc", "coo", "bsr", "bsc", "coo of blocks", "nested"],
+    )
+    def test_t_shares_arrays(self, make):
+        dense = _sparse((12, 16), seed=9)
+        tensor = {
+            "dense": lambda: scorch.from_torch(dense),
+            "csr": lambda: scorch.from_torch(dense.to_sparse_csr()),
+            "csc": lambda: scorch.from_torch(dense.to_sparse_csc()),
+            "coo": lambda: scorch.from_torch(dense.to_sparse()),
+            "bsr": lambda: scorch.from_torch(dense.to_sparse_bsr((2, 4))),
+            "bsc": lambda: scorch.from_torch(dense.to_sparse_bsc((4, 2))),
+            "coo of blocks": lambda: scorch.from_torch(dense).to_sparse(
+                BLOCKED_FORMATS["coo of blocks 2x4"]
+            ),
+            "nested": lambda: scorch.from_torch(dense).to_sparse(
+                BLOCKED_FORMATS["nested 8x8 of 2x2"]
+            ),
+        }[make]()
+        transposed = tensor.t()
+        assert tuple(transposed.logical_shape) == (16, 12)
+        assert (
+            transposed._storage._value.data_ptr() == tensor._storage._value.data_ptr()
+        )
+        assert torch.equal(_dense(transposed), dense.t())
+        assert torch.equal(_dense(transposed.t()), dense)
+        torch.testing.assert_close(
+            _dense(
+                scorch.matmul(transposed, scorch.from_torch(torch.ones(12, 3).double()))
+            ),
+            dense.t() @ torch.ones(12, 3).double(),
+        )
+
+    def test_transpose_of_bsr_is_bsc_with_column_major_blocks(self):
+        tensor = scorch.from_torch(_sparse((6, 9)).to_sparse_bsr((2, 3)))
+        assert tensor.t().format == scorch.bsc((3, 2), inner="column")
+
+    def test_permute_order_three(self):
+        dense = _sparse((3, 4, 5), seed=10)
+        for tensor in (
+            scorch.from_torch(dense.to_sparse()),
+            scorch.from_torch(dense).to_sparse(TensorFormat.blocked("dss", (1, 2, 2))),
+        ):
+            assert torch.equal(_dense(tensor.permute(2, 0, 1)), dense.permute(2, 0, 1))
+            assert torch.equal(_dense(tensor.transpose(0, 2)), dense.transpose(0, 2))
+
+    def test_refusals(self):
+        tensor = scorch.from_torch(_sparse((3, 4, 5)).to_sparse())
+        with pytest.raises(scorch.TensorLayoutError) as error:
+            tensor.permute(0, 0, 1)
+        assert _code(error) == "mode_order_not_permutation"
+        with pytest.raises(scorch.TensorLayoutError) as error:
+            tensor.t()
+        assert _code(error) == "transpose_rank_invalid"
+
+    def test_gradient(self):
+        dense = _sparse((6, 9), seed=11)
+        source = dense.to_sparse_bsr((2, 3))
+        values = source.values().clone().requires_grad_(True)
+        tensor = scorch.from_torch(
+            torch.sparse_bsr_tensor(
+                source.crow_indices(), source.col_indices(), values, dense.shape
+            )
+        )
+        weight = torch.randn(9, 6, dtype=torch.float64)
+        (_dense(tensor.t()) * weight).sum().backward()
+        expected = weight.t().reshape(3, 2, 3, 3).permute(0, 2, 1, 3)
+        rows, cols = source.crow_indices(), source.col_indices()
+        block_rows = torch.repeat_interleave(torch.arange(3), rows[1:] - rows[:-1])
+        torch.testing.assert_close(values.grad, expected[block_rows, cols])

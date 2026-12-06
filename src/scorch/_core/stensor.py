@@ -2397,6 +2397,131 @@ class STensor:
         that stores each entry once per coordinate it is broadcast along."""
         return _elementwise().broadcast_to(self, size, **kwargs)
 
+    def permute(self, *dims) -> STensor:
+        """The same tensor with its dimensions in the order ``dims``, as torch's
+        ``permute``: dimension ``k`` of the result is dimension ``dims[k]`` of this one.
+
+        Moves no value and copies no array: the result shares this tensor's arrays,
+        with a layout that reads them in the new order. An unblocked format records
+        the order of its levels as a mode order, and a blocked one in its level map,
+        which is relabeled (so the transpose of BSR is BSC with column-major blocks).
+        The values keep their history.
+
+        Examples
+        --------
+        >>> import torch
+        >>> import scorch
+        >>> a = scorch.from_torch(torch.eye(4)).to_sparse_bsr((2, 2))
+        >>> print(a.t().format)
+        (d0, d1) -> (d1 // 2 : d, d0 // 2 : s, d1 % 2 : d, d0 % 2 : d)
+        """
+        if len(dims) == 1 and isinstance(dims[0], (tuple, list, torch.Size)):
+            dims = tuple(dims[0])
+        rank = len(self.shape)
+        order = []
+        for dim in dims:
+            if isinstance(dim, bool) or not isinstance(dim, int):
+                raise TensorTypeError(
+                    "permute takes integer dimensions", code="mode_order_type_invalid"
+                )
+            if not -rank <= dim < max(rank, 1):
+                raise TensorLayoutError(
+                    f"dimension {dim} is out of range for a tensor of rank {rank}",
+                    code="mode_out_of_range",
+                )
+            order.append(dim % rank if rank else 0)
+        if sorted(order) != list(range(rank)):
+            raise TensorLayoutError(
+                f"permute needs a permutation of range({rank}), got {list(dims)}",
+                code="mode_order_not_permutation",
+            )
+        if order == list(range(rank)):
+            return self
+        if _AUTOGRAD_VALUES in self.__dict__:
+            return _grad.converted(
+                self, STensor._permuted, (tuple(order),), {}, identity=True
+            )
+        return self._permuted(tuple(order))
+
+    def _permuted(self, order: Tuple[int, ...]) -> STensor:
+        """:meth:`permute` without its checks: a new STensor over this one's arrays and
+        values, in a layout whose dimension ``k`` is this one's ``order[k]``."""
+        storage = self._storage
+        layout = storage.layout
+        logical = tuple(layout.logical_shape[d] for d in order)
+        level_map = layout.format.level_map
+        if level_map is not None:
+            permuted = TensorLayout.from_logical_shape(
+                logical,
+                TensorFormat(
+                    layout.format.get_level_formats(),
+                    level_map.permute_dimensions(order),
+                ),
+                None,
+                layout.index_dtype,
+            )
+        else:
+            new_of_old = [0] * len(order)
+            for new, old in enumerate(order):
+                new_of_old[old] = new
+            permuted = TensorLayout.from_logical_shape(
+                logical,
+                layout.format,
+                [new_of_old[old] for old in layout.permutation],
+                layout.index_dtype,
+            )
+        built = SparseStorage(
+            permuted,
+            storage._value,
+            _trusted_index=True,
+            _audited_index=(
+                permuted.format,
+                storage._mode_indices,
+                permuted.permutation,
+                permuted.index_dtype,
+            ),
+        )
+        metadata = TensorMetadata._from_owned_layout(
+            self._metadata.name,
+            built._value.dtype,
+            built._value.device,
+            permuted,
+            False,
+        )
+        return STensor._from_validated(metadata, built)
+
+    def transpose(self, dim0: int, dim1: int) -> STensor:
+        """The same tensor with dimensions ``dim0`` and ``dim1`` swapped, as torch's
+        ``transpose``; see :meth:`permute`, which it calls."""
+        rank = len(self.shape)
+        order = list(range(rank))
+        for dim in (dim0, dim1):
+            if isinstance(dim, bool) or not isinstance(dim, int):
+                raise TensorTypeError(
+                    "transpose takes integer dimensions", code="mode_order_type_invalid"
+                )
+            if not -rank <= dim < max(rank, 1):
+                raise TensorLayoutError(
+                    f"dimension {dim} is out of range for a tensor of rank {rank}",
+                    code="mode_out_of_range",
+                )
+        if rank:
+            first, second = dim0 % rank, dim1 % rank
+            order[first], order[second] = order[second], order[first]
+        return self.permute(*order)
+
+    def t(self) -> STensor:
+        """The transpose of a tensor of rank 2 or less, as torch's ``t``; see
+        :meth:`permute`."""
+        if len(self.shape) > 2:
+            raise TensorLayoutError(
+                f"t() expects a tensor with at most 2 dimensions, got {len(self.shape)}",
+                code="transpose_rank_invalid",
+            )
+        if len(self.shape) < 2:
+            return self
+        return self.permute(1, 0)
+
     def expand(self, *sizes) -> STensor:
         """``self`` broadcast to ``sizes`` (integers, or one sequence of them; ``-1``
         keeps an extent), as torch's ``expand``: :meth:`broadcast_to`, which computes a
