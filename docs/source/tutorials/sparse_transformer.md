@@ -207,5 +207,5 @@ of Scorch.
   {func}`~scorch.sparse_softmax_csr` and the sparse linear layers.
 - {doc}`/tutorials/sddmm`: attention scores computed only at the nonzeros of a
   mask.
-- {doc}`/user_guide/operations`: {func}`~scorch.einsum` and its explicit `->`
-  output.
+- {doc}`/user_guide/operations`: {func}`~scorch.einsum` and the forms of its
+  expression.

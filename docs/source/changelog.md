@@ -8,6 +8,24 @@ Scorch is research software. Versions follow `__version__` in
 Scorch is at version **0.1.0**. The API can change between releases.
 ```
 
+## Unreleased
+
+- **Element-wise arithmetic on `STensor`s with PyTorch's broadcasting.** `+`, `-`, `*`,
+  `/`, `//`, unary `-`, and the methods `add`, `sub`, `mul`, `div` and their in-place
+  forms take an `STensor`, a dense or sparse `torch.Tensor` or a number, with PyTorch's
+  broadcasting and type promotion. A sum stores the union of the structures and a
+  product their intersection. `squeeze`, `unsqueeze`, `broadcast_to`, `expand` and
+  `expand_as` work on `STensor`s.
+- **`einsum` takes every form `torch.einsum` takes**: an implicit output (no `->`),
+  ellipses, the sublist form, whitespace, and operands that broadcast.
+- **PyTorch's own `+` and `-` of sparse CPU tensors run Scorch's kernels.** Importing
+  Scorch replaces PyTorch's kernels for `a + b`, `a - b`, `a += b`, `a -= b`,
+  `torch.add` and `torch.sub` with a COO, CSR or CSC operand, and for `to_dense()` of a
+  COO tensor. Where PyTorch computes a call, the result is PyTorch's bit for bit; calls
+  PyTorch refuses (operands that broadcast, CSR minus CSR, a sparse tensor plus a
+  number) are computed. `SCORCH_TORCH_OPERATORS=0` keeps PyTorch's kernels. The first
+  `import scorch` compiles this second native module too.
+
 ## 0.1.0
 
 - **Install from PyPI with `pip install scorchpy`** (in a uv project, `uv add scorchpy`).

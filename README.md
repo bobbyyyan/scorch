@@ -259,7 +259,7 @@ stage in detail.
 | Call | Computes | Notes |
 |---|---|---|
 | `scorch.matmul(a, b)` | SpMV, SpMM, SpGEMM, batched products | `torch.matmul` under the drop-in import. Returns a `torch.Tensor` for a dense result. |
-| `scorch.einsum(expr, *operands, format=…)` | Contractions, elementwise products, SDDMM (`"ij,ik,kj->ij"`) | `torch.einsum` under the drop-in import. Needs an explicit output (`->`); returns an `STensor`. |
+| `scorch.einsum(expr, *operands, format=…)` | Contractions, elementwise products, SDDMM (`"ij,ik,kj->ij"`) | `torch.einsum` under the drop-in import. Takes every form `torch.einsum` takes, with broadcasting; returns an `STensor`. |
 | `scorch.sparse_linear(x, weight, bias, activation)` | `F.linear` with a sparse weight | Bias and activation fused into the product. |
 | `scorch.sparse_attention(crow, col, Q, K, V, scale)` | Multi-head attention masked by a CSR pattern | Fused; the mask is shared by all heads. |
 | `scorch.sparse_softmax_csr(crow, values, scale)` | Row-wise softmax over the nonzeros of a CSR matrix | |
@@ -295,13 +295,15 @@ The benchmark harnesses for these workloads are in [`bench/`](bench);
   GCC/Clang flags Scorch compiles with. WSL2 provides a Linux environment where the
   Linux install should apply, but that is untested too.
 - `import scorch as torch` replaces `torch.matmul`, `torch.einsum`,
-  `torch.sparse.spsolve` and `torch.set_num_threads` only. `torch.mm`,
-  `torch.sparse.mm` and the `@` operator run PyTorch's kernels.
+  `torch.sparse.spsolve` and `torch.set_num_threads`. Importing Scorch also gives
+  PyTorch's `+` and `-` of sparse CPU tensors, and `to_dense()` of a COO tensor,
+  Scorch's kernels, with PyTorch's results (`SCORCH_TORCH_OPERATORS=0` keeps
+  PyTorch's). `torch.mm`, `torch.sparse.mm` and the `@` operator run PyTorch's
+  kernels.
 - `torch.compile` cannot trace into Scorch's operations: each Scorch call ends a
   compiled graph and runs eagerly. `@scorch.fuse` fuses a Scorch product with the
   elementwise operations after it.
 - `STensor` defines no `@` operator; call `scorch.matmul`.
-- `einsum` needs an explicit output, as in `"ij,jk->ik"`.
 - The first call for a new combination of operation, formats and dtype compiles
   C++, which takes several seconds. `scorch.precompile_kernels()` compiles the common
   SpMM and SpGEMM kernels ahead of time.

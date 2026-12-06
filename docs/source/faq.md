@@ -90,14 +90,14 @@ See the {doc}`SpMV tutorial </tutorials/spmv>`.
 
 ## Does `einsum` accept an implicit output (no `->`)?
 
-No. {func}`~scorch.einsum` raises `CompileSpecError` (code
-`einsum_implicit_output_unsupported`) for an expression without `->`, such as
-`"ik,kj"`. Write the output indices:
+Yes. {func}`~scorch.einsum` accepts every form `torch.einsum` accepts: without `->`,
+the result has the indices that appear exactly once, in alphabetical order, so
+`"ik,kj"` is `"ik,kj->ij"`. Ellipses, the sublist form and broadcasting work too:
 
 ```python
 A = scorch.from_torch((torch.rand(64, 32) < 0.2).float(), "A").to_sparse("ds")
 B = torch.rand(32, 48)
-C = scorch.einsum("ik,kj->ij", A, B, format="dd")
+C = scorch.einsum("ik,kj", A, B, format="dd")
 assert torch.allclose(C.to_torch(), A.to_torch(in_place=False) @ B, atol=1e-3, rtol=1e-3)
 ```
 

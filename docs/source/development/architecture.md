@@ -24,14 +24,17 @@ scorch/
 │       ├── tiling.py            #     tiling selector and autotune levels
 │       ├── plan.py              #     cached call plans for repeated CSR × dense products
 │       ├── matmul_rules.py      #     torch.matmul's rank rules as einsum expressions
+│       ├── broadcasting.py      #     every torch.einsum form and broadcast in the compiler's form
+│       ├── elementwise.py       #     STensor + - * / // with torch's broadcasting; squeeze, expand
+│       ├── torch_operators.py   #     Scorch's kernels for torch's own sparse + and -, COO to_dense
 │       ├── autograd.py          #     gradients of sparse × dense products
 │       ├── stensor_grad.py      #     autograd for an STensor's values
 │       ├── einsum_grad.py       #     gradients of einsum
 │       ├── threads.py           #     set_num_threads
 │       ├── trace.py             #     @scorch.fuse
 │       ├── utils.py             #     building, caching and loading generated kernels
-│       ├── _native.py           #     compiles or loads scorch_ops at the first import
-│       ├── _native_build.py     #     the build_ext command that compiles scorch_ops
+│       ├── _native.py           #     compiles or loads scorch_ops and scorch_torch_sparse
+│       ├── _native_build.py     #     the build_ext command that compiles them
 │       └── compiler/            #     the sparse tensor compiler
 ├── src/scorch_ops.py            # makes `import scorch_ops` load the compiled extension
 ├── tests/                       # pytest suite
@@ -141,8 +144,13 @@ reach the compiler directly.
 
 ## Native code (`src/scorch/csrc`)
 
-The first `import scorch` compiles one extension module, `scorch_ops`, from the six
-C++ files listed in `SOURCES` in `_native.py`, and caches it. It holds the hand-written kernels and the loader for generated kernels.
+The first `import scorch` compiles two extension modules and caches them.
+`scorch_ops`, from the six C++ files listed in `SOURCES` in `_native.py`, holds the
+hand-written kernels and the loader for generated kernels. `scorch_torch_sparse`, from
+`torch_sparse_operators.cpp` (`TORCH_SPARSE` in `_native.py`), holds the kernels Scorch
+registers for PyTorch's own `+` and `-` of sparse tensors and its COO `to_dense`
+(`torch_operators.py`); it is compiled without `-ffast-math`, because its results must
+equal PyTorch's bit for bit, and only when it is needed.
 
 | File | Contents |
 |---|---|
@@ -157,6 +165,7 @@ C++ files listed in `SOURCES` in `_native.py`, and caches it. It holds the hand-
 | `kernel_runtime.h`, `kernel_support.h`, `scorch_policy.h` | the preamble of every generated kernel; `scorch_policy.h` holds the rules for thread counts and OpenMP chunk sizes, which the hand-written kernels use too |
 | `header.h`, `native_abi.h` | PyTorch-facing types and the argument checks of `scorch_ops` |
 | `sealed_values.cpp`, `schedule_key.cpp` | C implementations of immutable value objects and of the schedule cache key |
+| `torch_sparse_operators.cpp` | `scorch_torch_sparse`: the COO, CSR and CSC merges, the dense-plus-sparse kernels and COO `to_dense`, registered for PyTorch's `SparseCPU` and `SparseCsrCPU` dispatch keys |
 
 A generated kernel includes no PyTorch, pybind11 or Python header. It exports
 the C interface declared in `kernel_abi.h`; `scorch_ops` checks each call
@@ -165,8 +174,8 @@ tensors. `utils.py` reads the preamble headers from the installed package with
 `importlib.resources`, so a kernel's build directory needs no header files.
 
 `CMakeLists.txt` and `csrc/pybind.cpp` are not part of the build. The build is
-`_native.py`, which compiles `scorch_ops` at the first import with the `build_ext`
-command in `_native_build.py`; see {doc}`/development/building`.
+`_native.py`, which compiles `scorch_ops` and `scorch_torch_sparse` at the first import
+with the `build_ext` command in `_native_build.py`; see {doc}`/development/building`.
 
 ## Tests
 

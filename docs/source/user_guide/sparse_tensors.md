@@ -321,26 +321,53 @@ print(X.grad.shape)                  # torch.Size([3, 4])
 
 `detach()`, `is_leaf` and `grad_fn` behave as they do on a `torch.Tensor`.
 
-## Elementwise addition
+## Elementwise arithmetic
 
-`A + B` adds two `STensor`s of the same logical shape with a generated kernel. `B` is
-first converted to `A`'s mode order, and the result has `A`'s format.
+`+`, `-`, `*`, `/`, `//` and unary `-` work on `STensor`s with PyTorch's broadcasting
+and type promotion, as do the methods `add`, `sub`, `mul`, `div` and their in-place
+forms `add_`, `sub_`, `mul_`, `div_`. The other operand can be an `STensor`, a
+`torch.Tensor` (dense, COO, CSR or CSC) or a Python number.
 
 ```python
-A = scorch.from_torch(torch.rand(4, 4), "A")
-B = scorch.from_torch(torch.rand(4, 4), "B")
+A = scorch.from_torch(torch.rand(4, 4), "A").to_sparse("ds")
+b = torch.rand(4)                    # broadcast along A's rows
 
-C = A + B
-assert torch.allclose(C.to_torch(),
-                      A.to_torch(in_place=False) + B.to_torch(in_place=False),
+C = A + b
+assert torch.allclose(C.to_torch(), A.to_torch(in_place=False) + b,
                       atol=1e-3, rtol=1e-3)
+D = A.add(A, alpha=2.0)              # A + 2 A
+E = A * 3.0                          # scales the stored values
 ```
 
-:::{warning}
-`A * B` raises `NotImplementedError`; use `scorch.einsum("ij,ij->ij", A, B)` for an
-elementwise product. Addition does not broadcast: operands of different shapes raise
-`TensorLayoutError`, and the right operand must also be an `STensor`.
-:::
+- **Sums** (`+`, `-`, `add`, `sub`) run one generated kernel that stores the union of
+  the operands' structures, each broadcast to the result's shape. An operand of extent 1
+  along a mode is read without that mode's index, so no value is copied to broadcast it.
+- **Products** (`*`, `mul`) store the intersection of the structures. A number or a
+  0-d tensor scales the stored values and keeps the structure.
+- **Division** (`/`, `//`, `div`) takes a number or a 0-d tensor as the divisor. A
+  divisor of rank one or more, and a sparse divisor, raise an error: the quotient would
+  not be zero at the dividend's implicit zeros.
+- **The result** is an `STensor` with the format and mode order of the first operand of
+  the result's shape, unless `format=` (`output_format=`) or `output_mode_order=` names
+  them: `A.add(B, format="dd")`. Its dtype is `torch.result_type` of the operands.
+- **In place**, an operand that would broadcast the tensor to a larger shape raises an
+  error, as in PyTorch.
+- **Gradients** flow to every operand, summed over the modes it was broadcast along.
+
+The shape methods broadcasting is made of move no value: `squeeze` and `unsqueeze`
+remove and insert modes of extent 1, and the values keep their history.
+`broadcast_to`, `expand` and `expand_as` compute a new tensor, because a sparse format
+stores an entry once per coordinate:
+
+```python
+v = scorch.from_torch(torch.rand(1, 4), "v").to_sparse("ds")
+assert v.squeeze(0).shape == (4,)
+assert v.expand(3, 4).shape == (3, 4)
+```
+
+Under `import scorch as torch`, `torch.add` and the other functions of these names are
+PyTorch's; call the operators or methods on an `STensor`. PyTorch's own `+` and `-` of
+its sparse tensors run Scorch's kernels too ({ref}`torch-sparse-addition`).
 
 ## Products are functions
 

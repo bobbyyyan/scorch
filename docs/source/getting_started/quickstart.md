@@ -67,8 +67,8 @@ assert torch.allclose(Y2.to_torch(), dense @ X, atol=1e-3, rtol=1e-3)
 
 - `einsum` returns an `STensor`, also for a dense output format. `to_torch()`
   returns a dense `torch.Tensor`.
-- The expression needs an explicit output (`->`). `"ij,jk"` raises
-  `CompileSpecError`.
+- The expression takes every form `torch.einsum` takes: without `->`, `"ij,jk"`
+  is `"ij,jk->ik"`.
 - A format string has one letter per mode, so a dense matrix is `"dd"`. Without
   `format=`, Scorch chooses the output format.
 

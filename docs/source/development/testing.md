@@ -131,6 +131,8 @@ test runs under them:
   different `scorch_ops` build key and compile all of `scorch_ops` first.
   `tests/test_scorch/test_native_build.py`, which tests that compile, removes the
   variable from the processes it starts.
+- `SCORCH_TORCH_SPARSE_LIBRARY` does the same for `scorch_torch_sparse`, the module of
+  Scorch's kernels for PyTorch's own sparse `+` and `-`, which `import scorch` loads.
 
 The `TORCH_EXTENSIONS_DIR` fixture:
 

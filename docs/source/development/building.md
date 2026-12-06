@@ -5,13 +5,17 @@ This page covers the developer build: the editable install, how the native
 and cached. To install Scorch for use, follow the {doc}`installation guide
 </getting_started/installation>`.
 
-Scorch has two kinds of native code, built at different times:
+Scorch has three kinds of native code:
 
 1. **The `scorch_ops` extension**: the hand-written kernels and the code that
    loads and calls generated kernels. The first `import scorch` compiles it from
    the C++ files in `src/scorch/csrc/` and keeps it in `~/.cache/scorch/native/`.
    An edit to those files needs no command: the next import compiles them.
-2. **Generated kernels**: for each operation and combination of formats, code
+2. **The `scorch_torch_sparse` extension**: the kernels Scorch registers for
+   PyTorch's own `+` and `-` of sparse tensors and its COO `to_dense`. It is compiled
+   and cached the same way, the first time it is needed: at `import scorch`, unless
+   `SCORCH_TORCH_OPERATORS=0` keeps PyTorch's kernels.
+3. **Generated kernels**: for each operation and combination of formats, code
    generation emits C++, which Scorch compiles into a shared library at run
    time, caches on disk and loads through `scorch_ops`. See
    {doc}`/compiler/codegen`.
@@ -97,6 +101,23 @@ compiled from the current sources for the installed PyTorch and this CPU, so use
 it only for a build you made. The test suite sets it; see {doc}`testing`.
 
 `CMakeLists.txt` and `src/scorch/csrc/pybind.cpp` are not part of the build.
+
+## How `scorch_torch_sparse` is compiled
+
+`TORCH_SPARSE` in `src/scorch/_core/_native.py` names its one translation unit,
+`torch_sparse_operators.cpp`, and its flags: `-O3 -march=native -funroll-loops
+-ffp-contract=off`. There is no `-ffast-math`, and `-ffp-contract=off` stops the
+compiler from fusing a multiply and an add, because each value must be rounded where
+PyTorch's kernel rounds it; the source writes a fused multiply-add explicitly where
+PyTorch's kernel has one on the machine's architecture. It is a module of its own so
+that the code of `scorch_ops` is unchanged by it.
+
+Its digest, cache directory, staging, lock and build log work as for `scorch_ops`, and
+the digest covers every file in `src/scorch/csrc/`, so an edit to any of them compiles
+both modules again. `scorch._core._native.load_torch_sparse()` compiles or loads it; it
+is not put in `sys.modules`. `SCORCH_TORCH_SPARSE_LIBRARY=/path/to/scorch_torch_sparse....so`
+loads that compiled module instead of the cache's, with the same caution as
+`SCORCH_OPS_LIBRARY`.
 
 ## OpenMP
 

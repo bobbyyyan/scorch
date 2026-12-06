@@ -50,7 +50,8 @@ assert torch.allclose(C.to_dense().to_torch(), ref, atol=1e-3, rtol=1e-3)
 
 `einsum` returns an {class}`~scorch.STensor`; for this pattern its format is COO
 (`o,o`). `.to_dense().to_torch()` converts it to a dense `torch.Tensor`.
-`einsum` needs an explicit output, written after `->`.
+Without `->`, `einsum` takes PyTorch's implicit output, the indices that appear
+once in alphabetical order; this pattern needs the explicit `->ij`.
 
 ## The hand-written kernel
 

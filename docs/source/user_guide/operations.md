@@ -185,12 +185,17 @@ arguments this route accepts every argument form `torch.einsum` accepts. It retu
 `torch.Tensor` when every operand is a `torch.Tensor` and the call names no `format`
 or `output_mode_order`, and a dense `STensor` otherwise.
 
-`expression` (str)
-: Comma-separated index terms, `->`, and the result's indices, one letter per index:
-  `"ij,jk->ik"`. The `->` is required: without it, a call with a sparse operand
-  raises `CompileSpecError` (code `einsum_implicit_output_unsupported`). An index may
-  not repeat within one term (`"ii->i"` raises `EinsumRepeatedIndexError`). An empty
-  result term sums over every index (`"ij->"`) and gives an `STensor` of shape `()`.
+`expression` (str, or the sublist form)
+: Every form `torch.einsum` accepts. Comma-separated index terms, one letter per index,
+  then `->` and the result's indices: `"ij,jk->ik"`. Without `->`, the result has the
+  indices that appear exactly once, in alphabetical order with upper case first, as in
+  PyTorch: `"ik,kj"` is `"ik,kj->ij"`. An ellipsis `...` stands for the modes a term
+  does not name; whitespace is ignored; and the sublist form
+  `scorch.einsum(A, [0, 1], B, [1, 2], [0, 2])` names indices by integers. Operands
+  broadcast as in PyTorch: an index of extent 1 in one operand and `n` in another has
+  extent `n`. An index may not repeat within one term (`"ii->i"` raises
+  `EinsumRepeatedIndexError`). An empty result term sums over every index (`"ij->"`)
+  and gives an `STensor` of shape `()`.
 
 `*tensors`
 : One operand per term: `torch.Tensor`s or `STensor`s. With a sparse operand, pass
@@ -339,6 +344,31 @@ C_t = scorch.matmul(A.to_sparse_csr(), A_T.to_sparse_csr())   # torch sparse CSR
 assert torch.allclose(C_t.to_dense(), ref, atol=1e-3, rtol=1e-3)
 ```
 
+(torch-sparse-addition)=
+## PyTorch's sparse addition and subtraction
+
+Importing Scorch replaces PyTorch's CPU kernels for `+` and `-` of its sparse tensors,
+so a program that keeps PyTorch's tensors and operators runs Scorch's kernels without a
+change. This covers `a + b`, `a - b`, `a += b`, `a -= b`, `torch.add`, `torch.sub` and
+the `Tensor` methods of those names with a COO, CSR or CSC operand, and `to_dense()` of
+a COO tensor.
+
+- **Scorch's kernels** compute two COO tensors, or two CSR (or CSC) matrices, of one
+  shape, and a dense tensor with a sparse one in either order or in place into the
+  dense tensor. Where PyTorch's kernel computes the call, the result is PyTorch's bit for
+  bit: the same coordinates in the same order, values, dtype, coalesced flag and number
+  of stored entries.
+- **PyTorch's own kernel** computes every other call, with its result and its errors:
+  operands off the CPU, BSR and BSC tensors, and the few calls whose result in PyTorch
+  depends on how a BLAS library rounds.
+- **Scorch's element-wise sum** computes a call PyTorch's kernel refuses: operands that
+  broadcast, a sparse tensor plus a number, operands of two sparse layouts, CSR minus
+  CSR.
+
+The kernels sit below PyTorch's autograd, so PyTorch records each call and computes its
+gradient as it does for its own kernel. To keep PyTorch's kernels, set
+`SCORCH_TORCH_OPERATORS=0` in the environment before importing Scorch.
+
 ## Reference table
 
 | Operation | Scorch call | PyTorch reference |
@@ -348,7 +378,8 @@ assert torch.allclose(C_t.to_dense(), ref, atol=1e-3, rtol=1e-3)
 | SpGEMM | `scorch.matmul(A, B)` with both sparse | `torch.sparse.mm(A, B)` |
 | SDDMM | `scorch.einsum("ij,ik,kj->ij", S, A, B)` | `torch.mul(S, A @ B)` |
 | SDDMM, transposed `B` | `scorch.einsum("ij,ik,jk->ij", S, A, B)` | `S * (A @ B.T)` |
-| Elementwise product | `scorch.einsum("ij,ij->ij", A, B)` | `torch.mul(A, B)` |
+| Elementwise product | `A * B`, or `scorch.einsum("ij,ij->ij", A, B)` | `torch.mul(A, B)` |
+| Elementwise sum | `A + B`, `A.add(B, alpha=a)` | `torch.add(A, B, alpha=a)` |
 
 To check your own code, compare with a PyTorch reference using
 `torch.allclose(..., atol=1e-3, rtol=1e-3)`, as Scorch's tests do.
