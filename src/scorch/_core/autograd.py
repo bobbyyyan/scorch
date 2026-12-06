@@ -102,7 +102,7 @@ _Stamp = Tuple[int, int, int, int]
 
 # The value types this module computes products of: every floating and complex type an
 # STensor stores. float16 and bfloat16 products accumulate in float32 (the kernels round
-# each result value once); complex gradients are conjugated (_conj).
+# each result value once); complex gradients are conjugated (the note on complex gradients).
 _DTYPES = (
     torch.float32,
     torch.float64,
@@ -663,20 +663,16 @@ def _record(ctx: Any, op: _Operand, first: torch.Tensor, second: torch.Tensor) -
     ctx.save_for_forward(first, second)
 
 
-def _conj(t: torch.Tensor) -> torch.Tensor:
-    """``t`` with its values conjugated for a complex dtype, ``t`` itself otherwise.
-
-    torch's gradient of a product multiplies the output's gradient by the conjugate of the
-    other factor (``mm``'s backward is ``grad.mm(mat2.mH())`` and ``mat1.mH().mm(grad)``),
-    so each backward below conjugates the factor it reads and never the gradient. A sparse
-    operand's own values are conjugated through ``A^H g = conj(A^T conj(g))``, which keeps
-    every product on the Functions that compute it. ``conj_physical``, not ``conj``: the
-    kernels read the values' memory, which a lazy conjugate does not change; and it is
-    recorded under grad mode, so a gradient built with ``create_graph`` stays a function
-    of the operands. Real values pass through as the same object, so their gradients are
-    unchanged bit for bit."""
-
-    return torch.conj_physical(t) if t.is_complex() else t
+# Complex gradients. torch's gradient of a product multiplies the output's gradient by the
+# conjugate of the other factor (mm's backward is grad.mm(mat2.mH()) and mat1.mH().mm(grad)),
+# so each backward below conjugates the factor it reads and never the gradient. A sparse
+# operand's own values are conjugated through A^H g = conj(A^T conj(g)), which keeps every
+# product on the Functions that compute it. conj_physical, not conj: the kernels read the
+# values' memory, which a lazy conjugate does not change; and it is recorded under grad mode,
+# so a gradient built with create_graph stays a function of the operands. Each site tests
+# is_complex() where it reads the factor: real values are not conjugated and cost no added
+# Python call, so a real backward makes the calls it made before complex values existed
+# (test_dense_product_made_shaped pins them) and gives the same values bit for bit.
 
 
 def _add(
@@ -745,10 +741,10 @@ def _mm_backward(
     b_transposed: bool,
 ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
     """The gradients of ``A(values) @ b`` given the output's gradient ``g``: of the values,
-    ``SDDMM(g, conj(b))``, and of ``b``, ``A^H @ g`` (``conj``: :func:`_conj`, the identity
-    for real values). Under grad mode (a backward asked to build its own graph) each is
-    recorded as the Function computing it, so the set is closed under differentiation.
-    ``b`` and ``g`` are vectors for a matrix x vector product."""
+    ``SDDMM(g, conj(b))``, and of ``b``, ``A^H @ g`` (``conj`` is the identity for real
+    values; the note on complex gradients). Under grad mode (a backward asked to build
+    its own graph) each is recorded as the Function computing it, so the set is closed
+    under differentiation. ``b`` and ``g`` are vectors for a matrix x vector product."""
     graph = torch.is_grad_enabled()
     gv = gb = None
     if want_values:
@@ -757,7 +753,8 @@ def _mm_backward(
             raise ScorchAssertionError(
                 "b is not None", code="autograd_saved_tensor_missing"
             )
-        b = _conj(b)
+        if b.is_complex():
+            b = torch.conj_physical(b)
         gv = _SparseSDDMM.apply(op, g, b) if graph else op.sddmm(g, b)
     if want_b:
         # and the values whenever b's is
@@ -765,7 +762,8 @@ def _mm_backward(
             raise ScorchAssertionError(
                 "values is not None", code="autograd_saved_tensor_missing"
             )
-        values = _conj(values)
+        if values.is_complex():
+            values = torch.conj_physical(values)
         if graph:
             gb = _SparseMMT.apply(op, values, g)
         else:
@@ -793,14 +791,16 @@ def _mm_t_backward(
                 "b is not None", code="autograd_saved_tensor_missing"
             )
         # d/dA[i, j] of sum_j (A^T b)[j, :] . g[j, :] is b[i, :] . g[j, :].
-        b = _conj(b)
+        if b.is_complex():
+            b = torch.conj_physical(b)
         gv = _SparseSDDMM.apply(op, b, g) if graph else op.sddmm(b, g)
     if want_b:
         if values is None:
             raise ScorchAssertionError(
                 "values is not None", code="autograd_saved_tensor_missing"
             )
-        values = _conj(values)
+        if values.is_complex():
+            values = torch.conj_physical(values)
         if graph:
             gb = _SparseMM.apply(op, values, g)
         else:
@@ -984,8 +984,8 @@ def _torch_mm_backward(
     """The gradients of ``A @ b`` for a torch sparse ``A``, given the output's gradient ``g``:
     of ``A``, ``g @ b^H``, by the torch.mm call torch makes, so the same values bit for bit
     in the same layout for real values; of ``b``, ``A^H @ g``, as :func:`_mm_backward`
-    computes it (``^H`` is the transpose for real values, :func:`_conj`). Under grad
-    mode torch records its own call, and ``A^T @ g`` is recorded as :class:`_TorchSparseMMT`,
+    computes it (``^H`` is the transpose for real values; the note on complex
+    gradients). Under grad mode torch records its own call, and ``A^T @ g`` is recorded as :class:`_TorchSparseMMT`,
     whose input is ``A`` again, so a second derivative also reaches ``A`` as torch's would.
     ``op`` is read only for ``b``'s gradient. ``b`` and ``g`` are vectors for a matrix x
     vector product, whose ``A`` gradient is then their outer product, as torch's is: the same
@@ -996,7 +996,8 @@ def _torch_mm_backward(
             raise ScorchAssertionError(
                 "b is not None", code="autograd_saved_tensor_missing"
             )
-        b = _conj(b)
+        if b.is_complex():
+            b = torch.conj_physical(b)
         ga = torch.mm(
             g if g.dim() == 2 else g.unsqueeze(1),
             (b if b.dim() == 2 else b.unsqueeze(1)).t(),
@@ -1007,10 +1008,18 @@ def _torch_mm_backward(
                 "a is not None", code="autograd_saved_tensor_missing"
             )
         # A^H @ g = conj(A^T @ conj(g)): the identity for real values.
+        conjugate = g.is_complex()
+        if conjugate:
+            g = torch.conj_physical(g)
         if torch.is_grad_enabled():
-            gb = _conj(_TorchSparseMMT.apply(op, a, _conj(g)))
+            gb = _TorchSparseMMT.apply(op, a, g)
+            if conjugate:
+                gb = torch.conj_physical(gb)
         else:
-            gb = _in_layout(_conj(op.mm_t(op.owner_values, _conj(g))), b_transposed)
+            product = op.mm_t(op.owner_values, g)
+            if conjugate:
+                product = torch.conj_physical(product)
+            gb = _in_layout(product, b_transposed)
     return ga, gb
 
 
@@ -1024,8 +1033,9 @@ def _torch_mm_t_backward(
     b_transposed: bool,
 ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
     """The gradients of ``A^T @ b`` for a torch sparse ``A``: of ``A``, ``conj(b) @ g^T``,
-    and of ``b``, ``conj(A) @ g``, as :func:`_torch_mm_backward` computes them. For ``x @ A``, computed as
-    ``(A^T @ x^T)^T`` (:class:`_TorchSparseXA`), ``b`` is ``x^T`` and ``g`` the transpose of
+    and of ``b``, ``conj(A) @ g``, as :func:`_torch_mm_backward` computes them. For
+    ``x @ A``, computed as ``(A^T @ x^T)^T`` (:class:`_TorchSparseXA`), ``b`` is ``x^T``
+    and ``g`` the transpose of
     the output's gradient ``G``, so ``b @ g^T`` is torch's own ``x^T @ G``, bit for bit. For
     ``v @ A``, ``b`` and ``g`` are vectors and ``A``'s gradient their outer product."""
     ga = gb = None
@@ -1034,7 +1044,8 @@ def _torch_mm_t_backward(
             raise ScorchAssertionError(
                 "b is not None", code="autograd_saved_tensor_missing"
             )
-        b = _conj(b)
+        if b.is_complex():
+            b = torch.conj_physical(b)
         ga = torch.mm(
             b if b.dim() == 2 else b.unsqueeze(1),
             (g if g.dim() == 2 else g.unsqueeze(1)).t(),
@@ -1045,10 +1056,18 @@ def _torch_mm_t_backward(
                 "a is not None", code="autograd_saved_tensor_missing"
             )
         # conj(A) @ g = conj(A @ conj(g)): the identity for real values.
+        conjugate = g.is_complex()
+        if conjugate:
+            g = torch.conj_physical(g)
         if torch.is_grad_enabled():
-            gb = _conj(_TorchSparseMM.apply(op, a, _conj(g)))
+            gb = _TorchSparseMM.apply(op, a, g)
+            if conjugate:
+                gb = torch.conj_physical(gb)
         else:
-            gb = _in_layout(_conj(op.mm(op.owner_values, _conj(g))), b_transposed)
+            product = op.mm(op.owner_values, g)
+            if conjugate:
+                product = torch.conj_physical(product)
+            gb = _in_layout(product, b_transposed)
     return ga, gb
 
 
@@ -1217,15 +1236,17 @@ class _SparseSDDMM(torch.autograd.Function):
         op = ctx.op
         graph = torch.is_grad_enabled()
         gx = gy = None
-        # x's gradient is A(g) @ conj(y), y's is A(g)^T @ conj(x) (_conj).
+        # x's gradient is A(g) @ conj(y), y's is A(g)^T @ conj(x).
         if ctx.needs_input_grad[1]:
-            y = _conj(y)
+            if y.is_complex():
+                y = torch.conj_physical(y)
             if graph:
                 gx = _SparseMM.apply(op, g, y)
             else:
                 gx = _in_layout(op.mm(g, y), ctx.x_transposed)
         if ctx.needs_input_grad[2]:
-            x = _conj(x)
+            if x.is_complex():
+                x = torch.conj_physical(x)
             if graph:
                 gy = _SparseMMT.apply(op, g, x)
             else:
