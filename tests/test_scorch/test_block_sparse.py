@@ -9,6 +9,7 @@ reference, and the operations that compute through a blocked tensor's unblocked
 counterpart, gradients included.
 """
 
+import math
 import pickle
 
 import pytest
@@ -951,8 +952,9 @@ def kernel_calls(monkeypatch):
     """Every call of scorch_blocked's kernels during the test, in order: its two
     products (blocked.block_product, A @ dense, and blocked.dense_block_product,
     dense @ A), its sum (blocked.block_sum), its sampled products
-    (blocked.block_sddmm), its dense export (blocked.block_to_dense) and its
-    elementwise products (blocked.block_elementwise_product, blocked.block_sample)."""
+    (blocked.block_sddmm), its dense export (blocked.block_to_dense), its
+    elementwise products (blocked.block_elementwise_product, blocked.block_sample) and
+    its value maps (blocked.scaled_values)."""
     calls = []
     for name in (
         "block_product",
@@ -962,6 +964,7 @@ def kernel_calls(monkeypatch):
         "block_to_dense",
         "block_elementwise_product",
         "block_sample",
+        "scaled_values",
     ):
         product = getattr(blocked, name)
 
@@ -1042,7 +1045,12 @@ class TestBlockKernel:
         operand._storage._value.mul_(2.0)
         assert torch.allclose(scorch.matmul(operand, x), 2 * first)
         assert torch.allclose(scorch.matmul(operand * 3.0, x), 6 * first)
-        assert len(kernel_calls) == 3
+        assert kernel_calls == [
+            "block_product",
+            "block_product",
+            "scaled_values",
+            "block_product",
+        ]
 
     @pytest.mark.parametrize("form", ["torch bsr", "torch bsc"])
     def test_int32_indices(self, form, kernel_calls):
@@ -1512,6 +1520,7 @@ class TestBlockElementwiseProduct:
         ):
             assert result.format == operand.format and _shares_arrays(result, operand)
             assert torch.allclose(_dense(result), reference)
+        assert kernel_calls.count("scaled_values") == 3
 
 
 class TestBlockElementwiseProductLeavesToOtherRoutes:
@@ -1550,3 +1559,171 @@ class TestBlockElementwiseProductLeavesToOtherRoutes:
         assert result.requires_grad
         assert torch.allclose(_dense(result.detach()), dense * other)
         assert "block_sample" not in kernel_calls
+
+
+def _bits(tensor):
+    """The bit patterns of a float tensor, every NaN made one pattern."""
+    tensor = torch.where(torch.isnan(tensor), torch.nan, tensor)
+    return tensor.view(torch.int32 if tensor.dtype is torch.float32 else torch.int64)
+
+
+# Values the value maps must give torch's results for, bit for bit: signed zeros,
+# infinities, NaN, subnormals, values near the largest finite value.
+_SPECIAL_VALUES = [
+    0.0,
+    -0.0,
+    math.inf,
+    -math.inf,
+    math.nan,
+    1e-45,
+    1e-310,
+    3.4e38,
+    1.7e308,
+]
+
+
+_MAP_NUMBERS = [2.5, -3, 0.1, 1 / 3, 3.0000001, 2**53, -(2**53), 1e-300, 1e300, 0.0]
+# Each operation with each number; negation takes none.
+_VALUE_MAPS = [
+    (operation, number)
+    for operation in ("mul", "rmul", "div", "true_divide")
+    for number in _MAP_NUMBERS
+] + [("neg", None)]
+
+
+class TestBlockValueMaps:
+    @pytest.mark.parametrize(("operation", "number"), _VALUE_MAPS)
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=str)
+    @pytest.mark.parametrize("form", ["bsr", "bsc", "bsr column-major", "padded"])
+    def test_torch_values_bit_for_bit(
+        self, form, dtype, operation, number, kernel_calls
+    ):
+        if form == "padded":
+            dense = _block_matrix((3, 3), 4, 3, dtype, seed=60)[:10, :8]
+            operand = scorch.from_torch(dense).to_sparse(scorch.bsr((3, 3)))
+        else:
+            dense = _block_matrix((2, 3), 6, 4, dtype, seed=61)
+            operand = _block_operand(form, dense, (2, 3))
+        storage = operand._storage
+        padding = blocked.padding_mask(
+            storage.layout, storage._mode_indices, storage._value.numel()
+        )
+        inside = (
+            torch.ones(storage._value.numel(), dtype=torch.bool)
+            if padding is None
+            else ~padding
+        )
+        # Put the special values among the stored ones inside the shape.
+        keep = (storage._value.ne(0) & inside).nonzero().flatten()
+        keep = keep[: len(_SPECIAL_VALUES)]
+        storage._value[keep] = torch.tensor(
+            _SPECIAL_VALUES[: keep.numel()], dtype=dtype
+        )
+        values = storage._value.clone()
+        plain = _dense(operand)
+        kernel_calls.clear()
+        result = {
+            "mul": lambda: operand * number,
+            "rmul": lambda: number * operand,
+            "div": lambda: operand / number,
+            "true_divide": lambda: scorch._core.elementwise.true_divide(
+                operand, number
+            ),
+            "neg": lambda: -operand,
+        }[operation]()
+        calls = list(kernel_calls)
+        # torch's operation on each stored value: what every stored value of the
+        # result must be, bit for bit. (An implicit zero stays +0 in a sparse result,
+        # as in torch's, where dense 0 * -3 is -0.)
+        torch_operation = {
+            "mul": lambda x: x * number,
+            "rmul": lambda x: number * x,
+            "div": lambda x: x / number,
+            "true_divide": lambda x: torch.true_divide(x, number),
+            "neg": lambda x: -x,
+        }[operation]
+        # The general route takes a padded operand whose padding the number, cast to
+        # the values' dtype, would leave nonzero (0 * inf, 0 / 0).
+        cast = torch.tensor(
+            1.0 if number is None else float(number), dtype=torch.float64
+        ).to(dtype)
+        dividing = operation in ("div", "true_divide")
+        keeps_zero = operation == "neg" or (
+            bool(torch.isfinite(cast)) and not (dividing and cast == 0)
+        )
+        expected = ["scaled_values"] if keeps_zero or form != "padded" else []
+        assert calls == expected
+        assert result.format == operand.format
+        if expected:
+            assert _shares_arrays(result, operand)
+        assert result.dtype == dtype
+        got = result._storage._value
+        assert torch.equal(_bits(got[inside]), _bits(torch_operation(values)[inside]))
+        assert got[~inside].eq(0).all()
+        if bool(torch.isfinite(cast)) and cast != 0:
+            # The implicit zeros map to zeros (-0 where dense 0 * -3 gives it).
+            assert torch.allclose(
+                _dense(result), torch_operation(plain), equal_nan=True, atol=0, rtol=0
+            )
+
+    @pytest.mark.parametrize(
+        "number",
+        [math.inf, -math.inf, math.nan, 0.0],
+        ids=["inf", "-inf", "nan", "zero"],
+    )
+    def test_padding_left_zero_by_the_general_route(self, number, kernel_calls):
+        dense = _block_matrix((3, 3), 4, 3, torch.float64, seed=62)[:10, :8]
+        operand = scorch.from_torch(dense).to_sparse(scorch.bsr((3, 3)))
+        result = operand / number if number == 0.0 else operand * number
+        assert kernel_calls == []
+        padding = blocked.padding_mask(
+            result._storage.layout,
+            result._storage._mode_indices,
+            result._storage._value.numel(),
+        )
+        assert padding is not None and padding.any()
+        assert result._storage._value[padding].eq(0).all()
+        unpadded = _block_operand(
+            "bsr", _block_matrix((2, 2), 3, 3, torch.float64, 63), (2, 2)
+        )
+        reference = unpadded._storage._value * math.inf
+        kernel_calls.clear()
+        scaled = unpadded * math.inf
+        assert kernel_calls == ["scaled_values"]
+        assert torch.equal(_bits(scaled._storage._value), _bits(reference))
+
+    def test_calls_left_to_the_general_route(self, kernel_calls):
+        dense = _block_matrix((2, 2), 3, 3, torch.float64, seed=64)
+        operand = _block_operand("bsr", dense, (2, 2))
+        half = _block_operand("bsr", dense.half(), (2, 2))
+        others = [
+            (lambda: operand * True, dense * True),
+            (lambda: operand * (2**53 + 2), dense * (2**53 + 2)),
+            (lambda: operand * torch.tensor(2.5), dense * 2.5),
+            (lambda: operand * (1 + 2j), dense * (1 + 2j)),
+            (lambda: operand // 2, dense // 2),
+            (
+                lambda: scorch._core.elementwise.div(operand, 2, rounding_mode="floor"),
+                dense // 2,
+            ),
+            (lambda: half * 2.5, (dense.half() * 2.5)),
+        ]
+        for compute, reference in others:
+            kernel_calls.clear()
+            result = compute()
+            assert "scaled_values" not in kernel_calls
+            assert torch.allclose(
+                _dense(result).to(reference.dtype), reference, equal_nan=True
+            )
+
+    def test_a_gradient_is_recorded_by_the_general_route(self, kernel_calls):
+        dense = _block_matrix((2, 2), 3, 3, torch.float64, seed=65)
+        operand = _block_operand("bsr", dense, (2, 2)).requires_grad_(True)
+        result = operand * 2.5
+        assert result.requires_grad and kernel_calls == []
+        with torch.no_grad():
+            unrecorded = operand * 2.5
+        assert not unrecorded.requires_grad
+        assert kernel_calls == ["scaled_values"]
+        kernel_calls.clear()
+        assert torch.equal(_dense(unrecorded), _dense(result.detach()))

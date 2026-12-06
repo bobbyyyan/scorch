@@ -885,29 +885,55 @@ bool same_blocks(const I* ca, const I* ia, const I* cb, const I* ib, long nseg) 
   const long base_a = (long)ca[0], base_b = (long)cb[0];
   const long blocks = (long)ca[nseg] - base_a;
   if ((long)cb[nseg] - base_b != blocks) return false;
-  if (base_a == base_b) {
+  if (ca == cb) {
+    // One compressed array (an operand made from the other by a value map shares it).
+  } else if (base_a == base_b) {
     if (std::memcmp(ca, cb, sizeof(I) * (size_t)(nseg + 1)) != 0) return false;
   } else {
     for (long s = 0; s <= nseg; ++s)
       if ((long)ca[s] - base_a != (long)cb[s] - base_b) return false;
   }
-  return std::memcmp(ia, ib, sizeof(I) * (size_t)blocks) == 0;
+  return ia == ib || std::memcmp(ia, ib, sizeof(I) * (size_t)blocks) == 0;
+}
+
+// body(begin, end) over [0, n): on the calling thread when nthreads <= 1, else over
+// nthreads contiguous ranges, one per thread. The streaming loops below pass a lambda
+// that holds its pointers by value: written as an OpenMP loop over the caller's
+// variables, each iteration reads them through references the stores could alias,
+// which kept clang from vectorizing (about 3 values per ns on one M5 core, against
+// torch's 17).
+template <typename Body>
+void over_ranges(long n, int nthreads, Body body) {
+  if (nthreads <= 1 || n <= 1) {
+    body(0L, n);
+    return;
+  }
+#pragma omp parallel num_threads(nthreads)
+  {
+    const long t = (long)omp_get_thread_num(), parts = (long)omp_get_num_threads();
+    body(n / parts * t + std::min(t, n % parts),
+         n / parts * (t + 1) + std::min(t + 1, n % parts));
+  }
 }
 
 // out = x * y over n values: the elementwise product of two block matrices that store the
 // same blocks.
 template <typename T>
 void scaled_product(const T* x, const T* y, long n, T* out, int nthreads) {
-#pragma omp parallel for simd schedule(static) num_threads(nthreads) if (nthreads > 1)
-  for (long e = 0; e < n; ++e) out[e] = x[e] * y[e];
+  over_ranges(n, nthreads, [=](long begin, long end) {
+#pragma omp simd
+    for (long e = begin; e < end; ++e) out[e] = x[e] * y[e];
+  });
 }
 
 // out = alpha * x + beta * y over n values: the sum of two block matrices that store the
 // same blocks, whose index arrays C shares.
 template <typename T>
 void scaled_sum(const T* x, const T* y, T alpha, T beta, long n, T* out, int nthreads) {
-#pragma omp parallel for simd schedule(static) num_threads(nthreads) if (nthreads > 1)
-  for (long e = 0; e < n; ++e) out[e] = alpha * x[e] + beta * y[e];
+  over_ranges(n, nthreads, [=](long begin, long end) {
+#pragma omp simd
+    for (long e = begin; e < end; ++e) out[e] = alpha * x[e] + beta * y[e];
+  });
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1215,6 +1241,54 @@ void block_sample_product(const I* comp, const I* idx, long nseg, bool by_column
     if (bounds[t] < bounds[t + 1]) run(bounds[t], bounds[t + 1]);
   }
 }
+
+// ---------------------------------------------------------------------------------------
+// A block matrix's values times a number, divided by one, or negated: out[e] = x[e] * c,
+// x[e] / c or -x[e] over n values. The result keeps the operand's pattern.
+
+template <typename T>
+void scaled_values(const T* x, T c, long n, T* out, int nthreads) {
+  over_ranges(n, nthreads, [=](long begin, long end) {
+#pragma omp simd
+    for (long e = begin; e < end; ++e) out[e] = x[e] * c;
+  });
+}
+
+template <typename T>
+void negated_values(const T* x, long n, T* out, int nthreads) {
+  over_ranges(n, nthreads, [=](long begin, long end) {
+#pragma omp simd
+    for (long e = begin; e < end; ++e) out[e] = -x[e];
+  });
+}
+
+// The quotient loop is compiled without the module's -ffast-math, which lets a compiler
+// multiply by 1 / c in place of dividing by c: that product can differ from the quotient
+// in the last bit, and torch divides.
+#if defined(__clang__)
+#pragma float_control(precise, on, push)
+#elif defined(__GNUC__)
+#pragma GCC push_options
+#pragma GCC optimize("no-fast-math")
+#endif
+inline void divided_values(const float* x, float c, long n, float* out, int nthreads) {
+  over_ranges(n, nthreads, [=](long begin, long end) {
+#pragma omp simd
+    for (long e = begin; e < end; ++e) out[e] = x[e] / c;
+  });
+}
+
+inline void divided_values(const double* x, double c, long n, double* out, int nthreads) {
+  over_ranges(n, nthreads, [=](long begin, long end) {
+#pragma omp simd
+    for (long e = begin; e < end; ++e) out[e] = x[e] / c;
+  });
+}
+#if defined(__clang__)
+#pragma float_control(pop)
+#elif defined(__GNUC__)
+#pragma GCC pop_options
+#endif
 
 }  // namespace scorch_blocked
 

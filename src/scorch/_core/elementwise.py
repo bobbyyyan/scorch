@@ -132,6 +132,7 @@ from . import stensor as _stensor
 from .result_bound import EntryBound, entry_bound
 from . import blocked as _blocked
 from .blocked import padding_mask
+from .level_map import LevelMap
 from .stensor import (
     STensor,
     _call_compilation,
@@ -1296,10 +1297,82 @@ def _blocked_result(
         _trusted_index=True,
         _audited_index=(layout.format, arrays, layout.permutation, layout.index_dtype),
     )
-    metadata = TensorMetadata._from_owned_layout(
-        first._metadata.name, values.dtype, values.device, layout, False
+    # As in STensor._over_structure: ``first``'s metadata serves when it names what the
+    # result's would.
+    metadata = first._metadata
+    if metadata.requires_grad or metadata.dtype != values.dtype:
+        metadata = TensorMetadata._from_owned_layout(
+            metadata.name, values.dtype, values.device, layout, False
+        )
+    result = object.__new__(STensor)
+    result._set_state(metadata, built, fresh_storage=True)
+    return result
+
+
+# Python ints a blocked value map takes to scorch_blocked: those a double holds exactly,
+# so the kernel's cast to float32 rounds once, as torch's cast of an int does.
+_EXACT_INTEGER = 2**53
+_PLAIN_NUMBERS = frozenset({int, float})
+_BLOCK_KERNEL_DTYPES = (torch.float32, torch.float64)
+# Under round-to-nearest-even, a double cast to float32 is infinite from this magnitude
+# up (FLT_MAX plus half its ulp, a tie that rounds to the even 2**128) and zero up to
+# 2**-150 (half the least subnormal, a tie that rounds to the even zero).
+_FLOAT32_INFINITE_FROM = 2.0**128 - 2.0**103
+_FLOAT32_ZERO_UP_TO = 2.0**-150
+
+
+def _keeps_padding_zero(number: float, operation: int, dtype: torch.dtype) -> bool:
+    """Whether ``0 * number`` (or ``0 / number`` for blocked.DIVIDED) is zero once
+    ``number`` is cast to ``dtype``, as the kernel casts it: whether the cast is finite,
+    and for a quotient also nonzero. NaN is neither."""
+
+    magnitude = abs(number)
+    if dtype is torch.float32:
+        if not magnitude < _FLOAT32_INFINITE_FROM:
+            return False
+        return operation != _blocked.DIVIDED or magnitude > _FLOAT32_ZERO_UP_TO
+    if not magnitude < math.inf:
+        return False
+    return operation != _blocked.DIVIDED or magnitude > 0
+
+
+def _blocked_value_map(tensor: Any, number: Any, operation: int) -> Optional[STensor]:
+    """``tensor * number``, ``tensor / number`` or ``-tensor`` (``operation``: one of
+    blocked.SCALED, DIVIDED, NEGATED) by scorch_blocked, for an STensor in a blocked
+    format whose values are float32 or float64, with no gradient or tangent to record,
+    and a Python float or int (``number``; ignored for NEGATED): new values over the
+    tensor's own index arrays (``STensor._over_structure``), each the value torch
+    computes. ``None`` for every other call, which the general route answers; it is the
+    one that masks padding where the number would leave it nonzero (0 * inf, 0 / 0)."""
+
+    if type(tensor) is not STensor:
+        return None
+    metadata = tensor._metadata
+    if (
+        metadata.layout.format._level_map is None
+        or metadata.dtype not in _BLOCK_KERNEL_DTYPES
+    ):
+        return None
+    if operation != _blocked.NEGATED:
+        kind = type(number)
+        if not (
+            kind is float
+            or (kind is int and -_EXACT_INTEGER <= number <= _EXACT_INTEGER)
+        ):
+            return None
+        if not _keeps_padding_zero(number, operation, metadata.dtype):
+            layout = metadata.layout
+            level_map = cast(LevelMap, layout.format._level_map)
+            if level_map.has_padding(layout.logical_shape):
+                return None
+    if _gradient_wanted(tensor, number):
+        return None
+    values = _blocked.scaled_values(
+        tensor._storage._value,
+        0.0 if operation == _blocked.NEGATED else number,
+        operation,
     )
-    return STensor._from_validated(metadata, built)
+    return tensor._over_structure(values)
 
 
 def _blocked_kernel_mul(
@@ -1469,27 +1542,36 @@ def _with_values(tensor: STensor, values: torch.Tensor) -> STensor:
         padding = padding_mask(layout, storage._mode_indices, values.numel())
         if padding is not None:
             values = values.masked_fill(padding, 0)
-    if layout.format._level_map is not None:
         # A blocked tensor's map keeps its pattern: the result shares its arrays, as the
         # results of scorch_blocked's kernels share an operand's (_blocked_result).
-        arrays = tuple(tuple(level) for level in storage._mode_indices)
+        result = tensor._over_structure(values)
     else:
         arrays = tuple(
             tuple(array.clone() for array in level) for level in storage._mode_indices
         )
-    built = SparseStorage(
-        layout,
-        values.detach(),
-        _trusted_index=True,
-        _audited_index=(layout.format, arrays, layout.permutation, layout.index_dtype),
-    )
-    metadata = TensorMetadata._from_owned_layout(
-        tensor._metadata.name, built._value.dtype, built._value.device, layout, False
-    )
-    result = STensor._from_validated(metadata, built)
-    if values.requires_grad:
-        attach(result, values)
-    elif _tangent_of(values):
+        built = SparseStorage(
+            layout,
+            values.detach(),
+            _trusted_index=True,
+            _audited_index=(
+                layout.format,
+                arrays,
+                layout.permutation,
+                layout.index_dtype,
+            ),
+        )
+        metadata = TensorMetadata._from_owned_layout(
+            tensor._metadata.name,
+            built._value.dtype,
+            built._value.device,
+            layout,
+            False,
+        )
+        result = object.__new__(STensor)
+        result._set_state(metadata, built, fresh_storage=True)
+        if values.requires_grad:
+            attach(result, values)
+    if not values.requires_grad and _tangent_of(values):
         raise STensorForwardTangentError(
             "the result is an STensor, which carries a forward-mode tangent only with "
             "the history of its values: make an operand require grad as well"
@@ -1576,6 +1658,16 @@ def mul(input: Any, other: Any, *, out: Any = None, **kwargs: Any) -> Any:
         if out is None:
             return torch.mul(input, other, **kwargs)
         return torch.mul(input, other, out=out, **kwargs)
+    if out is None and not kwargs:
+        # A blocked STensor and a number, in either order (_blocked_value_map).
+        if type(other) in _PLAIN_NUMBERS:
+            mapped = _blocked_value_map(input, other, _blocked.SCALED)
+            if mapped is not None:
+                return mapped
+        elif type(input) in _PLAIN_NUMBERS:
+            mapped = _blocked_value_map(other, input, _blocked.SCALED)
+            if mapped is not None:
+                return mapped
     entry = "mul"
     if out is not None:
         raise ElementwiseOutError(
@@ -1726,6 +1818,10 @@ def div(
         if out is None:
             return torch.div(input, other, rounding_mode=rounding_mode)
         return torch.div(input, other, rounding_mode=rounding_mode, out=out)
+    if out is None and rounding_mode is None and type(other) in _PLAIN_NUMBERS:
+        mapped = _blocked_value_map(input, other, _blocked.DIVIDED)
+        if mapped is not None:
+            return mapped
     return _divided("div", input, other, rounding_mode, out)
 
 
@@ -1739,6 +1835,10 @@ def true_divide(input: Any, other: Any, *, out: Any = None) -> Any:
         if out is None:
             return torch.true_divide(input, other)
         return torch.true_divide(input, other, out=out)
+    if out is None and type(other) in _PLAIN_NUMBERS:
+        mapped = _blocked_value_map(input, other, _blocked.DIVIDED)
+        if mapped is not None:
+            return mapped
     return _divided("true_divide", input, other, None, out)
 
 
@@ -1768,6 +1868,9 @@ def neg(input: Any, *, out: Any = None) -> Any:
             "neg(): out= is not taken when Scorch computes the call; use the returned "
             "tensor"
         )
+    mapped = _blocked_value_map(input, None, _blocked.NEGATED)
+    if mapped is not None:
+        return mapped
     return _mapped(_Operand(input, "neg"), torch.neg)
 
 

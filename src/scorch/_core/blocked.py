@@ -750,6 +750,18 @@ def block_sum(
     return compressed, indices, blocks
 
 
+# scaled_values's operations.
+SCALED, DIVIDED, NEGATED = 0, 1, 2
+
+
+def scaled_values(values: torch.Tensor, number: float, operation: int) -> torch.Tensor:
+    """A block matrix's flat values times ``number`` (``SCALED``), divided by it
+    (``DIVIDED``) or negated (``NEGATED``) by scorch_blocked: new values, each the one
+    torch computes (``number`` cast to the values' dtype, the quotient divided)."""
+    module, thread_ceiling = _kernels()
+    return module.scaled_values(values, number, operation, thread_ceiling())
+
+
 def block_elementwise_product(
     first: Tuple[torch.Tensor, torch.Tensor, torch.Tensor],
     second: Tuple[torch.Tensor, torch.Tensor, torch.Tensor],

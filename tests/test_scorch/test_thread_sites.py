@@ -28,10 +28,9 @@ PASSED = "the count its generated caller passes, the region's own team count"
 SITES = {
     # scorch_blocked (bsr.h): every team is scorch_nthreads's count, or a smaller part of
     # it, under the ceiling blocked_ops.cpp sets from scorch_ops.thread_ceiling().
-    ("bsr.h", "#pragma omp parallel num_threads(nthreads)"): (6, CEILING),
+    ("bsr.h", "#pragma omp parallel num_threads(nthreads)"): (7, CEILING),
     ("bsr.h", "#pragma omp parallel num_threads(parts)"): (3, CEILING),
     ("bsr.h", "#pragma omp parallel num_threads(nthreads) if (nthreads > 1) reduction(& : ordered)"): (1, CEILING),
-    ("bsr.h", "#pragma omp parallel for simd schedule(static) num_threads(nthreads) if (nthreads > 1)"): (2, CEILING),
     ("kernel_support.h", "#pragma omp parallel for num_threads(threads) schedule(dynamic)"): (2, PASSED),
     ("kernel_support.h", "#pragma omp parallel num_threads(thread_count)"): (1, CEILING),
     ("kernels.h", "#pragma omp parallel"): (1, RUNTIME),

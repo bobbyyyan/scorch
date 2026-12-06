@@ -373,6 +373,34 @@ torch::Tensor block_sample(torch::Tensor compressed, torch::Tensor indices, torc
   return out;
 }
 
+// A block matrix's values times a number (op 0), divided by one (op 1) or negated (op 2):
+// new values for the operand's pattern. values: one-dimensional and contiguous, float32 or
+// float64; c is cast to their dtype, as torch casts a Python number.
+torch::Tensor scaled_values(torch::Tensor values, double c, int64_t op, int64_t thread_ceiling) {
+  TORCH_CHECK(thread_ceiling > 0, "scaled_values: thread_ceiling must be positive");
+  TORCH_CHECK(values.dim() == 1 && values.is_contiguous(),
+              "scaled_values: values must be one-dimensional and contiguous");
+  TORCH_CHECK(op >= 0 && op <= 2, "scaled_values: op must be 0, 1 or 2");
+  torch::Tensor out = torch::empty_like(values);
+  const long n = (long)values.numel();
+  if (n == 0) return out;
+  const ceiling_scope scope((int)thread_ceiling);
+  // One value read and written per value: the SpMM's rule with a multiply-add per value.
+  const int nthreads =
+      scorch_nthreads(n, n, SCORCH_GRAIN_SPMM, 1, SCORCH_SPMM_ROWS_PER_THREAD);
+  AT_DISPATCH_FLOATING_TYPES(values.scalar_type(), "scaled_values", [&] {
+    const scalar_t* x = values.data_ptr<scalar_t>();
+    scalar_t* o = out.data_ptr<scalar_t>();
+    if (op == 0)
+      scorch_blocked::scaled_values<scalar_t>(x, (scalar_t)c, n, o, nthreads);
+    else if (op == 1)
+      scorch_blocked::divided_values(x, (scalar_t)c, n, o, nthreads);
+    else
+      scorch_blocked::negated_values<scalar_t>(x, n, o, nthreads);
+  });
+  return out;
+}
+
 // alpha * A + beta * B for two block matrices of one shape, block size and storage (both
 // BSR or both BSC; compressed_*, indices_*, values_* as block_matmul takes them), whose
 // index arrays are ascending and distinct in each segment. extent is the number of
@@ -551,6 +579,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("values_a"), py::arg("compressed_b"), py::arg("indices_b"), py::arg("values_b"),
         py::arg("alpha"), py::arg("beta"), py::arg("extent"), py::arg("thread_ceiling"),
         "alpha * A + beta * B for two BSR (or two BSC) matrices of one block size (bsr.h)");
+  m.def("scaled_values", &scaled_values, py::arg("values"), py::arg("c"), py::arg("op"),
+        py::arg("thread_ceiling"),
+        "A block matrix's values times c (op 0), divided by c (op 1) or negated (op 2)");
   m.def("block_elementwise_product", &block_elementwise_product, py::arg("compressed_a"), py::arg("indices_a"),
         py::arg("values_a"), py::arg("compressed_b"), py::arg("indices_b"), py::arg("values_b"),
         py::arg("extent"), py::arg("thread_ceiling"),

@@ -1661,14 +1661,23 @@ class STensor:
                 layout.index_dtype,
             ),
         )
-        metadata = TensorMetadata._from_owned_layout(
-            self._metadata.name,
-            built._value.dtype,
-            built._value.device,
-            layout,
-            False,
-        )
-        result = STensor._from_validated(metadata, built)
+        # Metadata is replaced, never changed in place, so this tensor's serves when it
+        # names what the result's would: its layout, dtype and device, and no flag.
+        metadata = self._metadata
+        if (
+            metadata.requires_grad
+            or metadata.dtype != built._value.dtype
+            or metadata.device != built._value.device
+        ):
+            metadata = TensorMetadata._from_owned_layout(
+                metadata.name,
+                built._value.dtype,
+                built._value.device,
+                layout,
+                False,
+            )
+        result = object.__new__(STensor)
+        result._set_state(metadata, built, fresh_storage=True)
         if values.requires_grad:
             _grad.attach(result, values)
         return result
