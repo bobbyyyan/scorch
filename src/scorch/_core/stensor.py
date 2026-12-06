@@ -607,6 +607,13 @@ _TORCH_COMPRESSED_LAYOUT: Dict[Tuple[int, ...], torch.layout] = {
     (1, 0): torch.sparse_csc,
 }
 
+# The adopted layouts from_torch stores through routines of their own: CSC and the block
+# layouts. One set lookup answers for a dense, COO or CSR tensor, where one comparison
+# with torch.sparse_csc did before the block layouts.
+_ROUTED_TORCH_LAYOUTS = frozenset(
+    (torch.sparse_csc, torch.sparse_bsr, torch.sparse_bsc)
+)
+
 
 def _torch_index_members(tensor: torch.Tensor) -> Tuple[torch.Tensor, ...]:
     """A torch sparse tensor's index arrays as every cache must key them: (crow, col) for CSR
@@ -3096,9 +3103,9 @@ class STensor:
                     code="mode_order_not_permutation",
                 )
         mode_order = list(mode_order)
-        if layout == torch.sparse_csc:
-            return _csc_from_torch(tensor, name, mode_order, natural_order)
-        if layout == torch.sparse_bsr or layout == torch.sparse_bsc:
+        if layout in _ROUTED_TORCH_LAYOUTS:
+            if layout is torch.sparse_csc:
+                return _csc_from_torch(tensor, name, mode_order, natural_order)
             return _block_from_torch(
                 tensor, name, natural_order, mode_order == identity_order
             )

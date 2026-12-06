@@ -176,18 +176,14 @@ _STENSOR = "stensor"
 class _Operand:
     """One operand as the call gave it: its kind, logical shape and dtype."""
 
-    __slots__ = ("given", "kind", "shape", "dtype", "blocked")
+    __slots__ = ("given", "kind", "shape", "dtype")
 
     def __init__(self, given: Any, entry: str) -> None:
         self.given = given
-        # Whether the operand is an STensor in a blocked format, which the products and
-        # sums compute through its unblocked counterpart (ops._blocked_entry).
-        self.blocked = False
         if isinstance(given, STensor):
             self.kind = _STENSOR
             self.shape: Tuple[int, ...] = tuple(given.logical_shape)
             self.dtype: Optional[torch.dtype] = given.dtype
-            self.blocked = given._metadata.layout.format._level_map is not None
         elif isinstance(given, torch.Tensor):
             if given.layout is torch.strided:
                 self.kind = _DENSE
@@ -1201,9 +1197,17 @@ def _sum(
     )
     if not shape:
         return _scalar_sum(operands, coefficients, dtype, stensor_result)
+    # An STensor operand in a blocked format is computed through its unblocked
+    # counterpart (ops._blocked_entry); the format's field, read in place.
     if (
-        operands[0].blocked
-        or operands[1].blocked
+        (
+            operands[0].kind == _STENSOR
+            and first._metadata.layout.format._level_map is not None
+        )
+        or (
+            operands[1].kind == _STENSOR
+            and second._metadata.layout.format._level_map is not None
+        )
         or (kwargs and _ops._blocked_request(kwargs))
     ):
         # Through the operands' unblocked counterparts (ops._blocked_entry).
@@ -1463,7 +1467,14 @@ def mul(input: Any, other: Any, *, out: Any = None, **kwargs: Any) -> Any:
             if stensor_result and not isinstance(scaled, STensor):
                 scaled = STensor.from_torch(scaled)
             return scaled
-    if a.blocked or b.blocked or (kwargs and _ops._blocked_request(kwargs)):
+    # An STensor operand in a blocked format is computed through its unblocked
+    # counterpart (ops._blocked_entry); the format's field, read in place. A value map
+    # such as ``S * 2.5`` returned above, keeping the blocks.
+    if (
+        (a.kind == _STENSOR and input._metadata.layout.format._level_map is not None)
+        or (b.kind == _STENSOR and other._metadata.layout.format._level_map is not None)
+        or (kwargs and _ops._blocked_request(kwargs))
+    ):
         # Through the operands' unblocked counterparts (ops._blocked_entry).
         return _ops._blocked_entry(
             mul,

@@ -447,6 +447,51 @@ class TestOperations:
         assert einsum.format == scorch.bsc((3, 2))
         torch.testing.assert_close(_dense(einsum), self.a @ self.b)
 
+    @pytest.mark.parametrize("form", ["arguments", "list", "sublists"])
+    def test_einsum_takes_blocked_operands_in_every_form(self, form):
+        bsr_a = scorch.from_torch(self.a).to_sparse_bsr((2, 2))
+        dense_b = self.b
+        if form == "arguments":
+            result = scorch.einsum("ij,jk->ik", bsr_a, dense_b)
+        elif form == "list":
+            result = scorch.einsum("ij,jk->ik", [bsr_a, dense_b])
+        else:
+            result = scorch.einsum(bsr_a, [0, 1], dense_b, [1, 2], [0, 2])
+        torch.testing.assert_close(_dense(result), self.a @ self.b)
+
+    def test_einsum_result_inherits_blocks_in_every_form(self):
+        bsr_a = scorch.from_torch(self.a).to_sparse_bsr((2, 2))
+        sparse_b = scorch.from_torch(self.b.to_sparse_csr())
+        results = [
+            scorch.einsum("ij,jk->ik", bsr_a, sparse_b),
+            scorch.einsum("ij,jk->ik", [bsr_a, sparse_b]),
+            scorch.einsum(bsr_a, [0, 1], sparse_b, [1, 2], [0, 2]),
+        ]
+        for result in results:
+            torch.testing.assert_close(_dense(result), self.a @ self.b)
+        # The rows come from the blocked operand's rows (Section 4.3's contraction rule).
+        assert results[0].format.is_blocked
+        assert results[0].format == results[1].format == results[2].format
+
+    def test_a_traced_product_keeps_its_blocked_format(self):
+        # torch.fx records the call with its keywords as they are; the blocks are made
+        # when the graph runs.
+        import torch.fx
+
+        text = str(scorch.bsr((2, 2)))
+
+        def product(x, y):
+            return scorch.matmul(x, y, format=text)
+
+        graph = torch.fx.symbolic_trace(product)
+        calls = [n for n in graph.graph.nodes if n.op == "call_function"]
+        assert len(calls) == 1 and calls[0].kwargs == {"format": text}
+        csr_a = scorch.from_torch(self.a.to_sparse_csr())
+        csr_b = scorch.from_torch(self.b.to_sparse_csr())
+        result = graph(csr_a, csr_b)
+        assert result.format == scorch.bsr((2, 2))
+        torch.testing.assert_close(_dense(result), self.a @ self.b)
+
     def test_a_map_that_orders_the_dimensions(self):
         csc = "(i, j) -> (j : dense, i : compressed)"
         csr_a = scorch.from_torch(self.a.to_sparse_csr())

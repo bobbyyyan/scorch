@@ -833,10 +833,11 @@ def _validate_index_storage(
     instead.
     """
     nnz = values.numel()
-    level_types = layout.format.level_types
+    tensor_format = layout.format
+    level_types = tensor_format.level_types
     # A blocked format's levels have the extents of its digits; any other format's
     # are the physical shape (``TensorLayout.level_extents``), read without a call.
-    blocked_map = layout.format._level_map
+    blocked_map = tensor_format._level_map
     extents = layout.physical_shape if blocked_map is None else layout.level_extents
 
     for mode, arrays in enumerate(mode_indices):
@@ -904,39 +905,11 @@ def _validate_index_storage(
 
     unordered = False
     parent_positions = 1
-    # A blocked format may start with a run of coordinate levels above other levels: a
-    # COO list of blocks, one coordinate tuple per stored block, each block's positions
-    # below it. The run's levels then hold one coordinate per stored block, which must
-    # strictly ascend; an unblocked format's coordinate levels hold one per value.
     levels: Iterable[Tuple[int, Tuple[LevelType, Tuple[torch.Tensor, ...], int]]]
     levels = enumerate(zip(level_types, mode_indices, extents))
-    run = 0
     if blocked_map is not None:
-        while run < len(level_types) and level_types[run] == LevelType.COORDINATE:
-            run += 1
-    if blocked_map is not None and 0 < run < len(level_types):
-        run_arrays = [mode_indices[level][0] for level in range(run)]
-        run_count = run_arrays[0].numel()
-        for level, coordinate in enumerate(run_arrays):
-            if coordinate.numel() != run_count:
-                raise TensorStorageError(
-                    f"coordinate level {level} has {coordinate.numel()} entries and "
-                    f"level 0 has {run_count}: a run of coordinate levels stores one "
-                    "coordinate per entry in each level",
-                    code="coordinate_run_count_mismatch",
-                )
-            _check_coordinate_bounds(coordinate, extents[level], f"mode {level}")
-        if _first_coo_order_defect(run_arrays, run_count) is not None:
-            raise TensorIndexError(
-                "the coordinates of a run of coordinate levels must strictly ascend "
-                "lexicographically",
-                code="coo_coordinates_unordered",
-            )
-        parent_positions = run_count
-        # The levels below the run, at their own level numbers.
-        levels = zip(
-            range(run, len(level_types)),
-            zip(level_types[run:], mode_indices[run:], extents[run:]),
+        levels, parent_positions = _below_coordinate_run(
+            level_types, mode_indices, extents
         )
     for mode, (level_type, arrays, extent) in levels:
         if level_type == LevelType.DENSE:
@@ -1024,10 +997,53 @@ def _validate_index_storage(
             f"layout describes {parent_positions} stored positions, but values has {nnz} elements",
             code="values_count_mismatch",
         )
-    if not unordered:
-        if blocked_map is not None:
-            _check_blocked_padding(layout, mode_indices, values)
+    if blocked_map is not None and not unordered:
+        _check_blocked_padding(layout, mode_indices, values)
     return unordered
+
+
+def _below_coordinate_run(
+    level_types: Sequence[LevelType],
+    mode_indices: IndexModes,
+    extents: Sequence[int],
+) -> Tuple[Iterable[Tuple[int, Tuple[LevelType, Tuple[torch.Tensor, ...], int]]], int]:
+    """The levels of a blocked format below its leading run of coordinate levels, each
+    with its level number, and the number of positions the run stores; the run itself
+    checked.
+
+    A blocked format may start with a run of coordinate levels above other levels: a COO
+    list of blocks, one coordinate tuple per stored block, each block's positions below
+    it. The run's levels hold one coordinate per stored block, which must strictly
+    ascend; an unblocked format's coordinate levels hold one per value. A format with no
+    run has every level below it and one position above its first level.
+    """
+    run = 0
+    while run < len(level_types) and level_types[run] == LevelType.COORDINATE:
+        run += 1
+    if run == 0 or run == len(level_types):
+        return enumerate(zip(level_types, mode_indices, extents)), 1
+    run_arrays = [mode_indices[level][0] for level in range(run)]
+    run_count = run_arrays[0].numel()
+    for level, coordinate in enumerate(run_arrays):
+        if coordinate.numel() != run_count:
+            raise TensorStorageError(
+                f"coordinate level {level} has {coordinate.numel()} entries and "
+                f"level 0 has {run_count}: a run of coordinate levels stores one "
+                "coordinate per entry in each level",
+                code="coordinate_run_count_mismatch",
+            )
+        _check_coordinate_bounds(coordinate, extents[level], f"mode {level}")
+    if _first_coo_order_defect(run_arrays, run_count) is not None:
+        raise TensorIndexError(
+            "the coordinates of a run of coordinate levels must strictly ascend "
+            "lexicographically",
+            code="coo_coordinates_unordered",
+        )
+    below = zip(
+        range(run, len(level_types)),
+        zip(level_types[run:], mode_indices[run:], extents[run:]),
+    )
+    return below, run_count
 
 
 def _check_blocked_padding(

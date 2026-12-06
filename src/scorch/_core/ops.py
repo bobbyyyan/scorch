@@ -3452,14 +3452,6 @@ def matmul(
     # The caller's left operand: an STensor, or a torch sparse CSR tensor.
     plan_a: Optional[Union[STensor, torch.Tensor]]
     probed = _NOT_PROBED
-    if kwargs and _blocked_request(kwargs):
-        return _blocked_entry(
-            matmul,
-            (a, b),
-            kwargs,
-            lambda result: _matmul_sources(a, b, len(result.shape)),
-            "contraction",
-        )
     if kwargs:
         # The C entry point's keyword first: a call it handed over has no other.  Then
         # matmul's keyword rule (_matmul_keyword_call), which refuses a name matmul does
@@ -3468,6 +3460,21 @@ def matmul(
         probed = _c_probed(a, b, kwargs)
         if kwargs and (done := _matmul_keyword_call(a, b, kwargs)) is not _PLAIN_CALL:
             return done
+        # A blocked result format: asked after the keyword rule, which takes the formats
+        # that name a dense result (never a blocked one) and refuses a sparse one with
+        # ``out=``. A traced call is recorded with its keywords as they are.
+        if (
+            kwargs
+            and _blocked_request(kwargs)
+            and not (isinstance(a, Proxy) or isinstance(b, Proxy))
+        ):
+            return _blocked_entry(
+                matmul,
+                (a, b),
+                kwargs,
+                lambda result: _matmul_sources(a, b, len(result.shape)),
+                "contraction",
+            )
     plan_a, plan_b, plan_key = probed
     # Tier 1 first: two dense torch tensors are torch's product. Testing for them before
     # anything else keeps every test below off the path of a dense model's products, all
@@ -6361,12 +6368,15 @@ def einsum(
 def _blocked_einsum(
     expression: Any, tensors: Tuple[Any, ...], kwargs: Dict[str, Any]
 ) -> Any:
-    """``einsum`` with blocked operands or a blocked result format (``_blocked_entry``)."""
+    """``einsum`` with blocked operands or a blocked result format (``_blocked_entry``),
+    in any form ``torch.einsum`` takes: the operands as arguments, as one list, or with
+    sublists, each read as its string expression and operands."""
+    text, operands = _broadcasting.string_form(expression, tensors)
     return _blocked_entry(
-        lambda *operands, **keywords: einsum(expression, *operands, **keywords),
-        tuple(tensors),
+        lambda *converted, **keywords: einsum(text, *converted, **keywords),
+        operands,
         kwargs,
-        lambda result: _einsum_sources(expression, tensors, len(result.shape)),
+        lambda result: _einsum_sources(text, operands, len(result.shape)),
         "contraction",
     )
 
@@ -6429,25 +6439,31 @@ def _einsum_compiled(
     calls it directly, with the operands it chose the route by."""
 
     if not compile_only:
-        for x in tensors:
-            if _blocked_stensor(x):
+        # The operands are the ones einsum handed on, else _einsum_operands', read in
+        # place: as arguments, as one list, or between sublists.
+        checked: Sequence[Any] = () if operands is None else operands
+        if operands is None:
+            if isinstance(expression, str):
+                checked = tensors
+                if len(tensors) == 1 and isinstance(tensors[0], (list, tuple)):
+                    checked = tensors[0]
+            else:
+                arguments = (expression,) + tensors
+                checked = arguments[0 : 2 * (len(arguments) // 2) : 2]
+        for x in checked:
+            # _blocked_stensor written out for the exact classes: every compiled einsum
+            # reads it for each operand.
+            if type(x) is STensor:
+                if x._metadata.layout.format._level_map is not None:
+                    return _blocked_einsum(expression, tensors, kwargs)
+            elif type(x) is not _TENSOR and _blocked_stensor(x):
                 return _blocked_einsum(expression, tensors, kwargs)
     if not compile_only and "_deferred_options" not in kwargs:
         # autograd.wanted_by_any written out, grad mode and the operands' flags first and
         # forward-mode AD after, so a call through which no gradient is wanted makes no
-        # call into autograd.py. The operands are the ones einsum handed on, else
-        # _einsum_operands', read in place.
+        # call into autograd.py.
         grad_wanted = False
         if torch.is_grad_enabled():
-            checked: Optional[Sequence[Any]] = operands
-            if checked is None:
-                if isinstance(expression, str):
-                    checked = tensors
-                    if len(tensors) == 1 and isinstance(tensors[0], (list, tuple)):
-                        checked = tensors[0]
-                else:
-                    arguments = (expression,) + tensors
-                    checked = arguments[0 : 2 * (len(arguments) // 2) : 2]
             for operand in checked:
                 if (isinstance(operand, torch.Tensor) and operand.requires_grad) or (
                     type(operand) is STensor and operand._metadata.requires_grad
