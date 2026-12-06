@@ -1266,11 +1266,9 @@ def _compile_kernel_library_holding(
                 output, _ = process.communicate()
                 log.write(f"--- link (exit {process.returncode})\n".encode() + output)
                 failed = process.returncode or None
-        install_name = (
-            _dylib_install_name(plan.openmp_runtime)
-            if failed is None and sys.platform == "darwin" and plan.openmp_runtime
-            else None
-        )
+        install_name = None
+        if failed is None and sys.platform == "darwin" and plan.openmp_runtime:
+            install_name = _dylib_install_name(plan.openmp_runtime)
         if install_name is not None and plan.openmp_runtime is not None:
             # PyTorch's libomp records an install name from the machine it was built on
             # (/opt/llvm-openmp/lib/libomp.dylib), which a Mach-O link copies into the
