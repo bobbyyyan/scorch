@@ -243,6 +243,11 @@ html[data-theme="dark"] .theme-toggle .moon { display: block; }
   .nav-links { display: none; }
   .nav-menu-btn { display: inline-grid; }
 }
+/* The narrowest phones (320px): the brand and four icon buttons fit with tighter gaps. */
+@media (max-width: 380px) {
+  .nav-inner { gap: 12px; }
+  .nav-actions { gap: 2px; }
+}
 
 /* ---------- Buttons ---------- */
 
@@ -296,6 +301,53 @@ html[data-theme="dark"] .theme-toggle .moon { display: block; }
 .code:hover .copy, .code .copy:focus-visible, .code .copy[data-done] { opacity: 1; }
 .code .copy[data-done] { color: var(--accent); }
 .code .copy svg { width: 13px; height: 13px; }
+
+/* Trailing comments (code_pre in build.py): aligned at the ends of their lines on a wide
+   screen; on a narrow one each becomes a numbered marker, with the comments listed under
+   the block, and each line wraps under its own indentation (--hang). */
+.code .callout, .code .callouts { display: none; }
+/* Chrome breaks a line at <wbr> even under white-space: pre; a wide screen never wraps code */
+.code pre wbr { display: none; }
+@media (max-width: 640px) {
+  .code pre { overflow-x: visible; padding: 14px; }
+  .code pre .ln {
+    --wrap: min(var(--hang, 0ch), calc(50% + 4ch));
+    display: block; white-space: pre-wrap; overflow-wrap: break-word;
+    padding-left: var(--wrap); text-indent: calc(-1 * var(--wrap));
+  }
+  /* indentation deeper than half the column (a line aligned under an opening bracket) is
+     cut to half the column, and so is the indentation its wrapped lines continue at */
+  .code pre .ln .ind { display: inline-block; max-width: 50%; overflow: hidden; vertical-align: top; white-space: pre; }
+  .code .trail { display: none; }
+  .code pre wbr { display: inline; }
+  .code .callout {
+    display: inline-grid; place-items: center; width: 1.45em; height: 1.45em; margin-left: 0.6ch;
+    border: 1px solid var(--accent); border-radius: 50%; text-indent: 0; vertical-align: 1px;
+    font: 600 0.68rem/1 var(--font-sans); color: var(--accent);
+  }
+  .code .callouts {
+    display: block; list-style: none; margin: 0; padding: 10px 14px 14px; border-top: 1px solid var(--line);
+    font-family: var(--font-sans); font-size: var(--t-sm); line-height: 1.45; color: var(--fg-2);
+  }
+  .code .callouts li { display: grid; grid-template-columns: 1.9em minmax(0, 1fr); align-items: baseline; padding: 3px 0; overflow-wrap: anywhere; }
+  .code .callouts .callout { margin-left: 0; vertical-align: 0; }
+  :not(pre) > code { overflow-wrap: anywhere; }
+}
+
+/* A sheet at the bottom of a narrow screen with what a tapped figure cell shows on hover
+   on a wide one (ScorchSheet in site.js). */
+.sheet {
+  position: fixed; left: 10px; right: 10px; bottom: calc(10px + env(safe-area-inset-bottom, 0px)); z-index: 60;
+  padding: 14px 14px 12px; border-radius: 12px; background: var(--bg-2); color: var(--fg);
+  border: 1px solid var(--line-2); box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+  font-size: var(--t-sm); line-height: 1.45;
+}
+.sheet[hidden] { display: none; }
+.sheet p { margin: 0 0 10px; overflow-wrap: anywhere; }
+.sheet button {
+  font: inherit; font-size: var(--t-xs); font-weight: 600; color: var(--fg); cursor: pointer;
+  background: none; border: 1px solid var(--line-2); border-radius: 6px; padding: 5px 12px;
+}
 
 /* Pygments token classes (shared by the build and the landing page).
    Light: ink on ash. Dark: light gray on black. Keywords take the compressed-level

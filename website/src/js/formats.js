@@ -66,6 +66,7 @@
   const exMatrix = ex.querySelector(".fx-matrix");
   const exLevels = ex.querySelector(".fx-levels");
   const exCode = ex.querySelector(".fx-src");
+  const exNotes = ex.querySelector(".fx-notes");
   const exSummary = ex.querySelector(".fx-summary");
   const tabs = Array.from(ex.querySelectorAll("[data-fmt]"));
   const resetBtn = ex.querySelector(".fx-reset");
@@ -194,9 +195,14 @@
     const line2 = "print(A.format)";
     const commentAt = Math.max(line1.length, line2.length) + 2;
     const pad = (line) => " ".repeat(commentAt - line.length);
+    // Line spans, trailing comments and numbered markers as build.py's code_pre writes them:
+    // a narrow screen wraps each line and lists the comments under the block.
+    const trail = (line, text, n) =>
+      `<span class="trail">${pad(line)}<span class="c1"># ${text}</span></span><span class="callout" aria-hidden="true">${n}</span>`;
     exCode.innerHTML =
-      `<span class="n">A</span> <span class="o">=</span> <span class="n">scorch</span><span class="o">.</span><span class="n">from_torch</span><span class="p">(</span><span class="n">M</span><span class="p">,</span> <span class="s1">"A"</span><span class="p">)</span><span class="o">.</span><span class="n">to_sparse</span><span class="p">(</span><span class="s1">"${state.fmt}"</span><span class="p">)</span>${pad(line1)}<span class="c1"># ${f.name}</span>\n` +
-      `<span class="nb">print</span><span class="p">(</span><span class="n">A</span><span class="o">.</span><span class="n">format</span><span class="p">)</span>${pad(line2)}<span class="c1"># ${fs}</span>`;
+      `<span class="ln" style="--hang:4ch"><span class="n">A</span> <span class="o">=</span> <span class="n">scorch</span><wbr><span class="o">.</span><span class="n">from_torch</span><span class="p">(</span><wbr><span class="n">M</span><span class="p">,</span><wbr> <span class="s1">"A"</span><span class="p">)</span><wbr><span class="o">.</span><span class="n">to_sparse</span><span class="p">(</span><wbr><span class="s1">"${state.fmt}"</span><span class="p">)</span>${trail(line1, f.name, 1)}\n</span>` +
+      `<span class="ln" style="--hang:4ch"><span class="nb">print</span><span class="p">(</span><wbr><span class="n">A</span><wbr><span class="o">.</span><span class="n">format</span><span class="p">)</span>${trail(line2, fs, 2)}</span>`;
+    if (exNotes) exNotes.innerHTML = `<li><span class="callout">1</span>${f.name}</li><li><span class="callout">2</span>${fs}</li>`;
 
     wireHover();
 
@@ -402,6 +408,7 @@
       row.dataset.k = k;
       row.appendChild(el("span", "kx-ln", String(k + 1)));
       const c = el("span", "kx-src"); c.innerHTML = window.ScorchHL ? window.ScorchHL.cpp(ln) : ln.replace(/</g, "&lt;");
+      c.style.setProperty("--hang", (ln.match(/^ */)[0].length + 4) + "ch");  // a wrapped line continues under its code
       row.appendChild(c);
       stCode.appendChild(row);
     });

@@ -56,6 +56,8 @@
     head.appendChild(hr);
     t.appendChild(head);
     const body = el("tbody");
+    // each cell carries its column's name, shown beside it when a narrow screen wraps the row
+    for (const r of rows) [...r.querySelectorAll("td")].forEach((td, k) => { td.dataset.col = columns[k]; });
     for (const r of rows) body.appendChild(r);
     t.appendChild(body);
     return t;
@@ -158,9 +160,7 @@
     readout.textContent = idle;
   }
 
-  fig.addEventListener("mouseover", (ev) => {
-    const q = ev.target.closest(".q");
-    if (!q) return;
+  function cellText(q) {
     const r = run();
     const i = Number(q.dataset.i);
     const td = q.closest("td");
@@ -168,7 +168,15 @@
     const msgs = q.dataset.kind === "p" ? r.product_messages : r.other_messages;
     const dtype = q.dataset.kind === "p" ? DTYPES[k] : "float32";
     const what = q.dataset.o === "o" ? outcomeWord.o : `${outcomeWord[q.dataset.o]}: ${D.messages[msgs[i]] || ""}`;
-    readout.textContent = `${td.dataset.label}, ${dtype}: ${what}`;
+    return `${td.dataset.label}, ${dtype}: ${what}`;
+  }
+  fig.addEventListener("mouseover", (ev) => {
+    const q = ev.target.closest(".q");
+    if (q) readout.textContent = cellText(q);
+  });
+  fig.addEventListener("click", (ev) => {
+    const q = ev.target.closest(".q");
+    if (q && window.ScorchSheet && window.ScorchSheet.narrow.matches) window.ScorchSheet.show(cellText(q));
   });
   fig.addEventListener("mouseleave", () => { readout.textContent = idle; });
 

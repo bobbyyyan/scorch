@@ -27,6 +27,7 @@ from mdit_py_plugins.front_matter import front_matter_plugin
 from pygments import highlight
 from pygments.formatters import HtmlFormatter
 from pygments.lexers import get_lexer_by_name
+from pygments.token import STANDARD_TYPES, Comment, Name, Operator, Punctuation
 from pygments.util import ClassNotFound
 
 HERE = Path(__file__).resolve().parent
@@ -176,16 +177,132 @@ LANG_ALIAS = {"": "text", "shell": "bash", "sh": "bash", "console": "console", "
               "ipython": "python", "rst": "rst", "make": "make", "diff": "diff"}
 
 
-def hl(code: str, lang: str) -> str:
+def lexer_for(code: str, lang: str):
     lang = (lang or "").strip().lower()
     lang = LANG_ALIAS.get(lang, lang)
     if lang in ("python", "text") and code.lstrip().startswith(">>>"):
         lang = "pycon"
     try:
-        lexer = get_lexer_by_name(lang)
+        return get_lexer_by_name(lang)
     except ClassNotFound:
-        lexer = get_lexer_by_name("text")
-    return highlight(code, lexer, FMT)
+        return get_lexer_by_name("text")
+
+
+def hl(code: str, lang: str) -> str:
+    return highlight(code, lexer_for(code, lang), FMT)
+
+
+# ---------------------------------------------------------------------------
+# Code blocks: one span per line, so a narrow screen can wrap each line under its own
+# indentation, and each trailing comment in a span of its own beside a numbered marker,
+# so a narrow screen can show the markers with the comments listed under the block
+# (callouts) while a wide one shows the comments aligned at the end of their lines.
+# ---------------------------------------------------------------------------
+
+def _token_class(ttype) -> str:
+    while ttype not in STANDARD_TYPES:
+        ttype = ttype.parent
+    return STANDARD_TYPES[ttype]
+
+
+def _is_trailing_comment(ttype) -> bool:
+    return ttype in Comment and ttype not in Comment.Preproc and ttype not in Comment.Hashbang
+
+
+def _comment_text(value: str) -> str:
+    """A comment's words without its delimiters: ``# CSR`` -> ``CSR``."""
+    s = value.strip()
+    for opening, closing in (("#", ""), ("//", ""), ("/*", "*/")):
+        if s.startswith(opening) and s.endswith(closing):
+            return s[len(opening):len(s) - len(closing)].strip()
+    return s
+
+
+def _span(ttype, text: str, breaks: set[int], offset: int) -> str:
+    """``text`` (a token at column ``offset``) as HTML, with <wbr> at the columns in
+    ``breaks``: a wrapped line may break there."""
+    out, last = [], 0
+    for k in range(len(text)):
+        if offset + k in breaks:
+            out.append(esc(text[last:k], quote=False) + "<wbr>")
+            last = k
+    out.append(esc(text[last:], quote=False))
+    body = "".join(out)
+    cls = _token_class(ttype)
+    return f'<span class="{cls}">{body}</span>' if cls else body
+
+
+def _break_columns(toks) -> set[int]:
+    """Columns before which a wrapped code line may break: after an opening bracket or a
+    comma, and before an attribute's dot, but never before a closing bracket."""
+    line = "".join(v for _, v in toks)
+    breakable, col = set(), 0
+    for ttype, value in toks:
+        if ttype in Punctuation or ttype in Operator or ttype in Name:
+            breakable.update(range(col, col + len(value)))
+        col += len(value)
+    cols = set()
+    for k, ch in enumerate(line):
+        if k not in breakable:
+            continue
+        nxt = line[k + 1] if k + 1 < len(line) else ""
+        if ch in "([," and nxt and nxt not in ")],":
+            cols.add(k + 1)
+        elif ch == "." and k > 0 and (line[k - 1].isalnum() or line[k - 1] in "_)]"):
+            cols.add(k)
+    return cols
+
+
+def _indent(raw: str) -> int:
+    """The column a line's code starts in: after a console prompt and the spaces after it."""
+    body = raw[4:] if raw.startswith((">>> ", "... ")) else raw
+    return len(raw) - len(body) + len(body) - len(body.lstrip(" "))
+
+
+def code_pre(code: str, lang: str) -> str:
+    """``code`` highlighted as a <pre> of line spans, followed by the list of its
+    trailing comments (an <ol class="callouts">) when it has any."""
+    code = code.rstrip("\n") + "\n"
+    lines = [[]]
+    for ttype, value in lexer_for(code, lang).get_tokens(code):
+        for k, part in enumerate(value.split("\n")):
+            if k:
+                lines.append([])
+            if part:
+                lines[-1].append((ttype, part))
+    while lines and not lines[-1]:
+        lines.pop()
+    out, notes = [], []
+    for toks in lines:
+        last = len(toks) - 1
+        while last >= 0 and not toks[last][1].strip():
+            last -= 1
+        start = None
+        if last > 0 and _is_trailing_comment(toks[last][0]) and any(v.strip() for _, v in toks[:last]):
+            start = last
+            while start > 0 and not toks[start - 1][1].strip():
+                start -= 1
+        code_toks = toks if start is None else toks[:start]
+        breaks = _break_columns(code_toks)
+        body, col = [], 0
+        for n, (ttype, value) in enumerate(code_toks):
+            if n == 0 and len(value) >= 8 and not value.strip(" "):
+                # deep indentation in a span of its own: a narrow screen caps its width
+                body.append(f'<span class="ind">{value}</span>')
+            else:
+                body.append(_span(ttype, value, breaks, col))
+            col += len(value)
+        if start is not None:
+            trail = "".join(_span(t, v, set(), 0) for t, v in toks[start:])
+            notes.append(_comment_text(toks[last][1]))
+            body.append(f'<span class="trail">{trail}</span><span class="callout" aria-hidden="true">{len(notes)}</span>')
+        hang = _indent("".join(v for _, v in toks)) + 4
+        out.append(f'<span class="ln" style="--hang:{hang}ch">{"".join(body)}\n</span>')
+    pre = f'<pre>{"".join(out)}</pre>'
+    if notes:
+        items = "".join(f'<li><span class="callout">{n}</span>{esc(t, quote=False)}</li>' for n, t in enumerate(notes, 1))
+        pre += f'<ol class="callouts">{items}</ol>'
+    return pre
 
 
 # A BibTeX field that wraps continues under its value: the column after "= {" (or
@@ -258,7 +375,7 @@ def code_block(code: str, lang: str) -> str:
     if (lang or "").lower() in ("pycon",) or code.lstrip().startswith(">>>"):
         stripped = "\n".join(l[4:] for l in code.splitlines() if l.startswith((">>> ", "... ")))
         copy = f' data-copy="{esc(stripped)}"'
-    return f'<div class="code hl"{copy}><pre>{hl(code, lang)}</pre></div>'
+    return f'<div class="code hl"{copy}>{code_pre(code, lang)}</div>'
 
 
 # ---------------------------------------------------------------------------
@@ -1013,8 +1130,33 @@ def render_docstring(doc: str, page: str) -> str:
 # Pages
 # ---------------------------------------------------------------------------
 
+def label_cells(body: str) -> str:
+    """Give each body cell of a table its column's name (``data-label``), so a narrow
+    screen can show each row as a block with every value under its column's name."""
+    def table(m):
+        t = m.group(0)
+        head = re.search(r"<thead>(.*?)</thead>", t, re.S)
+        if not head:
+            return t
+        names = [text_of(h) for h in re.findall(r"<th[^>]*>(.*?)</th>", head.group(1), re.S)]
+
+        def row(r):
+            k = iter(range(len(names) + 100))
+
+            def cell(c):
+                i = next(k)
+                if i < len(names) and names[i]:
+                    return f'<td data-label="{esc(names[i])}"{c.group(1) or ""}>'
+                return c.group(0)
+            return re.sub(r"<td(\s[^>]*)?>", cell, r.group(0))
+        return t[:head.end()] + re.sub(r"<tr>.*?</tr>", row, t[head.end():], flags=re.S)
+    return re.sub(r'<div class="table-wrap"><table>.*?</table></div>', table, body, flags=re.S)
+
+
 def text_of(html_s: str) -> str:
-    s = re.sub(r"<(script|style|pre)[^>]*>.*?</\1>", " ", html_s, flags=re.S)
+    s = html_s.replace("<wbr>", "")
+    s = re.sub(r'<ol class="callouts">.*?</ol>', " ", s, flags=re.S)
+    s = re.sub(r"<(script|style|pre)[^>]*>.*?</\1>", " ", s, flags=re.S)
     s = re.sub(r"<[^>]+>", " ", s)
     return re.sub(r"\s+", " ", html.unescape(s)).strip()
 
@@ -1103,7 +1245,7 @@ def build_docs():
             continue
         text = (DOCS / f"{path}.md").read_text()
         r = Renderer(path, TITLES)
-        body = r.md.render(text)
+        body = label_cells(r.md.render(text))
         root = "../" * (path.count("/") + 1)
         crumbs = [section_of.get(path, "")] if section_of.get(path) else []
         page = docs_page(path, TITLES[path], body, [h for h in r.headings if h[0] in (2, 3)], sections, flat, root,
@@ -1184,7 +1326,7 @@ def build_landing():
         code = html.unescape(m.group(2))
         if LANG_ALIAS.get(lang.lower(), lang.lower()) == "bibtex":
             return bibtex_pre(code)
-        return f'<pre>{hl(code, lang)}</pre>'
+        return code_pre(code, lang)
     src = re.sub(r'<pre class="hl-src" data-lang="(\w+)">(.*?)</pre>', repl, src, flags=re.S)
     src = src.replace('<div class="code"><pre>', '<div class="code hl"><pre>')
     src = src.replace('<div class="code"><pre class="lines"', '<div class="code hl"><pre class="lines"')

@@ -3,6 +3,8 @@
   "use strict";
   const root = document.documentElement;
 
+  const narrow = window.matchMedia("(max-width: 640px)");
+
   // KaTeX
   if (window.katex) {
     document.querySelectorAll(".math[data-tex]").forEach((el) => {
@@ -11,6 +13,25 @@
       } catch (e) { /* leave the TeX source visible */ }
     });
   }
+  // On a narrow screen a display equation wider than the column is set smaller, down to
+  // 55%; one still wider scrolls. KaTeX's width is not quite proportional to the font size,
+  // so the size is corrected a few times.
+  function fitMath() {
+    document.querySelectorAll(".math-display").forEach((m) => {
+      m.style.fontSize = "";
+      if (!narrow.matches) return;
+      let pct = 100;
+      for (let k = 0; k < 4 && m.scrollWidth > m.clientWidth && pct > 55; k++) {
+        pct = Math.max(55, Math.floor((pct * m.clientWidth) / m.scrollWidth) - 1);
+        m.style.fontSize = pct + "%";
+      }
+    });
+  }
+  fitMath();
+  if (document.fonts) document.fonts.ready.then(fitMath);  // KaTeX's fonts change the widths
+  narrow.addEventListener("change", fitMath);
+  let fitTimer = 0;
+  window.addEventListener("resize", () => { clearTimeout(fitTimer); fitTimer = setTimeout(fitMath, 150); });
 
   // Mermaid, themed to the site
   function mermaidTheme() {
@@ -35,12 +56,15 @@
   diagrams.forEach((d) => (d.dataset.src = d.textContent));
   async function drawMermaid() {
     if (!window.mermaid || !diagrams.length) return;
-    diagrams.forEach((d) => { d.removeAttribute("data-processed"); d.innerHTML = ""; d.textContent = d.dataset.src; });
+    // a left-to-right flowchart is drawn top-down on a narrow screen
+    const source = (d) => (narrow.matches ? d.dataset.src.replace(/^(\s*(?:flowchart|graph))\s+LR\b/m, "$1 TD") : d.dataset.src);
+    diagrams.forEach((d) => { d.removeAttribute("data-processed"); d.innerHTML = ""; d.textContent = source(d); });
     window.mermaid.initialize(mermaidTheme());
     try { await window.mermaid.run({ nodes: diagrams }); } catch (e) { console.warn(e); }
   }
   drawMermaid();
   window.addEventListener("scorch:theme", drawMermaid);
+  narrow.addEventListener("change", drawMermaid);
 
   // Page table of contents: highlight the section in view
   const links = Array.from(document.querySelectorAll(".docs-toc a[href^='#']"));

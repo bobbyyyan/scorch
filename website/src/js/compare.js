@@ -3,7 +3,8 @@
    for each machine and library, the outcome of every operation x format x dtype: o (the right
    result), w (a wrong result), e (an error) or n (the library has no such format). Each
    operation gets a row per PyTorch build measured and a row for Scorch, over the same format
-   columns. */
+   columns. On a narrow screen each operation shows totals per build and opens to its
+   grid (.cmp-mobile). */
 (function () {
   "use strict";
   const D = window.SCORCH_COMPARE;
@@ -85,6 +86,73 @@
   fig.querySelector("[data-cmp-panel=matrices]").appendChild(grid(D.formats, ops2));
   fig.querySelector("[data-cmp-panel=tensors]").appendChild(grid(D.formats3d, ops3));
 
+  // On a narrow screen, in place of the grids: for each operation, how many of the
+  // combinations each build has a format for it computes, as bars; opening the operation
+  // shows its grid with formats as rows and builds as columns. Tapping a square opens a
+  // sheet with what hovering shows on a wide screen.
+  const outcome = (spec, key, f, d) => { const i = cellIndex.get([key, f, d].join("|")); return i == null ? "n" : spec.run.outcomes[i]; };
+  function mobileHead() {
+    const h = el("div", "cmp-m-grid cmp-m-head");
+    h.appendChild(el("span"));
+    for (const spec of ROWS) {
+      const [name, build] = spec.label.split(", ");
+      const s = el("span", `cmp-m-col cmp-${spec.lib}`);
+      s.appendChild(el("b", null, name));
+      if (build) s.appendChild(el("small", null, build));
+      h.appendChild(s);
+    }
+    return h;
+  }
+  const mobile = el("div", "cmp-mobile");
+  mobile.appendChild(el("p", "cmp-m-hint", "Open an operation to see each format; tap a square for the call and, where it fails, the error."));
+  for (const [title, ops, formats] of [["Matrices", ops2, D.formats], ["Three-dimensional tensors", ops3, D.formats3d]]) {
+    mobile.appendChild(el("h3", "cmp-m-group", title));
+    for (const [key, label] of ops) {
+      const det = el("details", "cmp-m-op");
+      const sum = el("summary");
+      sum.appendChild(el("span", "cmp-m-label", label));
+      const meters = el("span", "cmp-m-meters");
+      ROWS.forEach((spec) => {
+        let ok = 0, total = 0;
+        for (const f of formats) for (const d of D.dtypes) { const o = outcome(spec, key, f, d); if (o !== "n") { total++; if (o === "o") ok++; } }
+        const m = el("span", `cmp-m-meter cmp-${spec.lib}`);
+        m.appendChild(el("span", "cmp-m-name", spec.label));
+        const track = el("span", "cmp-m-track");
+        const fill = el("span", "cmp-m-fill");
+        fill.style.width = (total ? (100 * ok) / total : 0) + "%";
+        track.appendChild(fill);
+        m.appendChild(track);
+        m.appendChild(el("span", "cmp-m-count", `${ok}/${total}`));
+        m.setAttribute("aria-label", `${spec.name}: ${ok} of ${total}`);
+        meters.appendChild(m);
+      });
+      sum.appendChild(meters);
+      det.appendChild(sum);
+      det.appendChild(mobileHead());
+      const g = el("div", "cmp-m-grid");
+      for (const f of formats) {
+        g.appendChild(el("span", "cmp-m-fmt", FORMAT_NAME[f]));
+        ROWS.forEach((spec, k) => {
+          const outs = D.dtypes.map((d) => outcome(spec, key, f, d));
+          if (outs.every((o) => o === "n")) { g.appendChild(el("span", "cmp-m-none", "no format")); return; }
+          const row = el("span", `q-row cmp-${spec.lib}`);
+          row.dataset.row = k; row.dataset.op = key; row.dataset.format = f; row.dataset.label = label;
+          D.dtypes.forEach((d, j) => {
+            const q = el("i", "q");
+            q.dataset.i = cellIndex.get([key, f, d].join("|"));
+            q.dataset.dtype = d;
+            q.dataset.o = outs[j];
+            row.appendChild(q);
+          });
+          g.appendChild(row);
+        });
+      }
+      det.appendChild(g);
+      mobile.appendChild(det);
+    }
+  }
+  fig.querySelector(".cmp-panels").after(mobile);
+
   fig.querySelector(".cmp-tabs").remove();
 
   const readout = fig.querySelector(".cmp-readout");
@@ -118,26 +186,32 @@
     readout.textContent = idle;
   }
 
-  fig.addEventListener("mouseover", (ev) => {
-    const q = ev.target.closest(".q");
-    if (!q) return;
-    const td = q.closest("td");
-    const spec = ROWS[td.dataset.row];
-    const lib = spec.lib, r = spec.run, i = Number(q.dataset.i), o = q.dataset.o;
-    const head = `${spec.name}, ${td.dataset.label}, ${FORMAT_NAME[td.dataset.format]}, ${q.dataset.dtype}: `;
-    if (o === "n") { readout.textContent = head + "no such format"; return; }
-    if (lib === "scorch") {
+  // What a square shows: the call that computes it, or the error. `at` is the element
+  // holding the square's row, operation, format and operation label.
+  function describe(q, at) {
+    const spec = ROWS[at.dataset.row];
+    const r = spec.run, i = Number(q.dataset.i), o = q.dataset.o;
+    const head = `${spec.name}, ${at.dataset.label}, ${FORMAT_NAME[at.dataset.format]}, ${q.dataset.dtype}: `;
+    if (o === "n") return head + "no such format";
+    if (spec.lib === "scorch") {
       const msg = r.detail[i] >= 0 ? D.messages[r.detail[i]] : "";
-      readout.textContent = head + (o === "o" ? `computes with ${SCORCH_CALL[td.dataset.op]}` : `${word[o]}: ${msg}`);
-      return;
+      return head + (o === "o" ? `computes with ${SCORCH_CALL[at.dataset.op]}` : `${word[o]}: ${msg}`);
     }
     const detail = r.detail[i];
     const okSp = detail.filter((d) => d[1] === "o").map((d) => D.spellings[d[0]]);
-    if (okSp.length) { readout.textContent = head + `computes with ${okSp.join(", ")}`; return; }
+    if (okSp.length) return head + `computes with ${okSp.join(", ")}`;
     const first = detail[0];
     const rest = detail.length - 1;
-    readout.textContent = head + `no spelling computes it. ${D.spellings[first[0]]} ${word[first[1]]}: ${first[2] >= 0 ? D.messages[first[2]] : ""}` +
+    return head + `no spelling computes it. ${D.spellings[first[0]]} ${word[first[1]]}: ${first[2] >= 0 ? D.messages[first[2]] : ""}` +
       (rest > 0 ? ` (and ${rest} other spelling${rest > 1 ? "s" : ""} fail${rest > 1 ? "" : "s"})` : "");
+  }
+  fig.addEventListener("mouseover", (ev) => {
+    const q = ev.target.closest(".cmp-grid .q");
+    if (q) readout.textContent = describe(q, q.closest("td"));
+  });
+  mobile.addEventListener("click", (ev) => {
+    const q = ev.target.closest(".q");
+    if (q && window.ScorchSheet) window.ScorchSheet.show(describe(q, q.closest("[data-row]")));
   });
   fig.addEventListener("mouseleave", () => { readout.textContent = idle; });
 

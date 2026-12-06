@@ -18,6 +18,13 @@
 
   // ---------- copy buttons ----------
   const COPY_ICON = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V3.5a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2"/></svg>';
+  // The code as written: the text of every line, trailing comments included (a narrow
+  // screen hides them behind numbered markers), without the markers.
+  function sourceText(pre) {
+    const c = pre.cloneNode(true);
+    c.querySelectorAll(".callout").forEach((n) => n.remove());
+    return c.textContent;
+  }
   function addCopy(block) {
     if (block.querySelector(":scope > .copy")) return;
     const pre = block.querySelector("pre");
@@ -27,7 +34,7 @@
     b.setAttribute("aria-label", "Copy code");
     b.addEventListener("click", async () => {
       let text = block.dataset.copy != null ? block.dataset.copy
-        : pre.dataset.copy != null ? pre.dataset.copy : pre.innerText;
+        : pre.dataset.copy != null ? pre.dataset.copy : sourceText(pre);
       text = text.replace(/\n$/, "");
       try { await navigator.clipboard.writeText(text); }
       catch (e) {
@@ -187,4 +194,24 @@
       }
     });
   }
+
+  // ---------- a sheet for tapped figure cells on narrow screens ----------
+  const narrow = window.matchMedia("(max-width: 640px)");
+  let sheet = null;
+  window.ScorchSheet = {
+    narrow,
+    show(text) {
+      if (!sheet) {
+        sheet = document.createElement("div");
+        sheet.className = "sheet";
+        sheet.setAttribute("role", "status");
+        sheet.innerHTML = '<p></p><button type="button">Close</button>';
+        sheet.querySelector("button").addEventListener("click", () => { sheet.hidden = true; });
+        document.addEventListener("keydown", (e) => { if (e.key === "Escape") sheet.hidden = true; });
+        document.body.appendChild(sheet);
+      }
+      sheet.querySelector("p").textContent = text;
+      sheet.hidden = false;
+    },
+  };
 })();

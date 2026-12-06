@@ -103,6 +103,22 @@ html[data-theme="dark"] .footer .brand-dark { display: block; }
 .prose th { text-align: left; font-weight: 600; font-size: var(--t-xs); color: var(--fg-3); padding: 8px 14px 8px 0; border-bottom: 1px solid var(--line-2); vertical-align: bottom; }
 .prose td { padding: 10px 14px 10px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
 .prose td code { white-space: nowrap; }
+@media (max-width: 640px) {
+  /* each row a block: the first cell as its title, each other value under its column's name */
+  .table-wrap { overflow-x: visible; }
+  .table-wrap table, .table-wrap tbody, .table-wrap tr, .table-wrap td { display: block; width: auto; }
+  .table-wrap thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  .table-wrap tr { padding: 12px 0; border-bottom: 1px solid var(--line); }
+  .table-wrap tr:first-child { border-top: 1px solid var(--line-2); }
+  .table-wrap td { padding: 2px 0; border: 0; text-align: left !important; }
+  .table-wrap td:first-child { font-weight: 600; color: var(--fg); padding-bottom: 4px; }
+  .table-wrap td[data-label]:not(:first-child)::before {
+    content: attr(data-label); display: block; margin-top: 4px; font-size: var(--t-xs); font-weight: 400; color: var(--fg-3);
+  }
+  .prose td code { white-space: normal; }
+  .diagram { overflow-x: visible; }
+  .diagram svg { max-width: 100% !important; height: auto; }
+}
 
 /* admonitions */
 .admonition {

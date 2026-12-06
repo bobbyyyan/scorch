@@ -394,6 +394,37 @@ tbody .cmp-first:not(:first-child) > * { border-top: 1px solid var(--line); }
 .cmp-none { display: none; font-size: 0.68rem; color: var(--fg-3); white-space: nowrap; }
 .cmp-grid td.is-none .q-row { display: none; }
 .cmp-grid td.is-none .cmp-none { display: inline; }
+
+/* The comparison on a narrow screen (.cmp-mobile, built by compare.js): per operation, a bar
+   per build for the combinations it computes; opening the operation shows its grid. */
+.cmp-mobile { display: none; }
+.cmp-m-hint { font-size: var(--t-xs); color: var(--fg-3); margin: 0 0 4px; }
+.cmp-m-group { font-size: var(--t-sm); margin: 20px 0 2px; }
+.cmp-m-op { border-bottom: 1px solid var(--line); }
+.cmp-m-op summary { list-style: none; cursor: pointer; display: grid; gap: 8px; padding: 14px 0 12px; }
+.cmp-m-op summary::-webkit-details-marker { display: none; }
+.cmp-m-op summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.cmp-m-label { display: flex; justify-content: space-between; gap: 12px; font-size: var(--t-sm); font-weight: 600; }
+.cmp-m-label::after { content: "+"; font-weight: 400; color: var(--fg-3); }
+.cmp-m-op[open] .cmp-m-label::after { content: "\2212"; }
+.cmp-m-meters { display: grid; gap: 5px; }
+.cmp-m-meter { display: grid; grid-template-columns: 8.6em minmax(0, 1fr) 3.4em; align-items: center; gap: 10px; font-size: 0.72rem; color: var(--fg-3); }
+.cmp-m-track { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; }
+.cmp-m-fill { display: block; height: 100%; background: var(--fg-2); }
+.cmp-m-meter.cmp-scorch .cmp-m-fill { background: var(--accent); }
+.cmp-m-meter.cmp-scorch .cmp-m-name { color: var(--accent); }
+.cmp-m-count { font: 500 0.7rem/1 var(--font-mono); text-align: right; color: var(--fg-2); }
+.cmp-m-grid { display: grid; grid-template-columns: 40px repeat(3, 79px); column-gap: 12px; row-gap: 7px; align-items: center; }
+.cmp-m-head { padding: 2px 0 8px; font-size: 0.68rem; line-height: 1.15; color: var(--fg-3); }
+.cmp-m-head b { display: block; font-weight: 600; color: var(--fg-2); }
+.cmp-m-head .cmp-scorch b { color: var(--accent); }
+.cmp-m-head small { font-size: inherit; }
+.cmp-m-op > .cmp-m-grid:last-child { padding-bottom: 14px; }
+.cmp-m-fmt { font: 500 0.7rem/1 var(--font-mono); color: var(--fg-3); }
+.cmp-m-none { font-size: 0.66rem; color: var(--fg-3); }
+.cmp-mobile .q { width: 7px; height: 7px; border-radius: 1.5px; }
+.cmp-mobile .q[data-o="o"] { background: var(--fg-2); border-color: var(--fg-2); }
+.cmp-mobile .q-row.cmp-scorch .q[data-o="o"] { background: var(--accent); border-color: var(--accent); }
 .cmp-readout {
   position: sticky; bottom: 0; margin: 20px 0 0; padding: 10px 0; min-height: 2.9em;
   background: var(--bg); border-top: 1px solid var(--line);
@@ -418,6 +449,21 @@ tbody .cmp-first:not(:first-child) > * { border-top: 1px solid var(--line); }
 }
 @media (max-width: 640px) {
   .hero-lede { font-size: var(--t-md); }
+  .cmp-panels, .cmp-readout { display: none; }
+  .cmp-mobile { display: block; margin: 4px 0 14px; }
+  /* the spelling inventory: each spelling's cells wrap, each beside its column's name */
+  .cov-panel { overflow-x: visible; }
+  .cov-grid, .cov-grid tbody { display: block; }
+  .cov-grid thead { display: none; }
+  .cov-grid tr { display: flex; flex-wrap: wrap; gap: 6px 14px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+  .cov-grid tr.cov-family { border-bottom: 0; }
+  .cov-grid th { flex: 0 0 100%; padding: 0; white-space: normal; }
+  .cov-grid td { display: inline-flex; align-items: center; gap: 6px; padding: 0; }
+  .cov-grid td::before { content: attr(data-col); font: 500 0.68rem/1 var(--font-mono); color: var(--fg-3); }
+  /* the kernel panel: each line wraps under its own code */
+  .kx-code { overflow-x: visible; }
+  .kx-line { grid-template-columns: 2.6em minmax(0, 1fr); padding-right: 12px; }
+  .kx-src { white-space: pre-wrap; overflow-wrap: break-word; padding-left: var(--hang, 0ch); text-indent: calc(-1 * var(--hang, 0ch)); }
   .hero-lede code { white-space: normal; }
   .hero-install pre { font-size: 0.74rem; white-space: pre-wrap; overflow-wrap: anywhere; }
   .pipeline, .examples, .results-side { grid-template-columns: minmax(0, 1fr); }
