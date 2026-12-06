@@ -117,7 +117,7 @@ html[data-theme="dark"] .footer .brand-dark { display: block; }
 .admonition-tip { --adm: #3d8a5f; }
 .admonition-important, .admonition-attention { --adm: var(--lv-coordinate); }
 .admonition-warning, .admonition-caution, .admonition-danger, .admonition-error { --adm: var(--lv-compressed); }
-html[data-theme="dark"] .admonition { background: #1c1611; }
+html[data-theme="dark"] .admonition { background: #111111; }
 
 /* definition lists (benchmarks page) and glossary */
 .prose dl dt { font-weight: 600; margin-top: 1em; }
@@ -226,9 +226,9 @@ ul.seealso { padding-left: 1.1em; }
   .docs-sidebar {
     position: fixed; z-index: 40; top: var(--nav-h); left: 0; bottom: 0; width: min(320px, 86vw); height: auto;
     background: var(--bg); transform: translateX(-102%); transition: transform 200ms ease;
-    box-shadow: 0 0 0 100vmax rgba(22, 17, 13, 0);
+    box-shadow: 0 0 0 100vmax rgba(0, 0, 0, 0);
   }
-  body.menu-open .docs-sidebar { transform: none; box-shadow: 0 0 0 100vmax rgba(22, 17, 13, 0.35); }
+  body.menu-open .docs-sidebar { transform: none; box-shadow: 0 0 0 100vmax rgba(0, 0, 0, 0.35); }
   body.menu-open .nav-links { display: none; }
   .home-group ul { grid-template-columns: 1fr; }
 }

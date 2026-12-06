@@ -11,13 +11,7 @@
   overflow: hidden;
   isolation: isolate;
   --fg: var(--char-text); --fg-2: var(--char-text-2); --fg-3: var(--char-text-3);
-  --line: var(--char-line); --line-2: #574638; --link: #ff9a6a; --accent: #ff7a4d;
-}
-.hero::before {
-  /* photographed char texture, very low contrast */
-  content: ""; position: absolute; inset: 0; z-index: -1;
-  background: url("../img/char-texture.jpg") center / 640px repeat;
-  opacity: 0.22; mix-blend-mode: screen;
+  --line: var(--char-line); --line-2: #474747; --link: #ff9a6a; --accent: #ff7a4d;
 }
 .hero-grid {
   max-width: var(--maxw); margin: 0 auto;
@@ -34,7 +28,7 @@
   margin: 0 0 28px;
   font-size: clamp(3.1rem, 6.2vw, 6.4rem);
   line-height: 0.9;
-  color: #fff3e8;
+  color: #ffffff;
   text-wrap: balance;
 }
 .hero-lede {
@@ -51,11 +45,11 @@
   padding: 0.06em 0.34em; border-radius: 4px;
 }
 .hero-cta { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 28px; }
-.hero .btn-quiet { color: var(--char-text); border-color: rgba(255, 240, 225, 0.22); }
-.hero .btn-quiet:hover { border-color: rgba(255, 240, 225, 0.5); }
+.hero .btn-quiet { color: var(--char-text); border-color: rgba(255, 255, 255, 0.22); }
+.hero .btn-quiet:hover { border-color: rgba(255, 255, 255, 0.5); }
 .hero-install { max-width: 520px; }
 .hero-install pre { padding: 14px 16px; font-size: 0.82rem; }
-.hero-install .prompt { color: #8d7d70; user-select: none; }
+.hero-install .prompt { color: #7c7c7c; user-select: none; }
 .hero-meta { margin: 18px 0 0; font-size: var(--t-sm); color: var(--char-text-3); max-width: 40em; }
 
 /* ---------- hero figure ---------- */
@@ -69,7 +63,7 @@
 .spy {
   position: relative; aspect-ratio: 1 / 1; width: 100%;
   border-radius: 2px;
-  box-shadow: 0 0 0 1px rgba(255, 240, 225, 0.07), 0 30px 90px rgba(0, 0, 0, 0.55);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.07), 0 30px 90px rgba(0, 0, 0, 0.55);
 }
 .spy canvas { width: 100%; height: 100%; cursor: crosshair; border-radius: 2px; }
 .spy-axis { position: absolute; font: 400 0.6875rem/1 var(--font-mono); color: var(--char-text-3); pointer-events: none; }
@@ -92,8 +86,8 @@
   font-size: var(--t-xs); line-height: 1.5; color: var(--char-text-3);
 }
 .spy-table { width: 100%; border-collapse: collapse; font-family: var(--font-mono); font-size: 0.75rem; margin-bottom: 10px; }
-.spy-table td { padding: 5px 0; border-top: 1px solid rgba(255, 240, 225, 0.08); color: var(--char-text-3); transition: color 300ms ease; }
-.spy-table tr:last-child td { border-bottom: 1px solid rgba(255, 240, 225, 0.08); }
+.spy-table td { padding: 5px 0; border-top: 1px solid rgba(255, 255, 255, 0.08); color: var(--char-text-3); transition: color 300ms ease; }
+.spy-table tr:last-child td { border-bottom: 1px solid rgba(255, 255, 255, 0.08); }
 .spy-table td:first-child { width: 4.8em; color: var(--char-text-2); }
 .spy-table td:last-child { text-align: right; white-space: nowrap; }
 .spy-table tr.is-current td { color: var(--char-text); }
@@ -103,10 +97,10 @@
 .spy-tools { display: flex; align-items: center; gap: 14px; margin-top: 10px; }
 .link-btn {
   font: inherit; font-size: var(--t-xs); font-weight: 600; color: var(--char-text-2);
-  background: none; border: 1px solid rgba(255, 240, 225, 0.18); border-radius: 6px; padding: 5px 10px; cursor: pointer;
+  background: none; border: 1px solid rgba(255, 255, 255, 0.18); border-radius: 6px; padding: 5px 10px; cursor: pointer;
   display: inline-flex; align-items: center; gap: 6px;
 }
-.link-btn:hover { color: var(--char-text); border-color: rgba(255, 240, 225, 0.4); }
+.link-btn:hover { color: var(--char-text); border-color: rgba(255, 255, 255, 0.4); }
 .link-btn svg { width: 13px; height: 13px; }
 
 /* Hero in the light theme: paper background, red spy plot */
@@ -114,7 +108,6 @@ html[data-theme="light"] .hero {
   background: var(--paper); color: var(--ink);
   --fg: var(--ink); --fg-2: var(--ink-2); --fg-3: var(--ink-3); --line: var(--rule); --link: #b52a12; --accent: #d6331a;
 }
-html[data-theme="light"] .hero::before { display: none; }
 html[data-theme="light"] .hero-title { color: var(--ink); }
 html[data-theme="light"] .hero-lede { color: var(--ink-2); }
 html[data-theme="light"] .hero-lede code { color: #8a2a12; background: rgba(214, 51, 26, 0.07); border-color: rgba(214, 51, 26, 0.15); }
@@ -279,7 +272,7 @@ html[data-theme="dark"] .mx-cell.is-nz { background: linear-gradient(160deg, #ff
 .kx-bar .kx-fmt { color: #ff9a6a; font-weight: 600; font-family: var(--font-sans); }
 .kx-code { padding: 12px 0; font: 400 0.8rem/1.75 var(--font-mono); overflow-x: auto; min-height: 260px; }
 .kx-line { display: grid; grid-template-columns: 3.2em max-content; padding-right: 18px; position: relative; }
-.kx-ln { color: #5f5248; text-align: right; padding-right: 1.1em; user-select: none; }
+.kx-ln { color: #5e5e5e; text-align: right; padding-right: 1.1em; user-select: none; }
 .kx-src { white-space: pre; }
 .kx-line.is-on { background: rgba(255, 106, 61, 0.13); }
 .kx-line.is-on::before { content: ""; position: absolute; left: 0; top: 0; bottom: 0; width: 3px; background: #ff6a3d; }
@@ -287,10 +280,10 @@ html[data-theme="dark"] .mx-cell.is-nz { background: linear-gradient(160deg, #ff
 .kx-controls { display: flex; align-items: center; gap: 8px; padding: 12px 14px; border-top: 1px solid var(--char-line); }
 .kx-controls button {
   font: inherit; font-size: var(--t-xs); font-weight: 600; color: var(--char-text);
-  background: rgba(255, 240, 225, 0.06); border: 1px solid rgba(255, 240, 225, 0.16); border-radius: 6px;
+  background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 6px;
   height: 30px; padding: 0 12px; cursor: pointer;
 }
-.kx-controls button:hover:not(:disabled) { border-color: rgba(255, 240, 225, 0.4); }
+.kx-controls button:hover:not(:disabled) { border-color: rgba(255, 255, 255, 0.4); }
 .kx-controls button:disabled { opacity: 0.4; cursor: default; }
 .kx-controls .kx-play { background: linear-gradient(180deg, #f5482a, #e2361b); border-color: #c82d14; color: #fff; min-width: 70px; }
 .kx-count { margin-left: auto; font: 400 0.75rem/1 var(--font-mono); color: var(--char-text-3); }

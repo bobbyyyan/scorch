@@ -78,7 +78,7 @@ def head(root: str, url: str | None = None) -> str:
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <script>{INIT_JS}</script>
 <meta name="theme-color" content="#f3f3f0" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#16110d" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
 <link rel="icon" href="{root}assets/img/favicon.svg" type="image/svg+xml">
 <link rel="icon" href="{root}assets/img/favicon.ico" sizes="any">
 <link rel="apple-touch-icon" href="{root}assets/img/apple-touch-icon.png">

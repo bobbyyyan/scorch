@@ -289,7 +289,7 @@
         vec2 px = v_uv * u_res;
         vec2 q = (px - u_rect.xy) / u_rect.zw;
         bool L = u_light > 0.5;
-        vec3 bg = L ? vec3(.953,.953,.941) : vec3(.086,.067,.051);
+        vec3 bg = L ? vec3(.953,.953,.941) : vec3(0.);
         vec3 col = bg;
         bool inside = q.x >= 0. && q.y >= 0. && q.x <= 1. && q.y <= 1.;
         float actv = step(0.0005, u_P) * (1.0 - smoothstep(1.02, 1.12, u_P));
@@ -300,11 +300,11 @@
           float d = (fh + rag) - h;
           ivec2 ip = ivec2(floor(gl_FragCoord.xy / max(1.0, floor(u_dpr + 0.5))));
           float dotm = (ip.x % 3 != 2 && ip.y % 3 != 2) ? 1.0 : 0.0;
-          vec3 grain = L ? vec3(.79,.79,.77) : vec3(.24,.195,.16);
+          vec3 grain = L ? vec3(.79,.79,.77) : vec3(.2);
           vec3 unb = mix(bg, grain, dotm * u_dense * 0.85);
           float pre = exp(-max(-d, 0.) / 0.045) * step(d, 0.) * actv;
           unb = mix(unb, L ? vec3(.62,.47,.36) : vec3(.10,.055,.03), pre * 0.75);
-          vec3 burned = L ? vec3(.975,.975,.968) : vec3(.064,.049,.038);
+          vec3 burned = L ? vec3(.975,.975,.968) : vec3(.05);
           burned *= L ? 1.0 : (0.9 + 0.2 * fbm(q * 220.));
           col = d > 0. ? burned : unb;
           if (!L) {
@@ -497,10 +497,10 @@
       resize(w, h, dpr) { DPR = dpr; },
       draw(time) {
         const rr = rect(); const L = light();
-        ctx.fillStyle = L ? "#f3f3f0" : "#16110d"; ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = L ? "#f3f3f0" : "#000000"; ctx.fillRect(0, 0, canvas.width, canvas.height);
         const sz = Math.max(1.5 * DPR, rr[2] / n * 1.4);
         if (time < T0 + DUR * 0.5) {
-          ctx.fillStyle = L ? "#cacac5" : "#3d3229";
+          ctx.fillStyle = L ? "#cacac5" : "#333333";
           const step = 3 * DPR;
           for (let y = rr[1]; y < rr[1] + rr[3]; y += step) for (let x = rr[0]; x < rr[0] + rr[2]; x += step) ctx.fillRect(x, y, step / 2, step / 2);
           return;

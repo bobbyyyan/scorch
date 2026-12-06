@@ -20,9 +20,9 @@
       theme: "base",
       fontFamily: '"Instrument Sans", system-ui, sans-serif',
       themeVariables: dark ? {
-        background: "#211a14", primaryColor: "#2c231b", primaryTextColor: "#efe9e2", primaryBorderColor: "#ff6a3d",
-        lineColor: "#b9aea3", secondaryColor: "#2c231b", tertiaryColor: "#211a14", fontSize: "15px",
-        edgeLabelBackground: "#211a14", clusterBkg: "#1c1611", clusterBorder: "#3a2e25",
+        background: "#0f0f0f", primaryColor: "#1a1a1a", primaryTextColor: "#f2f2f2", primaryBorderColor: "#ff6a3d",
+        lineColor: "#b4b4b4", secondaryColor: "#1a1a1a", tertiaryColor: "#0f0f0f", fontSize: "15px",
+        edgeLabelBackground: "#0f0f0f", clusterBkg: "#111111", clusterBorder: "#2b2b2b",
       } : {
         background: "#ffffff", primaryColor: "#fbf3ef", primaryTextColor: "#1d1d1f", primaryBorderColor: "#d6331a",
         lineColor: "#6f6f76", secondaryColor: "#f3f3f0", tertiaryColor: "#ffffff", fontSize: "15px",
