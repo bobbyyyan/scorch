@@ -2,3 +2,4 @@
 #   pip install -r examples/requirements.txt
 torch-geometric>=2.5    # gcn: the Planetoid and Reddit datasets
 ogb>=1.3.6              # gcn: ogbn-arxiv and ogbn-products
+transformers>=4.40      # sparse_autoencoder: GPT-2 small
