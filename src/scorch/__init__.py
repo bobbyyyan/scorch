@@ -56,7 +56,8 @@ def _keep_pre_core_module_names():
     ``scorch.storage.SparseStorage``, ...); an STensor saved with ``torch.save`` is such
     a pickle. Each of those names stays in ``sys.modules`` as the module that defines the
     classes now, so the pickles still load. Nothing is bound in this package: under
-    ``import scorch as torch``, ``torch.layout`` and ``torch.storage`` stay PyTorch's."""
+    ``import scorch as torch``, ``torch.layout`` and ``torch.storage`` stay PyTorch's.
+    """
 
     import importlib
     import sys
