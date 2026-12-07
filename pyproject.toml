@@ -12,8 +12,8 @@ name = "scorchpy"
 dynamic = ["version"]
 description = "A sparse tensor compiler for PyTorch"
 readme = "README.md"
-# Py_TPFLAGS_IMMUTABLETYPE (csrc/sealed_values.cpp) is new in Python 3.10.
-requires-python = ">=3.10"
+# Python 3.10 reached its end of life in October 2026, and PyTorch 2.15 dropped it.
+requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [

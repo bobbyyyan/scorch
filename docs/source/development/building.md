@@ -24,7 +24,7 @@ Scorch has three kinds of native code:
 
 `bash setup.sh` creates the environment. With Conda installed, it creates a
 Python 3.11 environment named `scorch` (after backing up an existing one),
-installs `pybind11` from Conda and `torch>=2.6`, `numpy<2`, `scipy`, `ninja`,
+installs `pybind11` from Conda and `torch>=2.6`, `numpy`, `scipy`, `ninja`,
 `black`, `flake8`, `mypy`, `pytest` and plotting packages with pip, and runs the
 editable install. Without Conda it creates `venv/` and installs
 `requirements.txt`. Run every `pip`, `pytest` and `python` command below in that

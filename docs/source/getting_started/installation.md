@@ -14,7 +14,7 @@ Linux environment where the Linux steps should apply, but that is untested too.
 
 | Requirement | Version | Notes |
 |---|---|---|
-| Python | 3.10 or newer | `scorch_ops` uses a CPython 3.10 C API flag. |
+| Python | 3.11 or newer | Python 3.10 reached its end of life in October 2026, and PyTorch 2.15 dropped it. |
 | PyTorch | 2.6 or newer | 2.8 or newer on macOS with Xcode 26 or newer (see below). |
 | C++ compiler | C++17 | Linux: GCC (`sudo apt install g++`). macOS: the Xcode Command Line Tools (`xcode-select --install`). |
 | Python headers | Any | Linux with the distribution's Python: `sudo apt install python3-dev` (Debian, Ubuntu) or `sudo dnf install python3-devel` (Fedora). Python from Conda, uv, pyenv or python.org includes them. |
@@ -161,7 +161,7 @@ Conda, a `venv/` directory. With Conda, it runs these steps:
    toolchains.
 
    ```bash
-   pip install "torch>=2.6" "numpy<2" scipy ninja black flake8 mypy pytest matplotlib pandas seaborn
+   pip install "torch>=2.6" numpy scipy ninja black flake8 mypy pytest matplotlib pandas seaborn
    ```
 
 4. On macOS, add Conda activation hooks that set `CC` and `CXX` to Apple's clang
@@ -170,12 +170,12 @@ Conda, a `venv/` directory. With Conda, it runs these steps:
    `pip install -e . --no-build-isolation`, which compiles nothing.
 6. Run `import scorch`, which compiles `scorch_ops`.
 
-Without Conda, `setup.sh` checks that `python3` is 3.10 or newer, creates `venv/`
+Without Conda, `setup.sh` checks that `python3` is 3.11 or newer, creates `venv/`
 if it does not exist, installs `requirements.txt`, and then runs steps 5 and 6.
 The same steps by hand are:
 
 ```bash
-python3 -m venv venv && source venv/bin/activate   # Python 3.10 or newer
+python3 -m venv venv && source venv/bin/activate   # Python 3.11 or newer
 pip install -r requirements.txt
 pip install -e .
 ```

@@ -40,33 +40,23 @@ def _builtin_base(error_type: Type[BaseException]) -> Type[BaseException]:
     return next(c for c in error_type.__mro__ if c.__module__ == "builtins")
 
 
-# Whether this Python's ``AttributeError`` stores the name of the missing attribute in a
-# field of its own (``name``, added in Python 3.10), outside the instance dictionary.
-# Before 3.10 an ``AttributeError`` has no ``name`` unless one is assigned, and an
-# assigned one is an ordinary attribute, kept with the instance dictionary.
-_ATTRIBUTE_ERROR_HAS_NAME_FIELD = "name" in vars(AttributeError)
-
-
 def _error_reduction(error: BaseException) -> Tuple[object, ...]:
     """How pickle and ``copy`` take ``error`` apart (``__reduce__``), for
     ``_rebuild_error``: its ``args``, its attributes, and the state its built-in base
     keeps outside ``args`` and ``__dict__``, as that base's own reduction reports it
     (an ``OSError``'s file names, as constructor arguments; an ``ImportError``'s
-    ``name`` and ``path``). An ``AttributeError``'s ``name`` field, on a Python that
-    has one, is kept as well; the object it names (``obj``) is not, as Python's own
-    reduction keeps neither. Notes added with ``add_note`` (Python 3.11 and later) are
-    in the instance dictionary, and are kept with it.
+    ``name`` and ``path``). An ``AttributeError`` keeps the name of the missing
+    attribute in a field of its own (``name``), outside the instance dictionary; it is
+    kept as well, and the object it names (``obj``) is not, as Python's own reduction
+    keeps neither. Notes added with ``add_note`` are in the instance dictionary, and are
+    kept with it.
     """
 
     builtin = _builtin_base(type(error))
     reduced = builtin.__reduce__(error)
     init_args = cast(Tuple[object, ...], reduced[1])
     state: Dict[str, object] = {}
-    if (
-        _ATTRIBUTE_ERROR_HAS_NAME_FIELD
-        and isinstance(error, AttributeError)
-        and error.name is not None
-    ):
+    if isinstance(error, AttributeError) and error.name is not None:
         state["name"] = error.name
     if len(reduced) > 2 and reduced[2]:
         state.update(cast(Dict[str, object], reduced[2]))

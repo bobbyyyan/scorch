@@ -91,7 +91,7 @@ def _frozen_error() -> ScorchFrozenInstanceError:
 
 def _sealed_format_error() -> ScorchFrozenInstanceError:
     """The error a sealed value object raises, as Scorch raises it: no ``name`` is
-    assigned (before Python 3.10 an ``AttributeError`` then has none)."""
+    assigned."""
 
     tensor_format = TensorFormat("ds")
     with pytest.raises(ScorchFrozenInstanceError) as raised:
@@ -169,14 +169,12 @@ ERRORS: Dict[str, Callable[[], BaseException]] = {
     "LoopIRVerificationError": _verification_error,
 }
 
-# ``BaseException.add_note`` is new in Python 3.11.
-if hasattr(BaseException, "add_note"):
-    ERRORS["EinsumRepeatedIndexError with a note"] = _noted_error
-    ERRORS["RepeatedCoordinateError with notes"] = _noted(_repeated_coordinate_error)
-    ERRORS["ScheduleNotThreadedThroughSpMVError with notes"] = _noted(
-        ScheduleNotThreadedThroughSpMVError
-    )
-    ERRORS["LoopIRVerificationError with notes"] = _noted(_verification_error)
+ERRORS["EinsumRepeatedIndexError with a note"] = _noted_error
+ERRORS["RepeatedCoordinateError with notes"] = _noted(_repeated_coordinate_error)
+ERRORS["ScheduleNotThreadedThroughSpMVError with notes"] = _noted(
+    ScheduleNotThreadedThroughSpMVError
+)
+ERRORS["LoopIRVerificationError with notes"] = _noted(_verification_error)
 
 # The state a built-in base keeps outside ``args`` and ``__dict__``: an OSError's file
 # names, an ImportError's module, an AttributeError's attribute name.
@@ -263,16 +261,14 @@ _MISSING = object()
 
 
 def _made_without_constructor(error_type: type) -> BaseException:
-    """An error of ``error_type`` with a message, a field and, where ``add_note``
-    exists, a note: made as pickle rebuilds one, so any class can be made whatever its
-    constructor takes."""
+    """An error of ``error_type`` with a message, a field and a note: made as pickle
+    rebuilds one, so any class can be made whatever its constructor takes."""
 
     builtin = next(c for c in error_type.__mro__ if c.__module__ == "builtins")
     error = error_type.__new__(error_type, "a message")
     builtin.__init__(error, "a message")
     error.field = ("a value", 1)
-    if hasattr(error, "add_note"):
-        error.add_note("a note")
+    error.add_note("a note")
     return error
 
 
@@ -296,9 +292,6 @@ def test_every_error_class_round_trips_with_its_fields_and_notes(
         assert getattr(other, name, None) == getattr(error, name, None), name
 
 
-@pytest.mark.skipif(
-    not hasattr(BaseException, "add_note"), reason="add_note is new in Python 3.11"
-)
 @pytest.mark.parametrize(
     "make",
     (
@@ -390,7 +383,13 @@ def test_an_os_error_keeps_its_file_names_in_another_process() -> None:
 
 # The interpreters older than this one that ``requires-python`` admits and this machine
 # has, by the names they are usually installed under.
-_OLDER_INTERPRETER_NAMES = ("python3.9", "python3.10", "/usr/bin/python3")
+_OLDER_INTERPRETER_NAMES = (
+    "python3.11",
+    "python3.12",
+    "python3.13",
+    "python3.14",
+    "/usr/bin/python3",
+)
 
 
 def _older_interpreters() -> List[object]:
@@ -410,7 +409,7 @@ def _older_interpreters() -> List[object]:
         except (OSError, subprocess.SubprocessError):
             continue
         version = (int(shown[0]), int(shown[1]))
-        if (3, 9) <= version < sys.version_info[:2]:
+        if (3, 11) <= version < sys.version_info[:2]:
             found.setdefault(f"{version[0]}.{version[1]}", path)
     if not found:
         return [pytest.param(None, marks=pytest.mark.skip(reason="no older Python"))]
@@ -462,21 +461,22 @@ errors = {
         source_parts=(("preamble", 1, 2), ("generated code", 3, 4)),
     ),
 }
-if hasattr(BaseException, "add_note"):
 
-    def noted():
-        error = module.ScorchValueError("bad", code="some_code")
-        error.add_note("a note")
-        return error
 
-    errors["value error with a note"] = noted
+def noted():
+    error = module.ScorchValueError("bad", code="some_code")
+    error.add_note("a note")
+    return error
 
-    def noted_coordinate():
-        error = errors["repeated coordinate error"]()
-        error.add_note("operand A")
-        return error
 
-    errors["repeated coordinate error with a note"] = noted_coordinate
+def noted_coordinate():
+    error = errors["repeated coordinate error"]()
+    error.add_note("operand A")
+    return error
+
+
+errors["value error with a note"] = noted
+errors["repeated coordinate error with a note"] = noted_coordinate
 
 fields = (
     "errno",
@@ -517,8 +517,9 @@ print(json.dumps(report))
 
 @pytest.mark.parametrize("interpreter", _older_interpreters())
 def test_errors_round_trip_under_an_older_python(interpreter: str) -> None:
-    """``requires-python`` admits 3.9: an ``AttributeError`` there has no ``name`` field
-    unless one is assigned, and no exception has ``add_note`` before 3.11."""
+    """Scorch's errors round-trip the same way under every older Python that
+    ``requires-python`` admits, where the built-in exceptions may keep their state
+    differently."""
 
     exceptions_path = str(Path(scorch.__file__).resolve().parent / "exceptions.py")
     shown = subprocess.run(
@@ -529,5 +530,6 @@ def test_errors_round_trip_under_an_older_python(interpreter: str) -> None:
         check=True,
     ).stdout
     report = json.loads(shown)
-    assert len(report) >= 18
+    # 8 errors, each copied 3 ways
+    assert len(report) == 24
     assert {label: "same" for label in report} == report

@@ -8,7 +8,7 @@
 <h3>A sparse tensor compiler for PyTorch</h3>
 
 [![CGO 2026 paper](https://img.shields.io/badge/CGO%202026-paper-E8431F?style=flat)](https://doi.org/10.1109/CGO68049.2026.11394842)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?style=flat&logo=python&logoColor=white)](https://www.python.org/)
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?style=flat&logo=python&logoColor=white)](https://www.python.org/)
 [![PyTorch 2.6+](https://img.shields.io/badge/pytorch-2.6%2B-EE4C2C?style=flat&logo=pytorch&logoColor=white)](https://pytorch.org/)
 [![Linux | macOS](https://img.shields.io/badge/platform-linux%20%7C%20macOS-555?style=flat)](#installation)
 [![License: MIT](https://img.shields.io/badge/license-MIT-007EC6?style=flat)](LICENSE)
@@ -71,7 +71,7 @@ The distribution is named `scorchpy`, because `scorch` on PyPI is another
 project; the package it installs is imported as `scorch`. To install the latest
 commit instead, run `pip install git+https://github.com/bobbyyyan/scorch`.
 
-Scorch needs Python 3.10 or newer, PyTorch 2.6 or newer, and a C++17 compiler,
+Scorch needs Python 3.11 or newer, PyTorch 2.6 or newer, and a C++17 compiler,
 because it compiles C++ while it runs: on Linux, GCC and Python's headers (for
 example `sudo apt install g++ python3-dev`); on macOS, the Xcode Command Line
 Tools (`xcode-select --install`). With Xcode 26 or newer, use PyTorch 2.8 or

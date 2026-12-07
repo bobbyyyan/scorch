@@ -39,7 +39,8 @@ if command -v conda &> /dev/null; then
 
     # Create fresh conda environment
     echo "Creating conda environment 'scorch'..."
-    # Use Python 3.11 which has best PyTorch compatibility
+    # Python 3.11, the oldest version Scorch supports, so that code that needs a newer
+    # Python fails here first.
     conda create -y -n scorch python=3.11
 
     # Activate conda environment
@@ -60,10 +61,9 @@ if command -v conda &> /dev/null; then
     fi
 
     # Install PyTorch and other dependencies via pip
-    # Note: numpy<2 required for compatibility with conda pytorch
     echo
     echo "Installing PyTorch and other dependencies..."
-    pip install "torch>=2.6" "numpy<2" scipy ninja black flake8 mypy pytest matplotlib pandas seaborn
+    pip install "torch>=2.6" numpy scipy ninja black flake8 mypy pytest matplotlib pandas seaborn
 
     # Set up environment variables for torch C++ extensions
     # This ensures CC/CXX are set every time the environment is activated
@@ -96,10 +96,10 @@ else
 
     # Check Python version
     PYTHON_VERSION=$(python3 -c 'import sys; print(".".join(map(str, sys.version_info[:2])))')
-    PYTHON_VERSION_OK=$(python3 -c 'import sys; print(sys.version_info[:2] >= (3, 10))')
+    PYTHON_VERSION_OK=$(python3 -c 'import sys; print(sys.version_info[:2] >= (3, 11))')
 
     if [ "$PYTHON_VERSION_OK" == "False" ]; then
-        echo "Error: Python >= 3.10 required, but found Python $PYTHON_VERSION"
+        echo "Error: Python >= 3.11 required, but found Python $PYTHON_VERSION"
         exit 1
     fi
     echo "Python version: $PYTHON_VERSION"

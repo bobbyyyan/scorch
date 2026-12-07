@@ -218,7 +218,7 @@ unsupported, or after you fix one, look for it in these files.
 Four GitHub Actions workflows run on pull requests to `main`:
 
 - `pytest` installs PyTorch's CPU build, `requirements.txt` and an editable
-  install on Ubuntu with Python 3.11, compiles `scorch_ops` once, and runs
+  install on Ubuntu with Python 3.11 and 3.15, compiles `scorch_ops` once, and runs
   `pytest tests -m "not perf"`.
 - `packaging` builds the wheel and the source distribution, installs each into a
   clean virtual environment outside the checkout, and runs
