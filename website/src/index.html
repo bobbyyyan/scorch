@@ -277,47 +277,6 @@ loss.backward()                           # X.grad = 2 Aᵀ(A X), computed with 
   </div>
 </section>
 
-<section class="sec" id="performance" aria-labelledby="perf-title">
-  <div class="wrap">
-    <div class="sec-head">
-      <h2 class="display" id="perf-title">Results in the CGO 2026 paper</h2>
-      <div>
-        <p>The paper measured inference with its version of Scorch on an Apple M1 Ultra (ARM) and an Intel Core i9-14900K (x86). A speedup is PyTorch’s time divided by Scorch’s time, with PyTorch running its sparse CPU kernels.</p>
-      </div>
-    </div>
-    <div class="results-grid">
-      <div>
-        <table class="results results-main">
-          <thead><tr><th scope="col">Workload</th><th scope="col">Datasets or inputs</th><th scope="col">Reported result</th><th scope="col">Paper</th></tr></thead>
-          <tbody>
-            <tr><td>Graph convolutional network, 2 layers</td><td>Cora, CiteSeer, PubMed, ogbn-arxiv</td><td><span class="num">2.1×</span> mean speedup on the M1 Ultra. PyG and DGL are faster than Scorch on CiteSeer and Cora.</td><td class="src">Fig. 9</td></tr>
-            <tr><td>Sparse autoencoder</td><td>MNIST, CIFAR-10, CIFAR-100, CelebA</td><td><span class="num">1.39–5.80×</span> on the M1 Ultra. On par with PyTorch, which uses Intel MKL, on the i9-14900K.</td><td class="src">Fig. 10</td></tr>
-            <tr><td>Sparse transformer, BigBird attention</td><td>IMDB, AG News, Yahoo Answers</td><td><span class="num">1.01–1.40×</span> on both CPUs.</td><td class="src">Fig. 11</td></tr>
-            <tr><td>SpMV and SpMSpM kernels</td><td>Matrices of several sizes and sparsity patterns</td><td>On par with PyTorch on both CPUs.</td><td class="src">Fig. 6</td></tr>
-            <tr><td>SDDMM kernel</td><td>Same matrices</td><td>More than <span class="num">10×</span> on the larger problems on the M1 Ultra. PyTorch computes a dense product and then a sparse elementwise product; Scorch generates one fused kernel.</td><td class="src">Fig. 6</td></tr>
-          </tbody>
-        </table>
-      </div>
-      <div class="results-side">
-        <table class="results">
-          <caption>Time to schedule and lower one kernel, M1 Ultra</caption>
-          <thead><tr><th scope="col">Kernel</th><th scope="col">Scorch</th><th scope="col">Pigeon search</th></tr></thead>
-          <tbody>
-            <tr><td>SpMV</td><td class="num">1.39 ms</td><td class="num">6.09 s</td></tr>
-            <tr><td>SpMSpM</td><td class="num">1.74 ms</td><td class="num">2.44 s</td></tr>
-            <tr><td>SpMM</td><td class="num">2.17 ms</td><td>not reported</td></tr>
-            <tr><td>SDDMM</td><td class="num">2.22 ms</td><td>not reported</td></tr>
-          </tbody>
-        </table>
-        <div>
-          <p class="results-note">Scorch’s time is concrete index notation lowering, scheduling and LLIR lowering (paper, Table I). It excludes compiling the generated C++, which takes seconds on the first call and is then cached. Pigeon chooses schedules by exhaustive search.</p>
-          <p class="results-note">Results with the current version and on other machines will differ. The benchmarks in <a href="https://github.com/bobbyyyan/scorch/tree/main/bench"><code>bench/</code></a> time the current version on your machine; <a href="docs/performance/benchmarks.html">Benchmarks</a> describes them.</p>
-        </div>
-      </div>
-    </div>
-  </div>
-</section>
-
 <section class="sec" id="examples" aria-labelledby="examples-title">
   <div class="wrap">
     <div class="sec-head">

@@ -5,13 +5,6 @@ sparse kernels, and train the model of the `learned` autotune level. Every
 benchmark checks each implementation's result before timing it, and records a second,
 independent run of one Scorch implementation to measure the noise of the machine.
 
-## Published result
-
-The [CGO 2026 paper](https://doi.org/10.1109/CGO68049.2026.11394842) reports
-1.05–5.80× speedups over PyTorch Sparse on end-to-end graph neural network,
-sparse autoencoder and sparse transformer workloads, measured on an Intel Core
-i9-14900K and an Apple M1 Ultra with the paper's version of Scorch.
-
 Run times depend on the CPU, its cache sizes, the thread count and the input. To get
 numbers for your machine, run the benchmarks below on it.
 

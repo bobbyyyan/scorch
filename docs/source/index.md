@@ -28,11 +28,6 @@ PyTorch tensors: under `import scorch as torch`, {func}`~scorch.matmul` and
 {func}`~scorch.einsum` run on Scorch, and names Scorch does not define come from
 PyTorch.
 
-The [CGO 2026 paper](https://doi.org/10.1109/CGO68049.2026.11394842) reports 1.05–5.80× speedups over PyTorch Sparse
-on end-to-end graph neural network, sparse autoencoder and sparse transformer
-workloads, measured on an Intel Core i9-14900K and an Apple M1 Ultra with the
-paper's version of Scorch.
-
 ---
 
 ## Features
