@@ -17,8 +17,6 @@ by name.
 """
 
 import collections
-import gc
-import os
 import sys
 
 import pytest
@@ -29,6 +27,7 @@ import scorch_ops
 from scorch._core import ops
 from scorch._core.prebuilt_kernels import _MATMUL_PREBUILT_SPECS, resolve_prebuilt_fused
 from scorch._core.stensor import STensor
+from tests.test_scorch.python_calls_support import autograd_calls as _autograd_calls
 
 # Odd extents, so that a flat buffer and the matrix differ in more than their rank.
 ROWS, COLS, K = 37, 29, 5
@@ -361,38 +360,6 @@ def _pinned(route, step):
     if step == "first":
         calls.update(_FIRST_ADDS)
     return {name: n for name, n in calls.items() if n}
-
-
-_AUTOGRAD_PY = os.path.join("scorch", "_core", "autograd.py")
-# List, dict and set comprehensions are left out of the count: Python 3.12 inlines them
-# into the function that holds them (PEP 709), so they are frames of their own, and
-# calls, only on 3.11. Generator expressions are frames on both.
-_INLINED = ("<listcomp>", "<dictcomp>", "<setcomp>")
-
-
-def _autograd_calls(step):
-    """autograd.py's Python calls while ``step()`` runs, by qualified name (a generator
-    counts once per resumption), with the collector off so that it cannot add any."""
-    calls = collections.Counter()
-
-    def profile(frame, event, arg):
-        code = frame.f_code
-        if (
-            event == "call"
-            and code.co_filename.endswith(_AUTOGRAD_PY)
-            and not code.co_qualname.endswith(_INLINED)
-        ):
-            calls[code.co_qualname] += 1
-
-    gc.collect()
-    gc.disable()
-    sys.setprofile(profile)
-    try:
-        step()
-    finally:
-        sys.setprofile(None)
-        gc.enable()
-    return dict(calls)
 
 
 # 64 rows of 8 stored entries each, and k = 8, in float32.

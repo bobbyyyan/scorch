@@ -4,14 +4,9 @@ fast_transpose, sparse_linear_fm and einsum each record a derivative when a grad
 wanted through them, and each decides whether one is from grad mode and the operands'
 flags, read in place, then from forward-mode AD: so a call under ``torch.no_grad``, or
 in grad mode with no operand asking for a gradient, reaches none of autograd.py's
-functions. Counted with sys.setprofile, as test_dense_product_made_shaped.py counts a
-training step's calls.
+functions. Counted with sys.setprofile by python_calls_support.autograd_calls, which
+test_dense_product_made_shaped.py uses to count a training step's calls.
 """
-
-import collections
-import gc
-import os
-import sys
 
 import pytest
 import torch
@@ -21,27 +16,7 @@ import scorch_ops
 from scorch import STensor
 from scorch._core import ops
 from scorch.exceptions import ScorchError
-
-_AUTOGRAD_PY = os.path.join("scorch", "_core", "autograd.py")
-
-
-def _autograd_calls(call):
-    """The Python calls ``call()`` makes in autograd.py, by qualified name."""
-    counts = collections.Counter()
-
-    def profile(frame, event, arg):
-        if event == "call" and frame.f_code.co_filename.endswith(_AUTOGRAD_PY):
-            counts[frame.f_code.co_qualname] += 1
-
-    gc.collect()
-    gc.disable()
-    sys.setprofile(profile)
-    try:
-        call()
-    finally:
-        sys.setprofile(None)
-        gc.enable()
-    return dict(counts)
+from tests.test_scorch.python_calls_support import autograd_calls as _autograd_calls
 
 
 def _sparse(rows, cols, seed):
