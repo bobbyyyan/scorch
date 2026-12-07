@@ -124,7 +124,13 @@ def _flex_attend(mask: torch.Tensor, batch: int):
     block_mask = create_block_mask(
         mask_mod, B=None, H=None, Q_LEN=n, KV_LEN=n, device="cpu"
     )
-    compiled = torch.compile(flex_attention, dynamic=False)
+    # TorchDynamo keeps one compiled entry per input shape, so the cells before this
+    # one fill flex_attention's cache, and past torch._dynamo.config.recompile_limit
+    # entries (8) it runs flex_attention uncompiled, which stores every head's whole
+    # (seq_len, seq_len) score matrix. Each cell compiles from an empty cache, and
+    # fullgraph=True raises instead of running uncompiled.
+    torch._dynamo.reset()
+    compiled = torch.compile(flex_attention, dynamic=False, fullgraph=True)
 
     def attend(crow, col, q, k, v, scale):
         n_all, h, d = q.shape
@@ -236,6 +242,8 @@ def prepare(kind: str, inputs: Dict[str, Any]):
     if kind == "flex":
         try:
             forward()
+        except torch._dynamo.exc.FailOnRecompileLimitHit:
+            raise  # a defect of this benchmark, not a platform limit
         except Exception as exc:  # Inductor's CPU support varies by platform
             raise Unsupported(
                 f"compiled flex_attention: {type(exc).__name__}: "

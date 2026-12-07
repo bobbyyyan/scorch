@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 
+import pytest
 import torch
 
 from workload_support import bench_module
@@ -40,3 +41,33 @@ def test_smoke_run(tmp_path):
     ok = {r["arm"] for r in rows if r["status"] == "ok"}
     assert {"pytorch", "scorch_fused", "scorch_dropin"} <= ok
     assert all(r["status"] in ("ok", "unsupported") for r in rows if r["arm"] == "flex")
+
+
+def _prepare_flex_or_skip(attn, inputs):
+    try:
+        return attn.prepare("flex", inputs)
+    except attn.Unsupported as exc:
+        pytest.skip(f"FlexAttention does not compile on this platform: {exc}")
+
+
+def test_flex_compiles_every_cell_past_the_recompile_limit(monkeypatch):
+    # With a limit of one compiled entry, the second sequence length reaches the limit
+    # unless each cell starts from an empty cache.
+    attn = bench_module("sparse_attention")
+    monkeypatch.setattr(torch._dynamo.config, "recompile_limit", 1)
+    for n in (200, 333):
+        inputs = attn.load_inputs("longformer", "tiny", n, 1, 2026)
+        out = _prepare_flex_or_skip(attn, inputs)()
+        assert out.shape == inputs["x"].shape and torch.isfinite(out).all()
+
+
+def test_flex_raises_instead_of_running_uncompiled(monkeypatch):
+    attn = bench_module("sparse_attention")
+    monkeypatch.setattr(torch._dynamo.config, "recompile_limit", 1)
+    first, second = (
+        attn.load_inputs("longformer", "tiny", n, 1, 2026) for n in (200, 333)
+    )
+    _prepare_flex_or_skip(attn, first)
+    monkeypatch.setattr(torch._dynamo, "reset", lambda: None)  # keep the first entry
+    with pytest.raises(torch._dynamo.exc.FailOnRecompileLimitHit):
+        attn.prepare("flex", second)
