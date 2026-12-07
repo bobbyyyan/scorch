@@ -975,7 +975,16 @@ def kernel_calls(monkeypatch):
             return _product(*args, **kwargs)
 
         monkeypatch.setattr(blocked, name, counted)
-    return calls
+    # The products scorch.matmul's C entry point makes itself (planned_matmul.h), under the
+    # name of the function that would otherwise have made them.
+    from scorch._core import _native
+
+    record = getattr(_native.load(), "set_planned_matmul_blocked_record", None)
+    if record is not None:
+        record(calls)
+    yield calls
+    if record is not None:
+        record(None)
 
 
 class TestBlockKernel:
@@ -2110,3 +2119,212 @@ class TestKernelResultStorage:
         assert not result.requires_grad
         assert result._metadata.layout is result._storage.layout
         assert result.dtype == operand.dtype
+
+
+def _served():
+    """Products scorch.matmul's C entry point has made itself so far (planned_matmul.h,
+    planned_matmul_blocked), once scorch_blocked is loaded."""
+    from scorch._core import _native
+
+    blocked._kernels()
+    return _native.load().planned_matmul_blocked_served()
+
+
+def _python_matmul(a, b):
+    """The product as the Python function makes it, with no C entry point in front."""
+    from scorch._core import ops
+
+    return ops._matmul_python(a, b)
+
+
+# (form, index dtype): STensors adopted from torch BSR and BSC tensors of either index dtype,
+# column-major blocks (int64, which conversions make), and torch tensors of either.
+C_PRODUCT_FORMS = [
+    (form, index_dtype)
+    for form in ("bsr", "bsc", "torch bsr", "torch bsc")
+    for index_dtype in (torch.int64, torch.int32)
+] + [("bsr column-major", torch.int64)]
+
+
+def _c_product_operand(form, dense, block, index_dtype):
+    if form in ("bsr", "bsc"):
+        return scorch.from_torch(
+            _block_operand("torch " + form, dense, block, index_dtype)
+        )
+    return _block_operand(form, dense, block, index_dtype)
+
+
+class TestBlockedProductsInC:
+    """scorch.matmul's C entry point makes a blocked operand's product with a strided
+    tensor itself when the Python function would make it by the same kernel call
+    (planned_matmul.h, planned_matmul_blocked): the same result, bit for bit, and every
+    other call goes to the Python function."""
+
+    @pytest.mark.parametrize("width", [None, 1, 5], ids=["vector", "k1", "k5"])
+    @pytest.mark.parametrize("side", ["A @ x", "x @ A"])
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=str)
+    @pytest.mark.parametrize(("form", "index_dtype"), C_PRODUCT_FORMS, ids=str)
+    @pytest.mark.parametrize("block", [(1, 1), (2, 3), (4, 4), (1, 3)], ids=str)
+    def test_made_in_c_bit_for_bit(self, block, form, index_dtype, dtype, side, width):
+        dense = _block_matrix(block, 5, 4, dtype, seed=80)
+        operand = _c_product_operand(form, dense, block, index_dtype)
+        generator = torch.Generator().manual_seed(81)
+        extent = dense.shape[1] if side == "A @ x" else dense.shape[0]
+        shape = (
+            (extent,)
+            if width is None
+            else ((extent, width) if side == "A @ x" else (width, extent))
+        )
+        other = torch.randn(shape, generator=generator, dtype=dtype)
+
+        def product():
+            if side == "A @ x":
+                return scorch.matmul(operand, other)
+            return scorch.matmul(other, operand)
+
+        # A product that gathers a by-columns read of a matrix (BSC @ X, X @ BSR) needs the
+        # kept order: an STensor's first call makes it in Python, a torch tensor's every call
+        # goes to Python, which keeps it with the tensor.
+        by_columns = form in ("bsc", "torch bsc")
+        gathers = width is not None and (
+            by_columns if side == "A @ x" else not by_columns
+        )
+        product()
+        before = _served()
+        result = product()
+        # An STensor of 1 x 1 blocks is stored unblocked (CSR or CSC), which is the CSR
+        # products' business, not this path's.
+        blocked_operand = not isinstance(operand, STensor) or (
+            operand._metadata.layout.format._level_map is not None
+        )
+        made_in_c = blocked_operand and not (gathers and form.startswith("torch"))
+        assert _served() - before == (1 if made_in_c else 0)
+        expected = (
+            _python_matmul(operand, other)
+            if side == "A @ x"
+            else _python_matmul(other, operand)
+        )
+        assert torch.equal(result, expected)
+        reference = (
+            dense.double() @ other.double()
+            if side == "A @ x"
+            else (other.double() @ dense.double())
+        )
+        tol = 1e-4 if dtype is torch.float32 else 1e-10
+        assert torch.allclose(result.double(), reference, rtol=tol, atol=tol)
+
+    def test_a_value_maps_result_is_made_in_c_on_its_first_product(self):
+        dense = _block_matrix((2, 2), 6, 6, torch.float64, seed=82)
+        operand = _block_operand("bsr", dense, (2, 2))
+        other = torch.randn(8, 12, dtype=torch.float64)
+        scorch.matmul(other, operand)  # makes the reading and the kept order
+        for mapped in (operand * 2.5, -operand, operand / 3.0, operand * operand):
+            before = _served()
+            result = scorch.matmul(other, mapped)
+            assert _served() - before == 1
+            assert torch.allclose(result, other @ _dense(mapped))
+
+    def test_new_values_are_read_again(self):
+        dense = _block_matrix((2, 2), 4, 4, torch.float64, seed=83)
+        operand = _block_operand("bsr", dense, (2, 2))
+        x = torch.randn(8, dtype=torch.float64)
+        scorch.matmul(operand, x)
+        storage = operand._storage
+        replaced = storage._value * 2
+        object.__setattr__(storage, "_value", replaced)
+        before = _served()
+        # The reading names the old values: the Python function reads the storage again,
+        # and the next call is made in C with the new ones.
+        first = scorch.matmul(operand, x)
+        assert _served() == before
+        second = scorch.matmul(operand, x)
+        assert _served() - before == 1
+        assert torch.equal(first, second)
+        assert torch.allclose(second, (dense * 2) @ x)
+
+    def test_values_written_in_place_are_read(self):
+        dense = _block_matrix((2, 2), 4, 4, torch.float64, seed=84)
+        operand = _block_operand("bsr", dense, (2, 2))
+        x = torch.randn(8, dtype=torch.float64)
+        scorch.matmul(operand, x)
+        operand._storage._value.mul_(3)
+        before = _served()
+        result = scorch.matmul(operand, x)
+        assert _served() - before == 1
+        assert torch.allclose(result, (dense * 3) @ x)
+
+    def test_a_gradient_goes_to_the_python_function(self):
+        dense = _block_matrix((2, 2), 4, 4, torch.float64, seed=85)
+        operand = _block_operand("bsr", dense, (2, 2))
+        x = torch.randn(8, dtype=torch.float64)
+        scorch.matmul(operand, x)
+        weight = _block_operand("bsr", dense, (2, 2)).requires_grad_(True)
+        scorch.matmul(weight, x)
+        before = _served()
+        result = scorch.matmul(weight, x)
+        assert result.requires_grad and _served() == before
+        with torch.no_grad():
+            unrecorded = scorch.matmul(weight, x)
+        assert not unrecorded.requires_grad and _served() - before == 1
+        xg = x.clone().requires_grad_(True)
+        before = _served()
+        assert scorch.matmul(operand, xg).requires_grad
+        assert scorch.matmul(xg[:8].unsqueeze(0), operand).requires_grad
+        torch_weight = dense.to_sparse_bsr((2, 2)).requires_grad_(True)
+        scorch.matmul(torch_weight.detach(), x)
+        with torch.no_grad():
+            scorch.matmul(torch_weight, x)
+        assert _served() - before == 2
+
+    def test_a_forward_mode_tangent_goes_to_the_python_function(self):
+        import torch.autograd.forward_ad as fwad
+
+        dense = _block_matrix((2, 2), 4, 4, torch.float64, seed=86)
+        operand = _block_operand("bsr", dense, (2, 2))
+        x = torch.randn(8, dtype=torch.float64)
+        scorch.matmul(operand, x)
+        before = _served()
+        with fwad.dual_level():
+            dual = fwad.make_dual(x, torch.ones_like(x))
+            result = scorch.matmul(operand, dual)
+            tangent = fwad.unpack_dual(result).tangent
+        assert _served() == before
+        assert tangent is not None
+        assert torch.allclose(tangent, dense @ torch.ones_like(x))
+
+    def test_other_operands_go_to_the_python_function(self):
+        dense = _block_matrix((2, 2), 4, 4, torch.float64, seed=87)
+        operand = _block_operand("bsr", dense, (2, 2))
+        x = torch.randn(8, dtype=torch.float64)
+        scorch.matmul(operand, x)
+        before = _served()
+        # A subclass, a dense STensor, another dtype, another length.
+        parameter = torch.nn.Parameter(x.clone(), requires_grad=False)
+        assert torch.allclose(scorch.matmul(operand, parameter), dense @ x)
+        assert torch.allclose(
+            _dense(scorch.matmul(operand, scorch.from_torch(x))), dense @ x
+        )
+        for other in (x.float(), torch.randn(6, dtype=torch.float64)):
+            with pytest.raises(Exception) as made:
+                scorch.matmul(operand, other)
+            with pytest.raises(type(made.value)) as python:
+                _python_matmul(operand, other)
+            assert str(made.value) == str(python.value)
+        assert _served() == before
+
+    def test_with_plans_off_every_call_goes_to_the_python_function(self):
+        from scorch._core import ops
+
+        dense = _block_matrix((2, 2), 4, 4, torch.float64, seed=88)
+        operand = _block_operand("bsr", dense, (2, 2))
+        x = torch.randn(8, dtype=torch.float64)
+        scorch.matmul(operand, x)
+        saved = ops._PLAN_ENABLED[0]
+        ops._PLAN_ENABLED[0] = False
+        try:
+            before = _served()
+            result = scorch.matmul(operand, x)
+            assert _served() == before
+        finally:
+            ops._PLAN_ENABLED[0] = saved
+        assert torch.allclose(result, dense @ x)

@@ -1575,6 +1575,21 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // For tests: how many products planned_matmul_torch_ordinary has made.
     m.def("planned_matmul_ordinary_served",
           [] { return scorch_native::planned_matmul_state().ordinary_served; });
+    m.def("set_planned_matmul_blocked", &scorch_native::set_planned_matmul_blocked,
+          "Let the C entry point make blocked operands' products by scorch_blocked's",
+          py::arg("products"), py::arg("kept_attr"));
+    m.def("planned_matmul_blocked_served",
+          [] { return scorch_native::planned_matmul_state().blocked_served; });
+    m.def("set_planned_matmul_blocked_record",
+          [](py::object record) {
+            if (!record.is_none() && !PyList_CheckExact(record.ptr()))
+              throw py::type_error("record must be a list or None");
+            scorch_native::planned_matmul_set(
+                scorch_native::planned_matmul_state().blocked_record,
+                record.is_none() ? nullptr : record.ptr());
+          },
+          "For tests: a list the C entry point appends each blocked product's name to",
+          py::arg("record"));
     // Two torch CSR operands' product as a torch sparse CSR tensor: what ops.matmul returns for
     // it, and what the C entry point makes itself (planned_matmul_torch_spgemm) at the dtypes
     // set_planned_matmul_spgemm names.

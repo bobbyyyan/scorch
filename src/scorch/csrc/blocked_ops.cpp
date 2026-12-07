@@ -14,6 +14,8 @@
 
 #include <vector>
 
+#include "blocked_abi.h"
+
 // The thread policy (scorch_policy.h) as a generated kernel builds it: its state lives in
 // scorch_ops, and the caller passes scorch_ops.thread_ceiling() for each call, which holds for
 // the call's length (ceiling_scope).
@@ -56,17 +58,19 @@ bool scatter_chosen(int method, bool vector) {
 }
 
 // A @ B into C, or (transposed_c) C^T, for A of block_rows x block_cols blocks of br x bc
-// given by its compressed array, its other index array and its values (BSR, or BSC when
-// by_columns), with blocks row-major or column-major (column_inner).
+// given by its compressed array, its other index array and its `blocks` blocks of values
+// (BSR, or BSC when by_columns), with blocks row-major or column-major (column_inner): the
+// values tensor's data, whatever its shape. order is null, or the three arrays of
+// block_order for this pattern.
 template <typename T, typename I>
 void run(const torch::Tensor& compressed, const torch::Tensor& indices,
-         const torch::Tensor& values, bool by_columns, bool column_inner, int64_t block_rows,
-         int64_t block_cols, int64_t br, int64_t bc, const torch::Tensor& B, torch::Tensor& C,
-         bool transposed_c, int method, const std::vector<torch::Tensor>& order) {
+         const torch::Tensor& values, int64_t value_blocks, bool by_columns, bool column_inner,
+         int64_t block_rows, int64_t block_cols, int64_t br, int64_t bc, const torch::Tensor& B,
+         torch::Tensor& C, bool transposed_c, int method, const torch::Tensor* order) {
   const I* comp = compressed.data_ptr<I>();
   const I* idx = indices.data_ptr<I>();
   const T* vals = values.data_ptr<T>();
-  const long blocks = (long)values.size(0);
+  const long blocks = (long)value_blocks;
   const bool vector = B.dim() == 1;
   const long k = vector ? 1 : (long)B.size(1);
   // The SpMM's team rule (spmm.h): work counts multiply-adds, at least SCORCH_GRAIN_SPMM
@@ -102,9 +106,9 @@ void run(const torch::Tensor& compressed, const torch::Tensor& indices,
   const I* row_ptr = comp;
   const I* col_ptr = idx;
   const I* perm_ptr = nullptr;
-  if (by_columns && !order.empty()) {
+  if (by_columns && order != nullptr) {
     // The block-row order block_order made for this pattern, kept by the caller.
-    TORCH_CHECK(order.size() == 3 && order[0].scalar_type() == compressed.scalar_type() &&
+    TORCH_CHECK(order[0].scalar_type() == compressed.scalar_type() &&
                     order[1].scalar_type() == compressed.scalar_type() &&
                     order[2].scalar_type() == compressed.scalar_type() &&
                     order[0].is_contiguous() && order[1].is_contiguous() &&
@@ -215,6 +219,122 @@ py::tuple block_order(torch::Tensor compressed, torch::Tensor indices, int64_t o
   return result;
 }
 
+namespace {
+
+// The order a binding was given: null for none, else its three arrays.
+const torch::Tensor* order_of(const std::vector<torch::Tensor>& order, const char* name) {
+  if (order.empty()) return nullptr;
+  TORCH_CHECK(order.size() == 3, name,
+              ": order must be block_order's (crow, col, perm) for this pattern");
+  return order.data();
+}
+
+// A @ B, after the checks, for A's arrays, its `blocks` blocks of br x bc values (any shape;
+// row-major blocks, or column-major when column_inner) and B a vector or a matrix of cols rows.
+torch::Tensor product(const torch::Tensor& compressed, const torch::Tensor& indices,
+                      const torch::Tensor& values, int64_t blocks, int64_t br, int64_t bc,
+                      bool column_inner, int64_t rows, int64_t cols, bool by_columns,
+                      torch::Tensor B, int64_t thread_ceiling, int method,
+                      const torch::Tensor* order) {
+  TORCH_CHECK(B.size(0) == cols, "block_matmul: B has ", B.size(0), " rows, A has ", cols,
+              " columns");
+  const ceiling_scope scope((int)thread_ceiling);
+  if (B.stride(-1) != 1 || (B.dim() == 2 && B.stride(0) < B.size(1))) B = B.contiguous();
+  torch::Tensor C = B.dim() == 1 ? torch::empty({rows}, B.options())
+                                 : torch::empty({rows, B.size(1)}, B.options());
+  if (rows == 0 || (B.dim() == 2 && B.size(1) == 0)) return C;
+  dispatch(values, compressed, [&](auto t, auto i) {
+    run<decltype(t), decltype(i)>(compressed, indices, values, blocks, by_columns, column_inner,
+                                  rows / br, cols / bc, br, bc, B, C, false, method, order);
+  });
+  return C;
+}
+
+// X @ A, after the checks, for A as product takes it and X a vector of rows entries or a
+// matrix of m x rows. Computed as (A^T @ X^T)^T: A^T is read from A's own arrays (a BSR
+// matrix's transpose is a BSC one with each block transposed, and the other way round), X^T is
+// packed once, row-major, and the kernel stores the result transposed, so it comes out
+// row-major.
+torch::Tensor dense_product(const torch::Tensor& X, const torch::Tensor& compressed,
+                            const torch::Tensor& indices, const torch::Tensor& values,
+                            int64_t blocks, int64_t br, int64_t bc, bool column_inner,
+                            int64_t rows, int64_t cols, bool by_columns, int64_t thread_ceiling,
+                            int method, const torch::Tensor* order) {
+  TORCH_CHECK(X.size(-1) == rows, "dense_block_matmul: X has ", X.size(-1), " columns, A has ",
+              rows, " rows");
+  const ceiling_scope scope((int)thread_ceiling);
+  // A^T: blocks of bc x br; its block rows are A's block columns.
+  const bool transposed_by_columns = !by_columns;
+  const bool transposed_inner = !column_inner;  // a row-major block read as its transpose
+  if (X.dim() == 1) {
+    torch::Tensor x = X.stride(0) == 1 ? X : X.contiguous();
+    torch::Tensor y = torch::empty({cols}, X.options());
+    if (cols == 0) return y;
+    dispatch(values, compressed, [&](auto t, auto i) {
+      run<decltype(t), decltype(i)>(compressed, indices, values, blocks, transposed_by_columns,
+                                    transposed_inner, cols / bc, rows / br, bc, br, x, y, false,
+                                    method, order);
+    });
+    return y;
+  }
+  const int64_t m = X.size(0);
+  torch::Tensor Y = torch::empty({m, cols}, X.options());
+  if (m == 0 || cols == 0) return Y;
+  torch::Tensor Xt = X.t().contiguous();  // rows x m, row-major
+  dispatch(values, compressed, [&](auto t, auto i) {
+    run<decltype(t), decltype(i)>(compressed, indices, values, blocks, transposed_by_columns,
+                                  transposed_inner, cols / bc, rows / br, bc, br, Xt, Y, true,
+                                  method, order);
+  });
+  return Y;
+}
+
+// The products for scorch_ops's C entry point (blocked_abi.h, Product): the checks the
+// bindings make, then the same cores.
+at::Tensor products_entry(bool dense_left, const at::Tensor& dense, const at::Tensor& compressed,
+                          const at::Tensor& indices, const at::Tensor& values, int64_t br,
+                          int64_t bc, bool column_inner, int64_t rows, int64_t cols,
+                          bool by_columns, int64_t thread_ceiling, const at::Tensor* order) {
+  torch::Tensor vals = values;
+  int64_t blocks = 0;
+  if (br <= 0) {
+    int inner = 0;
+    vals = checked_values(compressed, indices, values, rows, cols, dense, thread_ceiling, inner);
+    br = vals.size(1);
+    bc = vals.size(2);
+    column_inner = inner == 1;
+    blocks = vals.size(0);
+  } else {
+    TORCH_CHECK(thread_ceiling > 0, "block_matmul: thread_ceiling must be positive");
+    TORCH_CHECK(bc > 0 && rows % br == 0 && cols % bc == 0,
+                "block_matmul: the shape must be a multiple of the block size");
+    TORCH_CHECK(values.dim() == 1 && values.is_contiguous() && values.numel() % (br * bc) == 0,
+                "block_matmul: flat values must be contiguous whole blocks");
+    TORCH_CHECK(dense.dim() == 1 || dense.dim() == 2,
+                "block_matmul: the dense operand must be a vector or a matrix");
+    TORCH_CHECK(dense.scalar_type() == values.scalar_type(),
+                "block_matmul: the dense operand and the values must have one dtype");
+    TORCH_CHECK(compressed.scalar_type() == indices.scalar_type(),
+                "block_matmul: the index arrays must have one dtype");
+    TORCH_CHECK(compressed.is_contiguous() && indices.is_contiguous(),
+                "block_matmul: the index arrays must be contiguous");
+    blocks = values.numel() / (br * bc);
+    // A block of one row or one column is row-major too, as block_inner reads the bindings'
+    // (blocks, br, bc) view of such values: the same code runs as from the bindings.
+    column_inner = column_inner && br > 1 && bc > 1;
+  }
+  if (dense_left)
+    return dense_product(dense, compressed, indices, vals, blocks, br, bc, column_inner, rows,
+                         cols, by_columns, thread_ceiling, 0, order);
+  return product(compressed, indices, vals, blocks, br, bc, column_inner, rows, cols, by_columns,
+                 dense, thread_ceiling, 0, order);
+}
+
+const scorch_blocked_abi::BlockedProducts kProducts{scorch_blocked_abi::kVersion,
+                                                    &products_entry};
+
+}  // namespace
+
 // A @ B for a BSR (by_columns = false) or BSC (by_columns = true) matrix A of rows x cols
 // with blocks of br x bc, and a dense B of cols rows (a vector, or a matrix of k columns).
 // rows and cols are multiples of br and bc. thread_ceiling is scorch_ops.thread_ceiling(), the
@@ -225,60 +345,22 @@ torch::Tensor block_matmul(torch::Tensor compressed, torch::Tensor indices, torc
                            const std::vector<torch::Tensor>& order) {
   int inner = 0;
   values = checked_values(compressed, indices, values, rows, cols, B, thread_ceiling, inner);
-  TORCH_CHECK(B.size(0) == cols, "block_matmul: B has ", B.size(0), " rows, A has ", cols,
-              " columns");
-  const ceiling_scope scope((int)thread_ceiling);
-  if (B.stride(-1) != 1 || (B.dim() == 2 && B.stride(0) < B.size(1))) B = B.contiguous();
-  const int64_t br = values.size(1), bc = values.size(2);
-  torch::Tensor C = B.dim() == 1 ? torch::empty({rows}, B.options())
-                                 : torch::empty({rows, B.size(1)}, B.options());
-  if (rows == 0 || (B.dim() == 2 && B.size(1) == 0)) return C;
-  dispatch(values, compressed, [&](auto t, auto i) {
-    run<decltype(t), decltype(i)>(compressed, indices, values, by_columns, inner == 1, rows / br,
-                                  cols / bc, br, bc, B, C, false, (int)method, order);
-  });
-  return C;
+  return product(compressed, indices, values, values.size(0), values.size(1), values.size(2),
+                 inner == 1, rows, cols, by_columns, B, thread_ceiling, (int)method,
+                 order_of(order, "block_matmul"));
 }
 
 // X @ A for a dense X (a vector of rows entries, or a matrix of m x rows) and A as for
-// block_matmul. Computed as (A^T @ X^T)^T: A^T is read from A's own arrays (a BSR matrix's
-// transpose is a BSC one with each block transposed, and the other way round), X^T is
-// packed once, row-major, and the kernel stores the result transposed, so it comes out
-// row-major. Returns a new dense tensor of (m x) cols.
+// block_matmul (dense_product). Returns a new dense tensor of (m x) cols.
 torch::Tensor dense_block_matmul(torch::Tensor X, torch::Tensor compressed, torch::Tensor indices,
                                  torch::Tensor values, int64_t rows, int64_t cols,
                                  bool by_columns, int64_t thread_ceiling, int64_t method,
                                  const std::vector<torch::Tensor>& order) {
   int inner = 0;
   values = checked_values(compressed, indices, values, rows, cols, X, thread_ceiling, inner);
-  TORCH_CHECK(X.size(-1) == rows, "dense_block_matmul: X has ", X.size(-1), " columns, A has ",
-              rows, " rows");
-  const ceiling_scope scope((int)thread_ceiling);
-  const int64_t br = values.size(1), bc = values.size(2);
-  // A^T: blocks of bc x br; its block rows are A's block columns.
-  const bool transposed_by_columns = !by_columns;
-  const bool transposed_inner = inner == 0;  // a row-major block read as its transpose
-  if (X.dim() == 1) {
-    torch::Tensor x = X.stride(0) == 1 ? X : X.contiguous();
-    torch::Tensor y = torch::empty({cols}, X.options());
-    if (cols == 0) return y;
-    dispatch(values, compressed, [&](auto t, auto i) {
-      run<decltype(t), decltype(i)>(compressed, indices, values, transposed_by_columns,
-                                    transposed_inner, cols / bc, rows / br, bc, br, x, y, false,
-                                    (int)method, order);
-    });
-    return y;
-  }
-  const int64_t m = X.size(0);
-  torch::Tensor Y = torch::empty({m, cols}, X.options());
-  if (m == 0 || cols == 0) return Y;
-  torch::Tensor Xt = X.t().contiguous();  // rows x m, row-major
-  dispatch(values, compressed, [&](auto t, auto i) {
-    run<decltype(t), decltype(i)>(compressed, indices, values, transposed_by_columns,
-                                  transposed_inner, cols / bc, rows / br, bc, br, Xt, Y, true,
-                                  (int)method, order);
-  });
-  return Y;
+  return dense_product(X, compressed, indices, values, values.size(0), values.size(1),
+                       values.size(2), inner == 1, rows, cols, by_columns, thread_ceiling,
+                       (int)method, order_of(order, "dense_block_matmul"));
 }
 
 // The checks block_sum and block_elementwise_product make of two block matrices' arrays
@@ -661,4 +743,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("block_to_dense", &block_to_dense, py::arg("compressed"), py::arg("indices"),
         py::arg("values"), py::arg("rows"), py::arg("cols"), py::arg("by_columns"),
         py::arg("thread_ceiling"), "The dense matrix of a BSR or BSC matrix (bsr.h)");
+  // The products for scorch_ops's C entry point (blocked_abi.h), which blocked._kernels
+  // hands to scorch_ops.
+  m.attr("products") = py::capsule(const_cast<scorch_blocked_abi::BlockedProducts*>(&kProducts),
+                                   scorch_blocked_abi::kCapsuleName);
 }

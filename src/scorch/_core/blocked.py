@@ -575,8 +575,18 @@ def _kernels() -> Tuple[Any, Callable[[], int]]:
     if _module is None or _thread_ceiling is None:
         from . import _native
 
-        _module = _native.load_blocked()
-        _thread_ceiling = _native.load().thread_ceiling
+        module = _native.load_blocked()
+        scorch_ops = _native.load()
+        # scorch.matmul's C entry point (planned_matmul.h) makes the products this module
+        # makes for blocked operands, by this module's own function, from what
+        # kernel_arrays keeps on a storage. A module loaded from SCORCH_BLOCKED_LIBRARY
+        # that predates it leaves them to the Python function.
+        install = getattr(scorch_ops, "set_planned_matmul_blocked", None)
+        products = getattr(module, "products", None)
+        if install is not None and products is not None:
+            install(products, _KERNEL_ARRAYS)
+        _module = module
+        _thread_ceiling = scorch_ops.thread_ceiling
     return _module, _thread_ceiling
 
 
@@ -584,7 +594,10 @@ class KernelArrays(NamedTuple):
     """A blocked matrix as scorch_blocked's kernels read it: the compressed level's
     arrays as PyTorch stores them, the values as (count, br, bc) blocks (a view: row-major
     blocks, or the transpose of (count, bc, br) for column-major ones), the logical shape,
-    and whether it is BSC (``by_columns``) rather than BSR."""
+    and whether it is BSC (``by_columns``) rather than BSR. ``kept_order`` is a
+    one-element list, shared by every storage over the same two index arrays, that holds
+    their block-row order once a product has made it (:func:`kernel_order`), else None.
+    """
 
     compressed: torch.Tensor
     indices: torch.Tensor
@@ -592,9 +605,13 @@ class KernelArrays(NamedTuple):
     shape: Tuple[int, int]
     by_columns: bool
     column_inner: bool
+    kept_order: List[Any]
 
 
-# The storage attribute kernel_arrays keeps its reading in.
+# The storage attribute kernel_arrays keeps its reading in. scorch.matmul's C entry point
+# (planned_matmul.h) reads it too, so its form is fixed: (layout, mode_indices, values, form,
+# kept_order), with form None or (positions, coordinates, count, br, bc, column_inner,
+# (rows, cols), by_columns).
 _KERNEL_ARRAYS = "_scorch_kernel_block_arrays"
 
 
@@ -615,12 +632,15 @@ def kernel_arrays(storage: Any) -> Optional[KernelArrays]:
         or kept[1] is not mode_indices
         or kept[2] is not values
     ):
-        kept = (
-            layout,
-            mode_indices,
-            values,
-            _kernel_form(layout, mode_indices, values),
+        form = _kernel_form(layout, mode_indices, values)
+        # The order slot of an earlier reading of the same arrays carries over: a new
+        # values tensor changes no order.
+        kept_order = (
+            kept[4]
+            if kept is not None and kept[0] is layout and kept[1] is mode_indices
+            else [None]
         )
+        kept = (layout, mode_indices, values, form, kept_order)
         storage.__dict__[_KERNEL_ARRAYS] = kept
     form = kept[3]
     if form is None:
@@ -630,7 +650,31 @@ def kernel_arrays(storage: Any) -> Optional[KernelArrays]:
         blocks = values.view(count, bc, br).transpose(1, 2)
     else:
         blocks = values.view(count, br, bc)
-    return KernelArrays(positions, coordinates, blocks, shape, by_columns, column_inner)
+    return KernelArrays(
+        positions, coordinates, blocks, shape, by_columns, column_inner, kept[4]
+    )
+
+
+def carry_kernel_arrays(source: Any, result: Any) -> None:
+    """Give the storage ``result`` -- a kernel's result over ``source``'s layout and index
+    arrays, with values of its own and of ``source``'s dtype -- ``source``'s kernel reading
+    with ``result``'s values, when ``source`` has one for those arrays: the form depends on
+    the layout, the arrays and the dtype alone. scorch.matmul's C entry point then serves
+    ``result``'s first product, with ``source``'s kept order."""
+    kept = source.__dict__.get(_KERNEL_ARRAYS)
+    if (
+        kept is not None
+        and kept[0] is result._layout
+        and kept[1] is result._mode_indices
+        and kept[3] is not None
+    ):
+        result.__dict__[_KERNEL_ARRAYS] = (
+            kept[0],
+            kept[1],
+            result._value,
+            kept[3],
+            kept[4],
+        )
 
 
 def _kernel_form(
@@ -708,6 +752,7 @@ def kernel_order(
     block: Tuple[int, int],
     by_columns: bool,
     owner: Optional[torch.Tensor] = None,
+    kept: Optional[List[Any]] = None,
 ) -> Tuple[torch.Tensor, ...]:
     """The block-row order (crow, col, perm) of a pattern read by columns
     (scorch_blocked's block_order), for the arrays ``compressed`` and ``indices`` of a
@@ -723,12 +768,20 @@ def kernel_order(
     arrays as new objects on every read, so the order is kept with the tensor instead,
     and checked against the arrays' memory and version counts on every call
     (:func:`_kept_torch_order`). An inference tensor counts no versions, and its order
-    is made on every call."""
+    is made on every call.
+
+    ``kept`` is the order slot of a storage's kernel reading (``KernelArrays.kept_order``)
+    for these arrays: the order is read from it first and put in it, where
+    scorch.matmul's C entry point reads it."""
     keep_on_owner = owner is not None and not compressed.is_inference()
     if owner is None:
-        kept = _KERNEL_ORDERS.get(compressed)
-        if kept is not None and kept[0] is indices:
-            return cast(Tuple[torch.Tensor, ...], kept[1])
+        if kept is not None and kept[0] is not None:
+            return cast(Tuple[torch.Tensor, ...], kept[0])
+        found = _KERNEL_ORDERS.get(compressed)
+        if found is not None and found[0] is indices:
+            if kept is not None:
+                kept[0] = found[1]
+            return cast(Tuple[torch.Tensor, ...], found[1])
     elif keep_on_owner:
         kept_order = _kept_torch_order(owner, compressed, indices)
         if kept_order is not None:
@@ -747,6 +800,8 @@ def kernel_order(
     )
     if owner is None:
         _KERNEL_ORDERS[compressed] = (indices, order)
+        if kept is not None:
+            kept[0] = order
     elif keep_on_owner:
         _TORCH_ORDERS[owner] = (
             compressed,
@@ -767,15 +822,16 @@ def gathered_order(
     read_by_columns: bool,
     dense: torch.Tensor,
     owner: Optional[torch.Tensor] = None,
+    kept: Optional[List[Any]] = None,
 ) -> Tuple[torch.Tensor, ...]:
     """:func:`kernel_order` for a product that reads the pattern by columns
     (``read_by_columns``: a BSC matrix as it is stored, or a BSR one as its transpose)
     with a dense matrix, which gathers; an empty tuple otherwise, including a vector
     product, which reads a by-columns pattern in stored order and sorts nothing.
-    ``owner`` is :func:`kernel_order`'s."""
+    ``owner`` and ``kept`` are :func:`kernel_order`'s."""
     if not read_by_columns or dense.dim() != 2:
         return ()
-    return kernel_order(compressed, indices, shape, block, by_columns, owner)
+    return kernel_order(compressed, indices, shape, block, by_columns, owner, kept)
 
 
 def block_product(

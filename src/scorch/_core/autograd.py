@@ -62,7 +62,7 @@ from __future__ import annotations
 import functools
 import threading
 import weakref
-from typing import Any, Callable, Dict, Optional, Tuple, Type, Union, cast
+from typing import Any, Callable, Dict, List, Optional, Tuple, Type, Union, cast
 
 import torch
 import torch.autograd.forward_ad as _fwad
@@ -1362,6 +1362,7 @@ class _BlockOperand:
         "column_inner",
         "by_columns",
         "shape",
+        "kept_order",
     )
 
     # Never the operand a CSR kernel runs on directly (_Operand.direct).
@@ -1376,6 +1377,7 @@ class _BlockOperand:
         column_inner: bool,
         by_columns: bool,
         shape: Tuple[int, int],
+        kept_order: Optional[List[Any]] = None,
     ) -> None:
         self.owner = owner
         self.owner_values = owner_values
@@ -1384,6 +1386,8 @@ class _BlockOperand:
         self.column_inner = column_inner
         self.by_columns = by_columns
         self.shape = shape
+        # The order slot of the owner's kernel reading (blocked.KernelArrays.kept_order).
+        self.kept_order = kept_order
 
     def _blocks(self, values: torch.Tensor) -> torch.Tensor:
         """``values`` (storage order) as the (count, br, bc) blocks the kernels read."""
@@ -1405,6 +1409,7 @@ class _BlockOperand:
             self.by_columns,
             read_by_columns,
             b,
+            kept=self.kept_order,
         )
 
     def mm(self, values: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -1473,6 +1478,7 @@ def _block_operand(s: STensor) -> Optional[Tuple[_BlockOperand, torch.Tensor]]:
         arrays.column_inner,
         arrays.by_columns,
         arrays.shape,
+        arrays.kept_order,
     )
     return op, values
 

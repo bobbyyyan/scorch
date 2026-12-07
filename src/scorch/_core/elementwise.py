@@ -1287,10 +1287,13 @@ def _blocked_result(
         values = blocks.reshape(-1)
     else:
         values = blocks.transpose(1, 2).reshape(-1)
-    arrays = first._storage._mode_indices
+    source = first._storage
+    arrays = source._mode_indices
     if arrays[1][0] is not compressed or arrays[1][1] is not indices:
         arrays = arrays[:1] + ((compressed, indices),) + arrays[2:]
-    return first._kernel_result(arrays, values)
+    result = first._kernel_result(arrays, values)
+    _blocked.carry_kernel_arrays(source, result._storage)
+    return result
 
 
 # Python ints a blocked value map takes to scorch_blocked: those a double holds exactly,
@@ -1357,7 +1360,9 @@ def _blocked_value_map(tensor: Any, number: Any, operation: int) -> Optional[STe
         0.0 if operation == _blocked.NEGATED else number,
         operation,
     )
-    return tensor._kernel_result(storage._mode_indices, values)
+    result = tensor._kernel_result(storage._mode_indices, values)
+    _blocked.carry_kernel_arrays(storage, result._storage)
+    return result
 
 
 def _blocked_kernel_mul(

@@ -3310,15 +3310,24 @@ def _dense_operand(x: Any) -> Optional[torch.Tensor]:
     return None
 
 
+def _kernel_reading(x: Any) -> Optional[_blocked.KernelArrays]:
+    """``blocked.kernel_arrays`` of a blocked STensor that scorch_blocked's kernels read;
+    None for anything else."""
+    if type(x) is not STensor:
+        return None
+    arrays = _blocked.kernel_arrays(x._storage)
+    if arrays is None or x.dtype is not arrays.blocks.dtype:
+        return None
+    return arrays
+
+
 def _kernel_block_arrays(
     x: Any,
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Tuple[int, int], bool]]:
     """(compressed, indices, blocks, shape, by_columns) of a blocked STensor that
     scorch_blocked's kernels read (``blocked.kernel_arrays``); None otherwise."""
-    if type(x) is not STensor:
-        return None
-    arrays = _blocked.kernel_arrays(x._storage)
-    if arrays is None or x.dtype is not arrays.blocks.dtype:
+    arrays = _kernel_reading(x)
+    if arrays is None:
         return None
     return (
         arrays.compressed,
@@ -3341,12 +3350,12 @@ def _blocked_kernel_product(
     through the product (``autograd.blocked_product`` records the others)."""
     if kwargs:
         return None
-    blocked_left = _kernel_block_arrays(a)
+    blocked_left = _kernel_reading(a)
     if blocked_left is not None:
         dense = _dense_operand(b)
         if dense is None or dense.dim() not in (1, 2) or dense.device.type != "cpu":
             return None
-        compressed, indices, blocks, shape, by_columns = blocked_left
+        compressed, indices, blocks, shape, by_columns = blocked_left[:5]
         if dense.dtype is not blocks.dtype or dense.shape[0] != shape[1]:
             return None
         order = _blocked.gathered_order(
@@ -3357,17 +3366,18 @@ def _blocked_kernel_product(
             by_columns,
             by_columns,
             dense,
+            kept=blocked_left.kept_order,
         )
         return _blocked.block_product(
             compressed, indices, blocks, shape, by_columns, dense, order=order
         )
-    blocked_right = _kernel_block_arrays(b)
+    blocked_right = _kernel_reading(b)
     if blocked_right is None:
         return None
     dense = _dense_operand(a)
     if dense is None or dense.dim() not in (1, 2) or dense.device.type != "cpu":
         return None
-    compressed, indices, blocks, shape, by_columns = blocked_right
+    compressed, indices, blocks, shape, by_columns = blocked_right[:5]
     if dense.dtype is not blocks.dtype or dense.shape[-1] != shape[0]:
         return None
     # dense @ A reads A^T: by columns when A is BSR.
@@ -3379,6 +3389,7 @@ def _blocked_kernel_product(
         by_columns,
         not by_columns,
         dense,
+        kept=blocked_right.kept_order,
     )
     return _blocked.dense_block_product(
         dense, compressed, indices, blocks, shape, by_columns, order=order
