@@ -91,8 +91,9 @@ SpGEMM on 94 matrices of the [SuiteSparse Matrix Collection](https://sparse.tamu
 with 10⁴ to 2.9 × 10⁷ stored entries, drawn with a fixed seed from 16 strata of size
 and mean entries per row. Each operation is written once with PyTorch and once with
 Scorch, on the same PyTorch CSR tensor. A result passes when every entry is within the
-rounding-error bound of a float32 sum of its products (Higham, *Accuracy and Stability
-of Numerical Algorithms*, section 3.1) of a float64 reference.
+rounding-error bound of a float32 sum of its products, with gradual underflow (Higham,
+*Accuracy and Stability of Numerical Algorithms*, chapters 2 and 3), of a float64
+reference.
 
 ```bash
 python bench/kernels/kernels.py download  # the 94 matrices, into ~/suitesparse

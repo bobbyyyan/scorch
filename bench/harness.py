@@ -273,6 +273,7 @@ def compare(
 
 
 U32 = 2.0**-24  # unit roundoff of float32
+ETA32 = 2.0**-150  # half the smallest float32 subnormal: a product's underflow error
 
 
 def gamma(n: Any) -> Any:
@@ -286,21 +287,36 @@ def gamma(n: Any) -> Any:
     return nu / (1.0 - nu)
 
 
+def rounding_bound(absref: Any, n_terms: Any) -> Any:
+    """The largest error of a float32 sum of ``n_terms`` products whose absolute
+    values sum to ``absref``: ``gamma_n * absref + 2 n eta``. With gradual underflow a
+    product is ``(a b)(1 + delta) + eta`` with ``|eta| <= 2**-150`` (half the smallest
+    subnormal) and an addition that underflows is exact (Higham, chapter 2, the model
+    of arithmetic with underflow), so each of the ``n`` products adds at most
+    ``(1 + gamma_n) eta <= 2 eta`` to the rounding bound. Without that term a correct
+    entry below the smallest normal float32 (about 1.2e-38), which the hardware
+    stores as a subnormal or as 0, fails the check."""
+    import numpy as np
+
+    n = np.asarray(n_terms, dtype=np.float64)
+    return gamma(n) * absref + n * (2.0 * ETA32)
+
+
 def within_rounding_bound(
     y: Any, ref: Any, absref: Any, n_terms: Any
 ) -> Tuple[bool, float, float]:
-    """Check a float32 result entry by entry against ``|y - ref| <= gamma_n * absref``,
-    where ``ref`` is the product in float64, ``absref`` the same product of the
-    operands' absolute values, and ``n_terms`` the number of products summed into
-    each entry (broadcast against ``ref``). The bound holds for every order of
-    summation, so it accepts every correct float32 kernel. Returns ``(ok, largest
-    error, largest error / bound)``."""
+    """Check a float32 result entry by entry against ``|y - ref| <=
+    rounding_bound(absref, n_terms)``, where ``ref`` is the product in float64,
+    ``absref`` the same product of the operands' absolute values, and ``n_terms`` the
+    number of products summed into each entry (broadcast against ``ref``). The bound
+    holds for every order of summation, so it accepts every correct float32 kernel.
+    Returns ``(ok, largest error, largest error / bound)``."""
     import numpy as np
 
     if isinstance(y, torch.Tensor):
         y = y.detach().to_dense().double().numpy()
     y64 = np.asarray(y, dtype=np.float64)
-    bound = gamma(n_terms) * absref
+    bound = rounding_bound(absref, n_terms)
     err = np.abs(y64 - ref)
     tiny = np.finfo(np.float64).tiny
     ratio = float(np.max(err / np.maximum(bound, tiny))) if err.size else 0.0

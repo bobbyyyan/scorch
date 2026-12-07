@@ -20,11 +20,13 @@ SpGEMM      ``torch.matmul(A, A)`` (CSR; on a build     ``scorch.matmul(A, A)``
 ==========  ==========================================  ===============================
 
 Correctness: every result is compared with a float64 reference computed by SciPy, and
-an entry passes when ``|y - y_ref| <= gamma_n * (|A| |X|)`` elementwise, with
-``gamma_n = n u / (1 - n u)``, ``u = 2**-24`` and ``n`` the number of products summed
-into that entry (Higham, *Accuracy and Stability of Numerical Algorithms*, 2nd ed.,
-section 3.1). The bound holds for any order of summation, so it accepts every correct
-float32 kernel and no wrong one. A cell is skipped (recorded as ``unsupported``) when
+an entry passes when ``|y - y_ref| <= gamma_n * (|A| |X|) + 2 n 2**-150`` elementwise,
+with ``gamma_n = n u / (1 - n u)``, ``u = 2**-24`` and ``n`` the number of products
+summed into that entry (Higham, *Accuracy and Stability of Numerical Algorithms*, 2nd
+ed., section 3.1). The second term is the error of gradual underflow, which several
+matrices reach: their entries below the smallest normal float32 are stored as
+subnormals or as 0. The bound holds for any order of summation, so it accepts every
+correct float32 kernel. A cell is skipped (recorded as ``unsupported``) when
 its dense operands would take more than 4 GiB, and for SpGEMM when the matrix is not
 square or ``A @ A`` takes more than 10^9 multiply-adds.
 
@@ -54,7 +56,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # bench/
 import harness  # noqa: E402
 from harness import Arm, Cell, Unsupported  # noqa: E402
-from harness import gamma, within_rounding_bound  # noqa: E402
+from harness import rounding_bound, within_rounding_bound  # noqa: E402
 from matrices import MATRICES, select_matrices  # noqa: E402
 from suitesparse import download, find_matrix, load_csr  # noqa: E402
 
@@ -110,7 +112,9 @@ def check_sparse(result, ref, absref, n_terms_per_row: np.ndarray):
         return True, 0.0, 0.0
     bound = absref.tocsr()
     rows = np.repeat(np.arange(shape[0]), np.diff(diff.indptr))
-    b = np.asarray(bound[rows, diff.indices]).ravel() * gamma(n_terms_per_row[rows])
+    b = rounding_bound(
+        np.asarray(bound[rows, diff.indices]).ravel(), n_terms_per_row[rows]
+    )
     err = np.abs(diff.data)
     tiny = np.finfo(np.float64).tiny
     ok = bool(np.all(err <= b + tiny)) and bool(np.all(np.isfinite(values)))

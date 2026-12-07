@@ -47,12 +47,13 @@ def test_smoke_run(tmp_path):
     assert all("square" in r["detail"] for r in refused)
 
 
-def _inputs(op, tmp_path: Path, shape=(60, 60), density=0.1):
+def _inputs(op, tmp_path: Path, shape=(60, 60), density=0.1, scale=1.0):
     k = kernels()
     a = scipy.sparse.random(
         *shape, density=density, format="csr", random_state=3, dtype=np.float32
     )
     a.data -= 0.5  # signed values, so |A| differs from A
+    a.data *= np.float32(scale)
     path = tmp_path / "a.npz"
     np.savez(
         path, indptr=a.indptr, indices=a.indices, data=a.data, shape=np.array(a.shape)
@@ -76,6 +77,31 @@ def test_bound_accepts_another_summation_order(tmp_path):
     reversed_sum = (A.flip(1) @ X.flip(0)).contiguous()  # same products, other order
     assert not torch.equal(reversed_sum, A @ X)
     assert k.check(reversed_sum, ref)[0]
+
+
+@pytest.mark.parametrize("op, scale", [("spmm16", 1e-39), ("spgemm", 1e-20)])
+def test_bound_accepts_results_below_the_smallest_normal(
+    op, scale, tmp_path, monkeypatch
+):
+    """Products below the smallest normal float32 (about 1.2e-38) are stored as
+    subnormals or as 0; several SuiteSparse matrices reach them. Both arms pass, and
+    they fail when the bound leaves out the underflow term."""
+    k, inputs, ref = _inputs(op, tmp_path, scale=scale)
+    results = [k.prepare(arm, inputs)() for arm in ("pytorch", "scorch_dropin")]
+    for y in results:
+        ok, _, _, detail = k.check(y, ref)
+        assert ok, detail
+    rounding_only = lambda absref, n: k.harness.gamma(n) * absref  # noqa: E731
+    monkeypatch.setattr(k.harness, "rounding_bound", rounding_only)
+    monkeypatch.setattr(k, "rounding_bound", rounding_only)
+    assert not any(k.check(y, ref)[0] for y in results)
+
+
+def test_bound_rejects_a_wrong_result_below_the_smallest_normal(tmp_path):
+    k, inputs, ref = _inputs("spmm16", tmp_path, scale=1e-39)
+    y = k.prepare("pytorch", inputs)().clone()
+    y.view(-1)[int(torch.argmax(y.abs()))] *= 2
+    assert not k.check(y, ref)[0]
 
 
 @pytest.mark.parametrize("op", ["spmv", "spmm16"])
