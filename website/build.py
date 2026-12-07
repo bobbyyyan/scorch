@@ -1431,7 +1431,7 @@ def _bft(s: float) -> str:   # bench.js's ft
     return f"{s:.2f} s"
 
 
-def bench_figure(workload: str, design: str, page: str, compact: bool = False, table: bool = True) -> str:
+def bench_figure(workload: str, design: str, page: str | None, compact: bool = False, table: bool = True) -> str:
     """One workload's figure: heading, what it shows, the counts (form B), the chart's
     container, the machine and the method, and every number as a table. ``design`` is
     A (every implementation in every cell) or B (Scorch against the fastest other).
@@ -1484,7 +1484,11 @@ def bench_figure(workload: str, design: str, page: str, compact: bool = False, t
         out.append('<div class="bx-chart"></div>')
     if compact or not table:
         what_more = "Every matrix, with both times" if scatter else "Every case, with every implementation"
-        out.append(f'<p class="bx-more"><a href="{rel(page, "performance/benchmarks", "results-with-the-current-version")}">'
+        # the landing page (page None) sits at the site root, above the docs pages
+        anchor = "results-with-the-current-version"
+        href = (f'{page_url("performance/benchmarks")}#{anchor}' if page is None
+                else rel(page, "performance/benchmarks", anchor))
+        out.append(f'<p class="bx-more"><a href="{href}">'
                    f'{what_more}</a></p>')
     e = run["env"]
     cpu = re.sub(r"\((R|TM)\)", "", e["cpu"]).strip()
@@ -1561,7 +1565,7 @@ def build_landing():
     # its table stays on the docs page; a scatter figure's size does not grow with its cells.
     def landing_figure(r, design):
         many = bench_cells(r) > BENCH_MANY
-        return bench_figure(r["workload"], design, "index", compact=many and r.get("form") != "scatter", table=not many)
+        return bench_figure(r["workload"], design, None, compact=many and r.get("form") != "scatter", table=not many)
     src = re.sub(r"<!--BENCH:([AB])-->", lambda m: '<div class="bx-pair">' + "".join(
         landing_figure(r, m.group(1)) for r in bench_runs()) + "</div>", src)
 

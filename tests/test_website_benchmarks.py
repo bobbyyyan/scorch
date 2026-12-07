@@ -190,10 +190,13 @@ def test_the_landing_page_keeps_long_tables_on_the_docs_page(build):
     for r in build.bench_runs():
         many = build.bench_cells(r) > build.BENCH_MANY
         scatter = r.get("form") == "scatter"
-        html = build.bench_figure(r["workload"], "B", "index", compact=many and not scatter, table=not many)
+        html = build.bench_figure(r["workload"], "B", None, compact=many and not scatter, table=not many)
         assert ("<table>" in html) == (not many)
         assert ('class="bx-chart"' in html) == (not many or scatter)
         assert ('class="bx-more"' in html) == many
+        if many:
+            # the landing page is at the site root: the link goes into docs/
+            assert '<a href="docs/performance/benchmarks#results-with-the-current-version">' in html
 
 
 def test_unknown_workload_or_design_stops_the_build(build):
