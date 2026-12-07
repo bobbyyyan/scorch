@@ -26,8 +26,10 @@ Arms (same weights; they differ only in how the attention is computed):
 The masks are built when an arm is prepared, not timed: in inference the pattern of a
 sequence length is fixed. Before an arm is timed, the layer output is checked against
 a float64 layer whose attention is computed from the pattern with PyTorch indexing
-operations. The SDPA arm is skipped, and recorded as such, when its estimated memory
-(a float32 score matrix per head and sequence) does not fit.
+operations. The SDPA and FlexAttention arms are skipped, and recorded as such, when
+their dense ``(seq_len, seq_len)`` boolean mask does not fit; on the CPU both compute
+the attention with fused kernels that do not store the score matrix, so the mask is
+their only allocation that grows with the square of the sequence length.
 
     python bench/workloads/sparse_attention.py
     python bench/workloads/sparse_attention.py --patterns longformer --sizes base \\
@@ -248,11 +250,6 @@ def reference(inputs: Dict[str, Any]) -> torch.Tensor:
         return layer(inputs["x"].double(), inputs["packed"])
 
 
-def _sdpa_bytes(cfg: Config, n: int, batch: int) -> int:
-    # Score and probability matrices in float32 per head and sequence, and the mask.
-    return 2 * 4 * batch * cfg.num_heads * n * n + n * n
-
-
 def cells(
     patterns: List[str],
     sizes: List[str],
@@ -262,23 +259,22 @@ def cells(
 ) -> Iterator[Cell]:
     for kind in patterns:
         for size in sizes:
-            cfg = SIZES[size]
             for n in seq_lens:
                 for batch in batches:
-                    dense = _sdpa_bytes(cfg, n, batch)
+                    mask_bytes = n * n  # the dense boolean mask
                     arms = [
                         Arm(
                             "pytorch",
                             "PyTorch SDPA",
                             partial(prepare, "pytorch"),
                             baseline=True,
-                            memory_bytes=dense,
+                            memory_bytes=mask_bytes,
                         ),
                         Arm(
                             "flex",
                             "PyTorch FlexAttention",
                             partial(prepare, "flex"),
-                            memory_bytes=n * n,
+                            memory_bytes=mask_bytes,
                         ),
                         Arm(
                             "scorch_fused",
