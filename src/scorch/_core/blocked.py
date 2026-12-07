@@ -17,7 +17,17 @@ from __future__ import annotations
 
 import functools
 import math
-from typing import Any, Callable, List, NamedTuple, Optional, Sequence, Tuple, cast
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    List,
+    NamedTuple,
+    Optional,
+    Sequence,
+    Tuple,
+    cast,
+)
 
 import torch
 from torch.utils.weak import WeakIdKeyDictionary
@@ -584,7 +594,7 @@ def _kernels() -> Tuple[Any, Callable[[], int]]:
         install = getattr(scorch_ops, "set_planned_matmul_blocked", None)
         products = getattr(module, "products", None)
         if install is not None and products is not None:
-            install(products, _KERNEL_ARRAYS)
+            install(products, _KERNEL_ARRAYS, TORCH_BLOCK_ORDERS)
         _module = module
         _thread_ceiling = scorch_ops.thread_ceiling
     return _module, _thread_ceiling
@@ -712,37 +722,12 @@ def _kernel_form(
 # with the compressed array.
 _KERNEL_ORDERS = WeakIdKeyDictionary()
 
-# kernel_order's orders for torch tensors: a torch BSR or BSC tensor -> (its compressed
-# and indices arrays as read then, their version counts, the order), dropped with the
-# tensor.
-_TORCH_ORDERS = WeakIdKeyDictionary()
-
-
-def _kept_torch_order(
-    owner: torch.Tensor, compressed: torch.Tensor, indices: torch.Tensor
-) -> Optional[Tuple[torch.Tensor, ...]]:
-    """The order kept for the torch tensor ``owner`` when its index arrays, read now as
-    ``compressed`` and ``indices``, are those it was made from: the same memory (data
-    pointers, lengths and dtypes; the kept arrays hold that memory, so no other array
-    can take its address) and unchanged since (their version counts: torch counts every
-    in-place change of an array and shares the count with the array's aliases, which is
-    what crow_indices() and its kind return)."""
-    kept = _TORCH_ORDERS.get(owner)
-    if kept is None:
-        return None
-    kept_compressed, kept_indices, compressed_version, indices_version, order = kept
-    if (
-        kept_compressed.data_ptr() == compressed.data_ptr()
-        and kept_indices.data_ptr() == indices.data_ptr()
-        and kept_compressed.numel() == compressed.numel()
-        and kept_indices.numel() == indices.numel()
-        and kept_compressed.dtype == compressed.dtype
-        and kept_indices.dtype == indices.dtype
-        and compressed._version == compressed_version
-        and indices._version == indices_version
-    ):
-        return cast(Tuple[torch.Tensor, ...], order)
-    return None
+# The key under which the structure of a torch BSR or BSC tensor -- scorch_ops's entry for its
+# index arrays (torch_structures.h), shared by every tensor over the same arrays, cleared when
+# they have been written since, and dropped with them -- keeps kernel_order's orders: a dict
+# from the number of blocks along the dimension the indices name to the order.
+# scorch.matmul's C entry point reads it too (planned_matmul.h).
+TORCH_BLOCK_ORDERS = "_scorch_block_orders"
 
 
 def kernel_order(
@@ -765,15 +750,19 @@ def kernel_order(
     takes a storage's arrays as unchanged while the objects are the same.
 
     ``owner`` is a torch BSR or BSC tensor the arrays were read from. Torch gives its
-    arrays as new objects on every read, so the order is kept with the tensor instead,
-    and checked against the arrays' memory and version counts on every call
-    (:func:`_kept_torch_order`). An inference tensor counts no versions, and its order
-    is made on every call.
+    arrays as new objects on every read, so the order is kept in the structure scorch_ops
+    keeps for the arrays themselves (``TORCH_BLOCK_ORDERS``): every tensor over them
+    finds it, and a write to them through any tensor or alias clears it. Asking records
+    ``owner`` as a write witness of the arrays. An inference tensor counts no versions,
+    and its order is made on every call.
 
     ``kept`` is the order slot of a storage's kernel reading (``KernelArrays.kept_order``)
     for these arrays: the order is read from it first and put in it, where
     scorch.matmul's C entry point reads it."""
-    keep_on_owner = owner is not None and not compressed.is_inference()
+    rows, cols = shape
+    br, bc = block
+    other_blocks = rows // br if by_columns else cols // bc
+    state: Optional[Dict[Any, Any]] = None
     if owner is None:
         if kept is not None and kept[0] is not None:
             return cast(Tuple[torch.Tensor, ...], kept[0])
@@ -782,13 +771,15 @@ def kernel_order(
             if kept is not None:
                 kept[0] = found[1]
             return cast(Tuple[torch.Tensor, ...], found[1])
-    elif keep_on_owner:
-        kept_order = _kept_torch_order(owner, compressed, indices)
-        if kept_order is not None:
-            return kept_order
-    rows, cols = shape
-    br, bc = block
-    other_blocks = rows // br if by_columns else cols // bc
+    elif not owner.is_inference():
+        from . import _native
+
+        state = _native.load().torch_structure_state(owner, True)
+        orders = None if state is None else state.get(TORCH_BLOCK_ORDERS)
+        if orders is not None:
+            known = orders.get(other_blocks)
+            if known is not None:
+                return cast(Tuple[torch.Tensor, ...], known)
     unified_compressed, unified_indices = compressed, indices
     if compressed.dtype != indices.dtype:
         unified_compressed, unified_indices = compressed.long(), indices.long()
@@ -802,14 +793,8 @@ def kernel_order(
         _KERNEL_ORDERS[compressed] = (indices, order)
         if kept is not None:
             kept[0] = order
-    elif keep_on_owner:
-        _TORCH_ORDERS[owner] = (
-            compressed,
-            indices,
-            compressed._version,
-            indices._version,
-            order,
-        )
+    elif state is not None:
+        state.setdefault(TORCH_BLOCK_ORDERS, {})[other_blocks] = order
     return order
 
 

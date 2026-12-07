@@ -1624,6 +1624,37 @@ class TestKeptBlockOrder:
                 assert torch.allclose(scorch.matmul(other, operand), other @ dense)
         assert len(order_calls) == 2
 
+    def test_torch_tensors_over_the_same_arrays_share_an_order(self, order_calls):
+        dense = _block_matrix((2, 2), 4, 4, torch.float64, seed=59)
+        other = torch.randn(3, 8, dtype=torch.float64)
+        source = dense.to_sparse_bsr((2, 2))
+        crow, col = source.crow_indices().clone(), source.col_indices().clone()
+        # A new tensor over the caller's index arrays on each call, as a learned weighting
+        # makes.
+        for scale in (1.0, 2.0, 3.0):
+            weighted = torch.sparse_bsr_tensor(
+                crow, col, source.values() * scale, (8, 8)
+            )
+            assert torch.allclose(
+                scorch.matmul(other, weighted), other @ (dense * scale)
+            )
+        assert len(order_calls) == 1
+
+    def test_a_torch_operands_order_is_dropped_with_its_arrays(self):
+        import scorch_ops
+
+        dense = _block_matrix((2, 2), 4, 4, torch.float64, seed=61)
+        other = torch.randn(3, 8, dtype=torch.float64)
+        operand = dense.to_sparse_bsr((2, 2))
+        scorch.matmul(other, operand)
+        state = scorch_ops.torch_structure_state(operand)
+        assert state is not None
+        (order,) = state[blocked.TORCH_BLOCK_ORDERS].values()
+        kept = weakref.ref(order[0])
+        del operand, state, order
+        gc.collect()
+        assert kept() is None
+
     def test_a_kept_order_does_not_keep_its_tensor(self, order_calls):
         dense = _block_matrix((2, 2), 4, 4, torch.float64, seed=58)
         other = torch.randn(8, 3, dtype=torch.float64)
@@ -2183,8 +2214,8 @@ class TestBlockedProductsInC:
             return scorch.matmul(other, operand)
 
         # A product that gathers a by-columns read of a matrix (BSC @ X, X @ BSR) needs the
-        # kept order: an STensor's first call makes it in Python, a torch tensor's every call
-        # goes to Python, which keeps it with the tensor.
+        # kept order, which the first call makes in Python: an STensor's in its storage's
+        # reading, a torch tensor's in its index arrays' structure.
         by_columns = form in ("bsc", "torch bsc")
         gathers = width is not None and (
             by_columns if side == "A @ x" else not by_columns
@@ -2197,7 +2228,7 @@ class TestBlockedProductsInC:
         blocked_operand = not isinstance(operand, STensor) or (
             operand._metadata.layout.format._level_map is not None
         )
-        made_in_c = blocked_operand and not (gathers and form.startswith("torch"))
+        made_in_c = blocked_operand
         assert _served() - before == (1 if made_in_c else 0)
         expected = (
             _python_matmul(operand, other)

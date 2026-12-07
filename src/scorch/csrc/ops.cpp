@@ -1105,23 +1105,28 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
             return watch != nullptr ? (int64_t)watch->witnesses.size() : 0;
           },
           "Witnesses recorded on a tensor's storage. For tests", py::arg("t"));
-    // The plan state of a torch sparse CSR operand's structure (torch_structures.h): the dict
-    // plan.py keeps its plans, sightings and declines in, shared by every tensor over the same
-    // index arrays and dropped when they die. Asking records the operand as a write witness.
+    // The state of a torch sparse CSR, BSR or BSC operand's structure (torch_structures.h): the
+    // dict plan.py keeps a CSR operand's plans, sightings and declines in, and blocked.py a BSR
+    // or BSC operand's block-row orders, shared by every tensor over the same index arrays and
+    // dropped when they die. Asking records the operand as a write witness.
     m.def("torch_structure_state",
           [](py::object a, bool create) -> py::object {
             if (!THPVariable_Check(a.ptr()))
               throw py::type_error("torch_structure_state expects a torch.Tensor");
             const at::Tensor& t = THPVariable_Unpack(a.ptr());
-            // Only a 2-D CSR tensor is planned; anything else has no state.
-            if (t.layout() != c10::kSparseCsr || t.dim() != 2) return py::none();
+            // Only a 2-D CSR, BSR or BSC tensor has state.
+            const c10::Layout layout = t.layout();
+            if ((layout != c10::kSparseCsr && layout != c10::kSparseBsr &&
+                 layout != c10::kSparseBsc) ||
+                t.dim() != 2)
+              return py::none();
             PyObject* state = create ? scorch_native::torch_structure_create(t)
                                      : scorch_native::torch_structure_python_state(t);
             if (state == nullptr) return py::none();
             return py::reinterpret_borrow<py::object>(state);
           },
-          "The plan state of a 2-D torch sparse CSR tensor's index arrays; None if it has "
-          "none or is not one",
+          "The state of a 2-D torch sparse CSR, BSR or BSC tensor's index arrays; None if it "
+          "has none or is not one",
           py::arg("a"), py::arg("create") = false);
     m.def("torch_structure_count", &scorch_native::torch_structure_count,
           "Structures with plan state. For tests");
@@ -1577,7 +1582,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           [] { return scorch_native::planned_matmul_state().ordinary_served; });
     m.def("set_planned_matmul_blocked", &scorch_native::set_planned_matmul_blocked,
           "Let the C entry point make blocked operands' products by scorch_blocked's",
-          py::arg("products"), py::arg("kept_attr"));
+          py::arg("products"), py::arg("kept_attr"), py::arg("torch_orders_attr"));
     m.def("planned_matmul_blocked_served",
           [] { return scorch_native::planned_matmul_state().blocked_served; });
     m.def("set_planned_matmul_blocked_record",

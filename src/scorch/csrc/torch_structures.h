@@ -1,6 +1,8 @@
 #pragma once
 
-// Plan state for torch sparse CSR operands, keyed on their index arrays.
+// Plan state for torch sparse CSR operands, keyed on their index arrays; and, in the same entries,
+// the block-row orders of torch BSR and BSC operands (blocked.TORCH_BLOCK_ORDERS), which are facts
+// about the index arrays in the same way.
 //
 // A torch CSR operand's plans, sightings, autograd verdict and x @ A records are facts about its
 // STRUCTURE -- its two index arrays and its shape -- not about the tensor object: a plan takes the
@@ -187,8 +189,8 @@ inline TorchStructures& torch_structures() {
   return *registry;
 }
 
-// The members of the 2-D sparse CSR tensor `a` and the key of its structure; false when they
-// have no storage to key on.
+// The members of the 2-D sparse CSR, BSR or BSC tensor `a` and the key of its structure; false
+// when they have no storage to key on.
 inline bool torch_structure_key(const at::Tensor& a, const at::Tensor*& positions,
                                 const at::Tensor*& coordinates, TorchStructureKey& key) {
   auto* impl = at::sparse_csr::get_sparse_csr_impl(a);

@@ -157,6 +157,7 @@ struct PlannedMatmul {
   // above moves.
   scorch_blocked_abi::Product blocked_product = nullptr;
   PyObject* blocked_kept_attr = nullptr;
+  PyObject* block_orders_attr = nullptr;  // blocked.TORCH_BLOCK_ORDERS
   PyObject* layout_attr = nullptr;
   PyObject* mode_indices_attr = nullptr;
   // Products made by planned_matmul_blocked, for tests, like ordinary_served.
@@ -1156,8 +1157,10 @@ inline PyObject* planned_matmul_torch_right(const PlannedMatmul& s, PyObject* x,
 // reading's last item, a one-element list blocked.kernel_order fills; while it is empty the call
 // goes to the Python function, which fills it.
 //
-// A torch BSR or BSC tensor is read from its implementation. Its products that gather go to the
-// Python function, which keeps their order with the tensor (blocked._TORCH_ORDERS).
+// A torch BSR or BSC tensor is read from its implementation. Its products that gather take the
+// order blocked.kernel_order keeps in its structure's entry (torch_structures.h), under
+// TORCH_BLOCK_ORDERS, while the entry's record of the arrays is current; otherwise, and for an
+// inference tensor, whose writes no counter sees, the call goes to the Python function.
 
 struct BlockedOperand {
   at::Tensor compressed;
@@ -1169,7 +1172,8 @@ struct BlockedOperand {
   int64_t rows = 0;
   int64_t cols = 0;
   bool by_columns = false;
-  PyObject* kept_order = nullptr;  // borrowed: the reading's one-element list; STensor only
+  PyObject* kept_order = nullptr;    // borrowed: the reading's one-element list; STensor only
+  PyObject* torch_object = nullptr;  // borrowed: the operand; torch BSR or BSC only
 };
 
 // An int from the reading's form, or -1.
@@ -1273,7 +1277,41 @@ inline bool planned_matmul_blocked_torch(const PlannedMatmul& s, PyObject* x,
   op.cols = t.size(1);
   op.by_columns = layout == c10::kSparseBsc;
   op.kept_order = nullptr;
+  op.torch_object = x;
   return true;
+}
+
+// The block-row order (borrowed) blocked.kernel_order keeps for the torch BSR or BSC tensor `t`
+// in its structure's entry, for `other_blocks` blocks along the dimension its indices name;
+// nullptr with no error set when there is none, or the entry's record of the arrays is not
+// current (they have been written since: the Python function then clears it and sorts again),
+// or `t` is an inference tensor. Records `t` as a write witness of its arrays, as every reader of
+// the entry does.
+inline PyObject* planned_matmul_blocked_torch_order(const PlannedMatmul& s, const at::Tensor& t,
+                                                    int64_t other_blocks) {
+  if (s.block_orders_attr == nullptr) return nullptr;
+  if (!t.unsafeGetTensorImpl()->version_counter().enabled()) return nullptr;
+  TorchStructureFound found;
+  if (torch_structure_find(t, found) == nullptr) return nullptr;
+  TorchStructureEntry& entry = *found.entry;
+  if (!entry.state || !entry.record ||
+      !entry.record->current(*found.positions, *found.coordinates))
+    return nullptr;
+  torch_structure_witness(entry, t, *found.positions, *found.coordinates);
+  PyObject* orders = PyDict_GetItemWithError(entry.state.ptr(), s.block_orders_attr);
+  if (orders == nullptr || !PyDict_CheckExact(orders)) {
+    PyErr_Clear();
+    return nullptr;
+  }
+  PyObject* key = PyLong_FromLongLong(other_blocks);
+  if (key == nullptr) {
+    PyErr_Clear();
+    return nullptr;
+  }
+  PyObject* order = PyDict_GetItemWithError(orders, key);  // borrowed; the entry holds it
+  Py_DECREF(key);
+  if (order == nullptr) PyErr_Clear();
+  return order;
 }
 
 // Whether `d` is the dense operand the Python function would hand the kernel with `op`: exactly
@@ -1302,8 +1340,18 @@ inline PyObject* planned_matmul_blocked(const PlannedMatmul& s, BlockedOperand& 
   const bool gathers = (dense_left ? !op.by_columns : op.by_columns) && dense.dim() == 2;
   at::Tensor order[3];
   if (gathers) {
-    if (op.kept_order == nullptr) return nullptr;
-    PyObject* kept = PyList_GET_ITEM(op.kept_order, 0);  // borrowed
+    PyObject* kept = nullptr;  // borrowed
+    if (op.kept_order != nullptr) {
+      kept = PyList_GET_ITEM(op.kept_order, 0);
+    } else if (op.torch_object != nullptr) {
+      // kernel_order's count: blocks along the dimension the indices name.
+      const at::Tensor& values = op.values;  // (blocks, br, bc)
+      const int64_t other_blocks =
+          op.by_columns ? op.rows / values.size(1) : op.cols / values.size(2);
+      kept = planned_matmul_blocked_torch_order(s, THPVariable_Unpack(op.torch_object),
+                                                other_blocks);
+    }
+    if (kept == nullptr) return nullptr;
     if (!PyTuple_CheckExact(kept) || PyTuple_GET_SIZE(kept) != 3) return nullptr;
     for (int i = 0; i < 3; ++i) {
       PyObject* item = PyTuple_GET_ITEM(kept, i);
@@ -1488,8 +1536,10 @@ inline py::object install_planned_matmul(py::object ordinary, py::object stensor
 
 // Lets the C entry point make blocked operands' products (planned_matmul_blocked) by
 // scorch_blocked's function in `products` (a blocked_abi.h capsule), reading STensors from the
-// storage attribute `kept_attr` (blocked._KERNEL_ARRAYS).
-inline void set_planned_matmul_blocked(py::object products, const std::string& kept_attr) {
+// storage attribute `kept_attr` (blocked._KERNEL_ARRAYS) and torch tensors' block-row orders from
+// their structures' key `torch_orders_attr` (blocked.TORCH_BLOCK_ORDERS).
+inline void set_planned_matmul_blocked(py::object products, const std::string& kept_attr,
+                                       const std::string& torch_orders_attr) {
   auto* table = static_cast<const scorch_blocked_abi::BlockedProducts*>(
       PyCapsule_GetPointer(products.ptr(), scorch_blocked_abi::kCapsuleName));
   if (table == nullptr) throw py::error_already_set();
@@ -1497,10 +1547,12 @@ inline void set_planned_matmul_blocked(py::object products, const std::string& k
     throw py::value_error("scorch_blocked's products are not the version scorch_ops was built for");
   PlannedMatmul& s = planned_matmul_state();
   Py_XSETREF(s.blocked_kept_attr, PyUnicode_InternFromString(kept_attr.c_str()));
+  Py_XSETREF(s.block_orders_attr, PyUnicode_InternFromString(torch_orders_attr.c_str()));
   if (s.layout_attr == nullptr) s.layout_attr = PyUnicode_InternFromString("_layout");
   if (s.mode_indices_attr == nullptr)
     s.mode_indices_attr = PyUnicode_InternFromString("_mode_indices");
-  if (s.blocked_kept_attr == nullptr || s.layout_attr == nullptr ||
+  if (s.blocked_kept_attr == nullptr || s.block_orders_attr == nullptr ||
+      s.layout_attr == nullptr ||
       s.mode_indices_attr == nullptr || s.storage_attr == nullptr || s.value_attr == nullptr)
     throw py::error_already_set();
   s.blocked_product = table->product;
