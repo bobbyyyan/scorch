@@ -278,7 +278,11 @@ torch::Tensor dense_product(const torch::Tensor& X, const torch::Tensor& compres
   const ceiling_scope scope((int)thread_ceiling);
   // A^T: blocks of bc x br; its block rows are A's block columns.
   const bool transposed_by_columns = !by_columns;
-  const bool transposed_inner = !column_inner;  // a row-major block read as its transpose
+  // A row-major block read as its transpose. A block of one row or one column is row-major
+  // either way, and is read as one, as a product given A^T's blocks reads it (block_inner):
+  // v @ A then sums each block's row before adding it, as A^T @ v does, so the two give the
+  // same bits.
+  const bool transposed_inner = !column_inner && br > 1 && bc > 1;
   if (X.dim() == 1) {
     torch::Tensor x = X.stride(0) == 1 ? X : X.contiguous();
     torch::Tensor y = torch::empty({cols}, X.options());

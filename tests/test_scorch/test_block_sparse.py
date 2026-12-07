@@ -2284,28 +2284,20 @@ class TestBlockedProductsInC:
         assert _served() - before == 1
         assert torch.allclose(result, (dense * 3) @ x)
 
-    def test_a_gradient_goes_to_the_python_function(self):
+    def test_a_torch_operand_that_requires_grad_goes_to_the_python_function(self):
         dense = _block_matrix((2, 2), 4, 4, torch.float64, seed=85)
-        operand = _block_operand("bsr", dense, (2, 2))
         x = torch.randn(8, dtype=torch.float64)
-        scorch.matmul(operand, x)
-        weight = _block_operand("bsr", dense, (2, 2)).requires_grad_(True)
-        scorch.matmul(weight, x)
-        before = _served()
-        result = scorch.matmul(weight, x)
-        assert result.requires_grad and _served() == before
-        with torch.no_grad():
-            unrecorded = scorch.matmul(weight, x)
-        assert not unrecorded.requires_grad and _served() - before == 1
-        xg = x.clone().requires_grad_(True)
-        before = _served()
-        assert scorch.matmul(operand, xg).requires_grad
-        assert scorch.matmul(xg[:8].unsqueeze(0), operand).requires_grad
         torch_weight = dense.to_sparse_bsr((2, 2)).requires_grad_(True)
         scorch.matmul(torch_weight.detach(), x)
+        before = _served()
+        result = scorch.matmul(torch_weight, x)
+        assert result.requires_grad and _served() == before
         with torch.no_grad():
-            scorch.matmul(torch_weight, x)
-        assert _served() - before == 2
+            unrecorded = scorch.matmul(torch_weight, x)
+        assert not unrecorded.requires_grad and _served() - before == 1
+        xg = x.clone().requires_grad_(True)
+        assert scorch.matmul(torch_weight.detach(), xg).requires_grad
+        assert _served() - before == 1
 
     def test_a_forward_mode_tangent_goes_to_the_python_function(self):
         import torch.autograd.forward_ad as fwad
@@ -2452,3 +2444,210 @@ class TestTransposedDenseOperand:
         assert torch.allclose(expected, reference, rtol=1e-4, atol=1e-4)
         for name, result in results.items():
             assert torch.equal(result, expected), name
+
+
+def _grad_served():
+    from scorch._core import _native
+
+    return _native.load().planned_matmul_blocked_grad_served()
+
+
+# Blocked STensors made both ways: converted by scorch (to_sparse) and from a torch BSR or
+# BSC tensor (from_torch).
+RECORDED_FORMS = ["bsr", "bsc", "bsr column-major", "from torch bsr", "from torch bsc"]
+
+
+def _recorded_operand(form, dense, block):
+    if form.startswith("from "):
+        return scorch.from_torch(_block_operand(form[len("from ") :], dense, block))
+    return _block_operand(form, dense, block)
+
+
+def _recorded_setup(form, block, dtype, side, width, wants, seed):
+    """Two identical (STensor, dense operand) pairs for one recorded product, so the C
+    entry point's and the Python function's gradients accumulate apart; ``wants`` names
+    which operands require grad."""
+    dense = _block_matrix(block, 5, 4, dtype, seed=seed)
+    generator = torch.Generator().manual_seed(seed + 1)
+    extent = dense.shape[1] if side == "A @ x" else dense.shape[0]
+    shape = (
+        (extent,)
+        if width is None
+        else ((extent, width) if side == "A @ x" else (width, extent))
+    )
+    other = torch.randn(shape, generator=generator, dtype=dtype)
+    pairs = []
+    for _ in range(2):
+        operand = _recorded_operand(form, dense, block)
+        assert type(operand) is STensor
+        if wants in ("values", "both"):
+            operand = operand.requires_grad_(True)
+        x = other.clone().requires_grad_(wants in ("dense", "both"))
+        pairs.append((operand, x))
+    return dense, pairs
+
+
+def _side_product(side, operand, x, matmul):
+    return matmul(operand, x) if side == "A @ x" else matmul(x, operand)
+
+
+def _gradients(operand, x):
+    grad = operand.grad
+    if grad is not None:
+        grad = _dense(grad) if isinstance(grad, STensor) else grad.to_dense()
+    return grad, x.grad
+
+
+class TestBlockedProductsRecordedInC:
+    """A blocked STensor's product that autograd must record is made and recorded by
+    scorch.matmul's C entry point (planned_matmul.h, BlockedMatmulGrad): the forward is
+    the kernel call the Python Functions make, and the backward is their code
+    (autograd.blocked_mm_backward), so the product and every gradient are those of the
+    Python function bit for bit."""
+
+    @pytest.mark.parametrize("wants", ["values", "dense", "both"])
+    @pytest.mark.parametrize("width", [None, 1, 5], ids=["vector", "k1", "k5"])
+    @pytest.mark.parametrize("side", ["A @ x", "x @ A"])
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=str)
+    @pytest.mark.parametrize("form", RECORDED_FORMS)
+    @pytest.mark.parametrize("block", [(2, 3), (4, 4), (1, 3), (3, 1)], ids=str)
+    def test_recorded_in_c_bit_for_bit(self, block, form, dtype, side, width, wants):
+        dense, ((c_operand, c_x), (p_operand, p_x)) = _recorded_setup(
+            form, block, dtype, side, width, wants, seed=100
+        )
+        # The first product fills the operand's kept order, as it does for the Python
+        # function; the C entry point makes every product after it.
+        with torch.no_grad():
+            _side_product(side, c_operand, c_x, scorch.matmul)
+        before = _grad_served()
+        made = _side_product(side, c_operand, c_x, scorch.matmul)
+        assert _grad_served() - before == 1
+        python = _side_product(side, p_operand, p_x, _python_matmul)
+        assert _grad_served() - before == 1
+        assert made.requires_grad and made.is_contiguous()
+        assert torch.equal(made.detach(), python.detach())
+        reference = (
+            dense.double() @ c_x.detach().double()
+            if side == "A @ x"
+            else c_x.detach().double() @ dense.double()
+        )
+        assert torch.allclose(made.detach().double(), reference, atol=1e-4)
+        upstream = torch.randn(
+            made.shape, generator=torch.Generator().manual_seed(7), dtype=dtype
+        )
+        made.backward(upstream)
+        python.backward(upstream)
+        made_grads = _gradients(c_operand, c_x)
+        python_grads = _gradients(p_operand, p_x)
+        for got, expected in zip(made_grads, python_grads):
+            assert (got is None) == (expected is None)
+            if got is not None:
+                assert torch.equal(got, expected)
+        if wants in ("values", "both"):
+            assert made_grads[0] is not None
+        if wants in ("dense", "both"):
+            assert made_grads[1] is not None
+
+    @pytest.mark.parametrize("side", ["A @ x", "x @ A"])
+    @pytest.mark.parametrize("form", ["bsr", "bsc"])
+    def test_a_second_derivative_is_the_python_functions(self, form, side):
+        dense, ((c_operand, c_x), (p_operand, p_x)) = _recorded_setup(
+            form, (2, 2), torch.float64, side, 3, "both", seed=110
+        )
+        with torch.no_grad():
+            _side_product(side, c_operand, c_x, scorch.matmul)
+        results = []
+        for operand, x, matmul in (
+            (c_operand, c_x, scorch.matmul),
+            (p_operand, p_x, _python_matmul),
+        ):
+            out = _side_product(side, operand, x, matmul)
+            (gx,) = torch.autograd.grad(out.sin().sum(), x, create_graph=True)
+            (ggx,) = torch.autograd.grad(gx.square().sum(), x)
+            results.append((out.detach(), gx.detach(), ggx))
+        for got, expected in zip(*results):
+            assert torch.equal(got, expected)
+
+    def test_a_dense_operand_written_before_the_backward_raises(self):
+        _, ((operand, x), (p_operand, p_x)) = _recorded_setup(
+            "bsr", (2, 2), torch.float64, "A @ x", 3, "both", seed=120
+        )
+        with torch.no_grad():
+            scorch.matmul(operand, x)
+        for matmul, op, dense in (
+            (scorch.matmul, operand, x),
+            (_python_matmul, p_operand, p_x),
+        ):
+            out = matmul(op, dense)
+            with torch.no_grad():
+                dense.mul_(2)
+            with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+                out.sum().backward()
+
+    def test_values_written_before_the_backward_raise(self):
+        _, ((operand, x), (p_operand, p_x)) = _recorded_setup(
+            "bsr", (2, 2), torch.float64, "A @ x", 3, "dense", seed=121
+        )
+        with torch.no_grad():
+            scorch.matmul(operand, x)
+        for matmul, op, dense in (
+            (scorch.matmul, operand, x),
+            (_python_matmul, p_operand, p_x),
+        ):
+            out = matmul(op, dense)
+            op._storage._value.mul_(2)
+            with pytest.raises(RuntimeError, match="modified by an inplace operation"):
+                out.sum().backward()
+
+    def test_the_graph_releases_the_operand(self):
+        _, ((operand, x), _) = _recorded_setup(
+            "bsr", (2, 2), torch.float64, "A @ x", 3, "values", seed=122
+        )
+        with torch.no_grad():
+            scorch.matmul(operand, x)
+        storage = weakref.ref(operand._storage)
+        out = scorch.matmul(operand, x)
+        out.sum().backward()
+        out = scorch.matmul(operand, x)
+        del operand, out
+        gc.collect()
+        assert storage() is None
+
+    def test_other_recorded_products_go_to_the_python_function(self):
+        import torch.autograd.forward_ad as fwad
+
+        dense, ((operand, x), _) = _recorded_setup(
+            "bsr", (2, 2), torch.float64, "A @ x", 3, "values", seed=123
+        )
+        with torch.no_grad():
+            scorch.matmul(operand, x)
+        before = _grad_served()
+        # A dense operand that is not contiguous, a Parameter, one with a tangent.
+        wide = torch.randn(3, dense.shape[1], dtype=torch.float64)
+        assert torch.allclose(
+            scorch.matmul(operand, wide.t()).detach(), dense @ wide.t()
+        )
+        parameter = torch.nn.Parameter(x.detach().clone())
+        assert scorch.matmul(operand, parameter).requires_grad
+        with fwad.dual_level():
+            dual = fwad.make_dual(x.detach(), torch.ones_like(x))
+            tangent = fwad.unpack_dual(scorch.matmul(operand, dual)).tangent
+        assert torch.allclose(tangent, dense @ torch.ones_like(x))
+        assert _grad_served() == before
+
+    def test_with_plans_off_a_recorded_product_goes_to_the_python_function(self):
+        from scorch._core import ops
+
+        _, ((operand, x), _) = _recorded_setup(
+            "bsr", (2, 2), torch.float64, "A @ x", 3, "values", seed=124
+        )
+        with torch.no_grad():
+            scorch.matmul(operand, x)
+        saved = ops._PLAN_ENABLED[0]
+        ops._PLAN_ENABLED[0] = False
+        try:
+            before = _grad_served()
+            assert scorch.matmul(operand, x).requires_grad
+            assert _grad_served() == before
+        finally:
+            ops._PLAN_ENABLED[0] = saved

@@ -4043,6 +4043,14 @@ if _install_planned_matmul is not None:
     _set_right = getattr(_scorch_ops, "set_planned_matmul_right", None)
     if _set_right is not None:
         _set_right(_autograd.planned_mm_t_backward, _PLAN_TRANSPOSED_ATTR)
+    # And a blocked STensor's product that autograd must record, made by scorch_blocked's
+    # product and recorded by the C entry itself (planned_matmul.h, BlockedMatmulGrad), with
+    # autograd.blocked_mm_backward as its backward.
+    _set_blocked_backward = getattr(
+        _scorch_ops, "set_planned_matmul_blocked_backward", None
+    )
+    if _set_blocked_backward is not None:
+        _autograd.install_blocked_mm_backward(_set_blocked_backward)
     # And a torch CSR operand's product no plan serves, where it is the call this function would
     # make: the drop-in SpMM, where the product resolves to it, and at float32 only for a shape the
     # tiling selector's gate declines (planned_matmul.h, planned_matmul_torch_ordinary).

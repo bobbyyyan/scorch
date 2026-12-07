@@ -733,7 +733,7 @@ class _SparseMM(torch.autograd.Function):
 
 
 def _mm_backward(
-    op: _Operand,
+    op: "_AnyOperand",
     values: Optional[torch.Tensor],
     b: Optional[torch.Tensor],
     g: torch.Tensor,
@@ -773,7 +773,7 @@ def _mm_backward(
 
 
 def _mm_t_backward(
-    op: _Operand,
+    op: "_AnyOperand",
     values: Optional[torch.Tensor],
     b: Optional[torch.Tensor],
     g: torch.Tensor,
@@ -857,6 +857,54 @@ def planned_mm_t_backward(
     passes as the transpose of ``x @ A``'s, as ``_TorchSparseXA.backward`` does."""
     op = _planned_operand(a)
     return _torch_mm_t_backward(op, a, b, g, want_a, want_b, b_transposed)
+
+
+def blocked_mm_backward(
+    owner: Any,
+    reading: Tuple[Any, ...],
+    values: Optional[torch.Tensor],
+    b: Optional[torch.Tensor],
+    g: torch.Tensor,
+    want_values: bool,
+    want_b: bool,
+    transposed: bool,
+    b_transposed: bool,
+) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """The backward of a blocked STensor's product that the C entry point made and recorded
+    itself (csrc/planned_matmul.h, BlockedMatmulGrad): the gradients :class:`_SparseMM`
+    gives ``A @ b`` (``transposed`` false) and :class:`_SparseMMT` and :class:`_SparseXA`
+    give ``A^T @ b`` (``transposed``), by the same code. For ``x @ A``, ``b`` is ``x^T`` and
+    ``g`` the transpose of ``x @ A``'s gradient, as ``_SparseXA.backward`` passes them.
+
+    ``owner`` is the STensor and ``reading`` the reading of its storage the forward computed
+    from (``blocked.kernel_arrays``' kept tuple), so the operand is the one the forward read,
+    as the Python Functions' context holds it. ``values`` and ``b`` are as the forward saw
+    them (version-checked by the node), each present only when the other's gradient is
+    wanted, as :func:`_record` saves them."""
+    positions, coordinates, count, br, bc, column_inner, shape, by_columns = reading[3]
+    op = _BlockOperand(
+        owner,
+        reading[2],
+        (positions, coordinates, count),
+        (br, bc),
+        column_inner,
+        by_columns,
+        shape,
+        reading[4],
+    )
+    if transposed:
+        return _mm_t_backward(op, values, b, g, want_values, want_b, b_transposed)
+    return _mm_backward(op, values, b, g, want_values, want_b, b_transposed)
+
+
+def install_blocked_mm_backward(
+    install: Callable[[Callable[..., Any], str], None],
+) -> None:
+    """Give scorch_ops's C entry point (``install``: set_planned_matmul_blocked_backward)
+    :func:`blocked_mm_backward` and the name of the values autograd tracks for an STensor,
+    which it reads as :func:`_differentiable` does. Named here, not in ops.py: only the
+    autograd modules name the tracked values."""
+    install(blocked_mm_backward, AUTOGRAD_VALUES)
 
 
 class _SparseMMT(torch.autograd.Function):

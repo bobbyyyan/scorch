@@ -1585,6 +1585,32 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("products"), py::arg("kept_attr"), py::arg("torch_orders_attr"));
     m.def("planned_matmul_blocked_served",
           [] { return scorch_native::planned_matmul_state().blocked_served; });
+    // A blocked STensor's product that autograd records (planned_matmul.h,
+    // planned_matmul_blocked_grad): autograd.blocked_mm_backward and the name of the values
+    // autograd tracks for an STensor. None withdraws both, and such products go to the Python
+    // function.
+    m.def("set_planned_matmul_blocked_backward",
+          [](py::object fn, py::object values_attr) {
+            scorch_native::PlannedMatmul& s = scorch_native::planned_matmul_state();
+            if (fn.is_none()) {
+              scorch_native::planned_matmul_set(s.blocked_mm_backward, nullptr);
+              Py_CLEAR(s.autograd_values_attr);
+              return;
+            }
+            if (!PyCallable_Check(fn.ptr())) throw py::type_error("fn must be callable or None");
+            if (!PyUnicode_Check(values_attr.ptr()))
+              throw py::type_error("values_attr must be a str");
+            PyObject* name = values_attr.ptr();
+            Py_INCREF(name);
+            PyUnicode_InternInPlace(&name);
+            Py_XSETREF(s.autograd_values_attr, name);
+            scorch_native::planned_matmul_set(s.blocked_mm_backward, fn.ptr());
+          },
+          "Install autograd.blocked_mm_backward and stensor_grad.AUTOGRAD_VALUES, so the C entry "
+          "records a blocked STensor's product itself",
+          py::arg("fn"), py::arg("values_attr") = py::none());
+    m.def("planned_matmul_blocked_grad_served",
+          [] { return scorch_native::planned_matmul_state().blocked_grad_served; });
     m.def("set_planned_matmul_blocked_record",
           [](py::object record) {
             if (!record.is_none() && !PyList_CheckExact(record.ptr()))
