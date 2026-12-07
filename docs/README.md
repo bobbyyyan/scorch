@@ -31,7 +31,10 @@ contains a path from a maintainer's machine.
   `mermaid`, `code-block`, `math`, `glossary`, `contents`, `grid` and
   `grid-item-card`, `literalinclude`, and `eval-rst` holding `autofunction`,
   `autoclass`, `automethod` or `autodata` (with `:members:`, `:special-members:` and
-  `:undoc-members:`).
+  `:undoc-members:`), and `bench-results`, the benchmark figures drawn from
+  `website/src/js/bench-data.js` (`:design: A` shows every implementation in every
+  cell, `:design: B` Scorch against the fastest other; `:workloads:` limits them; the
+  kernel benchmark has one form for both, a scatter panel per operation).
 - `literalinclude` shows a file of the repository, as Sphinx does: the path is relative
   to the page (or to `source/` when it starts with `/`), with the options `:language:`,
   `:start-after:` or `:start-at:`, `:end-before:` or `:end-at:` (the `-at` forms keep

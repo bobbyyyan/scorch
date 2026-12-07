@@ -1,0 +1,92 @@
+/* Benchmark figures (bench.js draws them; build.py writes the text around them).
+   Marks: Scorch and its wins in ember, losses in blue opposite it, other implementations
+   in gray with their own marker shapes. Both pairs pass the colour-vision and contrast
+   checks on their surface: light #d6331a / #257de0 on white, dark #ff4a24 / #4d94ea on
+   black. Text keeps the site's text colours. */
+.bx {
+  --bx-scorch: #d6331a; --bx-loss: #257de0; --bx-tie: #9a9aa0; --bx-other: #7c7c84;
+  --bx-band: rgba(29, 29, 31, 0.06);
+  margin: 0 0 2.4em; font-family: var(--font-sans); color: var(--fg);
+}
+html[data-theme="dark"] .bx {
+  --bx-scorch: #ff4a24; --bx-loss: #4d94ea; --bx-tie: #6e6e74; --bx-other: #8c8c8c;
+  --bx-band: rgba(242, 242, 242, 0.08);
+}
+.bx-title { margin: 0 0 4px; font-size: 1.15rem; font-weight: 600; line-height: 1.3; }
+.bx-sub { margin: 0 0 12px; color: var(--fg-2); font-size: 0.9rem; line-height: 1.5; max-width: 46em; }
+.bx-chart { min-height: 40px; }
+.bx-chart svg { display: block; overflow: visible; }
+.bx-chart text { font-family: var(--font-sans); fill: var(--fg-3); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.bx-chart .bx-t1 { fill: var(--fg); font-weight: 600; }
+.bx-chart .bx-t2 { fill: var(--fg-2); }
+.bx-group { margin: 18px 0 6px; font-size: 0.92rem; font-weight: 600; }
+.bx-legend { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 0 0 6px; font-size: 0.8rem; color: var(--fg-2); }
+.bx-legend span { display: inline-flex; align-items: center; gap: 6px; }
+.bx-legend svg { display: inline-block; flex: none; }
+.bx svg .bx-grid { stroke: var(--line); stroke-width: 1; shape-rendering: crispEdges; }
+.bx svg .bx-one { stroke: var(--fg-3); stroke-width: 1; shape-rendering: crispEdges; }
+.bx svg .bx-band { fill: var(--bx-band); }
+.bx svg .bx-m-scorch { fill: var(--bx-scorch); stroke: var(--bg); stroke-width: 2; }
+.bx svg .bx-m-other { fill: var(--bx-other); stroke: var(--bg); stroke-width: 2; }
+.bx svg .bx-b-win { fill: var(--bx-scorch); }
+.bx svg .bx-b-loss { fill: var(--bx-loss); }
+.bx svg .bx-b-tie { fill: var(--bx-tie); }
+.bx svg .bx-hit { fill: transparent; }
+.bx svg .bx-hit:hover, .bx svg .bx-hit:focus-visible { fill: var(--bx-band); outline: none; }
+
+/* counts per phase (form B) */
+.bx-tally { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin: 4px 0 14px; padding: 0; list-style: none; }
+/* four counts go in one row where they fit, otherwise two by two, never three and one */
+.bx { container-type: inline-size; }
+.bx-tally:has(> li:nth-child(4):last-child) { grid-template-columns: repeat(2, 1fr); }
+@container (min-width: 680px) { .bx-tally:has(> li:nth-child(4):last-child) { grid-template-columns: repeat(4, 1fr); } }
+.bx-tally li { margin: 0; border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: var(--bg-2); }
+.bx-tally .k { display: block; color: var(--fg-3); font-size: 0.74rem; margin-bottom: 3px; }
+.bx-tally b { display: block; font-size: 1.5rem; font-weight: 600; line-height: 1.1; letter-spacing: -0.01em; }
+.bx-tally small { display: block; color: var(--fg-2); font-size: 0.78rem; margin-top: 3px; line-height: 1.35; }
+
+.bx-note { margin: 10px 0 0; font-size: 0.8rem; color: var(--fg-3); line-height: 1.5; max-width: 52em; }
+.bx details { margin-top: 8px; }
+.bx summary { cursor: pointer; font-size: 0.82rem; color: var(--fg-2); }
+.bx .bx-tbl { overflow-x: auto; }
+.bx table { border-collapse: collapse; width: 100%; font-size: 0.78rem; margin-top: 8px; font-variant-numeric: tabular-nums; }
+.bx th, .bx td { text-align: right; padding: 4px 6px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.bx th:first-child, .bx td:first-child { text-align: left; white-space: normal; }
+.bx th { color: var(--fg-3); font-weight: 500; }
+
+/* the hover readout */
+.bx-tip {
+  position: fixed; z-index: 60; pointer-events: none; min-width: 180px; max-width: 300px;
+  background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 8px;
+  padding: 8px 10px; font: 0.78rem/1.35 var(--font-sans); color: var(--fg-2);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.18);
+}
+.bx-tip[hidden] { display: none; }
+.bx-tt { color: var(--fg); font-weight: 600; margin-bottom: 4px; }
+.bx-tr { display: grid; grid-template-columns: 12px auto 1fr; gap: 6px; align-items: baseline; padding: 1px 0; }
+.bx-tk { height: 2px; align-self: center; border-radius: 1px; background: #7c7c84; }
+.bx-tk.is-scorch { background: #d6331a; }
+html[data-theme="dark"] .bx-tk.is-scorch { background: #ff4a24; }
+html[data-theme="dark"] .bx-tk.is-other { background: #8c8c8c; }
+.bx-tv { color: var(--fg); font-weight: 600; font-variant-numeric: tabular-nums; }
+
+.bx-more { margin: 0 0 4px; font-size: 0.9rem; }
+.bx-skips { margin: 2px 0 0; padding-left: 1.2em; font-size: 0.8rem; color: var(--fg-3); line-height: 1.5; }
+.bx-skips li { margin: 0; }
+/* two figures side by side where there is room (the landing page); a scatter figure spans the row */
+.bx-pair > .bx-wide { grid-column: 1 / -1; }
+.bx-chart .bx-ptitle { fill: var(--fg); font-weight: 600; font-size: 12.5px; }
+.bx svg .bx-dot { stroke: var(--bg); stroke-width: 1; }
+.bx svg .bx-dot-on { stroke: var(--fg); stroke-width: 2; }
+.bx svg .bx-panel:focus-visible { outline: none; stroke: var(--fg-3); stroke-width: 1; }
+.bx-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 480px), 1fr)); gap: 12px 48px; align-items: start; }
+@media (max-width: 640px) {
+  .bx-tally b { font-size: 1.3rem; }
+  /* the table: one block per cell, each time under its implementation's name */
+  .bx table, .bx tbody, .bx tr, .bx td, .bx tbody th { display: block; width: auto; }
+  .bx thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  .bx tr { padding: 8px 0; border-bottom: 1px solid var(--line); }
+  .bx td, .bx tbody th { border: 0; padding: 1px 0; text-align: left; white-space: normal; }
+  .bx tbody th { font-weight: 600; color: var(--fg); padding-bottom: 3px; }
+  .bx td::before { content: attr(data-label) ": "; color: var(--fg-3); }
+}

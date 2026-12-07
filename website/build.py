@@ -530,6 +530,7 @@ class Renderer:
         self.ids = set()
         self.has_math = False
         self.has_mermaid = False
+        self.has_bench = False
         self.md = (
             MarkdownIt("commonmark", {"html": True, "typographer": False})
             .enable("table")
@@ -721,6 +722,7 @@ class Renderer:
         self.headings += r.headings
         self.has_math |= r.has_math
         self.has_mermaid |= r.has_mermaid
+        self.has_bench |= r.has_bench
         return out
 
     ADMON = {"note": "Note", "tip": "Tip", "warning": "Warning", "important": "Important", "caution": "Caution",
@@ -759,6 +761,13 @@ class Renderer:
             # and its ::after box covers the card (docs.css)
             return (f'<div class="card card-linked"><p class="card-title"><a class="card-link" '
                     f'href="{esc(self.card_href(opts))}">{title}</a></p>{self.sub(body)}</div>\n')
+        if name == "bench-results":
+            unknown = set(opts) - {"design", "workloads"}
+            if unknown:
+                raise SystemExit(f"{self.page}: {{bench-results}}: unsupported option(s) {sorted(unknown)}")
+            self.has_bench = True
+            workloads = opts.get("workloads", "").split() or [r["workload"] for r in bench_runs()]
+            return "".join(bench_figure(w, opts.get("design", "A"), self.page) for w in workloads)
         if name == "glossary":
             return self.glossary(body)
         if name == "contents":
@@ -1250,7 +1259,7 @@ def text_of(html_s: str) -> str:
     return re.sub(r"\s+", " ", html.unescape(s)).strip()
 
 
-def docs_page(path, title, body, toc, sections, flat, root, has_math, has_mermaid, crumbs):
+def docs_page(path, title, body, toc, sections, flat, root, has_math, has_mermaid, crumbs, has_bench=False):
     cur_section = next((cap for cap, ps in sections if path in ps), "")
     # two pages with one title ("Operations" in the guide and the API reference) are
     # told apart in the browser's tabs and history by their section
@@ -1285,6 +1294,9 @@ def docs_page(path, title, body, toc, sections, flat, root, has_math, has_mermai
         extra_js += f'<script src="{root}assets/vendor/katex/katex.min.js"></script>'
     if has_mermaid:
         extra_js += f'<script src="{root}assets/vendor/mermaid.min.js"></script>'
+    if has_bench:
+        extra_head += f'<link rel="stylesheet" href="{root}assets/css/bench.css">'
+        extra_js += f'<script src="{root}assets/js/bench-data.js"></script><script src="{root}assets/js/bench.js"></script>'
     src_path = "index.md" if path == "index" else f"{path}.md"
     edit = (f'<p class="edit"><a href="{REPO_URL}/blob/main/docs/source/{src_path}">View the source of this page on GitHub</a></p>'
             if path != "index" else "")
@@ -1346,7 +1358,7 @@ def build_docs():
         root = "../" * (path.count("/") + 1)
         crumbs = [section_of.get(path, "")] if section_of.get(path) else []
         page = docs_page(path, TITLES[path], body, [h for h in r.headings if h[0] in (2, 3)], sections, flat, root,
-                         r.has_math, r.has_mermaid, crumbs)
+                         r.has_math, r.has_mermaid, crumbs, r.has_bench)
         out = OUT / "docs" / f"{path}.html"
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(page)
@@ -1384,6 +1396,132 @@ def build_docs():
     return len(all_md), len(search)
 
 
+# ---------------------------------------------------------------------------
+# Benchmark figures: the text and table here, the chart drawn by src/js/bench.js
+# ---------------------------------------------------------------------------
+
+_BENCH: list = []
+# Past this many cells a figure with a row per cell is too long for the landing page;
+# bench/report.py summarizes groups past the same count by their distribution.
+BENCH_MANY = 24
+
+
+def bench_cells(run: dict) -> int:
+    return sum(len(g["cells"]) for g in run["groups"])
+
+
+def bench_runs() -> list:
+    """The runs in src/js/bench-data.js, which website/figures/benchmarks.py writes."""
+    if not _BENCH:
+        text = (SRC / "js" / "bench-data.js").read_text()
+        _BENCH.extend(json.loads(text[text.index("["):text.rindex("]") + 1]))
+    return _BENCH
+
+
+def _bfx(v: float) -> str:   # bench.js's fx
+    return (f"{v:.0f}" if v >= 100 else f"{v:.1f}" if v >= 10 else f"{v:.2f}") + "×"
+
+
+def _bft(s: float) -> str:   # bench.js's ft
+    if s < 1e-3:
+        return f"{s * 1e6:.0f} µs"
+    if s < 1:
+        ms = s * 1e3
+        return (f"{ms:.0f}" if ms >= 100 else f"{ms:.1f}" if ms >= 10 else f"{ms:.2f}") + " ms"
+    return f"{s:.2f} s"
+
+
+def bench_figure(workload: str, design: str, page: str, compact: bool = False, table: bool = True) -> str:
+    """One workload's figure: heading, what it shows, the counts (form B), the chart's
+    container, the machine and the method, and every number as a table. ``design`` is
+    A (every implementation in every cell) or B (Scorch against the fastest other).
+    A run whose form is ``scatter`` (one implementation against PyTorch on many inputs)
+    has one figure for both: a panel per group, each input a dot, with the counts.
+    ``compact`` leaves out the chart, and ``table=False`` the table; either links to
+    the docs page that has them."""
+    run = next((r for r in bench_runs() if r["workload"] == workload), None)
+    if run is None:
+        raise SystemExit(f"{page}: no benchmark results for {workload!r} in src/js/bench-data.js")
+    if design not in ("A", "B"):
+        raise SystemExit(f"{page}: benchmark figure design {design!r} is not A or B")
+    pct = f"±{100 * run['noise']:.1f}%"
+    scatter = run.get("form") == "scatter"
+    if scatter:
+        what = ("Each dot is one matrix, placed by its number of nonzeros (across) and Scorch's speedup "
+                "over PyTorch (up). Above 1×, Scorch is faster; below, slower; gray, within the machine's noise.")
+    elif design == "A":
+        what = f"Each marker is one implementation's speedup over {run['baseline']}; the right column compares Scorch, drop-in, with the fastest other implementation."
+    else:
+        what = (f"Scorch, drop-in, against the fastest other implementation in each case, {run['baseline']} included. "
+                "Right of 1×, Scorch is faster; left, slower; gray, within the machine's noise.")
+    if compact:
+        what = (f"Scorch, drop-in, against the fastest other implementation in each of {bench_cells(run)} cases, "
+                f"{run['baseline']} included.")
+    form = "S" if scatter else design
+    attrs = "" if compact else f' data-bench-design="{form}" data-bench-workload="{esc(workload)}"'
+    cls = "bx" + (" bx-compact" if compact else "") + (" bx-wide" if scatter and not compact else "")
+    out = [f'<figure class="{cls}"{attrs}>',
+           f'<h3 class="bx-title">{esc(run["title"])}</h3>', f'<p class="bx-sub">{esc(run["sub"])} {esc(what)}</p>']
+    if design == "B" or scatter:
+        items = []
+        for ph in run["tallies"]:
+            counts = {v: ph[v] for v in ("win", "loss", "tie")}
+            lead = max(("win", "loss", "tie"), key=lambda v: (counts[v], -("win", "loss", "tie").index(v)))
+
+            def rng(v):
+                lo, hi = ph[v + "_range"]
+                return f"by {_bfx(lo)}" if abs(hi - lo) < 1e-12 else f"by {_bfx(lo)} to {_bfx(hi)}"
+            parts = [{"win": f"faster, {rng('win')}" if counts["win"] else "",
+                      "loss": f"slower, {rng('loss')}" if counts["loss"] else "",
+                      "tie": f"within the {pct} noise of the fastest"}[lead]]
+            for v, word in (("win", "faster"), ("loss", "slower"), ("tie", f"within the {pct} noise")):
+                if v != lead and counts[v]:
+                    parts.append(f"{counts[v]} {word}")
+            items.append(f'<li><span class="k">{esc(ph["title"])}</span><b>{counts[lead]} of {ph["n"]}</b>'
+                         f'<small>{esc("; ".join(parts))}</small></li>')
+        out.append(f'<ul class="bx-tally">{"".join(items)}</ul>')
+    if not compact:
+        out.append('<div class="bx-chart"></div>')
+    if compact or not table:
+        what_more = "Every matrix, with both times" if scatter else "Every case, with every implementation"
+        out.append(f'<p class="bx-more"><a href="{rel(page, "performance/benchmarks", "results-with-the-current-version")}">'
+                   f'{what_more}</a></p>')
+    e = run["env"]
+    cpu = re.sub(r"\((R|TM)\)", "", e["cpu"]).strip()
+    out.append(f'<p class="bx-note">{esc(cpu)}, {e["threads"]} threads, PyTorch {esc(e["torch"].split("+")[0])}, '
+               f'Scorch at {esc(e["commit"])}, measured {esc(e["date"])}. Each speedup is the geometric mean of two passes\' '
+               f'median ratios. An A/A test, one Scorch implementation timed as two, puts 95% of cells within {pct}; '
+               f'a difference inside that band is not distinguishable from none.</p>')
+    if run.get("skipped"):
+        out.append('<p class="bx-note">Not timed:</p><ul class="bx-skips">' + "".join(
+            f'<li>{esc(k["group"])}: {k["n"]} {"case" if k["n"] == 1 else "cases"}; {esc(k["reason"])}</li>'
+            for k in run["skipped"]) + "</ul>")
+    if not table:
+        out.append("</figure>\n")
+        return "".join(out)
+    head_row = "".join(f"<th scope=\"col\">{esc(a['name'])}</th>" for a in run["arms"])
+    rows = []
+    for g in run["groups"]:
+        for c in g["cells"]:
+            tds = []
+            for a in run["arms"]:
+                v = c["arms"].get(a["id"])
+                td = f'<td data-label="{esc(a["name"])}">'
+                if not v:
+                    tds.append(f"{td}—</td>")
+                elif "median_s" in v:
+                    sp = f" ({_bfx(v['speedup'])})" if a["kind"] != "base" and "speedup" in v else ""
+                    tds.append(f"{td}{_bft(v['median_s'])}{sp}</td>")
+                else:
+                    tds.append(f"{td}{esc(v.get('status', '—'))}</td>")
+            label = f"{g['title']}: {c['name']}" + (f", {c['detail']}" if c["detail"] else "")
+            rows.append(f"<tr><th scope=\"row\">{esc(label)}</th>{''.join(tds)}</tr>")
+    out.append(f'<details><summary>The numbers as a table</summary><div class="bx-tbl"><table>'
+               f'<thead><tr><th scope="col">Cell</th>{head_row}</tr></thead><tbody>{"".join(rows)}</tbody>'
+               f"</table></div></details></figure>\n")
+    return "".join(out)
+
+
 def first_paragraph(path: str) -> str:
     """The first sentence of a docs page's first paragraph, as the reader sees it:
     rendered by the page's own Markdown renderer, so roles show their link text and
@@ -1418,6 +1556,14 @@ def build_landing():
     src = (SRC / "index.html").read_text()
     root = "./"
     src = src.replace("<!--HEAD-->", head(root, "")).replace("<!--NAV-->", nav(root, "")).replace("<!--FOOTER-->", footer(root)).replace("<!--SEARCH-->", SEARCH_DIALOG)
+    # <!--BENCH:B--> (or :A): the benchmark figures of every workload, side by side
+    # A workload with more cells than BENCH_MANY gets its counts, not a row per cell, and
+    # its table stays on the docs page; a scatter figure's size does not grow with its cells.
+    def landing_figure(r, design):
+        many = bench_cells(r) > BENCH_MANY
+        return bench_figure(r["workload"], design, "index", compact=many and r.get("form") != "scatter", table=not many)
+    src = re.sub(r"<!--BENCH:([AB])-->", lambda m: '<div class="bx-pair">' + "".join(
+        landing_figure(r, m.group(1)) for r in bench_runs()) + "</div>", src)
 
     def repl(m):
         lang = m.group(1)

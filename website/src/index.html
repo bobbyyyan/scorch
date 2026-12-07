@@ -5,6 +5,7 @@
 <title>Scorch: a sparse tensor compiler for PyTorch</title>
 <meta name="description" content="Scorch is a sparse tensor compiler for PyTorch. We’re building it to speed up any PyTorch workload that can take advantage of sparsity. Try it by changing one import: import scorch as torch.">
 <link rel="stylesheet" href="assets/css/landing.css">
+<link rel="stylesheet" href="assets/css/bench.css">
 </head>
 <body class="landing">
 <!--NAV-->
@@ -263,6 +264,19 @@ loss.backward()                           # X.grad = 2 Aᵀ(A X), computed with 
   </div>
 </section>
 
+<section class="sec" id="benchmarks" aria-labelledby="bench-title">
+  <div class="wrap">
+    <div class="sec-head">
+      <h2 class="display" id="bench-title">Measured with the current version</h2>
+      <div>
+        <p>Scorch, used through <code>import scorch as torch</code>, against the fastest other implementation of each model and kernel: PyTorch’s own, <code>F.embedding_bag</code>, FlexAttention or PyG. Scorch is faster on every graph, in most pruned-autoencoder cases, and in SpMM on every matrix but one, where it is within the noise. It is slower in the sparse autoencoder’s decode, in sparse attention, in SDDMM, and in SpMV on matrices with fewer than a million nonzeros.</p>
+        <p><a href="docs/performance/benchmarks.html#results-with-the-current-version">Every implementation in every case</a>, and how the benchmarks measure.</p>
+      </div>
+    </div>
+    <!--BENCH:B-->
+  </div>
+</section>
+
 <section class="sec" id="performance" aria-labelledby="perf-title">
   <div class="wrap">
     <div class="sec-head">
@@ -351,5 +365,7 @@ loss.backward()                           # X.grad = 2 Aᵀ(A X), computed with 
 <script src="assets/js/coverage.js"></script>
 <script src="assets/js/compare-data.js"></script>
 <script src="assets/js/compare.js"></script>
+<script src="assets/js/bench-data.js"></script>
+<script src="assets/js/bench.js"></script>
 </body>
 </html>

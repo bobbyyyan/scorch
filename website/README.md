@@ -53,6 +53,8 @@ npx wrangler deploy
 | `src/js/` | `site.js` (theme, search, copy buttons), `hero.js` (the Cora figure, WebGL2 with a 2D canvas fallback), `formats.js` (format explorer and loop-nest step-through), `docs.js` (math, diagrams, page contents). |
 | `src/js/cora-data.js`, `src/js/kernels.js` | Data for the landing page figures, written by the scripts in `figures/`. |
 | `figures/cora.py` | Writes the Cora adjacency matrix in reverse Cuthill-McKee order. |
+| `figures/benchmarks.py` | Writes `src/js/bench-data.js` from runs of `bench/workloads/*.py` and `bench/kernels/kernels.py`: the speedups `bench/report.py` computes, each cell's comparison with the fastest other implementation, and the machine, without host names or paths. Run it after a new benchmark run: `python website/figures/benchmarks.py <run dir> [<run dir> ...]`. |
+| `src/js/bench.js`, `src/css/bench.css` | The benchmark figures: the landing page's (`<!--BENCH:B-->`, Scorch against the fastest other implementation) and the `bench-results` directive's in the docs. The build writes their text and tables; the script draws the charts. |
 | `figures/kernels.py` | Writes the SpMV loop nests Scorch generates for the example matrix in CSR, DCSR and COO. Run it after a change to code generation: `PYTHONPATH=src python website/figures/kernels.py`. |
 | `src/fonts/` | Instrument Sans and JetBrains Mono, both under the SIL Open Font License (license files alongside). |
 
