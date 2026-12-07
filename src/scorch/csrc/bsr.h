@@ -17,11 +17,12 @@
 // y = A @ x the same way with one column; for the common block shapes the whole block is
 // a compile-time loop nest, which the compiler vectorizes.
 //
-// Threads take contiguous ranges of block rows that hold about the same work: each stored
-// block counts bc units and each block row one more for its stores (block_row_bounds).
+// Threads own contiguous ranges of block rows that hold about the same work (each stored
+// block counts bc units and each block row one more for its stores) and take block rows from
+// the back of another's range once theirs is done (over_segments).
 //
-// This file includes no torch header: callers pass raw pointers, extents and the number of
-// threads (blocked_ops.cpp computes it with scorch_nthreads, as the CSR kernels do).
+// Callers pass raw pointers, extents and the number of threads (blocked_ops.cpp computes it
+// with scorch_nthreads, as the CSR kernels do); nothing here takes a tensor.
 #ifndef SCORCH_BSR_H
 #define SCORCH_BSR_H
 
@@ -30,8 +31,11 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <type_traits>
 #include <vector>
+
+#include "work_stealing.h"  // scorch_spmm_chunk, scorch_ht_claim, scorch_spmm_gen_cursor
 
 #define SCORCH_BSR_RESTRICT __restrict__
 
@@ -80,6 +84,119 @@ inline void block_row_bounds(const I* crow, long block_rows, long bc, int parts,
     }
     bounds[t] = lo;
   }
+}
+
+// Runs a loop over the segments [0, nseg) of a block matrix (its block rows, or a BSC matrix's
+// block columns) on nthreads workers.
+//
+// Each worker owns a contiguous range of segments of about equal weight, as block_row_bounds
+// weighs them (`unit` per block and one per segment), and claims segments from its front; a
+// worker whose range is finished claims from the back of another's (scorch_ht_claim,
+// work_stealing.h). A claim is scorch_spmm_chunk's width for the loop's work, work_per_block
+// per block. This is the CSR SpMM's row partition (spmm_csr_v2_core's default, partition mode
+// 3), with the same per-worker cursors: an owner keeps its segments from call to call, so its
+// part of the operands stays in its caches, and a core that finishes early takes over the
+// last segments of a slower one, where a fixed split waits for them. On a host whose cores run
+// at two speeds (an Intel Core i9-14900K's 8 performance and 16 efficiency cores) the fixed
+// split made the products at 16 threads slower than at 8 on most cells.
+//
+// Every segment is computed whole by one claim, so a result does not depend on which worker
+// computed what. per_worker(claim) runs once on each worker; claim(s0, s1) sets the next range
+// and returns false when none is left. A matrix with more segments than the cursors' 32-bit
+// positions hold takes block_row_bounds' fixed split.
+template <typename I, typename PerWorker>
+static void over_segments(const I* comp, long nseg, long unit, long work_per_block, int nthreads,
+                          PerWorker per_worker) {
+  if (nthreads <= 1 || nseg <= 1) {
+    bool left = true;
+    per_worker([&](long& s0, long& s1) {
+      if (!left) return false;
+      left = false;
+      s0 = 0;
+      s1 = nseg;
+      return true;
+    });
+    return;
+  }
+  const int nsplit = nthreads;
+  const bool fixed = nseg > (long)std::numeric_limits<int>::max();
+  std::vector<long> bounds;
+  scorch_spmm_gen_cursor* cursors = nullptr;
+  uint64_t call = 0;
+  int chunk = 1;
+  const long base = (long)comp[0];
+  const long blocks = (long)comp[nseg] - base;
+  if (fixed) {
+    block_row_bounds(comp, nseg, unit, nsplit, bounds);
+  } else {
+    cursors = scorch_spmm_cursors_for_call(nsplit, &call);
+    chunk = scorch_spmm_chunk(nseg, blocks > 0 ? blocks : 1, work_per_block, nsplit);
+  }
+  // Range w is [split_at(w), split_at(w + 1)), block_row_bounds' boundary w.
+  const long total = blocks * unit + nseg;
+  auto split_at = [&](int w) -> int {
+    if (w <= 0) return 0;
+    if (w >= nsplit) return (int)nseg;
+    const long target = total / nsplit * w + (total % nsplit) * w / nsplit;
+    long lo = 0, hi = nseg;  // the first segment whose weight before it reaches target
+    while (lo < hi) {
+      const long mid = lo + (hi - lo) / 2;
+      if (((long)comp[mid] - base) * unit + mid < target)
+        lo = mid + 1;
+      else
+        hi = mid;
+    }
+    return (int)lo;
+  };
+#pragma omp parallel num_threads(nsplit)
+  {
+    const int me = omp_get_thread_num();
+    const int team = omp_get_num_threads();
+    int own = me;     // the next of this worker's ranges: me, me + team, ...
+    int victim = 1;   // the next range to steal from, at offset victim from me
+    per_worker([&](long& s0, long& s1) {
+      if (fixed) {
+        for (; own < nsplit; own += team) {
+          if (bounds[own] < bounds[own + 1]) {
+            s0 = bounds[own];
+            s1 = bounds[own + 1];
+            own += team;
+            return true;
+          }
+        }
+        return false;
+      }
+      int b = 0, e = 0;
+      for (; own < nsplit; own += team) {
+        if (scorch_spmm_gen_ready(cursors[own], call, own, split_at, true) &&
+            scorch_ht_claim(cursors[own].ht, chunk, true, &b, &e)) {
+          s0 = b;
+          s1 = e;
+          return true;
+        }
+      }
+      for (; victim < nsplit; ++victim) {
+        const int w = (me + victim) % nsplit;
+        if (scorch_spmm_gen_ready(cursors[w], call, w, split_at, false) &&
+            scorch_ht_claim(cursors[w].ht, chunk, false, &b, &e)) {
+          s0 = b;
+          s1 = e;
+          return true;
+        }
+      }
+      return false;
+    });
+  }
+}
+
+// over_segments with body(s0, s1) for each claim.
+template <typename I, typename Body>
+static void over_claims(const I* comp, long nseg, long unit, long work_per_block, int nthreads,
+                        Body body) {
+  over_segments(comp, nseg, unit, work_per_block, nthreads, [&](auto claim) {
+    long s0 = 0, s1 = 0;
+    while (claim(s0, s1)) body(s0, s1);
+  });
 }
 
 // The block at stored position p: its own position, or its position in storage when the
@@ -209,20 +326,12 @@ static void matvec_rows(const I* crow, const I* col, const I* perm, const T* val
   }
 }
 
-// Runs body(i0, i1) over the block-row ranges of `parts` threads.
+// Runs body(i0, i1) over ranges of block rows on nthreads workers (over_segments), for a
+// product doing work_per_block multiply-adds per block.
 template <typename I, typename Body>
-static void over_block_rows(const I* crow, long block_rows, long bc, int nthreads, Body body) {
-  if (nthreads <= 1 || block_rows <= 1) {
-    body(0L, block_rows);
-    return;
-  }
-  std::vector<long> bounds;
-  block_row_bounds(crow, block_rows, bc, nthreads, bounds);
-#pragma omp parallel num_threads(nthreads)
-  {
-    const int t = omp_get_thread_num();
-    if (t < nthreads && bounds[t] < bounds[t + 1]) body(bounds[t], bounds[t + 1]);
-  }
+static void over_block_rows(const I* crow, long block_rows, long bc, long work_per_block,
+                            int nthreads, Body body) {
+  over_claims(crow, block_rows, bc, work_per_block, nthreads, body);
 }
 
 // Picks the compile-time block width (0: run time) and row group for matmul_rows.
@@ -233,7 +342,8 @@ static void matmul_dispatch(const I* crow, const I* col, const I* perm, const T*
   auto run = [&](auto mr, auto bcc) {
     constexpr int MR = decltype(mr)::value;
     constexpr int BCC = decltype(bcc)::value;
-    over_block_rows(crow, block_rows, bc, nthreads, [&](long i0, long i1) {
+    over_block_rows(crow, block_rows, bc, (long)br * bc * (k < 16 ? 16 : k), nthreads,
+                    [&](long i0, long i1) {
       matmul_rows<T, I, MR, BCC, ColumnInner, Permuted, TransposedC>(
           crow, col, perm, values, br, bc, B, ldb, k, C, ldc, i0, i1);
     });
@@ -265,7 +375,7 @@ static void matvec_dispatch(const I* crow, const I* col, const I* perm, const T*
   auto run = [&](auto brc, auto bcc) {
     constexpr int BRC = decltype(brc)::value;
     constexpr int BCC = decltype(bcc)::value;
-    over_block_rows(crow, block_rows, bc, nthreads, [&](long i0, long i1) {
+    over_block_rows(crow, block_rows, bc, (long)br * bc, nthreads, [&](long i0, long i1) {
       matvec_rows<T, I, BRC, BCC, ColumnInner, Permuted>(crow, col, perm, values, br, bc, x, y,
                                                          i0, i1);
     });
@@ -871,18 +981,15 @@ static void block_sum_fill_sized(const I* ca, const I* ia, const T* va, const I*
                                    zero.data(), 0, nseg, bits, words_cap);
     return;
   }
-  // Ranges of segments with about equal numbers of the sum's blocks.
-  std::vector<long> bounds;
-  block_row_bounds(cc, nseg, 1L, nthreads, bounds);
-#pragma omp parallel num_threads(nthreads)
-  {
-    const int t = omp_get_thread_num();
-    if (bounds[t] < bounds[t + 1]) {
-      SegmentBits bits(words_cap);
+  // Ranges of segments with about equal numbers of the sum's blocks; a block's work is its
+  // values and about 16 for finding it (the team rule's count, blocked_ops.cpp).
+  over_segments(cc, nseg, 1L, bv + 16, nthreads, [&](auto claim) {
+    SegmentBits bits(words_cap);
+    long s0 = 0, s1 = 0;
+    while (claim(s0, s1))
       block_sum_fill_range<T, I, BV>(ca, ia, va, cb, ib, vb, bv, alpha, beta, cc, ic, vc,
-                                     zero.data(), bounds[t], bounds[t + 1], bits, words_cap);
-    }
-  }
+                                     zero.data(), s0, s1, bits, words_cap);
+  });
 }
 
 template <typename T, typename I>
@@ -1305,17 +1412,7 @@ void block_sddmm(const I* comp, const I* idx, long nseg, bool by_columns, int br
     else
       with_edge(std::false_type{}, s0, s1);
   };
-  if (nthreads <= 1 || nseg <= 1) {
-    run(0, nseg);
-    return;
-  }
-  std::vector<long> bounds;
-  block_row_bounds(comp, nseg, (long)br * bc * k, nthreads, bounds);
-#pragma omp parallel num_threads(nthreads)
-  {
-    const int t = omp_get_thread_num();
-    if (bounds[t] < bounds[t + 1]) run(bounds[t], bounds[t + 1]);
-  }
+  over_claims(comp, nseg, (long)br * bc * k, (long)br * bc * k, nthreads, run);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1465,21 +1562,11 @@ void block_product_fill(const I* ca, const I* ia, const T* va, const I* cb, cons
       default: run(std::integral_constant<int, 0>{}, s0, s1, bits); return;
     }
   };
-  if (nthreads <= 1) {
+  over_segments(ca, nseg, 1L, bv + 16, nthreads, [&](auto claim) {
     SegmentBits bits(words_cap);
-    sized(0, nseg, bits);
-    return;
-  }
-  std::vector<long> bounds;
-  block_row_bounds(ca, nseg, 1L, nthreads, bounds);
-#pragma omp parallel num_threads(nthreads)
-  {
-    const int t = omp_get_thread_num();
-    if (bounds[t] < bounds[t + 1]) {
-      SegmentBits bits(words_cap);
-      sized(bounds[t], bounds[t + 1], bits);
-    }
-  }
+    long s0 = 0, s1 = 0;
+    while (claim(s0, s1)) sized(s0, s1, bits);
+  });
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1536,17 +1623,7 @@ void block_sample_product(const I* comp, const I* idx, long nseg, bool by_column
       sample_segments<T, I, false>(comp, idx, s0, s1, by_columns, br, bc, values, D, sr, sc,
                                    out);
   };
-  if (nthreads <= 1 || nseg <= 1) {
-    run(0, nseg);
-    return;
-  }
-  std::vector<long> bounds;
-  block_row_bounds(comp, nseg, (long)br * bc, nthreads, bounds);
-#pragma omp parallel num_threads(nthreads)
-  {
-    const int t = omp_get_thread_num();
-    if (bounds[t] < bounds[t + 1]) run(bounds[t], bounds[t + 1]);
-  }
+  over_claims(comp, nseg, (long)br * bc, (long)br * bc, nthreads, run);
 }
 
 // ---------------------------------------------------------------------------------------

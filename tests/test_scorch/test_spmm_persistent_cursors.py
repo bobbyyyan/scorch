@@ -1,6 +1,6 @@
 """Partition mode 3's cursors persist across calls, one array per launching thread, and each
-worker writes its own range into them (scorch_spmm_gen_cursor in spmm.h). What can go wrong
-with that is specific, so the tests aim at it:
+worker writes its own range into them (scorch_spmm_gen_cursor in work_stealing.h). What can go
+wrong with that is specific, so the tests aim at it:
 
   * a cursor left by an EARLIER call must never be taken as this call's. The dangerous case is a
     call with more workers followed by calls with fewer and then more again: entries the narrow
