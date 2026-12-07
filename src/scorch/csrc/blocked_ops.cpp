@@ -232,6 +232,11 @@ py::tuple block_order(torch::Tensor compressed, torch::Tensor indices, int64_t o
   return result;
 }
 
+// Defined with the bindings below; the capsule's sddmm calls it.
+torch::Tensor block_sddmm(torch::Tensor compressed, torch::Tensor indices, int64_t count,
+                          int64_t br, int64_t bc, bool column_inner, bool by_columns,
+                          torch::Tensor X, torch::Tensor Y, int64_t thread_ceiling);
+
 namespace {
 
 // The order a binding was given: null for none, else its three arrays.
@@ -355,8 +360,15 @@ at::Tensor products_entry(bool dense_left, const at::Tensor& dense, const at::Te
                  dense, thread_ceiling, 0, order);
 }
 
+at::Tensor sddmm_entry(const at::Tensor& compressed, const at::Tensor& indices, int64_t count,
+                       int64_t br, int64_t bc, bool column_inner, bool by_columns,
+                       const at::Tensor& x, const at::Tensor& y, int64_t thread_ceiling) {
+  return block_sddmm(compressed, indices, count, br, bc, column_inner, by_columns, x, y,
+                     thread_ceiling);
+}
+
 const scorch_blocked_abi::BlockedProducts kProducts{scorch_blocked_abi::kVersion,
-                                                    &products_entry};
+                                                    &products_entry, &sddmm_entry};
 
 }  // namespace
 

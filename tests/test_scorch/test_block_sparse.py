@@ -2452,6 +2452,12 @@ def _grad_served():
     return _native.load().planned_matmul_blocked_grad_served()
 
 
+def _backward_served():
+    from scorch._core import _native
+
+    return _native.load().planned_matmul_blocked_backward_served()
+
+
 # Blocked STensors made both ways: converted by scorch (to_sparse) and from a torch BSR or
 # BSC tensor (from_torch).
 RECORDED_FORMS = ["bsr", "bsc", "bsr column-major", "from torch bsr", "from torch bsc"]
@@ -2501,9 +2507,10 @@ def _gradients(operand, x):
 class TestBlockedProductsRecordedInC:
     """A blocked STensor's product that autograd must record is made and recorded by
     scorch.matmul's C entry point (planned_matmul.h, BlockedMatmulGrad): the forward is
-    the kernel call the Python Functions make, and the backward is their code
-    (autograd.blocked_mm_backward), so the product and every gradient are those of the
-    Python function bit for bit."""
+    the kernel call the Python Functions make, and the backward their kernel calls, made
+    in C when no graph of the backward is built and by their code
+    (autograd.blocked_mm_backward) when one is, so the product and every gradient are
+    those of the Python function bit for bit."""
 
     @pytest.mark.parametrize("wants", ["values", "dense", "both"])
     @pytest.mark.parametrize("width", [None, 1, 5], ids=["vector", "k1", "k5"])
@@ -2515,10 +2522,14 @@ class TestBlockedProductsRecordedInC:
         dense, ((c_operand, c_x), (p_operand, p_x)) = _recorded_setup(
             form, block, dtype, side, width, wants, seed=100
         )
-        # The first product fills the operand's kept order, as it does for the Python
-        # function; the C entry point makes every product after it.
-        with torch.no_grad():
-            _side_product(side, c_operand, c_x, scorch.matmul)
+        # A first product and backward fill the operand's kept order (each gathering
+        # product's), as they do for the Python function; the C entry point makes every
+        # product and backward after them.
+        warm = _side_product(side, c_operand, c_x, scorch.matmul)
+        warm.backward(torch.ones_like(warm))
+        if wants in ("values", "both"):
+            c_operand.grad = None
+        c_x.grad = None
         before = _grad_served()
         made = _side_product(side, c_operand, c_x, scorch.matmul)
         assert _grad_served() - before == 1
@@ -2535,8 +2546,11 @@ class TestBlockedProductsRecordedInC:
         upstream = torch.randn(
             made.shape, generator=torch.Generator().manual_seed(7), dtype=dtype
         )
+        backwards = _backward_served()
         made.backward(upstream)
+        assert _backward_served() - backwards == 1
         python.backward(upstream)
+        assert _backward_served() - backwards == 1
         made_grads = _gradients(c_operand, c_x)
         python_grads = _gradients(p_operand, p_x)
         for got, expected in zip(made_grads, python_grads):
@@ -2651,3 +2665,25 @@ class TestBlockedProductsRecordedInC:
             assert _grad_served() == before
         finally:
             ops._PLAN_ENABLED[0] = saved
+
+    @pytest.mark.parametrize("form", ["bsr", "bsc"])
+    def test_a_backward_without_its_kept_order_is_the_python_functions(self, form):
+        # A @ X for a BSR A gathers in its backward (A^T @ G reads A by columns), and
+        # nothing has kept that order yet; for a BSC A, X @ A does the same.
+        side = "A @ x" if form == "bsr" else "x @ A"
+        _, ((operand, x), _) = _recorded_setup(
+            form, (2, 2), torch.float64, side, 3, "both", seed=125
+        )
+        grads = []
+        for _ in range(2):
+            operand.grad = None
+            x.grad = None
+            backwards = _backward_served()
+            out = _side_product(side, operand, x, scorch.matmul)
+            out.backward(torch.ones_like(out))
+            grads.append((_backward_served() - backwards, _gradients(operand, x)))
+        # The first backward is the Python function's, which keeps the order; the second
+        # is made in C, with the same gradients.
+        assert [served for served, _ in grads] == [0, 1]
+        for got, expected in zip(grads[1][1], grads[0][1]):
+            assert torch.equal(got, expected)

@@ -1611,6 +1611,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("fn"), py::arg("values_attr") = py::none());
     m.def("planned_matmul_blocked_grad_served",
           [] { return scorch_native::planned_matmul_state().blocked_grad_served; });
+    m.def("planned_matmul_blocked_backward_served", [] {
+      return scorch_native::planned_matmul_state().blocked_backward_served.load(
+          std::memory_order_relaxed);
+    });
     m.def("set_planned_matmul_blocked_record",
           [](py::object record) {
             if (!record.is_none() && !PyList_CheckExact(record.ptr()))
