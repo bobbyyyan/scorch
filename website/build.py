@@ -865,10 +865,13 @@ class Renderer:
         for m in obj.get("members", []):
             mid = f"{name}.{m['name']}"
             msig = format_sig(m.get("signature", ""), len(m["name"])) if m["kind"] in ("method", "staticmethod", "classmethod") else ""
+            if m["kind"] == "attribute" and m.get("signature"):
+                msig = f'<span class="api-ann">{esc(m["signature"])}</span>'  # its annotation: ": str"
+            mdoc = render_docstring(m.get("doc", ""), self.page) if m.get("doc") else ""
             label = {"property": "property", "attribute": "attribute", "staticmethod": "static method", "classmethod": "class method"}.get(m["kind"], "method")
             mem += (f'<section class="api-member" id="{esc(mid)}"><div class="api-sig api-sig-member"><span class="api-kind">{label}</span>'
                     f'<code><span class="api-name">{esc(m["name"])}</span>{msig}</code><a class="anchor" href="#{esc(mid)}" aria-label="Link to {esc(m["name"])}">#</a></div>'
-                    f'<div class="api-doc">{render_docstring(m.get("doc", ""), self.page)}</div></section>')
+                    + (f'<div class="api-doc">{mdoc}</div>' if mdoc else "") + '</section>')
         return (f'<section class="api-obj" id="{esc(name)}"><div class="api-sig"><span class="api-kind">{"class" if kind == "class" else "function"}</span>'
                 f'<code><span class="api-mod">{esc(mod)}.</span><span class="api-name">{esc(short)}</span>{sig}</code>'
                 f'<a class="anchor" href="#{esc(name)}" aria-label="Link to {esc(short)}">#</a></div>{bases}'

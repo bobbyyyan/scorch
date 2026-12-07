@@ -10,11 +10,13 @@ extension (``format.py`` builds its value types with it), so build scorch first:
 """
 from __future__ import annotations
 
+import ast
 import enum
 import importlib
 import inspect
 import re
 import sys
+import textwrap
 from pathlib import Path
 
 DIRECTIVE = re.compile(r"^\.\.\s+(autofunction|autoclass|automethod|autodata)::\s+(\S+)")
@@ -57,6 +59,44 @@ def _doc(obj) -> str:
     return inspect.getdoc(obj) or ""
 
 
+def _attributes(cls) -> dict[str, tuple[str, str]]:
+    """``{name: (annotation, doc)}`` for the attributes assigned in the body of class
+    ``cls`` or to ``self`` in its ``__init__``. Their docs are ``#:`` comments on the
+    lines just above them, the form autodoc reads (a NamedTuple's fields, say, have no
+    docstrings); the annotation is as written in the source."""
+    try:
+        src = textwrap.dedent(inspect.getsource(cls))
+    except (OSError, TypeError):
+        return {}
+    lines = src.splitlines()
+    body = ast.parse(src).body[0]
+    # the class body's assignments, then __init__'s assignments to self.<name>
+    nodes = list(getattr(body, "body", []))
+    init = next((n for n in nodes if isinstance(n, ast.FunctionDef) and n.name == "__init__"), None)
+    selfs = [n for n in (ast.walk(init) if init else ()) if isinstance(n, (ast.AnnAssign, ast.Assign))]
+    out = {}
+    for node in nodes + selfs:
+        if not isinstance(node, (ast.AnnAssign, ast.Assign)):
+            continue
+        target = node.target if isinstance(node, ast.AnnAssign) else (node.targets[0] if len(node.targets) == 1 else None)
+        in_init = node in selfs
+        if in_init and isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == "self":
+            name = target.attr
+        elif not in_init and isinstance(target, ast.Name):
+            name = target.id
+        else:
+            continue
+        ann = ast.unparse(node.annotation) if isinstance(node, ast.AnnAssign) else ""
+        if in_init and name in out:
+            continue
+        doc, k = [], node.lineno - 2
+        while k >= 0 and lines[k].strip().startswith("#:"):
+            doc.insert(0, lines[k].strip()[2:].strip())
+            k -= 1
+        out[name] = (ann, "\n".join(doc))
+    return out
+
+
 def _member(cls, name: str):
     raw = inspect.getattr_static(cls, name, None)
     if raw is None:
@@ -70,7 +110,9 @@ def _member(cls, name: str):
         return {"name": name, "kind": "method", "signature": re.sub(r"^\(self,?\s*", "(", _sig(raw)), "doc": _doc(raw)}
     if isinstance(cls, type) and issubclass(cls, enum.Enum) and name in cls.__members__:
         return {"name": name, "kind": "attribute", "signature": "", "doc": f"= {cls[name].value!r}"}
-    return {"name": name, "kind": "attribute", "signature": "", "doc": _doc(raw) if callable(raw) else ""}
+    ann, doc = _attributes(cls).get(name, ("", ""))
+    return {"name": name, "kind": "attribute", "signature": f": {ann}" if ann else "",
+            "doc": doc or (_doc(raw) if callable(raw) else "")}
 
 
 def _directives(text: str):
