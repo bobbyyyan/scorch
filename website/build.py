@@ -1039,7 +1039,9 @@ def rst_blocks(lines, page: str) -> str:
         text = " ".join(p.strip() for p in para)
         literal = text.endswith("::")
         if literal:
-            text = text[:-1] if not text.endswith(" ::") else text[:-3]
+            # reST: "text::" ends "text:", "text ::" ends "text", and "::" alone is dropped
+            before = text[:-2]
+            text = before.rstrip() if not before or before[-1].isspace() else before + ":"
         if text.strip():
             out.append(f"<p>{rst_inline(text, page)}</p>")
         if literal:
