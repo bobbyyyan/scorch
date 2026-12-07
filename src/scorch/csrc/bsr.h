@@ -326,6 +326,148 @@ static void matvec_rows(const I* crow, const I* col, const I* perm, const T* val
   }
 }
 
+// y = A @ x for row-major blocks of a shape known at compile time, in vector registers.
+//
+// matvec_rows computes each row of a block as a dot product with x's slice, and so reduces
+// across a vector's lanes once per row of every block. Here a block row's partial sums stay
+// in vectors across all of its blocks and are reduced once, at its end. A block's values are
+// contiguous, so its vectors are read in storage order:
+// - when a vector holds whole rows (bc divides its lanes, G = lanes / bc rows each), vector a
+//   of every block adds into accumulator a, multiplied by x's slice repeated G times;
+// - when a row holds whole vectors (lanes divide bc), each row keeps one accumulator, which
+//   takes the products of the row's vectors with the matching vectors of x's slice.
+// A block row with few accumulators and at least 2U blocks keeps U sets of them, used by
+// successive blocks in turn, so that the multiply-adds of several blocks are in flight at once.
+// The vectors are as wide as the target's registers, or narrower for a block smaller than one.
+// matvec_rows takes the other shapes: one that no width divides evenly (3 x 3 blocks), blocks
+// smaller than 16 bytes, rows of more than four vectors, whose dot products spread the
+// reduction across enough multiply-adds (on an Apple M5, 32 x 32 float32 and 16 x 16 float64
+// blocks ran 6 to 34% slower here), and blocks needing more than two passes over a block row
+// (32 x 32 float32 blocks on AVX2: up to 21% slower at one block a row, where the per-row
+// reductions save nothing and each pass costs its setup).
+
+// Accumulators a pass over a block row keeps: half the vector registers.
+#if defined(__aarch64__) || defined(__AVX512F__)
+constexpr int kMatvecAccumulators = 16;
+#else
+constexpr int kMatvecAccumulators = 8;
+#endif
+
+// The vector width in bytes matvec_rows_vector uses for br x bc blocks of T: the widest of the
+// target's width, half of it and a quarter of it, down to 16 bytes, that a block holds a whole
+// number of and that either divides a row or is divided by it, a row holding at most four
+// vectors and a block row taking at most two passes; 0 for none.
+template <typename T, int BR, int BC>
+constexpr int matvec_vector_bytes() {
+  if (BR <= 0 || BC <= 0) return 0;
+  const int block = BR * BC * (int)sizeof(T);
+  for (int bytes = kVectorBytes; bytes >= 16; bytes /= 2) {
+    const int count = bytes / (int)sizeof(T);
+    if (block % bytes != 0) continue;
+    const int accumulators = count % BC == 0 ? BR * BC / count : BR;
+    if ((count % BC == 0 || (BC % count == 0 && BC / count <= 4)) &&
+        accumulators <= 2 * kMatvecAccumulators)
+      return bytes;
+  }
+  return 0;
+}
+
+// x's slice of bc values repeated across a vector of VB bytes (bc dividing its lanes). A slice
+// of 4 or 8 bytes is read as one integer and broadcast, which GCC compiles to one load and one
+// broadcast; set lane by lane it inserted each value in turn.
+template <typename T, int BC, int VB>
+static inline auto repeated_slice(const T* xs) {
+  typedef T vec __attribute__((vector_size(VB)));
+  constexpr int L = VB / (int)sizeof(T);
+  constexpr int W = BC * (int)sizeof(T);
+  vec out;
+  if constexpr (W == L * (int)sizeof(T)) {
+    std::memcpy(&out, xs, VB);
+  } else if constexpr (W == 8 || W == 4) {
+    typedef std::conditional_t<W == 8, std::uint64_t, std::uint32_t> word;
+    typedef word words __attribute__((vector_size(VB)));
+    word bits;
+    std::memcpy(&bits, xs, W);
+    const words spread = words{} + bits;
+    std::memcpy(&out, &spread, VB);
+  } else {
+    for (int j = 0; j < L; ++j) out[j] = xs[j % BC];
+  }
+  return out;
+}
+
+template <typename T, typename I, int BR, int BC, bool Permuted>
+static void matvec_rows_vector(const I* crow, const I* col, const I* perm, const T* values,
+                               const T* SCORCH_BSR_RESTRICT x, T* SCORCH_BSR_RESTRICT y, long i0,
+                               long i1) {
+  constexpr int VB = matvec_vector_bytes<T, BR, BC>();
+  static_assert(VB > 0, "matvec_rows_vector: no vector width divides this block shape");
+  typedef T vec __attribute__((vector_size(VB)));
+  constexpr int L = VB / (int)sizeof(T);
+  constexpr bool kWholeRows = L % BC == 0;
+  constexpr int G = kWholeRows ? L / BC : 1;      // rows a vector holds
+  constexpr int S = kWholeRows ? 1 : BC / L;      // vectors a row holds
+  constexpr int NA = kWholeRows ? BR / G : BR;    // accumulators: vectors a block holds, or rows
+  constexpr int PASS = NA < kMatvecAccumulators ? NA : kMatvecAccumulators;
+  static_assert(NA % PASS == 0, "matvec_rows_vector: passes must cover the block");
+  constexpr int U = PASS >= kMatvecAccumulators / 2 ? 1 : kMatvecAccumulators / 2 / PASS;
+  constexpr long BV = (long)BR * BC;
+  auto load = [](const T* at) {
+    vec v;
+    std::memcpy(&v, at, VB);
+    return v;
+  };
+  for (long i = i0; i < i1; ++i) {
+    const long p0 = (long)crow[i], p1 = (long)crow[i + 1];
+    T* out = y + i * BR;
+    if (p0 == p1) {  // no blocks: nothing to reduce
+      for (int r = 0; r < BR; ++r) out[r] = T(0);
+      continue;
+    }
+    for (int a0 = 0; a0 < NA; a0 += PASS) {
+      vec acc[PASS];
+      for (int a = 0; a < PASS; ++a) acc[a] = vec{};
+      auto add_block = [&](vec* sums, long p) {
+        const T* block = values + stored_block<Permuted>(perm, p) * BV;
+        const T* xs = x + (long)col[p] * BC;
+        if constexpr (kWholeRows) {
+          const vec xp = repeated_slice<T, BC, VB>(xs);
+          for (int a = 0; a < PASS; ++a) sums[a] += load(block + (long)(a0 + a) * L) * xp;
+        } else {
+          vec xv[S];
+          for (int t = 0; t < S; ++t) xv[t] = load(xs + t * L);
+          for (int a = 0; a < PASS; ++a) {
+            const T* row = block + (long)(a0 + a) * BC;
+            for (int t = 0; t < S; ++t) sums[a] += load(row + t * L) * xv[t];
+          }
+        }
+      };
+      long p = p0;
+      if constexpr (U > 1) {
+        if (p1 - p0 >= 2 * U) {
+          vec more[U - 1][PASS];
+          for (int u = 0; u < U - 1; ++u)
+            for (int a = 0; a < PASS; ++a) more[u][a] = vec{};
+          for (; p + U <= p1; p += U) {
+            add_block(acc, p);
+            for (int u = 1; u < U; ++u) add_block(more[u - 1], p + u);
+          }
+          for (int u = 0; u < U - 1; ++u)
+            for (int a = 0; a < PASS; ++a) acc[a] += more[u][a];
+        }
+      }
+      for (; p < p1; ++p) add_block(acc, p);
+      for (int a = 0; a < PASS; ++a) {
+        for (int q = 0; q < G; ++q) {
+          T sum = T(0);
+          for (int c = 0; c < L / G; ++c) sum += acc[a][q * (L / G) + c];
+          out[(a0 + a) * G + q] = sum;
+        }
+      }
+    }
+  }
+}
+
 // Runs body(i0, i1) over ranges of block rows on nthreads workers (over_segments), for a
 // product doing work_per_block multiply-adds per block.
 template <typename I, typename Body>
@@ -376,8 +518,11 @@ static void matvec_dispatch(const I* crow, const I* col, const I* perm, const T*
     constexpr int BRC = decltype(brc)::value;
     constexpr int BCC = decltype(bcc)::value;
     over_block_rows(crow, block_rows, bc, (long)br * bc, nthreads, [&](long i0, long i1) {
-      matvec_rows<T, I, BRC, BCC, ColumnInner, Permuted>(crow, col, perm, values, br, bc, x, y,
-                                                         i0, i1);
+      if constexpr (!ColumnInner && matvec_vector_bytes<T, BRC, BCC>() > 0)
+        matvec_rows_vector<T, I, BRC, BCC, Permuted>(crow, col, perm, values, x, y, i0, i1);
+      else
+        matvec_rows<T, I, BRC, BCC, ColumnInner, Permuted>(crow, col, perm, values, br, bc, x,
+                                                           y, i0, i1);
     });
   };
   if (br == bc) {

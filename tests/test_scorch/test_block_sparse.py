@@ -1107,6 +1107,43 @@ class TestBlockKernel:
         assert torch.equal(operand._storage._value, values) and torch.equal(rhs, kept)
 
 
+class TestBlockVectorProduct:
+    """y = A @ x with block rows of no block, one block, a few blocks and many: the
+    vector kernel (bsr.h, matvec_rows_vector) keeps several sets of partial sums in a
+    block row of at least twice as many blocks as sets, makes up to two passes over a
+    block row, and writes a block row of no block as zeros."""
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=str)
+    @pytest.mark.parametrize("form", KERNEL_FORMS)
+    @pytest.mark.parametrize(
+        "block", [(2, 2), (3, 3), (4, 4), (2, 4), (8, 8), (16, 16), (32, 32)], ids=str
+    )
+    def test_vector_product_matches_the_reference(
+        self, block, form, dtype, kernel_calls
+    ):
+        br, bc = block
+        block_cols = 40
+        keep = torch.zeros(4, block_cols, dtype=torch.bool)
+        keep[0] = True  # every block of the row: more than twice any number of sets
+        keep[1, 3] = True  # one block
+        keep[3, ::7] = True  # a few; block row 2 has none
+        generator = torch.Generator().manual_seed(br * 100 + bc)
+        mask = keep.repeat_interleave(br, 0).repeat_interleave(bc, 1)
+        values = torch.randn(4 * br, block_cols * bc, generator=generator)
+        dense = (values.to(torch.float64) * mask).to(dtype)
+        operand = _block_operand(form, dense, block)
+        x = torch.randn(block_cols * bc, generator=generator).to(dtype)
+        result = scorch.matmul(operand, x)
+        assert kernel_calls == ["block_product"]
+        assert result.dtype is dtype and result.shape == (4 * br,)
+        tolerance = 1e-4 if dtype is torch.float32 else 1e-12
+        reference = dense.to(torch.float64) @ x.to(torch.float64)
+        assert torch.allclose(
+            result.to(torch.float64), reference, rtol=tolerance, atol=tolerance
+        )
+        assert torch.all(result[2 * br : 3 * br] == 0)
+
+
 class TestBlockKernelLeavesToOtherRoutes:
     """Calls the kernel does not take keep the route they had: the unblocked
     counterpart for a blocked STensor, torch for a pair of torch tensors."""
