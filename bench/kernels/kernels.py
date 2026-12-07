@@ -307,7 +307,7 @@ def _selected(
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    opts = harness.options(args, "kernels")
+    opts = harness.options(args, "kernels", __file__, args.argv)
     if args.smoke:
         return harness.run(lambda: cells(args.ops, _smoke_matrices(opts.out)), opts)
     roots = [Path(d).expanduser() for d in args.matrix_dir]
@@ -392,6 +392,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     s = sub.add_parser("select", help="draw the matrix set and compare with MATRICES")
     s.add_argument("--index", default="~/.ssgetpy/index.db")
     args = parser.parse_args(argv)
+    args.argv = argv  # harness.options starts each cell's process with them
     commands = {"run": cmd_run, "download": cmd_download, "select": cmd_select}
     return commands[args.cmd](args)
 

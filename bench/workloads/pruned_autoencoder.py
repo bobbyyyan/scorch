@@ -217,7 +217,7 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--batches", nargs="+", type=int, default=BATCHES)
     harness.add_arguments(parser)
     args = parser.parse_args(argv)
-    opts = harness.options(args, "pruned_autoencoder")
+    opts = harness.options(args, "pruned_autoencoder", __file__, argv)
     root = harness.data_dir(args.data_dir)
     if args.smoke:
         datasets, sparsities, batches = ["smoke"], [0.5, 0.9], [1, 16]

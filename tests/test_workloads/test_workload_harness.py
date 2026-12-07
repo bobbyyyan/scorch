@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import csv
+import importlib.util
+import itertools
 import json
 import math
+import os
 import sys
 
 import pytest
 import torch
 
-from workload_support import bench_module
+from workload_support import REPO, bench_module
 
 harness = bench_module("harness")
 
@@ -266,3 +269,128 @@ def test_report_writes_times_without_exponents():
         0.0: "0 µs",
     }
     assert {s: report._duration(s) for s in cases} == cases
+
+
+# A benchmark of two cells, n=1 and n=2, each with arms "a" and "b" and an A/A arm
+# of "b". Every call of prepare and reference appends "<pid> <n> <arm>" to a log;
+# --kill <arm> makes that arm's prepare end its own process with SIGKILL in cell n=1.
+TOY = """
+import argparse
+import os
+import signal
+import sys
+from functools import partial
+
+sys.path.insert(0, {bench!r})
+import harness  # noqa: E402
+import torch  # noqa: E402
+
+LOG = {log!r}
+
+
+def note(n, what):
+    with open(LOG, "a") as f:
+        f.write(f"{{os.getpid()}} {{n}} {{what}}\\n")
+
+
+def prepare(name, kill, n, inputs):
+    note(n, name)
+    if name == kill and n == 1:
+        os.kill(os.getpid(), signal.SIGKILL)
+    return lambda: torch.ones(n)
+
+
+def reference(n, inputs):
+    note(n, "reference")
+    return torch.ones(n, dtype=torch.float64)
+
+
+def cells(kill):
+    for n in (1, 2):
+        arms = [
+            harness.Arm("a", "A", partial(prepare, "a", kill, n), baseline=True),
+            harness.Arm("b", "B", partial(prepare, "b", kill, n)),
+        ]
+        params = {{"phase": "inference", "config": f"n={{n}}"}}
+        yield harness.Cell("toy", params, arms, partial(reference, n), aa_of="b")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--kill", default="")
+    harness.add_arguments(parser)
+    args = parser.parse_args(argv)
+    opts = harness.options(args, "toy", __file__, argv)
+    return harness.run(lambda: cells(args.kill), opts)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+"""
+
+
+def _toy(tmp_path):
+    log = tmp_path / "calls.log"
+    script = tmp_path / "toy.py"
+    script.write_text(TOY.format(bench=str(REPO / "bench"), log=str(log)))
+    spec = importlib.util.spec_from_file_location(f"toy_{tmp_path.name}", script)
+    toy = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(toy)
+
+    def run(*args):
+        quick = ["--min-rounds", "1", "--max-rounds", "1", "--budget", "0"]
+        return toy.main(["--out", str(tmp_path / "run"), *quick, *args])
+
+    def calls():
+        return [line.split() for line in log.read_text().splitlines()]
+
+    return run, calls
+
+
+def _by_cell_and_arm(tmp_path):
+    return {(r["config"], r["arm"], r["pass"]): r for r in _rows(tmp_path / "run")}
+
+
+def test_each_cell_runs_in_a_process_of_its_own(tmp_path):
+    run, calls = _toy(tmp_path)
+    assert run("--passes", "2") == 0
+    pids = {pid for pid, _, _ in calls()}
+    assert len(pids) == 4 and str(os.getpid()) not in pids  # 2 cells, 2 passes
+    for pid in pids:  # one cell per process
+        assert len({n for p, n, _ in calls() if p == pid}) == 1
+    # Each cell is checked once: its second pass reuses the first pass's checks.
+    assert sorted(n for _, n, what in calls() if what == "reference") == ["1", "2"]
+    rows = _by_cell_and_arm(tmp_path)
+    assert {k for k, r in rows.items() if r["status"] == "ok"} == {
+        (f"n={n}", arm, p) for n in (1, 2) for arm in ("a", "b", "b_aa") for p in "12"
+    }
+
+
+def test_a_process_ended_by_a_signal_ends_only_its_arm(tmp_path):
+    run, calls = _toy(tmp_path)
+    assert run("--passes", "1", "--kill", "b") == 1
+    rows = _by_cell_and_arm(tmp_path)
+    for arm in ("b", "b_aa"):
+        r = rows[("n=1", arm, "1")]
+        assert r["status"] == "error"
+        assert "ended by SIGKILL while preparing the arm" in r["detail"]
+    # The cell ran again in a new process for arm "a"; cell n=2 ran as usual.
+    assert rows[("n=1", "a", "1")]["status"] == "ok"
+    assert all(rows[("n=2", arm, "1")]["status"] == "ok" for arm in ("a", "b", "b_aa"))
+    assert len({pid for pid, n, _ in calls() if n == "1"}) == 2
+
+
+def test_an_out_of_memory_kill_is_recorded_as_memory(tmp_path, monkeypatch):
+    run, _ = _toy(tmp_path)
+    kills = itertools.count()  # every reading is higher than the one before
+    monkeypatch.setattr(harness, "_oom_kills", lambda: next(kills))
+    assert run("--passes", "1", "--kill", "b") == 0  # not a failure of the run
+    r = _by_cell_and_arm(tmp_path)[("n=1", "b", "1")]
+    assert r["status"] == "skipped_memory"
+    assert "out-of-memory killer ended the cell's process" in r["detail"]
+
+
+def test_in_process_runs_every_cell_in_the_harness_process(tmp_path):
+    run, calls = _toy(tmp_path)
+    assert run("--passes", "1", "--in-process") == 0
+    assert {pid for pid, _, _ in calls()} == {str(os.getpid())}

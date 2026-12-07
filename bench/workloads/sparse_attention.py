@@ -325,7 +325,7 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--batches", nargs="+", type=int, default=[1, 8])
     harness.add_arguments(parser)
     args = parser.parse_args(argv)
-    opts = harness.options(args, "sparse_attention")
+    opts = harness.options(args, "sparse_attention", __file__, argv)
     if args.smoke:
         args.seq_lens, args.batches, args.sizes = (
             SMOKE["seq_lens"],

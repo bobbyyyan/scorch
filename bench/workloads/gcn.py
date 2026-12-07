@@ -284,7 +284,7 @@ def main(argv: List[str] | None = None) -> int:
     )
     harness.add_arguments(parser)
     args = parser.parse_args(argv)
-    opts = harness.options(args, "gcn")
+    opts = harness.options(args, "gcn", __file__, argv)
     datasets = list(SMOKE_PRESETS) if args.smoke else args.datasets
     return harness.run(
         lambda: cells(datasets, args.phases, args.data_dir, args.seed, NODES), opts

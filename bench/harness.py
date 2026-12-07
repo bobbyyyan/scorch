@@ -28,6 +28,14 @@ being compared (PyTorch, PyG, Scorch, ...). The harness runs every cell the same
    cannot run is recorded as ``unsupported``; an arm whose estimated memory exceeds
    what is available is recorded as ``skipped_memory`` without being run. The run
    exits with status 1 if any row is ``error`` or ``wrong_result``.
+6. **One process per cell.** Each cell runs in a new Python process, started with
+   the benchmark's own command line, so nothing one cell leaves in its process
+   (compiled-code caches, memory the allocator keeps) reaches the next. A process
+   the operating system ends, for example for lack of memory, ends only its cell:
+   the arm it was preparing gets ``skipped_memory`` if the kernel's out-of-memory
+   killer ended it (counted in the cgroup's ``memory.events`` on Linux) and
+   ``error`` otherwise, and the cell runs again in a new process for its other arms.
+   ``--in-process`` runs every cell in the harness's own process instead.
 
 Every run writes ``results.csv`` (one row per cell, arm and pass, flushed as it is
 written) and ``environment.json`` (CPU, cores, threads, library versions, git commit)
@@ -51,6 +59,8 @@ import math
 import os
 import platform
 import random
+import select
+import signal
 import statistics
 import subprocess
 import sys
@@ -209,6 +219,9 @@ class Options:
     memory_fraction: float = 0.8
     extra_env: Dict[str, Any] = field(default_factory=dict)
     resume: bool = False
+    # The benchmark's script and arguments: with them, each cell runs in a new
+    # process that lists the cells again from them; without, in this process.
+    command: Optional[List[str]] = None
 
 
 # ---------------------------------------------------------------------------
@@ -515,12 +528,16 @@ def _run_cell(
     opts: Options,
     writer: Writer,
     checked: Dict[Tuple[str, str], Tuple[str, float, float, str]],
+    stage: Callable[..., None] = lambda what, arm=None: None,
 ) -> None:
+    # stage(what, arm) announces each step, so that the harness's process can tell
+    # which step a cell's process was in if the operating system ends it.
     arms = [a for a in cell.arms if opts.arms is None or a.name in opts.arms]
     if not arms:
         return
     print(f"[pass {pass_no}] {cell.describe()}", flush=True)
     try:
+        stage("load")
         t0 = time.perf_counter()
         inputs = cell.load()
         print(f"  inputs loaded in {time.perf_counter() - t0:.2f} s", flush=True)
@@ -578,6 +595,7 @@ def _run_cell(
             print(f"  {arm.label}: skipped (memory)", flush=True)
             continue
         try:
+            stage("arm", arm.name)
             t0 = time.perf_counter()
             fn = arm.prepare(inputs)
             setup = time.perf_counter() - t0
@@ -614,6 +632,7 @@ def _run_cell(
         if key not in checked:
             if reference is None and ref_error is None:
                 try:
+                    stage("reference")
                     reference = cell.reference(inputs)
                 except Exception as exc:  # noqa: BLE001
                     ref_error = _message(exc)
@@ -621,6 +640,7 @@ def _run_cell(
             if ref_error is not None:
                 checked[key] = ("error", math.nan, math.nan, "reference: " + ref_error)
             else:
+                stage("check", arm.name)
                 if cell.check is not None:
                     ok, aerr, rerr, detail = cell.check(out, reference)
                 else:
@@ -662,6 +682,7 @@ def _run_cell(
         label, _ = labels[cell.aa_of]
         labels[aa] = (f"{label} (A/A)", False)
 
+    stage("timing")
     times = {name: [] for name in ready}
     failed: Dict[str, str] = {}
     try:
@@ -725,6 +746,232 @@ def _run_cell(
 
 
 # ---------------------------------------------------------------------------
+# One process per cell
+# ---------------------------------------------------------------------------
+
+# Set in a cell's process: the cell, pass and arms to run, the checks already made
+# in earlier passes, and the pipe that takes its rows to the harness's process.
+CELL_REQUEST = "SCORCH_BENCH_CELL"
+
+_STAGES = {
+    "start": "starting",
+    "load": "loading the inputs",
+    "arm": "preparing the arm and calling it once",
+    "check": "checking the arm's result",
+    "reference": "computing the float64 reference",
+    "timing": "timing the arms",
+}
+
+
+def _oom_kills() -> Optional[int]:
+    """The processes of this process's cgroup that an out-of-memory killer has
+    ended so far (Linux, cgroup v2), or None where the count cannot be read."""
+    try:
+        with open("/proc/self/cgroup") as f:
+            group = next(line[3:].strip() for line in f if line.startswith("0::"))
+        events = Path("/sys/fs/cgroup", group.lstrip("/"), "memory.events")
+        lines = events.read_text().splitlines()
+    except (OSError, StopIteration):
+        return None
+    for line in lines:
+        name, _, value = line.partition(" ")
+        if name == "oom_kill":
+            return int(value)
+    return None
+
+
+def _cell_process(
+    cell: Cell,
+    pass_no: int,
+    opts: Options,
+    writer: Writer,
+    checked: Dict[Tuple[str, str], Tuple[str, float, float, str]],
+) -> None:
+    """Run one cell in a new process started with ``opts.command``.
+
+    The process sends its rows, the checks it makes and the step it is in over a
+    pipe, and this process writes the rows. If the process ends before the cell is
+    done, the arm it was preparing gets a row that says so and the cell runs again
+    in a new process for the arms without rows; if it ended in any other step,
+    every arm without a row gets that row.
+    """
+    assert opts.command is not None
+    cell_id = json.dumps(cell.key(), sort_keys=True)
+    labels = {a.name: (a.label, a.baseline) for a in cell.arms}
+    wanted = [a.name for a in cell.arms if opts.arms is None or a.name in opts.arms]
+    if cell.aa_of in wanted:
+        label, _ = labels[cell.aa_of]
+        labels[f"{cell.aa_of}_aa"] = (f"{label} (A/A)", False)
+    written: set = set()
+    # The process imports what this one would: the same scorch, examples and bench.
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(p for p in sys.path if p)
+    while True:
+        remaining = [a for a in wanted if a not in written]
+        if not remaining:
+            return
+        request = {
+            "key": _row_key(cell.key()),
+            "pass": pass_no,
+            "arms": remaining,
+            "checked": {a: list(v) for (c, a), v in checked.items() if c == cell_id},
+        }
+        stage: Tuple[str, Optional[str]] = ("start", None)
+        refusal = ""
+        kills = _oom_kills()
+        read_fd, write_fd = os.pipe()
+        request["fd"] = write_fd
+        env[CELL_REQUEST] = json.dumps(request)
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, *opts.command], env=env, pass_fds=(write_fd,)
+            )
+        except BaseException:
+            os.close(read_fd)
+            raise
+        finally:
+            os.close(write_fd)
+        for message in _messages(read_fd, proc):
+            if "row" in message:
+                arm, label, baseline, values = message["row"]
+                writer.row(cell, arm, label, baseline, pass_no, **values)
+                written.add(arm)
+            elif "checked" in message:
+                arm, value = message["checked"]
+                checked[(cell_id, arm)] = tuple(value)
+            elif "stage" in message:
+                stage = tuple(message["stage"])
+            elif "refusal" in message:
+                refusal = message["refusal"]
+        code = proc.wait()
+        if code == 0 and not refusal:
+            status = "error"
+            why = "the cell's process wrote no row for this arm"
+        elif refusal:
+            status, why = "error", refusal
+        else:
+            ended = _oom_kills()
+            if kills is not None and ended is not None and ended > kills:
+                status = "skipped_memory"
+                why = "the out-of-memory killer ended the cell's process"
+            elif code < 0:
+                status = "error"
+                why = f"the cell's process was ended by {_signal_name(-code)}"
+            else:
+                status = "error"
+                why = f"the cell's process exited with status {code}"
+            why += f" while {_STAGES[stage[0]]}"
+        what, arm = stage
+        names = [a for a in remaining if a not in written]
+        if code != 0 and not refusal and what in ("arm", "check") and arm in names:
+            names = [arm]  # then the cell runs again for its other arms
+        if code != 0 and what in ("arm", "check", "timing") and cell.aa_of in names:
+            names.append(f"{cell.aa_of}_aa")  # the A/A arm runs with its arm
+        for name in names:
+            label, baseline = labels[name]
+            writer.row(cell, name, label, baseline, pass_no, status=status, detail=why)
+            written.add(name)
+            print(f"  {label}: {status.upper()} ({why})", flush=True)
+
+
+def _messages(fd: int, proc: subprocess.Popen) -> Iterator[Dict[str, Any]]:
+    """The JSON lines a cell's process sends on ``fd``, until it exits. (A process it
+    started may still hold the pipe open, so its end is not awaited.)"""
+    buffer = b""
+    try:
+        while True:
+            if select.select([fd], [], [], 1.0)[0]:
+                chunk = os.read(fd, 1 << 16)
+                if not chunk:
+                    return
+                *lines, buffer = (buffer + chunk).split(b"\n")
+                for line in lines:
+                    yield json.loads(line)
+            elif proc.poll() is not None:
+                return
+    finally:
+        os.close(fd)
+
+
+def _signal_name(number: int) -> str:
+    try:
+        return signal.Signals(number).name
+    except ValueError:
+        return f"signal {number}"
+
+
+class _PipeWriter:
+    """``Writer.row`` in a cell's process: sends the row to the harness's process."""
+
+    def __init__(self, send: Callable[..., None]) -> None:
+        self.send = send
+
+    def row(
+        self,
+        cell: Cell,
+        arm_name: str,
+        label: str,
+        baseline: bool,
+        pass_no: int,
+        **values: Any,
+    ) -> None:
+        self.send(row=[arm_name, label, bool(baseline), values])
+
+
+class _SentChecks(dict):
+    """The checks of a cell's arms in a cell's process. Each new one is also sent to
+    the harness's process, so that the cell's next pass does not check it again."""
+
+    def __init__(self, send: Callable[..., None], cell_id: str, known: Dict) -> None:
+        super().__init__({(cell_id, a): tuple(v) for a, v in known.items()})
+        self.send = send
+
+    def __setitem__(self, key: Tuple[str, str], value: Tuple) -> None:
+        super().__setitem__(key, value)
+        self.send(checked=[key[1], list(value)])
+
+
+def _serve_cell(
+    cells: Sequence[Cell] | Callable[[], Iterator[Cell]],
+    opts: Options,
+    request: Dict[str, Any],
+) -> int:
+    """In a cell's process: run the cell that ``_cell_process`` asked for."""
+    if sys.platform.startswith("linux"):
+        try:  # if memory runs out, the kernel then ends this process first
+            with open("/proc/self/oom_score_adj", "w") as f:
+                f.write("1000")
+        except OSError:
+            pass
+    os.set_inheritable(request["fd"], False)  # processes this one starts lack it
+    pipe = os.fdopen(request["fd"], "w")
+
+    def send(**message: Any) -> None:
+        pipe.write(json.dumps(message) + "\n")
+        pipe.flush()
+
+    listed = cells() if callable(cells) else cells
+    found = [c for c in listed if _row_key(c.key()) == request["key"]]
+    if len(found) != 1:
+        send(refusal=f"{len(found)} cells of the listed cells have this cell's key")
+        pipe.close()
+        return 2
+    cell = found[0]
+    opts.arms = request["arms"]
+    cell_id = json.dumps(cell.key(), sort_keys=True)
+    _run_cell(
+        cell,
+        request["pass"],
+        opts,
+        _PipeWriter(send),  # type: ignore[arg-type]
+        _SentChecks(send, cell_id, request["checked"]),
+        stage=lambda what, arm=None: send(stage=[what, arm]),
+    )
+    pipe.close()
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # Command line
 # ---------------------------------------------------------------------------
 
@@ -767,9 +1014,23 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         help="small synthetic inputs, one pass of one round: checks that "
         "every arm runs and agrees with the reference",
     )
+    g.add_argument(
+        "--in-process",
+        action="store_true",
+        help="run every cell in this process, not each in a new one (for a "
+        "debugger or profiler)",
+    )
 
 
-def options(args: argparse.Namespace, workload: str) -> Options:
+def options(
+    args: argparse.Namespace,
+    workload: str,
+    script: Optional[str] = None,
+    argv: Optional[Sequence[str]] = None,
+) -> Options:
+    """The run's options from the parsed arguments. With ``script`` (the benchmark's
+    file) and ``argv`` (its arguments, by default ``sys.argv[1:]``), each cell runs
+    in a new process started with them, unless ``--in-process`` is given."""
     if args.threads:
         import scorch
 
@@ -779,6 +1040,12 @@ def options(args: argparse.Namespace, workload: str) -> Options:
     else:
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
         out = RESULTS_ROOT / workload / stamp
+    command = None
+    if script is not None and not args.in_process:
+        command = [str(Path(script).resolve())]
+        command += sys.argv[1:] if argv is None else list(argv)
+        if not args.out:  # the cells' processes use this run's directory
+            command += ["--out", str(out)]
     if args.smoke:
         return Options(
             out=out,
@@ -788,6 +1055,7 @@ def options(args: argparse.Namespace, workload: str) -> Options:
             budget=0.0,
             seed=args.seed,
             arms=args.arms,
+            command=command,
         )
     if args.resume and not args.out:
         raise SystemExit("--resume needs --out, the directory of the run to continue")
@@ -800,6 +1068,7 @@ def options(args: argparse.Namespace, workload: str) -> Options:
         seed=args.seed,
         arms=args.arms,
         resume=args.resume,
+        command=command,
     )
 
 
@@ -827,7 +1096,12 @@ def run(
 
     ``cells`` may be a function returning a fresh iterator of cells, so that each
     pass builds its inputs again and a cell's data is released before the next.
+    In a cell's process (see ``Options.command``), runs only the cell it was
+    started for and returns 0.
     """
+    request = os.environ.pop(CELL_REQUEST, None)
+    if request is not None:
+        return _serve_cell(cells, opts, json.loads(request))
     opts.out.mkdir(parents=True, exist_ok=True)
     env_path = opts.out / "environment.json"
     now = environment(sys.argv if argv is None else argv)
@@ -867,7 +1141,10 @@ def run(
                 }
                 if wanted <= done.get((_row_key(cell.key()), str(pass_no)), set()):
                     continue
-                _run_cell(cell, pass_no, opts, writer, checked)
+                if opts.command is None:
+                    _run_cell(cell, pass_no, opts, writer, checked)
+                else:
+                    _cell_process(cell, pass_no, opts, writer, checked)
     finally:
         writer.close()
         env["end_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())

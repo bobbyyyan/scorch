@@ -48,6 +48,12 @@ compares. PyTorch is the baseline arm of every cell.
    from 1.
 4. **Two passes.** All cells are measured twice, the second pass in reverse order,
    and the speedup is the geometric mean of the two passes' median ratios.
+5. **One process per cell.** Each cell runs in a new Python process, so nothing one
+   cell leaves behind (compiled-code caches, memory the allocator keeps) affects the
+   next. If the operating system ends that process, for example for lack of memory,
+   the arm it was running is recorded and the cell's other arms run in a new
+   process. `--in-process` runs every cell in one process, for a debugger or
+   profiler.
 
 Each run writes `results.csv` (one row per cell, arm and pass) and `environment.json`
 (CPU, threads, library versions, git commit) to `bench/results/<benchmark>/<UTC

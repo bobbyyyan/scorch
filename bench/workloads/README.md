@@ -72,6 +72,9 @@ arms.
 3. One Scorch arm is timed a second time as an independent arm, an A/A test that
    measures the noise of the machine.
 4. All cells are measured in two passes, the second in reverse order.
+5. Each cell runs in a new process, so no state carries from one cell to the next,
+   and a cell the operating system ends (for example for lack of memory) costs only
+   the arm it was running (`--in-process` turns this off).
 
 An arm whose estimated memory exceeds what the machine has is recorded as
 `skipped_memory` instead of being run. Each run writes `results.csv` and

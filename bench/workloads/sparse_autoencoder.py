@@ -203,7 +203,7 @@ def main(argv: List[str] | None = None) -> int:
     )
     harness.add_arguments(parser)
     args = parser.parse_args(argv)
-    opts = harness.options(args, "sparse_autoencoder")
+    opts = harness.options(args, "sparse_autoencoder", __file__, argv)
     decode_tokens = args.tokens or DECODE_TOKENS
     forward_tokens = args.tokens or FORWARD_TOKENS
     families = args.families
