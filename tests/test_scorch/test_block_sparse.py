@@ -1163,6 +1163,53 @@ def _without_sum_kernel(monkeypatch, call):
 
 
 class TestBlockSum:
+    @pytest.mark.parametrize("index_dtype", [torch.int64, torch.int32], ids=str)
+    @pytest.mark.parametrize(
+        "indices", [[0, 5000, 1, 2], [3, 100000, 4, 5], [1, 0, 2, 3], [0, 1, 1, 2]]
+    )
+    def test_indices_not_ascending_are_refused(self, indices, index_dtype):
+        # The first and last index of the first operand's segment span one 64-index
+        # word, which picks the bitmaps; a middle index lies outside that word, or two
+        # repeat. The count pass refuses the segment before it sets any bit.
+        import scorch_ops
+
+        from scorch._core import _native
+
+        module = _native.load_blocked()
+        compressed = torch.tensor([0, 4], dtype=index_dtype)
+        given = torch.tensor(indices, dtype=index_dtype)
+        ordered = torch.tensor([0, 1, 2, 3], dtype=index_dtype)
+        values = torch.ones(4, 2, 2)
+        for threads in (1, scorch_ops.thread_ceiling()):
+            assert (
+                module.block_sum(
+                    compressed,
+                    given,
+                    values,
+                    compressed,
+                    ordered,
+                    values,
+                    1.0,
+                    1.0,
+                    200000,
+                    threads,
+                )
+                == ()
+            )
+            assert (
+                module.block_elementwise_product(
+                    compressed,
+                    ordered,
+                    values,
+                    compressed,
+                    given,
+                    values,
+                    200000,
+                    threads,
+                )
+                == ()
+            )
+
     @pytest.mark.parametrize("operation", ["add", "subtract", "add alpha"])
     @pytest.mark.parametrize("pattern", ["same", "overlap", "disjoint"])
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=str)

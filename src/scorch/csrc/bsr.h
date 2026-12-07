@@ -661,14 +661,11 @@ void scatter_matmul(const I* comp, const I* idx, const T* values, long nseg, lon
 // cc (the prefix sums of counts, nseg + 1 entries).
 
 // Per-thread scratch for one segment at a time: bitmaps of A's and B's block indices over
-// the segment's span of 64-index words, and the number of the union's indices before each
-// word, so that a block's slot in the sum is a rank: no step waits on the one before, as a
-// merge's does.
+// the segment's span of 64-index words. The fills walk their set bits in index order, so
+// a segment's result blocks are written in order with no merge's unpredictable branch.
 struct SegmentBits {
   std::vector<std::uint64_t> a, b;
-  std::vector<long> before;
-  explicit SegmentBits(long words)
-      : a((size_t)words, 0), b((size_t)words, 0), before((size_t)words, 0) {}
+  explicit SegmentBits(long words) : a((size_t)words, 0), b((size_t)words, 0) {}
 };
 
 // The most words a segment's bitmaps may span: 2^16 words (4,194,304 indices) per thread.
@@ -791,14 +788,6 @@ static inline void product_block(T* SCORCH_BSR_RESTRICT out, const T* SCORCH_BSR
                                  const T* SCORCH_BSR_RESTRICT y, long n) {
   const long count = N ? N : n;
   for (long e = 0; e < count; ++e) out[e] = x[e] * y[e];
-}
-
-// out = out * y (B's block times A's, already in out).
-template <typename T, int N>
-static inline void multiplied_block(T* SCORCH_BSR_RESTRICT out,
-                                    const T* SCORCH_BSR_RESTRICT y, long n) {
-  const long count = N ? N : n;
-  for (long e = 0; e < count; ++e) out[e] = out[e] * y[e];
 }
 
 // The fill for segments [s0, s1). BV is bv when it is fixed at compile time (0: run time).
@@ -1131,30 +1120,27 @@ static void block_product_fill_range(const I* ca, const I* ia, const T* va, cons
     const long hi = std::max<long>((long)ia[pe - 1], (long)ib[qe - 1]) >> 6;
     const long span = hi - lo + 1;
     if (bits_chosen(span, (pe - p) + (qe - q), words_cap)) {
+      // The intersection in index order: each set bit of A & B is C's next block. A's
+      // and B's positions are their blocks before the word plus the rank in it.
       segment_bits(ia, p, pe, ib, q, qe, lo, span, bits);
       const std::uint64_t* A = bits.a.data();
       const std::uint64_t* B = bits.b.data();
-      long* before = bits.before.data();
-      long run = 0;
+      long at = r, a_before = p, b_before = q;
       for (long w = 0; w < span; ++w) {
-        before[w] = run;
-        run += __builtin_popcountll(A[w] & B[w]);
-      }
-      // A's blocks that B also stores go to their slots; B's then multiply them.
-      for (long u = p; u < pe; ++u) {
-        const long index = (long)ia[u], w = (index >> 6) - lo;
-        const std::uint64_t bit = std::uint64_t(1) << (index & 63);
-        if (!(B[w] & bit)) continue;
-        const long at = r + before[w] + __builtin_popcountll(A[w] & B[w] & (bit - 1));
-        std::memcpy(vc + at * bv, va + u * bv, sizeof(T) * (size_t)bv);
-        ic[at] = (I)index;
-      }
-      for (long u = q; u < qe; ++u) {
-        const long index = (long)ib[u], w = (index >> 6) - lo;
-        const std::uint64_t bit = std::uint64_t(1) << (index & 63);
-        if (!(A[w] & bit)) continue;
-        const long at = r + before[w] + __builtin_popcountll(A[w] & B[w] & (bit - 1));
-        multiplied_block<T, BV>(vc + at * bv, vb + u * bv, bv);
+        const std::uint64_t a_bits = A[w], b_bits = B[w];
+        std::uint64_t left = a_bits & b_bits;
+        while (left) {
+          const int bit = __builtin_ctzll(left);
+          left &= left - 1;
+          const std::uint64_t below = (std::uint64_t(1) << bit) - 1;
+          const long u = a_before + __builtin_popcountll(a_bits & below);
+          const long v = b_before + __builtin_popcountll(b_bits & below);
+          product_block<T, BV>(vc + at * bv, va + u * bv, vb + v * bv, bv);
+          ic[at] = (I)(((lo + w) << 6) + bit);
+          ++at;
+        }
+        a_before += __builtin_popcountll(a_bits);
+        b_before += __builtin_popcountll(b_bits);
       }
       continue;
     }
