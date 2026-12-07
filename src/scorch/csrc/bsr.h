@@ -503,6 +503,26 @@ static void scatter_columns(const I* comp, const I* idx, const T* values, long n
   }
 }
 
+// The block loops of the vector scatter, over pointers that do not overlap (the output
+// vector, or a thread's copy of it, and the operand's values and the input vector): the
+// restrict parameters let the compiler combine a loop it unrolls fully into vector
+// instructions, as for the sum's block loops below.
+template <typename T, int N>
+static inline T dot_block(const T* SCORCH_BSR_RESTRICT a, const T* SCORCH_BSR_RESTRICT b,
+                          int n) {
+  const int count = N ? N : n;
+  T sum = T(0);
+  for (int e = 0; e < count; ++e) sum += a[e] * b[e];
+  return sum;
+}
+
+template <typename T, int N>
+static inline void axpy_block(T* SCORCH_BSR_RESTRICT y, const T* SCORCH_BSR_RESTRICT v, T x,
+                              int n) {
+  const int count = N ? N : n;
+  for (int e = 0; e < count; ++e) y[e] += v[e] * x;
+}
+
 // y (zeroed) += A^T @ x over segments [s0, s1).
 template <typename T, typename I, int OUT, int IN, bool OutMajor>
 static void scatter_vector(const I* comp, const I* idx, const T* values, int out_size,
@@ -518,21 +538,10 @@ static void scatter_vector(const I* comp, const I* idx, const T* values, int out
       T* ys = y + (long)idx[p] * o;
       if constexpr (OutMajor) {
         // v[a * in + b]: each output entry is a dot product with a contiguous row.
-        for (int a = 0; a < o; ++a) {
-          const T* va = v + (long)a * in;
-          T sum = T(0);
-#pragma omp simd reduction(+ : sum)
-          for (int b = 0; b < in; ++b) sum += va[b] * xs[b];
-          ys[a] += sum;
-        }
+        for (int a = 0; a < o; ++a) ys[a] += dot_block<T, IN>(v + (long)a * in, xs, in);
       } else {
         // v[b * o + a]: each input entry scales a contiguous column into the outputs.
-        for (int b = 0; b < in; ++b) {
-          const T* vb = v + (long)b * o;
-          const T xb = xs[b];
-#pragma omp simd
-          for (int a = 0; a < o; ++a) ys[a] += vb[a] * xb;
-        }
+        for (int b = 0; b < in; ++b) axpy_block<T, OUT>(ys, v + (long)b * o, xs[b], o);
       }
     }
   }
@@ -741,6 +750,56 @@ bool block_sum_counts(const I* ca, const I* ia, const I* cb, const I* ib, long n
   return ordered != 0;
 }
 
+// Block-sized loops over pointers that do not overlap: a fresh output and an operand's
+// values or the zero block. N is the length when it is fixed at compile time (0: n). The
+// restrict parameters let the compiler combine a loop it unrolls fully into vector
+// instructions; written as OpenMP simd loops inside the fills, the loops over 4-, 9- and
+// 16-value blocks came out as scalar arithmetic only.
+template <typename T, int N>
+static inline void scaled_block(T* SCORCH_BSR_RESTRICT out, const T* SCORCH_BSR_RESTRICT x,
+                                T alpha, long n) {
+  const long count = N ? N : n;
+  for (long e = 0; e < count; ++e) out[e] = alpha * x[e];
+}
+
+template <typename T, int N>
+static inline void combined_block(T* SCORCH_BSR_RESTRICT out, const T* SCORCH_BSR_RESTRICT x,
+                                  const T* SCORCH_BSR_RESTRICT y, T alpha, T beta, long n) {
+  const long count = N ? N : n;
+  for (long e = 0; e < count; ++e) out[e] = alpha * x[e] + beta * y[e];
+}
+
+// out = x + beta * y (x the zero block: B's block where A has none).
+template <typename T, int N>
+static inline void added_block(T* SCORCH_BSR_RESTRICT out, const T* SCORCH_BSR_RESTRICT x,
+                               const T* SCORCH_BSR_RESTRICT y, T beta, long n) {
+  const long count = N ? N : n;
+  for (long e = 0; e < count; ++e) out[e] = x[e] + beta * y[e];
+}
+
+// out = out + beta * y (B's block added to A's, already in out).
+template <typename T, int N>
+static inline void accumulated_block(T* SCORCH_BSR_RESTRICT out,
+                                     const T* SCORCH_BSR_RESTRICT y, T beta, long n) {
+  const long count = N ? N : n;
+  for (long e = 0; e < count; ++e) out[e] = out[e] + beta * y[e];
+}
+
+template <typename T, int N>
+static inline void product_block(T* SCORCH_BSR_RESTRICT out, const T* SCORCH_BSR_RESTRICT x,
+                                 const T* SCORCH_BSR_RESTRICT y, long n) {
+  const long count = N ? N : n;
+  for (long e = 0; e < count; ++e) out[e] = x[e] * y[e];
+}
+
+// out = out * y (B's block times A's, already in out).
+template <typename T, int N>
+static inline void multiplied_block(T* SCORCH_BSR_RESTRICT out,
+                                    const T* SCORCH_BSR_RESTRICT y, long n) {
+  const long count = N ? N : n;
+  for (long e = 0; e < count; ++e) out[e] = out[e] * y[e];
+}
+
 // The fill for segments [s0, s1). BV is bv when it is fixed at compile time (0: run time).
 // Branch-free: each step takes A's block, B's block or both, by the order of their
 // indices, and reads a missing one as the zero block `zero` (bv zeros), so a random
@@ -780,10 +839,7 @@ static void block_sum_fill_range(const I* ca, const I* ia, const T* va, const I*
         };
         for (long u = p; u < pe; ++u) {
           const long at = slot((long)ia[u]);
-          const T* x = va + u * bv;
-          T* out = vc + at * bv;
-#pragma omp simd
-          for (long e = 0; e < bv; ++e) out[e] = alpha * x[e];
+          scaled_block<T, BV>(vc + at * bv, va + u * bv, alpha, bv);
           ic[at] = ia[u];
         }
         for (long u = q; u < qe; ++u) {
@@ -793,9 +849,10 @@ static void block_sum_fill_range(const I* ca, const I* ia, const T* va, const I*
           const T* y = vb + u * bv;
           T* out = vc + at * bv;
           // A's scaled block is already in the slot when A stores this index too.
-          const T* base = in_a ? out : zero;
-#pragma omp simd
-          for (long e = 0; e < bv; ++e) out[e] = base[e] + beta * y[e];
+          if (in_a)
+            accumulated_block<T, BV>(out, y, beta, bv);
+          else
+            added_block<T, BV>(out, zero, y, beta, bv);
           ic[at] = (I)index;
         }
         continue;
@@ -807,26 +864,18 @@ static void block_sum_fill_range(const I* ca, const I* ia, const T* va, const I*
       const bool take_a = x <= y, take_b = y <= x;
       const T* a = take_a ? va + p * bv : zero;
       const T* b = take_b ? vb + q * bv : zero;
-      T* out = vc + r * bv;
-#pragma omp simd
-      for (long e = 0; e < bv; ++e) out[e] = alpha * a[e] + beta * b[e];
+      combined_block<T, BV>(vc + r * bv, a, b, alpha, beta, bv);
       ic[r] = take_a ? x : y;
       p += take_a;
       q += take_b;
       ++r;
     }
     for (; p < pe; ++p, ++r) {
-      const T* a = va + p * bv;
-      T* out = vc + r * bv;
-#pragma omp simd
-      for (long e = 0; e < bv; ++e) out[e] = alpha * a[e];
+      scaled_block<T, BV>(vc + r * bv, va + p * bv, alpha, bv);
       ic[r] = ia[p];
     }
     for (; q < qe; ++q, ++r) {
-      const T* b = vb + q * bv;
-      T* out = vc + r * bv;
-#pragma omp simd
-      for (long e = 0; e < bv; ++e) out[e] = beta * b[e];
+      scaled_block<T, BV>(vc + r * bv, vb + q * bv, beta, bv);
       ic[r] = ib[q];
     }
   }
@@ -1115,10 +1164,7 @@ static void block_product_fill_range(const I* ca, const I* ia, const T* va, cons
         const std::uint64_t bit = std::uint64_t(1) << (index & 63);
         if (!(A[w] & bit)) continue;
         const long at = r + before[w] + __builtin_popcountll(A[w] & B[w] & (bit - 1));
-        const T* y = vb + u * bv;
-        T* out = vc + at * bv;
-#pragma omp simd
-        for (long e = 0; e < bv; ++e) out[e] *= y[e];
+        multiplied_block<T, BV>(vc + at * bv, vb + u * bv, bv);
       }
       continue;
     }
@@ -1126,11 +1172,7 @@ static void block_product_fill_range(const I* ca, const I* ia, const T* va, cons
     while (p < pe && q < qe) {
       const I x = ia[p], y = ib[q];
       if (x == y) {
-        const T* a = va + p * bv;
-        const T* b = vb + q * bv;
-        T* out = vc + at * bv;
-#pragma omp simd
-        for (long e = 0; e < bv; ++e) out[e] = a[e] * b[e];
+        product_block<T, BV>(vc + at * bv, va + p * bv, vb + q * bv, bv);
         ic[at] = x;
         ++at;
       }
