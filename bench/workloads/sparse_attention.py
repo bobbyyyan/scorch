@@ -180,12 +180,16 @@ def _dropin_attend(packed):
     return attend
 
 
-def reference_attend(crow, col, q, k, v, scale, chunk: int = 1 << 21):
+def reference_attend(crow, col, q, k, v, scale, max_elements: int = 1 << 24):
     """float64 attention over the pattern with PyTorch indexing operations, in
-    chunks of whole rows so that no buffer holds more than ``chunk`` entries."""
+    chunks of whole rows. A chunk gathers a (heads, head_dim) slice of the keys and
+    values for each of its pattern entries, so a chunk takes as many entries as keep
+    those buffers within ``max_elements`` elements (128 MiB by default); a row with
+    more entries than that is a chunk of its own."""
     crow, col = crow.long(), col.long()
     q, k, v = q.double(), k.double(), v.double()
     n, h, d = q.shape
+    chunk = max(1, max_elements // (h * d))
     out = torch.zeros(n, h, d, dtype=torch.float64)
     row = 0
     while row < n:

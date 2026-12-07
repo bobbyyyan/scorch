@@ -10,7 +10,12 @@ import torch
 from workload_support import bench_module
 
 
-def test_reference_attention_matches_dense_softmax():
+@pytest.mark.parametrize(
+    "max_elements",
+    [1, 100 * 3 * 8, 1 << 24],
+    ids=["a row per chunk", "several rows per chunk", "one chunk"],
+)
+def test_reference_attention_matches_dense_softmax(max_elements):
     attn = bench_module("sparse_attention")
     model = attn.model_mod
     p = model.pack_patterns(
@@ -18,7 +23,7 @@ def test_reference_attention_matches_dense_softmax():
     )
     n = 73
     q, k, v = (torch.randn(n, 3, 8, dtype=torch.float64) for _ in range(3))
-    out = attn.reference_attend(p[0], p[1], q, k, v, 0.3, chunk=100)
+    out = attn.reference_attend(p[0], p[1], q, k, v, 0.3, max_elements=max_elements)
     mask = attn.dense_mask(p)
     s = torch.einsum("ihd,jhd->hij", q, k) * 0.3
     ref = torch.einsum(
