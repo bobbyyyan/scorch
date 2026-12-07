@@ -22,8 +22,21 @@
 #define SCORCH_KERNEL_RUNTIME 1
 #include "scorch_policy.h"
 #include "bsr.h"
+#include "transpose.h"
 
 namespace {
+
+// dst = src^T for a matrix src with unit column stride, into dst with unit column stride, by
+// transpose.h's blocked transpose (torch's strided copy of a transpose moves one element at a
+// time: 2.1 us of a 3.8 us X @ A with a 16 x 256 float32 X on an Apple M5). It may split over
+// torch's pool when the call may use more than one thread (scorch_thread_ceiling, under the
+// ceiling the call set) and the transpose is large enough to repay the pool's wake.
+template <typename T>
+void transpose_into(const torch::Tensor& src, torch::Tensor& dst) {
+  scorch_transpose_into<T>(src.data_ptr<T>(), src.size(0), src.size(1), src.stride(0),
+                           dst.data_ptr<T>(), dst.stride(0),
+                           scorch_thread_ceiling() > 1 ? scorch_thread_ceiling() : -1);
+}
 
 struct ceiling_scope {
   int previous;
@@ -93,7 +106,7 @@ void run(const torch::Tensor& compressed, const torch::Tensor& indices,
                                            (int)br, (int)bc, !column_inner, B.data_ptr<T>(),
                                            (long)B.stride(0), k, Ct.data_ptr<T>(),
                                            (long)Ct.stride(0), nthreads);
-      C.copy_(Ct.t());
+      transpose_into<T>(Ct, C);
     } else {
       scorch_blocked::scatter_matmul<T, I>(
           comp, idx, vals, block_cols, block_rows * br, (int)br, (int)bc, !column_inner,
@@ -280,8 +293,16 @@ torch::Tensor dense_product(const torch::Tensor& X, const torch::Tensor& compres
   const int64_t m = X.size(0);
   torch::Tensor Y = torch::empty({m, cols}, X.options());
   if (m == 0 || cols == 0) return Y;
-  torch::Tensor Xt = X.t().contiguous();  // rows x m, row-major
+  // X^T, rows x m, row-major: X's own memory when X is the transpose of a row-major matrix,
+  // else a copy (transpose_into when X's columns are unit-strided, torch's copy otherwise).
+  torch::Tensor Xt = X.t();
+  const bool packed = !Xt.is_contiguous() && X.stride(1) == 1;
+  if (packed)
+    Xt = torch::empty({rows, m}, X.options());
+  else
+    Xt = Xt.contiguous();
   dispatch(values, compressed, [&](auto t, auto i) {
+    if (packed) transpose_into<decltype(t)>(X, Xt);
     run<decltype(t), decltype(i)>(compressed, indices, values, blocks, transposed_by_columns,
                                   transposed_inner, cols / bc, rows / br, bc, br, Xt, Y, true,
                                   method, order);

@@ -2359,3 +2359,96 @@ class TestBlockedProductsInC:
         finally:
             ops._PLAN_ENABLED[0] = saved
         assert torch.allclose(result, dense @ x)
+
+
+def _transposed_operand_variants(x):
+    """``x`` (m x rows) in the layouts ``dense @ A`` can receive it: its transpose's own
+    memory (``x^T`` stored row-major, so the kernel reads it with no copy), row-major
+    (copied by the blocked transpose), a column window of a wider row-major matrix (the
+    same, rows further apart than its width) and every other column of a wider matrix
+    (columns not unit-strided: copied by torch)."""
+    m, rows = x.shape
+    wide = torch.zeros(m, rows + 7, dtype=x.dtype)
+    wide[:, 3 : 3 + rows] = x
+    spread = torch.zeros(m, 2 * rows, dtype=x.dtype)
+    spread[:, ::2] = x
+    return {
+        "transpose's memory": x.t().contiguous().t(),
+        "row-major": x.contiguous(),
+        "column window": wide[:, 3 : 3 + rows],
+        "every other column": spread[:, ::2],
+    }
+
+
+class TestTransposedDenseOperand:
+    """``dense @ A`` reads ``dense`` by columns, as ``A^T @ dense^T``: a ``dense`` that is
+    not already the transpose of a row-major matrix is copied into one first, by the
+    blocked transpose (csrc/transpose.h) when its columns are unit-strided. A transpose is
+    exact and the kernel reads the copy in the order it reads ``dense^T``'s own memory, so
+    every layout gives the product bit for bit, in each of the products' methods, at shapes
+    with and without whole micro-tiles and cache blocks of the transpose, and above the size
+    at which the transpose splits over torch's threads."""
+
+    @pytest.mark.parametrize("method", [1, 2], ids=["gather", "scatter"])
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=str)
+    @pytest.mark.parametrize("form", ["bsr", "bsc", "bsr column-major"])
+    @pytest.mark.parametrize(
+        ("block", "block_rows", "m"),
+        [((2, 3), 7, 5), ((4, 4), 20, 70), ((3, 1), 9, 9), ((8, 8), 9, 17)],
+        ids=["2x3 m5", "4x4 m70", "3x1 m9", "8x8 m17"],
+    )
+    def test_every_layout_gives_the_same_bits(
+        self, block, block_rows, m, form, dtype, method
+    ):
+        dense = _block_matrix(block, block_rows, 4, dtype, seed=90)
+        operand = _block_operand(form, dense, block)
+        arrays = blocked.kernel_arrays(operand._storage)
+        pattern = (
+            arrays.compressed,
+            arrays.indices,
+            arrays.blocks,
+            arrays.shape,
+            arrays.by_columns,
+        )
+        x = torch.randn(
+            m, dense.shape[0], generator=torch.Generator().manual_seed(91), dtype=dtype
+        )
+        results = {
+            name: blocked.dense_block_product(variant, *pattern, method=method)
+            for name, variant in _transposed_operand_variants(x).items()
+        }
+        expected = results["transpose's memory"]
+        reference = (x.double() @ dense.double()).to(dtype)
+        assert torch.allclose(expected, reference, rtol=1e-4, atol=1e-4)
+        for name, result in results.items():
+            assert result.is_contiguous(), name
+            assert torch.equal(result, expected), name
+        for name, variant in _transposed_operand_variants(x).items():
+            assert torch.equal(scorch.matmul(variant, operand), expected), name
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=str)
+    def test_a_transpose_split_over_threads_gives_the_same_bits(self, dtype):
+        # 128 x 4096 = 524,288 elements: above the size at which the transpose splits over
+        # torch's pool when the call may use more than one thread.
+        dense = _block_matrix((4, 4), 1024, 2, dtype, seed=92)
+        operand = _block_operand("bsr", dense, (4, 4))
+        x = torch.randn(
+            128,
+            dense.shape[0],
+            generator=torch.Generator().manual_seed(93),
+            dtype=dtype,
+        )
+        saved = torch.get_num_threads()
+        try:
+            torch.set_num_threads(max(saved, 2))
+            results = {
+                name: scorch.matmul(variant, operand)
+                for name, variant in _transposed_operand_variants(x).items()
+            }
+        finally:
+            torch.set_num_threads(saved)
+        expected = results["transpose's memory"]
+        reference = (x.double() @ dense.double()).to(dtype)
+        assert torch.allclose(expected, reference, rtol=1e-4, atol=1e-4)
+        for name, result in results.items():
+            assert torch.equal(result, expected), name

@@ -56,11 +56,13 @@ SITES = {
     ("spmm.h", "at::parallel_for(0, (int64_t)nthreads, 1, [&](int64_t wbeg, int64_t wend) {"): (2, POOL),
     ("spmm.h", "at::parallel_for(0, S, 8, [&](int64_t r0, int64_t r1) {"): (1, POOL),
     ("spmm.h", "at::parallel_for(0, chunks, 1, [&](int64_t c0, int64_t c1) {"): (1, POOL),
-    ("spmm.h", "at::parallel_for(0, ncblk * nbands, 1, [&](int64_t t0, int64_t t1) {"): (1, POOL),
-    ("spmm.h", "at::parallel_for(0, ncblk, grain_blocks,"): (1, POOL),
     ("spmm.h", "at::parallel_for(0, nrows, 128,"): (1, POOL),
     ("spmm.h", "at::parallel_for(0, nrows, grain, [&](int64_t r0, int64_t r1) {"): (1, POOL),
     ("torch_sparse_operators.cpp", "at::parallel_for(0, parts, 1, [&](int64_t t0, int64_t t1) {"): (1, POOL),
+    # transpose.h: the blocked transpose (scorch_ops' scorch_transpose_2d_float and
+    # scorch_blocked's products), split over torch's pool only above a size.
+    ("transpose.h", "at::parallel_for(0, ncblk * nbands, 1, [&](int64_t t0, int64_t t1) {"): (1, POOL),
+    ("transpose.h", "at::parallel_for(0, ncblk, grain_blocks,"): (1, POOL),
 }
 
 _PATTERN = re.compile(r"pragma omp parallel|at::parallel_for|at::parallel_reduce|omp_set_num_threads")
