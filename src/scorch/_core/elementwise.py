@@ -1287,26 +1287,10 @@ def _blocked_result(
         values = blocks.reshape(-1)
     else:
         values = blocks.transpose(1, 2).reshape(-1)
-    storage = first._storage
-    layout = storage.layout
-    arrays = tuple(tuple(level) for level in storage._mode_indices)
-    arrays = arrays[:1] + ((compressed, indices),) + arrays[2:]
-    built = SparseStorage(
-        layout,
-        values,
-        _trusted_index=True,
-        _audited_index=(layout.format, arrays, layout.permutation, layout.index_dtype),
-    )
-    # As in STensor._over_structure: ``first``'s metadata serves when it names what the
-    # result's would.
-    metadata = first._metadata
-    if metadata.requires_grad or metadata.dtype != values.dtype:
-        metadata = TensorMetadata._from_owned_layout(
-            metadata.name, values.dtype, values.device, layout, False
-        )
-    result = object.__new__(STensor)
-    result._set_state(metadata, built, fresh_storage=True)
-    return result
+    arrays = first._storage._mode_indices
+    if arrays[1][0] is not compressed or arrays[1][1] is not indices:
+        arrays = arrays[:1] + ((compressed, indices),) + arrays[2:]
+    return first._kernel_result(arrays, values)
 
 
 # Python ints a blocked value map takes to scorch_blocked: those a double holds exactly,
@@ -1367,12 +1351,13 @@ def _blocked_value_map(tensor: Any, number: Any, operation: int) -> Optional[STe
                 return None
     if _gradient_wanted(tensor, number):
         return None
+    storage = tensor._storage
     values = _blocked.scaled_values(
-        tensor._storage._value,
+        storage._value,
         0.0 if operation == _blocked.NEGATED else number,
         operation,
     )
-    return tensor._over_structure(values)
+    return tensor._kernel_result(storage._mode_indices, values)
 
 
 def _blocked_kernel_mul(

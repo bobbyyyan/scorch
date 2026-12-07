@@ -1969,3 +1969,144 @@ class TestBlockValueMaps:
         assert kernel_calls == ["scaled_values"]
         kernel_calls.clear()
         assert torch.equal(_dense(unrecorded), _dense(result.detach()))
+
+
+@pytest.fixture
+def walks(monkeypatch):
+    """Every walk of a storage's index arrays (storage._validate_index_storage) during
+    the test, counted."""
+    from scorch._core import storage as storage_module
+
+    counted = []
+    walk = storage_module._validate_index_storage
+
+    def counting(*args, **kwargs):
+        counted.append(1)
+        return walk(*args, **kwargs)
+
+    monkeypatch.setattr(storage_module, "_validate_index_storage", counting)
+    return counted
+
+
+@pytest.fixture
+def kernel_results_walked():
+    """Sets whether kernel results are walked (storage._VALIDATE_KERNEL_RESULTS, on for
+    the whole suite by tests/conftest.py); restored after the test."""
+    from scorch._core import storage as storage_module
+
+    cell = storage_module._VALIDATE_KERNEL_RESULTS
+    saved = cell[0]
+
+    def set_walked(walked):
+        cell[0] = walked
+
+    yield set_walked
+    cell[0] = saved
+
+
+class TestKernelResultStorage:
+    """The storage of a blocked kernel's result (SparseStorage._kernel_result): built
+    without the constructor's checks, it keeps the operand's validation stamp for the
+    arrays the two share and computes it for the arrays the kernel made."""
+
+    def _operand(self, seed=70):
+        dense = _block_matrix((2, 2), 4, 4, torch.float64, seed)
+        return dense, _block_operand("bsr", dense, (2, 2))
+
+    def test_a_value_map_shares_the_operands_arrays_and_their_stamp(
+        self, walks, kernel_results_walked
+    ):
+        from scorch._core.storage import _validation_stamp
+
+        kernel_results_walked(False)
+        dense, operand = self._operand()
+        operand._storage.validate()
+        walks.clear()
+        for result in (operand * 2.5, -operand, operand / 4.0):
+            storage = result._storage
+            assert storage._mode_indices is operand._storage._mode_indices
+            assert storage.layout is operand._storage.layout
+            assert result._metadata is operand._metadata
+            assert storage._checked == _validation_stamp(
+                storage._mode_indices, storage._value
+            )
+            assert storage._checked[0] is operand._storage._checked[0]
+            result._storage.validate_unless_already_checked()
+        assert walks == []
+        assert torch.equal(_dense(operand * 2.5), dense * 2.5)
+
+    def test_arrays_written_in_place_since_their_check_are_walked_again(
+        self, walks, kernel_results_walked
+    ):
+        kernel_results_walked(False)
+        dense, operand = self._operand(71)
+        operand._storage.validate()
+        # A write that leaves the arrays valid, but moves their version count.
+        operand._storage._mode_indices[1][1].add_(0)
+        walks.clear()
+        result = operand * 2.5
+        assert walks == []
+        result._storage.validate_unless_already_checked()
+        assert walks == [1]
+        # The walk passed and recorded the arrays as they are now.
+        result._storage.validate_unless_already_checked()
+        assert walks == [1]
+        assert torch.equal(_dense(result), dense * 2.5)
+
+    def test_an_operand_without_a_stamp_gives_a_result_without_one(
+        self, walks, kernel_results_walked
+    ):
+        kernel_results_walked(False)
+        _, operand = self._operand(72)
+        object.__delattr__(operand._storage, "_checked")
+        result = -operand
+        assert getattr(result._storage, "_checked", None) is None
+        walks.clear()
+        result._storage.validate_unless_already_checked()
+        assert walks == [1]
+
+    @pytest.mark.parametrize("walked", [False, True])
+    def test_the_kernel_results_flag_walks_the_result(
+        self, walked, walks, kernel_results_walked
+    ):
+        kernel_results_walked(walked)
+        _, operand = self._operand(73)
+        walks.clear()
+        operand * 2.5
+        assert walks == ([1] if walked else [])
+
+    @pytest.mark.parametrize("pattern", ["same", "overlap"])
+    def test_arrays_a_kernel_made_are_stamped_as_they_are(
+        self, pattern, walks, kernel_results_walked
+    ):
+        from scorch._core.storage import _validation_stamp
+
+        kernel_results_walked(False)
+        dense, operand = self._operand(74)
+        other_dense = _second_operand(dense, pattern, 75)
+        other = _block_operand("bsr", other_dense, (2, 2))
+        operand._storage.validate()
+        walks.clear()
+        results = [
+            (operand + other, dense + other_dense),
+            (operand * other, dense * other_dense),
+        ]
+        for result, _ in results:
+            storage = result._storage
+            assert storage._checked == _validation_stamp(
+                storage._mode_indices, storage._value
+            )
+            result._storage.validate_unless_already_checked()
+        assert walks == []
+        for result, expected in results:
+            assert torch.equal(_dense(result), expected)
+
+    def test_a_result_under_no_grad_has_metadata_of_its_own(self):
+        _, operand = self._operand(76)
+        operand.requires_grad_(True)
+        with torch.no_grad():
+            result = operand * 2.5
+        assert result._metadata is not operand._metadata
+        assert not result.requires_grad
+        assert result._metadata.layout is result._storage.layout
+        assert result.dtype == operand.dtype

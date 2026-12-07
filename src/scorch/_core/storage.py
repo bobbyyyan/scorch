@@ -1872,6 +1872,63 @@ class SparseStorage:
         # every reader of it, and an explicit `.validate()` still forces the walk.
         object.__setattr__(self, "_checked", _validation_stamp(normalized, owned_value))
 
+    @classmethod
+    def _kernel_result(
+        cls,
+        source: "SparseStorage",
+        mode_indices: IndexModes,
+        values: torch.Tensor,
+    ) -> "SparseStorage":
+        """A storage of ``source``'s layout over ``mode_indices`` and ``values``, as a
+        scorch kernel returned them for an operation on ``source``: each array is one of
+        ``source``'s own or one the kernel made in the layout's index dtype, and
+        ``values`` is a new contiguous one-dimensional CPU tensor of the result's dtype,
+        one value per stored entry, which requires no grad and which nothing else holds.
+
+        Built without the constructor's checks: ``source``'s layout and arrays passed
+        them when ``source`` was built, and the constructor takes a kernel's result
+        without a walk too (``SCORCH_VALIDATE_KERNEL_RESULTS=1`` walks this one as it
+        walks every kernel result). The validation stamp keeps ``source``'s entry for
+        each array the two share, which records that array as it was when it passed,
+        so a write to it before or after this call makes the next check walk; it
+        reads the arrays the kernel made. A ``source`` without a stamp (one unpickled
+        and not checked since) gives a result without one."""
+        layout = source._layout
+        if _VALIDATE_KERNEL_RESULTS[0]:
+            _validate_index_storage(layout, mode_indices, values)
+        storage = object.__new__(cls)
+        object.__setattr__(storage, "_layout", layout)
+        object.__setattr__(storage, "_mode_indices", mode_indices)
+        object.__setattr__(storage, "_value", values)
+        checked = getattr(source, "_checked", None)
+        if checked is None:
+            return storage
+        if mode_indices is source._mode_indices:
+            arrays_stamp = checked[0]
+        else:
+            shared = source._mode_indices
+            arrays_stamp = tuple(
+                (
+                    entry
+                    if array is kept
+                    else (array.data_ptr(), tensor_version(array), array.numel())
+                )
+                for entry, array, kept in zip(
+                    checked[0],
+                    (array for level in mode_indices for array in level),
+                    (array for level in shared for array in level),
+                )
+            )
+        object.__setattr__(
+            storage,
+            "_checked",
+            (
+                arrays_stamp,
+                (values.data_ptr(), tensor_version(values), values.numel()),
+            ),
+        )
+        return storage
+
     @property
     def layout(self) -> TensorLayout:
         return self._layout

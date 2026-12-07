@@ -73,6 +73,7 @@ from .plan import (
 )
 from .storage import (
     AuditedIndex,
+    IndexModes,
     SparseStorage,
     TensorIndex,
     repeated_coordinate_in,
@@ -1680,6 +1681,30 @@ class STensor:
         result._set_state(metadata, built, fresh_storage=True)
         if values.requires_grad:
             _grad.attach(result, values)
+        return result
+
+    def _kernel_result(
+        self, mode_indices: IndexModes, values: torch.Tensor
+    ) -> "STensor":
+        """An STensor of this tensor's layout over ``mode_indices`` and ``values``, as a
+        scorch kernel returned them for an operation on this tensor
+        (``SparseStorage._kernel_result`` states what they must be). Like
+        :meth:`_over_structure`, it keeps this tensor's metadata when that names what
+        the result's would: the layout, the dtype and the device, and no grad flag.
+        Unlike it, it makes none of the checks that such values pass by construction,
+        and attaches no history."""
+
+        storage = SparseStorage._kernel_result(self._storage, mode_indices, values)
+        metadata = self._metadata
+        if metadata.requires_grad or metadata.dtype is not values.dtype:
+            metadata = TensorMetadata._from_owned_layout(
+                metadata.name, values.dtype, values.device, storage.layout, False
+            )
+        result = object.__new__(STensor)
+        # What _set_state sets on a new tensor: these two, and no plan to drop.
+        state = result.__dict__
+        state["_metadata"] = metadata
+        state["_storage"] = storage
         return result
 
     @classmethod
