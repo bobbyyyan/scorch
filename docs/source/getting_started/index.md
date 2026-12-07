@@ -10,7 +10,8 @@ and caches kernels.
 :::{grid-item-card} {octicon}`download;1.5em;sd-text-primary` Installation
 :link: installation
 :link-type: doc
-Build Scorch and its native extension from source on Linux or macOS.
+Install Scorch from PyPI with `pip install scorchpy` on Linux or macOS, or from a
+clone for development.
 :::
 
 :::{grid-item-card} {octicon}`zap;1.5em;sd-text-primary` Quickstart

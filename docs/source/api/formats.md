@@ -10,7 +10,6 @@ formats.
 ```{eval-rst}
 .. autoclass:: scorch.TensorFormat
    :members: get_level_formats, get_level_types, get_order, is_dense
-   :show-inheritance:
 ```
 
 ## Level types

@@ -163,7 +163,8 @@ def extract(src: Path, docs: Path) -> dict:
                 "page": str(md.relative_to(docs)),
             }
             if kind == "autoclass":
-                entry["bases"] = [b.__name__ for b in getattr(obj, "__bases__", ()) if b is not object]
+                if "show-inheritance" in opts:  # autodoc prints "Bases:" only when asked
+                    entry["bases"] = [b.__name__ for b in getattr(obj, "__bases__", ()) if b is not object]
                 names: list[str] = []
                 if "members" in opts:
                     listed = [x.strip() for x in opts["members"].split(",") if x.strip()]

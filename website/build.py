@@ -68,10 +68,15 @@ def page_url(docname: str) -> str:
     return "docs/" + docname
 
 
-def head(root: str, url: str | None = None) -> str:
+def head(root: str, url: str | None = None, title: str = "Scorch",
+         description: str = "A sparse tensor compiler for PyTorch", meta_description: bool = False) -> str:
     """Shared <head> content. ``url`` is the page's path below the site root, or None
-    for a page without a canonical address (the 404 page)."""
+    for a page without a canonical address (the 404 page). ``title`` and
+    ``description`` are what link previews show; ``meta_description`` also writes the
+    description as the page's ``<meta name="description">`` (the landing page writes
+    its own)."""
     image = f"{SITE_URL}/assets/img/social-preview.png" if SITE_URL else f"{root}assets/img/social-preview.png"
+    meta = f'\n<meta name="description" content="{esc(description)}">' if meta_description else ""
     canonical = ""
     if SITE_URL and url is not None:
         canonical = f'\n<link rel="canonical" href="{SITE_URL}/{url}">\n<meta property="og:url" content="{SITE_URL}/{url}">'
@@ -87,10 +92,10 @@ def head(root: str, url: str | None = None) -> str:
 <link rel="stylesheet" href="{root}assets/css/site.css">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Scorch">
-<meta property="og:title" content="Scorch">
-<meta property="og:description" content="A sparse tensor compiler for PyTorch">
+<meta property="og:title" content="{esc(title)}">
+<meta property="og:description" content="{esc(description)}">
 <meta property="og:image" content="{image}">
-<meta name="twitter:card" content="summary_large_image">{canonical}"""
+<meta name="twitter:card" content="summary_large_image">{meta}{canonical}"""
 
 
 ICON_SEARCH = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5"/><path d="m13 13 4 4"/></svg>'
@@ -549,7 +554,7 @@ class Renderer:
         r["table_open"] = lambda t, i, o, e: '<div class="table-wrap"><table>\n'
         r["table_close"] = lambda t, i, o, e: "</table></div>\n"
         r["front_matter"] = lambda t, i, o, e: ""
-        r["myst_target"] = lambda t, i, o, e: f'<span class="target" id="{esc(t[i].meta["label"])}"></span>\n'
+        r["myst_target"] = self.r_myst_target
 
     # ---- inline roles: text "{role}" followed by code_inline ----
     def roles_rule(self, state):
@@ -616,6 +621,19 @@ class Renderer:
             href = f"#{t}" if page == self.page else rel(self.page, page, t)
             return f'<a href="{href}">{esc(text)}</a>'
         raise SystemExit(f"{self.page}: unknown role {{{role}}}; website/build.py renders the roles listed in docs/README.md")
+
+    # ---- MyST targets: "(label)=" ----
+    def r_myst_target(self, tokens, idx, options, env):
+        """A target names the next block. When that block is a heading whose id would
+        be the label anyway, the heading carries it (as in Sphinx); otherwise an empty
+        span does, and the label is reserved so no heading takes the same id."""
+        label = tokens[idx].meta["label"]
+        nxt = tokens[idx + 1] if idx + 1 < len(tokens) else None
+        if (nxt is not None and nxt.type == "heading_open"
+                and slugify(tokens[idx + 2].content) == label and label not in self.ids):
+            return ""
+        self.ids.add(label)
+        return f'<span class="target" id="{esc(label)}"></span>\n'
 
     # ---- headings ----
     def r_heading_open(self, tokens, idx, options, env):
@@ -734,8 +752,13 @@ class Renderer:
         if name == "grid":
             return f'<div class="card-grid">{self.sub(body)}</div>\n'
         if name == "grid-item-card":
-            title = re.sub(r"\{octicon\}`[^`]*`\s*", "", arg).strip()
-            return f'<div class="card"><p class="card-title">{self.md.renderInline(title)}</p>{self.sub(body)}</div>\n'
+            title = self.md.renderInline(re.sub(r"\{octicon\}`[^`]*`\s*", "", arg).strip())
+            if "link" not in opts:
+                return f'<div class="card"><p class="card-title">{title}</p>{self.sub(body)}</div>\n'
+            # sphinx-design's :link: makes the whole card a link: the title is the link,
+            # and its ::after box covers the card (docs.css)
+            return (f'<div class="card card-linked"><p class="card-title"><a class="card-link" '
+                    f'href="{esc(self.card_href(opts))}">{title}</a></p>{self.sub(body)}</div>\n')
         if name == "glossary":
             return self.glossary(body)
         if name == "contents":
@@ -744,6 +767,25 @@ class Renderer:
             self.has_math = True
             return f'<div class="math math-display" data-tex="{esc(body)}">{esc(body)}</div>\n'
         raise SystemExit(f"{self.page}: unknown directive {{{name}}}; website/build.py renders the directives listed in docs/README.md")
+
+    def card_href(self, opts):
+        """The address a card's ``:link:`` names, read by its ``:link-type:`` as
+        sphinx-design reads it: ``url`` (the default), ``doc`` (a page, relative to this
+        one) or ``ref`` (a label). A page or label that does not exist stops the build."""
+        link, kind = opts["link"].strip(), opts.get("link-type", "url").strip()
+        if kind == "url":
+            return link
+        if kind == "doc":
+            path = resolve_doc(self.page, link)
+            if not (DOCS / f"{path}.md").exists():
+                raise SystemExit(f"{self.page}: card :link: {link!r} names no page")
+            return rel(self.page, path)
+        if kind == "ref":
+            if link not in LABELS:
+                raise SystemExit(f"{self.page}: card :link: {link!r} names no label")
+            page, _ = LABELS[link]
+            return f"#{link}" if page == self.page else rel(self.page, page, link)
+        raise SystemExit(f"{self.page}: card :link-type: {kind!r} is not url, doc or ref")
 
     INCLUDE_OPTIONS = {"language", "lines", "start-after", "start-at", "end-before", "end-at",
                        "dedent"}
@@ -1158,16 +1200,63 @@ def label_cells(body: str) -> str:
     return re.sub(r'<div class="table-wrap"><table>.*?</table></div>', table, body, flags=re.S)
 
 
+TEX_SYMBOLS = {"sum": "∑", "prod": "∏", "times": "×", "cdot": "·", "in": "∈", "notin": "∉", "odot": "⊙",
+               "otimes": "⊗", "neq": "≠", "ne": "≠", "leq": "≤", "le": "≤", "geq": "≥", "ge": "≥",
+               "approx": "≈", "infty": "∞", "top": "ᵀ", "lVert": "‖", "rVert": "‖", "lvert": "|",
+               "rvert": "|", "to": "→", "rightarrow": "→", "leftarrow": "←", "ldots": "…", "dots": "…",
+               "cdots": "⋯", "alpha": "α", "beta": "β", "gamma": "γ", "delta": "δ", "epsilon": "ε",
+               "lambda": "λ", "mu": "μ", "rho": "ρ", "sigma": "σ", "tau": "τ", "phi": "φ", "Sigma": "Σ",
+               "log": "log", "exp": "exp", "max": "max", "min": "min", "sqrt": "√", ",": " ", ";": " ",
+               "quad": " ", "qquad": "  ", "!": "", "{": "{", "}": "}", "forall": "∀", "exists": "∃",
+               "big": "", "Big": "", "bigl": "", "bigr": "", "Bigl": "", "Bigr": "", "left": "", "right": ""}
+TEX_BLACKBOARD = {"R": "ℝ", "N": "ℕ", "Z": "ℤ", "Q": "ℚ", "C": "ℂ"}
+
+
+def tex_text(tex: str) -> str:
+    """Inline TeX as plain text, for search snippets and page descriptions: the
+    commands the docs use become their Unicode symbols ("n \\times n" is "n × n") and
+    groups lose their braces ("A_{ij}" is "A_ij"). An expression with a command
+    not listed here stays as written."""
+    t = re.sub(r"\\mathbb\{(\w)\}", lambda m: TEX_BLACKBOARD.get(m.group(1), m.group(1)), tex)
+    t = re.sub(r"\\(?:text|mathrm|mathsf|mathit|mathbf|operatorname|mathrel)\s*(?:\{([^{}]*)\}|(\w))",
+               lambda m: m.group(1) if m.group(1) is not None else m.group(2), t)
+    t = re.sub(r"\\hat\{(\w)\}|\\hat\s*(\w)", lambda m: (m.group(1) or m.group(2)) + "\u0302", t)
+    t = re.sub(r"\^\s*\\top\b", "ᵀ", t)
+    t = re.sub(r"\\frac\{([^{}]*)\}\{([^{}]*)\}", r"(\1)/(\2)", t)
+    if any(c not in TEX_SYMBOLS for c in re.findall(r"\\([A-Za-z]+)", t)):
+        return tex
+    t = re.sub(r"\\([A-Za-z]+|[,;!{}])", lambda m: TEX_SYMBOLS[m.group(1)], t)
+    t = re.sub(r"(?<!\\)[{}]", "", t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+BLOCK_TAG = re.compile(r"</?(p|div|section|aside|figure|blockquote|details|summary|h[1-6]|ul|ol|li|dl|dt|dd"
+                       r"|table|thead|tbody|tr|td|th|br|hr)\b[^>]*>")
+
+
 def text_of(html_s: str) -> str:
+    """The text a reader sees in ``html_s``: block elements separate words, inline
+    elements (code, links, emphasis) do not, and code blocks, callout notes, the
+    "#" section links and the API entries' kind labels are left out."""
     s = html_s.replace("<wbr>", "")
     s = re.sub(r'<ol class="callouts">.*?</ol>', " ", s, flags=re.S)
     s = re.sub(r"<(script|style|pre)[^>]*>.*?</\1>", " ", s, flags=re.S)
-    s = re.sub(r"<[^>]+>", " ", s)
+    s = re.sub(r'<a class="anchor"[^>]*>.*?</a>|<span class="api-kind">.*?</span>', "", s, flags=re.S)
+    s = re.sub(r'<(span|div) class="math[^"]*" data-tex="([^"]*)">.*?</\1>',
+               lambda m: f" {esc(tex_text(html.unescape(m.group(2))))} " if m.group(1) == "div"
+               else esc(tex_text(html.unescape(m.group(2)))), s, flags=re.S)
+    s = BLOCK_TAG.sub(" ", s)
+    s = re.sub(r"<[^>]+>", "", s)
     return re.sub(r"\s+", " ", html.unescape(s)).strip()
 
 
 def docs_page(path, title, body, toc, sections, flat, root, has_math, has_mermaid, crumbs):
     cur_section = next((cap for cap, ps in sections if path in ps), "")
+    # two pages with one title ("Operations" in the guide and the API reference) are
+    # told apart in the browser's tabs and history by their section
+    tab_title = title_text(title)
+    if tab_title in SHARED_TITLES and cur_section:
+        tab_title += f" – {cur_section}"
     side = []
     for cap, ps in sections:
         items = "".join(
@@ -1202,8 +1291,8 @@ def docs_page(path, title, body, toc, sections, flat, root, has_math, has_mermai
     return f"""<!DOCTYPE html>
 <html lang="en" data-root="{root}" data-page="docs">
 <head>
-{head(root, page_url(path))}
-<title>{esc(title_text(title))} – Scorch</title>
+{head(root, page_url(path), title_text(title), first_paragraph(path) or "A sparse tensor compiler for PyTorch", True)}
+<title>{esc(tab_title)} – Scorch</title>
 <link rel="stylesheet" href="{root}assets/css/docs.css">{extra_head}
 </head>
 <body class="docs">
@@ -1232,6 +1321,7 @@ def docs_page(path, title, body, toc, sections, flat, root, has_math, has_mermai
 
 
 TITLES: dict = {}
+SHARED_TITLES: set = set()   # titles more than one docs page has
 
 
 def build_docs():
@@ -1241,6 +1331,8 @@ def build_docs():
     for p in all_md:
         TITLES[p] = doc_title(p)
     TITLES["index"] = "Documentation"
+    seen = [title_text(TITLES[p]) for p in all_md]
+    SHARED_TITLES.update(t for t in seen if seen.count(t) > 1)
     collect_labels(all_md)
     api_index()
     search = []
@@ -1270,10 +1362,10 @@ def build_docs():
             search.append({"t": title_text(TITLES[path]), "h": htxt, "u": f"{url}#{hid}", "s": f"{section_of.get(path, '')} / {title_text(TITLES[path])}".strip(" /"), "b": btxt[:400], "a": 1})
         for name, obj in API.items():
             if obj.get("page", "").removesuffix(".md") == path:
-                search.append({"t": title_text(TITLES[path]), "h": name, "u": f"{url}#{name}", "s": "API reference", "b": (obj.get("doc") or "")[:300], "a": 1})
+                search.append({"t": title_text(TITLES[path]), "h": name, "u": f"{url}#{name}", "s": "API reference", "b": text_of(render_docstring(obj.get("doc") or "", path))[:300], "a": 1})
                 for m in obj.get("members", []):
                     full = f"{name}.{m['name']}"
-                    search.append({"t": title_text(TITLES[path]), "h": full, "u": f"{url}#{full}", "s": "API reference", "b": (m.get("doc") or "")[:300], "a": 1})
+                    search.append({"t": title_text(TITLES[path]), "h": full, "u": f"{url}#{full}", "s": "API reference", "b": text_of(render_docstring(m.get("doc") or "", path))[:300], "a": 1})
     # docs home: generated from the sections
     blocks = []
     for cap, ps in sections:
@@ -1293,19 +1385,20 @@ def build_docs():
 
 
 def first_paragraph(path: str) -> str:
+    """The first sentence of a docs page's first paragraph, as the reader sees it:
+    rendered by the page's own Markdown renderer, so roles show their link text and
+    identifiers keep their underscores."""
     text = (DOCS / f"{path}.md").read_text()
     text = re.sub(r"^---\n.*?\n---\n", "", text, flags=re.S)
     text = re.sub(r"```.*?```|:::.*?:::", "", text, flags=re.S)
+    text = re.sub(r"^\([\w-]+\)=[ \t]*$\n?", "", text, flags=re.M)
     for block in re.split(r"\n\s*\n", text):
         b = block.strip()
         if not b or b.startswith(("#", "<", "|", "-", ">", ":", "!")):
             continue
-        b = re.sub(r"\{\w+\}`~?([^`<]*?)(?:\s*<[^>]+>)?`", r"\1", b)
-        b = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", b)
-        b = re.sub(r"[`*_]", "", b)
-        b = re.sub(r"\s+", " ", b)
-        m = re.match(r"(.+?[.!?])(\s|$)", b)
-        return (m.group(1) if m else b)[:220]
+        t = text_of(Renderer(path, TITLES).md.render(b))
+        m = re.match(r"(.+?[.!?])(\s|$)", t)
+        return (m.group(1) if m else t)[:220]
     return ""
 
 

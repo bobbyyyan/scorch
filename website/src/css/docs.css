@@ -146,6 +146,15 @@ html[data-theme="dark"] .admonition { background: #111111; }
 .card-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin: 1.4em 0; }
 .card { border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px 2px; background: var(--bg-2); font-size: 0.96rem; }
 .card-title { font-weight: 600; margin: 0 0 6px !important; }
+.card :not(pre) > code { white-space: nowrap; }   /* short names: one piece, never split */
+.card-linked { position: relative; transition: border-color 0.15s; }
+.card-linked:hover { border-color: var(--fg-3); }
+.card-link { color: var(--fg); text-decoration: none; }
+.card-link::after { content: ""; position: absolute; inset: 0; border-radius: inherit; }
+.card-linked:hover .card-link { color: var(--link); }
+.card-link:focus-visible { outline: none; }
+.card-linked:has(.card-link:focus-visible) { outline: 2px solid var(--accent); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) { .card-linked { transition: none; } }
 .toctree { list-style: none; padding: 0 !important; border-top: 1px solid var(--line); }
 .toctree li { margin: 0; border-bottom: 1px solid var(--line); }
 .toctree a { display: block; padding: 10px 0; text-decoration: none; font-weight: 500; }
