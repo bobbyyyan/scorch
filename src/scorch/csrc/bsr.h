@@ -687,6 +687,23 @@ static inline bool ascending(const I* idx, long p, long pe) {
   return ok;
 }
 
+// Sets the bits of idx[p .. pe) over words from lo, for indices ascending within the
+// segment (block_sum_counts checks they are): each word is built in a register and stored
+// whole, so consecutive indices in one word do not wait on each other's store and reload,
+// as `W[w] |= bit` made them.
+template <typename I>
+static inline void sorted_bits(const I* idx, long p, long pe, long lo, std::uint64_t* W) {
+  long previous = -1;
+  std::uint64_t word_bits = 0;
+  for (long u = p; u < pe; ++u) {
+    const long index = (long)idx[u];
+    const long word = (index >> 6) - lo;
+    word_bits = (word == previous ? word_bits : 0) | (std::uint64_t(1) << (index & 63));
+    W[word] = word_bits;
+    previous = word;
+  }
+}
+
 // Sets A's and B's bits for one segment over words lo .. lo + span; returns the number of
 // indices both store.
 template <typename I>
@@ -696,8 +713,8 @@ static long segment_bits(const I* ia, long p, long pe, const I* ib, long q, long
   std::uint64_t* B = bits.b.data();
   std::memset(A, 0, sizeof(std::uint64_t) * (size_t)span);
   std::memset(B, 0, sizeof(std::uint64_t) * (size_t)span);
-  for (long u = p; u < pe; ++u) A[((long)ia[u] >> 6) - lo] |= std::uint64_t(1) << (ia[u] & 63);
-  for (long u = q; u < qe; ++u) B[((long)ib[u] >> 6) - lo] |= std::uint64_t(1) << (ib[u] & 63);
+  sorted_bits(ia, p, pe, lo, A);
+  sorted_bits(ib, q, qe, lo, B);
   long both = 0;
   for (long w = 0; w < span; ++w) both += __builtin_popcountll(A[w] & B[w]);
   return both;
@@ -769,22 +786,6 @@ static inline void combined_block(T* SCORCH_BSR_RESTRICT out, const T* SCORCH_BS
   for (long e = 0; e < count; ++e) out[e] = alpha * x[e] + beta * y[e];
 }
 
-// out = x + beta * y (x the zero block: B's block where A has none).
-template <typename T, int N>
-static inline void added_block(T* SCORCH_BSR_RESTRICT out, const T* SCORCH_BSR_RESTRICT x,
-                               const T* SCORCH_BSR_RESTRICT y, T beta, long n) {
-  const long count = N ? N : n;
-  for (long e = 0; e < count; ++e) out[e] = x[e] + beta * y[e];
-}
-
-// out = out + beta * y (B's block added to A's, already in out).
-template <typename T, int N>
-static inline void accumulated_block(T* SCORCH_BSR_RESTRICT out,
-                                     const T* SCORCH_BSR_RESTRICT y, T beta, long n) {
-  const long count = N ? N : n;
-  for (long e = 0; e < count; ++e) out[e] = out[e] + beta * y[e];
-}
-
 template <typename T, int N>
 static inline void product_block(T* SCORCH_BSR_RESTRICT out, const T* SCORCH_BSR_RESTRICT x,
                                  const T* SCORCH_BSR_RESTRICT y, long n) {
@@ -822,38 +823,27 @@ static void block_sum_fill_range(const I* ca, const I* ia, const T* va, const I*
       const long hi = std::max<long>((long)ia[pe - 1], (long)ib[qe - 1]) >> 6;
       const long span = hi - lo + 1;
       if (bits_chosen(span, (pe - p) + (qe - q), words_cap)) {
-        // Each block's slot is r plus the rank of its index among the union's.
+        // The union in index order: each set bit of A | B is C's next block. u and v
+        // count the blocks of A and B passed; a block one of them lacks is read as the
+        // zero block, as in the merge below.
         segment_bits(ia, p, pe, ib, q, qe, lo, span, bits);
         const std::uint64_t* A = bits.a.data();
         const std::uint64_t* B = bits.b.data();
-        long* before = bits.before.data();
-        long run = 0;
+        long u = p, v = q;
         for (long w = 0; w < span; ++w) {
-          before[w] = run;
-          run += __builtin_popcountll(A[w] | B[w]);
-        }
-        auto slot = [&](long index) {
-          const long w = (index >> 6) - lo;
-          const std::uint64_t below = (std::uint64_t(1) << (index & 63)) - 1;
-          return r + before[w] + __builtin_popcountll((A[w] | B[w]) & below);
-        };
-        for (long u = p; u < pe; ++u) {
-          const long at = slot((long)ia[u]);
-          scaled_block<T, BV>(vc + at * bv, va + u * bv, alpha, bv);
-          ic[at] = ia[u];
-        }
-        for (long u = q; u < qe; ++u) {
-          const long index = (long)ib[u];
-          const long at = slot(index);
-          const bool in_a = (A[(index >> 6) - lo] >> (index & 63)) & 1;
-          const T* y = vb + u * bv;
-          T* out = vc + at * bv;
-          // A's scaled block is already in the slot when A stores this index too.
-          if (in_a)
-            accumulated_block<T, BV>(out, y, beta, bv);
-          else
-            added_block<T, BV>(out, zero, y, beta, bv);
-          ic[at] = (I)index;
+          const std::uint64_t a_bits = A[w], b_bits = B[w];
+          std::uint64_t left = a_bits | b_bits;
+          while (left) {
+            const int bit = __builtin_ctzll(left);
+            left &= left - 1;
+            const long in_a = (long)((a_bits >> bit) & 1), in_b = (long)((b_bits >> bit) & 1);
+            combined_block<T, BV>(vc + r * bv, in_a ? va + u * bv : zero,
+                                  in_b ? vb + v * bv : zero, alpha, beta, bv);
+            ic[r] = (I)(((lo + w) << 6) + bit);
+            u += in_a;
+            v += in_b;
+            ++r;
+          }
         }
         continue;
       }
