@@ -106,6 +106,40 @@ def test_new_arrays_every_call_are_made_here_every_call(plans_on):
     assert served() == before + 5
 
 
+def test_a_parameter_rhs_is_made_here_and_is_the_python_functions_product(plans_on):
+    """A model's weight is an nn.Parameter, which PyTorch treats as a plain tensor
+    (plan.PLAIN_TENSOR_TYPES): a new torch CSR operand times one every call -- a sparse
+    autoencoder's decode -- is made here every call, bit-identical to the Python function's
+    product."""
+    crow, col, values = arrays(64, 300, 0.1)
+    w = torch.nn.Parameter(rhs(300, 16), requires_grad=False)
+    before = served()
+    outs = [
+        scorch.matmul(csr(crow.clone(), col.clone(), values, 64, 300), w)
+        for _ in range(3)
+    ]
+    assert served() == before + 3
+    want = python_product(crow, col, values, 64, 300, w)
+    for got in outs:
+        assert type(got) is torch.Tensor and not got.requires_grad
+        assert torch.equal(got, want)
+
+
+class _Marked(torch.Tensor):
+    """A tensor subclass that keeps __torch_function__, so not a plain tensor."""
+
+
+def test_a_tensor_subclass_rhs_is_the_python_functions(plans_on):
+    crow, col, values = arrays(64, 300, 0.1)
+    b = rhs(300, 16)
+    before = served()
+    got = scorch.matmul(
+        csr(crow.clone(), col.clone(), values, 64, 300), b.as_subclass(_Marked)
+    )
+    assert served() == before
+    assert torch.equal(got, python_product(crow, col, values, 64, 300, b))
+
+
 def test_a_persistent_operand_is_still_planned_on_its_second_call(plans_on):
     crow, col, values = arrays(200, 150, 0.05)
     a = csr(crow, col, values, 200, 150)

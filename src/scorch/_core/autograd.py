@@ -87,7 +87,7 @@ from ..exceptions import (
 from .format import LevelType
 from .layout import TensorLayout, TensorSpec
 from .matmul_rules import operands_expression
-from .plan import GRAD_ATTR, torch_object_state
+from .plan import GRAD_ATTR, PLAIN_TENSOR_TYPES, torch_object_state
 from . import einsum_grad
 from .stensor import STensor
 from .stensor_grad import AUTOGRAD_VALUES, attach
@@ -619,7 +619,7 @@ class _Operand:
         owner = (
             self.owner
             if right
-            and type(self.owner) is torch.Tensor
+            and type(self.owner) in PLAIN_TENSOR_TYPES
             and self.stored.destination is None
             else None
         )
@@ -1544,7 +1544,7 @@ def _covered(
     sparse, dense = (a, b) if left else (b, a)
     if (
         not is_sparse(sparse)
-        or type(dense) not in (torch.Tensor, torch.nn.Parameter)
+        or type(dense) not in PLAIN_TENSOR_TYPES
         or dense.layout is not torch.strided
         or dense.dim() not in (1, 2)
         or dense.dtype not in _DTYPES

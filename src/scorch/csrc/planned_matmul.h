@@ -16,9 +16,9 @@
 //
 // So scorch.matmul is this function when the extension provides it. It serves exactly the
 // calls the Python probe in ops.matmul served -- two positional operands, no keyword
-// arguments, `type(a) is STensor`, `type(b) is torch.Tensor`, plans enabled, a plan stored
-// under the same key -- and hands EVERY other call, unchanged and with the same arguments, to
-// the Python function. That includes a plan that declines: the Python function then probes
+// arguments, `type(a) is STensor`, `b` exactly a torch.Tensor or a torch.nn.Parameter
+// (planned_matmul_plain_tensor), plans enabled, a plan stored under the same key -- and hands
+// EVERY other call, unchanged and with the same arguments, to the Python function. That includes a plan that declines: the Python function then probes
 // again, the plan declines again, and plan.py's decline accounting and withdrawal run exactly
 // as before. Nothing about installation moves here; this only reads what plan.py wrote.
 //
@@ -73,7 +73,7 @@ namespace scorch_native {
 struct PlannedMatmul {
   PyObject* ordinary = nullptr;      // the Python matmul: every call a plan does not serve
   PyObject* stensor_type = nullptr;  // scorch.STensor, compared by identity like the probe
-  PyObject* tensor_type = nullptr;   // torch.Tensor, likewise (a Parameter is not served)
+  PyObject* tensor_type = nullptr;   // torch.Tensor, likewise (with torch.nn.Parameter)
   PyObject* generation = nullptr;    // plan.GENERATION, a one-element list
   PyObject* enabled = nullptr;       // plan.ENABLED_CELL, a one-element list
   PyObject* plans_attr = nullptr;    // interned plan.PLANS_ATTR
@@ -527,13 +527,28 @@ inline py::object planned_matmul_gathered(py::handle a, const torch::Tensor& b,
   return py::reinterpret_steal<py::object>(THPVariable_Wrap(std::move(*served)));
 }
 
+// Whether `o` is a torch operand this path may serve: exactly torch.Tensor or exactly
+// torch.nn.Parameter, as the Python probe requires (plan.PLAIN_TENSOR_TYPES). They are the two
+// types PyTorch itself treats as one, THPVariable_CheckTypeExact's (python_variable.h): a
+// Parameter "is used for Python bookkeeping but is equivalent to Tensor as far as C++ is
+// concerned", and it disables __torch_function__, so its product is a plain tensor's. Any
+// other subclass may override __torch_function__, and goes to the Python function. A model's
+// weights are Parameters, which this path did not serve before: a sparse autoencoder's decode
+// on an Intel i9-14900K, a fresh torch CSR operand of 64 rows times its Parameter weight, took
+// 64 us through the Python function against 20 us here. torch.Tensor is compared first, as the
+// operand of nearly every call.
+inline bool planned_matmul_plain_tensor(const PlannedMatmul& s, PyObject* o) {
+  PyObject* type = reinterpret_cast<PyObject*>(Py_TYPE(o));
+  return type == s.tensor_type || type == ParameterClass;
+}
+
 // ---------------------------------------------------------------------------
 // Torch sparse CSR operands
 //
-// Whether `a` is one this path may serve: exactly torch.Tensor, as the Python probe requires,
-// and two-dimensional, as every plan is.
+// Whether `a` is one this path may serve: a plain tensor (planned_matmul_plain_tensor), as the
+// Python probe requires, and two-dimensional, as every plan is.
 inline bool planned_matmul_torch_csr(const PlannedMatmul& s, PyObject* a) {
-  if (reinterpret_cast<PyObject*>(Py_TYPE(a)) != s.tensor_type) return false;
+  if (!planned_matmul_plain_tensor(s, a)) return false;
   const at::Tensor& t = THPVariable_Unpack(a);
   return t.layout() == c10::kSparseCsr && t.dim() == 2;
 }
@@ -1059,7 +1074,7 @@ inline at::Tensor planned_matmul_x_at_a(const PlannedMatmul& s, at::Tensor produ
 // as a new reference, or nullptr with no error set when the Python function is to compute it.
 //
 // Served only for a contiguous float32 or float64 CPU x of A's dtype whose columns are A's rows,
-// exactly torch.Tensor (a Parameter goes to the Python function, as for A @ B), with no
+// a plain tensor (planned_matmul_plain_tensor: torch.Tensor or torch.nn.Parameter), with no
 // forward-mode tangent and no functorch transform; anything else, including a shape error to raise,
 // goes there.
 inline PyObject* planned_matmul_torch_right(const PlannedMatmul& s, PyObject* x, PyObject* a,
@@ -1125,16 +1140,20 @@ inline PyObject* planned_matmul_call(PyObject* /*module*/, PyObject* const* args
   // The forced schedule is read last, so only a call this entry could serve pays for it; a
   // forced call goes to the Python function untouched, with no plan probed or sighted.
   if (PyVectorcall_NARGS(nargsf) == 2 && kwnames == nullptr &&
-      reinterpret_cast<PyObject*>(Py_TYPE(args[1])) == s.tensor_type &&
-      PyList_CheckExact(s.enabled) && PyList_GET_SIZE(s.enabled) >= 1 &&
-      PyList_GET_ITEM(s.enabled, 0) == Py_True && !planned_matmul_schedule_forced(s)) {
-    const bool b_grad = planned_matmul_wants_grad(THPVariable_Unpack(args[1]));
+      planned_matmul_plain_tensor(s, args[1]) && PyList_CheckExact(s.enabled) &&
+      PyList_GET_SIZE(s.enabled) >= 1 && PyList_GET_ITEM(s.enabled, 0) == Py_True &&
+      !planned_matmul_schedule_forced(s)) {
+    // Whether a gradient is wanted is asked in each branch that serves, after the operands'
+    // types and layouts, so two dense operands -- every dense product a model makes through
+    // `import scorch as torch`, a Parameter weight's included -- go to the Python function
+    // without asking it of either.
     if (reinterpret_cast<PyObject*>(Py_TYPE(args[0])) == s.stensor_type) {
-      if (!b_grad) {
+      if (!planned_matmul_wants_grad(THPVariable_Unpack(args[1]))) {
         PyObject* served = planned_matmul_try(s, args[0], args[1]);
         if (served != nullptr || PyErr_Occurred()) return served;
       }
     } else if (planned_matmul_torch_csr(s, args[0])) {
+      const bool b_grad = planned_matmul_wants_grad(THPVariable_Unpack(args[1]));
       const bool a_grad = planned_matmul_wants_grad(THPVariable_Unpack(args[0]));
       if (planned_matmul_torch_csr(s, args[1])) {
         // Two torch CSR operands: a CSR x CSR product, which no CSR x dense plan serves. A call
@@ -1151,9 +1170,9 @@ inline PyObject* planned_matmul_call(PyObject* /*module*/, PyObject* const* args
       if (!b_grad && !a_grad) return planned_matmul_torch_call(s, args[0], args[1], args, nargsf);
       PyObject* served = planned_matmul_torch_grad(s, args[0], args[1]);
       if (served != nullptr || PyErr_Occurred()) return served;
-    } else if (reinterpret_cast<PyObject*>(Py_TYPE(args[0])) == s.tensor_type &&
-               planned_matmul_torch_csr(s, args[1])) {
-      const bool grad = b_grad || planned_matmul_wants_grad(THPVariable_Unpack(args[0]));
+    } else if (planned_matmul_plain_tensor(s, args[0]) && planned_matmul_torch_csr(s, args[1])) {
+      const bool grad = planned_matmul_wants_grad(THPVariable_Unpack(args[1])) ||
+                        planned_matmul_wants_grad(THPVariable_Unpack(args[0]));
       PyObject* served = planned_matmul_torch_right(s, args[0], args[1], grad);
       if (served != nullptr || PyErr_Occurred()) return served;
     }

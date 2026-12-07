@@ -542,9 +542,14 @@ def test_the_c_entry_s_x_times_a_is_the_python_function_s_bit_for_bit(dtype, row
         assert torch.equal(got, want)
 
 
+class _Marked(torch.Tensor):
+    """A tensor subclass that keeps __torch_function__, so not a plain tensor
+    (plan.PLAIN_TENSOR_TYPES): the C entry serves no product with one."""
+
+
 def test_x_times_a_goes_to_the_python_function_where_the_c_entry_does_not_serve_it():
-    """A transposed view, a vector, a Parameter, a forward-mode tangent and a withdrawn entry
-    are each computed by the Python function, correctly, without touching the record."""
+    """A transposed view, a vector, a tensor subclass, a forward-mode tangent and a withdrawn
+    entry are each computed by the Python function, correctly, without touching the record."""
     d = dense_matrix()
     a = _planned_right(d.to_sparse_csr(), 4)
     served = _served(a)
@@ -557,11 +562,10 @@ def test_x_times_a_goes_to_the_python_function_where_the_c_entry_does_not_serve_
     torch.testing.assert_close(base.grad, (torch.ones(4, 5, dtype=d.dtype) @ d.t()).t(), **tol)
     v = rand(7).requires_grad_()
     torch.testing.assert_close(scorch.matmul(v, a).detach(), v.detach() @ d, **tol)
-    p = torch.nn.Parameter(rand(4, 7))
-    out = scorch.matmul(p, a)
-    assert _right_node(out) != C_NODE_T
-    out.sum().backward()
-    torch.testing.assert_close(p.grad, torch.ones(4, 5, dtype=d.dtype) @ d.t(), **tol)
+    m = rand(4, 7)
+    out = scorch.matmul(m.as_subclass(_Marked), a)
+    out = out.to_torch() if isinstance(out, STensor) else out
+    torch.testing.assert_close(out, m @ d, **tol)
     x = rand(4, 7).requires_grad_()
     tangent = rand(4, 7, seed=3)
     with fwAD.dual_level():
@@ -570,6 +574,23 @@ def test_x_times_a_goes_to_the_python_function_where_the_c_entry_does_not_serve_
     assert _served(a) == served
     assert _right_node(scorch.matmul(x, a)) == C_NODE_T
     assert _served(a) == served + 1
+
+
+def test_x_times_a_for_a_parameter_x_is_served_and_recorded_by_the_c_entry():
+    """A Parameter is a plain tensor (plan.PLAIN_TENSOR_TYPES), as a model's weights are, so the
+    C entry serves and records x @ A for one: the value and the gradient the Python function
+    gives, from the operand's record."""
+    d = dense_matrix()
+    a = _planned_right(d.to_sparse_csr(), 4)
+    served = _served(a)
+    tol = tolerance(d.dtype)
+    p = torch.nn.Parameter(rand(4, 7))
+    out = scorch.matmul(p, a)
+    assert type(out) is torch.Tensor
+    assert _right_node(out) == C_NODE_T and _served(a) == served + 1
+    out.sum().backward()
+    torch.testing.assert_close(out.detach(), p.detach() @ d, **tol)
+    torch.testing.assert_close(p.grad, torch.ones(4, 5, dtype=d.dtype) @ d.t(), **tol)
 
 
 @pytest.mark.parametrize("write", ["col_indices", "crow_indices", "values"])
@@ -934,6 +955,18 @@ RECORDED_PRODUCTS = {
 
 
 @contextlib.contextmanager
+def _plans_off():
+    """No plan serves a product or is installed (plan.set_enabled(False)): every product
+    takes the route a product without one takes."""
+    restore = plan_mod.enabled()
+    plan_mod.set_enabled(False)
+    try:
+        yield
+    finally:
+        plan_mod.set_enabled(restore)
+
+
+@contextlib.contextmanager
 def _recorded_by(entry):
     """For "python", the C entry's recording turned off, so a Function in autograd.py
     records the product even if the operand had a plan."""
@@ -1275,9 +1308,8 @@ def test_a_product_without_a_gradient_is_not_a_view(kind, dtype, side, layout, s
 @pytest.mark.parametrize("side", ["left", "right"])
 def test_a_parameter_operand_s_product_is_not_a_view(side):
     """A product with an nn.Parameter dense operand, twice, each checked at the Function and
-    written in place after.  On the left the Function gets the Parameter, which is not a
-    plain tensor, so no plan serves the product and each call takes the prebuilt kernel's
-    route; on the right it gets the Parameter's transpose, a plain tensor."""
+    written in place after: on the left the Function gets the Parameter, on the right its
+    transpose."""
     d = dense_matrix()
     a = d.to_sparse_csr()
     left = side == "left"
@@ -1297,10 +1329,10 @@ def test_the_prebuilt_route_s_result_is_its_own_buffer(recorded, monkeypatch):
     and the prebuilt route returns that tensor: the result is the kernel's own buffer, not a
     copy and not a view.  Nothing else holds it: after the call the result is its buffer's
     one handle, two calls with the same operands give two buffers, and writing the first
-    result in place changes neither the second nor a third call's.  An nn.Parameter dense
-    operand is not a plain tensor, so no plan serves the product and every call takes that
-    route: in _TorchSparseMM's forward (recorded) or in an ordinary call; the spy on the kernel's
-    call fails the test where a call does not."""
+    result in place changes neither the second nor a third call's.  Plans are off, so no plan
+    serves the product and every call takes that route: in _TorchSparseMM's forward
+    (recorded) or in an ordinary call; the spy on the kernel's call fails the test where a call
+    does not."""
     from scorch._core import ops
 
     taken = []
@@ -1318,7 +1350,7 @@ def test_the_prebuilt_route_s_result_is_its_own_buffer(recorded, monkeypatch):
     a = d.to_sparse_csr() if recorded else STensor.from_csr(d.to_sparse_csr())
     w = torch.nn.Parameter(rand(5, 3) - 0.5, requires_grad=recorded)
     ref = d @ w.detach()
-    with _recorded_by("python"):
+    with _plans_off(), _recorded_by("python"):
         first, second = [scorch.matmul(a, w) for _ in range(2)]
     assert taken == [(first.data_ptr(), (7, 3)), (second.data_ptr(), (7, 3))]
     for out in (first, second):
@@ -1328,7 +1360,7 @@ def test_the_prebuilt_route_s_result_is_its_own_buffer(recorded, monkeypatch):
     assert first.data_ptr() != second.data_ptr()
     with torch.no_grad():
         first.add_(1.0)
-    with _recorded_by("python"):
+    with _plans_off(), _recorded_by("python"):
         third = scorch.matmul(a, w)
     assert len(taken) == 3 and taken[2] == (third.data_ptr(), (7, 3))
     torch.testing.assert_close(first.detach(), ref + 1.0)

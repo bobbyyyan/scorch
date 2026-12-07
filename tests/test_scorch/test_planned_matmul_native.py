@@ -104,11 +104,70 @@ def test_the_profile_hook_sees_the_python_frame_when_it_is_entered():
     assert frames.calls == 1
 
 
+class _Marked(torch.Tensor):
+    """A tensor subclass that keeps __torch_function__, so not a plain tensor
+    (plan.PLAIN_TENSOR_TYPES): the native path serves no product with one."""
+
+
+@pytest.mark.parametrize("requires_grad", [False, True])
+def test_a_parameter_rhs_is_planned_and_served_by_the_native_path(requires_grad):
+    """A model's weight is an nn.Parameter, which PyTorch treats as a plain tensor
+    (plan.PLAIN_TENSOR_TYPES): a product with one is planned as a torch.Tensor's is and
+    served with no Python frame -- under no_grad when it requires grad, as a model's
+    inference makes it."""
+    dense, st = _operand(seed=7)
+    w = torch.nn.Parameter(torch.rand(90, 8), requires_grad=requires_grad)
+    with torch.no_grad():
+        p = _planned(st, w)
+        before = p.served
+        with _MatmulFrames() as frames:
+            out = scorch.matmul(st, w)
+    assert frames.calls == 0, "the native path should have served this call"
+    assert p.served == before + 1
+    assert type(out) is torch.Tensor and not out.requires_grad
+    torch.testing.assert_close(out, dense @ w.detach(), rtol=1e-5, atol=1e-5)
+
+
+def test_a_parameter_rhs_that_wants_a_gradient_reaches_the_python_function():
+    """In grad mode a Parameter that requires grad wants a gradient through the product,
+    which a plan would drop: the Python function records it, plan or not."""
+    dense, st = _operand(seed=8)
+    w = torch.nn.Parameter(torch.rand(90, 8))
+    with torch.no_grad():
+        _planned(st, w)
+    with _MatmulFrames() as frames:
+        out = scorch.matmul(st, w)
+    assert frames.calls == 1
+    out.sum().backward()
+    want = dense.t() @ torch.ones(dense.shape[0], 8)
+    torch.testing.assert_close(w.grad, want, rtol=1e-5, atol=1e-5)
+
+
+def test_a_parameter_holding_a_torch_csr_operand_is_planned_and_served():
+    """A sparse weight held as an nn.Parameter over a torch sparse CSR tensor is a torch
+    operand like the tensor it holds: planned in its arrays' entry and served with no
+    Python frame."""
+    dense, _ = _operand(seed=9)
+    a = torch.nn.Parameter(dense.to_sparse_csr(), requires_grad=False)
+    b = torch.rand(90, 8)
+    for _ in range(3):
+        scorch.matmul(a, b)
+    plans = plan.plans_of(a)
+    assert len(plans) == 1
+    (p,) = plans.values()
+    before = p.served
+    with _MatmulFrames() as frames:
+        out = scorch.matmul(a, b)
+    assert frames.calls == 0, "the native path should have served this call"
+    assert p.served == before + 1
+    torch.testing.assert_close(out, dense @ b, rtol=1e-5, atol=1e-5)
+
+
 @pytest.mark.parametrize(
     "case",
     [
         "keyword",
-        "parameter_rhs",
+        "subclass_rhs",
         "stensor_rhs",
         "dense_lhs",
         "plans_disabled",
@@ -123,8 +182,8 @@ def test_every_other_call_reaches_the_python_function_once_and_agrees(case):
     restore = None
     if case == "keyword":
         kwargs = {"format": "dd"}
-    elif case == "parameter_rhs":
-        args = (st, torch.nn.Parameter(b.clone(), requires_grad=False))
+    elif case == "subclass_rhs":
+        args = (st, b.clone().as_subclass(_Marked))
     elif case == "stensor_rhs":
         args = (st, STensor.from_torch(b))
     elif case == "dense_lhs":

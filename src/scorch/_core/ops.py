@@ -1369,6 +1369,10 @@ _PLAN_ATPARALLEL = _ATPARALLEL_PIPELINE and _MATCH_HOST_THREADS
 # `torch.Tensor`, bound once. The plan probe tests it on every matmul, and reading
 # it through the module is a global lookup plus an attribute lookup each time.
 _TENSOR = torch.Tensor
+# With it, the plan probe's other plain tensor type (plan.PLAIN_TENSOR_TYPES): a model's
+# weights are Parameters. Tested by identity after torch.Tensor, as two `is` tests, which
+# narrow the operand's type where a tuple's `in` does not.
+_PARAMETER = torch.nn.Parameter
 _SPARSE_CSR = torch.sparse_csr
 _SPARSE_CSC = torch.sparse_csc
 
@@ -3290,7 +3294,7 @@ def matmul(
         _PLAN_ENABLED[0]
         and probed is _NOT_PROBED
         and not kwargs
-        and type(b) is _TENSOR
+        and (type(b) is _TENSOR or type(b) is _PARAMETER)
         and (not _SCHEDULE_FORCE_SEEN[0] or _SCHEDULE_FORCE.get() is None)
     ):
         if type(a) is STensor:
@@ -3311,7 +3315,7 @@ def matmul(
                     )
                     if served is not None:
                         return served
-        elif type(a) is _TENSOR and a.layout is _SPARSE_CSR:
+        elif (type(a) is _TENSOR or type(a) is _PARAMETER) and a.layout is _SPARSE_CSR:
             # The same for a torch sparse CSR operand (see _run_torch_operand_plan).
             plan_a, plan_b = a, b
             plan_key = (b.shape, b.dtype, _PLAN_GENERATION[0])
@@ -3519,7 +3523,8 @@ def matmul(
                 # repeat it: hand the resolution and the kernel that actually ran to
                 # a plan the next call can invoke directly (plan.py). `plan_b` is
                 # None unless plans are on and the caller passed a sparse STensor or
-                # torch sparse CSR tensor and a dense torch.Tensor with no keywords;
+                # torch sparse CSR tensor and a dense torch tensor (a torch.Tensor or an
+                # nn.Parameter, plan.PLAIN_TENSOR_TYPES) with no keywords;
                 # `a is plan_a` (or, for a torch operand, `a is plan_via`) fails when
                 # the operand was relaid out into a copy above, and a plan must
                 # describe the operand the caller holds, not one this function made.
@@ -3554,13 +3559,14 @@ def matmul(
 
 # The planned fast path in C (csrc/planned_matmul.h). It serves exactly the calls the
 # probe at the top of `matmul` serves -- two positional operands, no keywords,
-# `type(a) is STensor` or a 2-D torch sparse CSR tensor, `type(b) is torch.Tensor`,
-# plans enabled, a plan under the same key -- and passes every other call, arguments
-# untouched, to the Python function above, which still carries the probe for a build
-# without this entry point. The one exception is a torch operand it does not serve,
-# which arrives with `_C_PROBED_KW` (see the top of `matmul`). A cold planned call
-# through the Python probe cost 1.2-1.5 us more than the legacy entry point on an AMD
-# EPYC 9334, which is what this removes.
+# `type(a) is STensor` or a 2-D torch sparse CSR tensor, `b` a torch.Tensor or an
+# nn.Parameter (plan.PLAIN_TENSOR_TYPES), plans enabled, a plan under the same key --
+# and passes every other call, arguments untouched, to the Python function above,
+# which still carries the probe for a build without this entry point. The one
+# exception is a torch operand it does not serve, which arrives with `_C_PROBED_KW`
+# (see the top of `matmul`). A cold planned call through the Python probe cost
+# 1.2-1.5 us more than the legacy entry point on an AMD EPYC 9334, which is what this
+# removes.
 #
 # Rebinding the module global is what keeps tracing whole: a Proxy is never served here, so it
 # reaches the Python function, which records its global `matmul` -- this object -- as the

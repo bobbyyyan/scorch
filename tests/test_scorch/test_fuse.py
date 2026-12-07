@@ -88,6 +88,45 @@ def test_fuse_spmm_bias_relu_csr():
     assert torch.allclose(result, expected, atol=1e-4)
 
 
+@pytest.mark.parametrize("operands", ["parameters", "subclass"])
+def test_fuse_parameter_weight_and_bias_take_the_native_kernel(operands, monkeypatch):
+    """A layer's weight and bias are nn.Parameters, which PyTorch treats as plain tensors
+    (plan.PLAIN_TENSOR_TYPES): under no_grad the native fused kernel computes the layer, as
+    for torch.Tensor operands. A tensor subclass that keeps __torch_function__ gets the eager
+    equivalent. Both match the eager computation."""
+    from scorch._core import trace
+
+    adj, x = _make_csr_and_dense()
+    bias = torch.rand(x.size(1))
+    if operands == "parameters":
+        w, b = torch.nn.Parameter(x.clone()), torch.nn.Parameter(bias.clone())
+    else:
+        w, b = x.clone().as_subclass(_Marked), bias.clone().as_subclass(_Marked)
+    native = []
+    prebuilt_inputs = trace._prebuilt_inputs
+
+    def spy(spec, args):
+        prepared = prebuilt_inputs(spec, args)
+        native.append(prepared is not None)
+        return prepared
+
+    monkeypatch.setattr(trace, "_prebuilt_inputs", spy)
+
+    @scorch.fuse
+    def fused(adj, x, bias):
+        return torch.relu(scorch.matmul(adj, x, format="dd") + bias)
+
+    with torch.no_grad():
+        result = fused(adj, w, b)
+    assert native and all(native) == (operands == "parameters"), native
+    expected = torch.relu(adj.to_torch(in_place=False) @ x + bias)
+    assert torch.allclose(torch.as_tensor(result), expected, atol=1e-4)
+
+
+class _Marked(torch.Tensor):
+    """A tensor subclass that keeps __torch_function__, so not a plain tensor."""
+
+
 def test_fuse_spmm_bias_csr():
     """CSR x dense + bias only (no activation)."""
     adj, x = _make_csr_and_dense()

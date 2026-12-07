@@ -13,6 +13,7 @@ import torch.fx
 
 from . import ops
 from .compiler.cin import PostOp, PostOps
+from .plan import PLAIN_TENSOR_TYPES
 from .stensor import STensor
 from .utils import parse_format
 
@@ -268,7 +269,9 @@ def _prebuilt_inputs(
     if a._raw_values.device.type != "cpu" or not a._raw_values.is_contiguous():
         return None
 
-    if type(b) is torch.Tensor:
+    # A torch.Tensor or an nn.Parameter (plan.PLAIN_TENSOR_TYPES): a layer's weight and bias
+    # are Parameters.
+    if type(b) in PLAIN_TENSOR_TYPES:
         if (
             b.layout != torch.strided
             or b.dim() != 2
@@ -295,7 +298,7 @@ def _prebuilt_inputs(
         return None
 
     if (
-        type(bias) is not torch.Tensor
+        type(bias) not in PLAIN_TENSOR_TYPES
         or bias.layout != torch.strided
         or bias.device.type != "cpu"
         or bias.dim() != 1

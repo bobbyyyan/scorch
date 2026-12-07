@@ -41,6 +41,17 @@ import torch
 
 import scorch_ops as _native
 
+# The types a plan serves as a torch operand: exactly torch.Tensor and exactly
+# torch.nn.Parameter, the two PyTorch itself treats as one -- a Parameter "is used for Python
+# bookkeeping but is equivalent to Tensor as far as C++ is concerned"
+# (THPVariable_CheckTypeExact, torch/csrc/autograd/python_variable.h). A Parameter disables
+# __torch_function__, so its product is a plain tensor's and so is the result. Any other
+# subclass may override __torch_function__, and the Python function makes its product. A
+# model's weights are Parameters: with torch.Tensor alone, a product with one never reached a
+# plan, and never the C entry point, which tests the same two types
+# (csrc/planned_matmul.h, planned_matmul_plain_tensor).
+PLAIN_TENSOR_TYPES = (torch.Tensor, torch.nn.Parameter)
+
 # Attributes carried on the sparse operand itself. The operand owns its plans:
 # they are only valid for its structure, and they die with it -- no global cache
 # to bound, no keys that could collide across tensors, and no reference from a
@@ -126,7 +137,7 @@ def torch_operand_state(tensor: torch.Tensor, create: bool = False):
 
 
 def _is_torch_operand(a: Any) -> bool:
-    return type(a) is torch.Tensor and a.layout is torch.sparse_csr
+    return type(a) in PLAIN_TENSOR_TYPES and a.layout is torch.sparse_csr
 
 
 def _state_of(a: Any):
@@ -241,7 +252,7 @@ def forget(tensor: Any) -> None:
     records the index arrays' identity and version counters. This is the belt to
     that suspenders -- it also releases the narrowed index copy.)
     """
-    if type(tensor) is torch.Tensor:
+    if type(tensor) in PLAIN_TENSOR_TYPES:
         # autograd.py's structure for a torch operand is in the operand's per-object
         # state; its plans are in its index arrays' entry, shared with every tensor over
         # the same arrays.
@@ -318,10 +329,11 @@ def install(
     here would let a plan run tile-j against an ordinary path running v2.
     """
     # An STensor keeps its plans in its own __dict__; a torch sparse CSR operand keeps
-    # them in its structure's entry (see TORCH_OPERANDS). ops.matmul passes a torch.Tensor
-    # here only when it is a 2-D sparse CSR operand, so the type is the whole test. `create`
-    # because the first sighting is recorded below, and a structure has no entry until then.
-    if type(a) is torch.Tensor:
+    # them in its structure's entry (see TORCH_OPERANDS). ops.matmul passes a torch tensor
+    # (PLAIN_TENSOR_TYPES) here only when it is a 2-D sparse CSR operand, so the type is the
+    # whole test. `create` because the first sighting is recorded below, and a structure has no
+    # entry until then.
+    if type(a) in PLAIN_TENSOR_TYPES:
         state = torch_operand_state(a, create=True)
     else:
         state = a.__dict__
