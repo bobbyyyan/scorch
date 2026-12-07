@@ -43,10 +43,10 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/bobbyyyan/scorch"
+Homepage = "https://pyscorch.com"
 Source = "https://github.com/bobbyyyan/scorch"
 Issues = "https://github.com/bobbyyyan/scorch/issues"
-Documentation = "https://github.com/bobbyyyan/scorch/tree/main/docs/source"
+Documentation = "https://pyscorch.com/docs/"
 
 [tool.setuptools]
 package-dir = { "" = "src" }
