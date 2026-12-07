@@ -2338,20 +2338,35 @@ class TestBlockedProductsInC:
         assert _served() - before == 1
         assert torch.allclose(result, (dense * 3) @ x)
 
-    def test_a_torch_operand_that_requires_grad_goes_to_the_python_function(self):
+    def test_a_torch_operand_that_requires_grad_is_recorded_by_the_python_function(
+        self,
+    ):
+        """The C entry point records no torch operand's product: a call in which a torch
+        operand requires grad goes to the Python function, which records the einsum
+        derivative on the product of the detached operands, made by the C entry point
+        (served once per call). A torch BSR operand's gradient is the unmasked one, dense
+        and strided, as torch's mv gives it."""
         dense = _block_matrix((2, 2), 4, 4, torch.float64, seed=85)
         x = torch.randn(8, dtype=torch.float64)
         torch_weight = dense.to_sparse_bsr((2, 2)).requires_grad_(True)
         scorch.matmul(torch_weight.detach(), x)
         before = _served()
         result = scorch.matmul(torch_weight, x)
-        assert result.requires_grad and _served() == before
+        assert type(result.grad_fn).__name__ == "_EinsumValuesBackward"
+        assert _served() - before == 1
+        upstream = torch.randn(8, dtype=torch.float64)
+        (grad,) = torch.autograd.grad(result, torch_weight, upstream)
+        assert grad.layout is torch.strided
+        torch.testing.assert_close(grad, torch.outer(upstream, x), rtol=0, atol=1e-12)
         with torch.no_grad():
             unrecorded = scorch.matmul(torch_weight, x)
-        assert not unrecorded.requires_grad and _served() - before == 1
+        assert not unrecorded.requires_grad and _served() - before == 2
         xg = x.clone().requires_grad_(True)
-        assert scorch.matmul(torch_weight.detach(), xg).requires_grad
-        assert _served() - before == 1
+        recorded = scorch.matmul(torch_weight.detach(), xg)
+        assert type(recorded.grad_fn).__name__ == "_EinsumValuesBackward"
+        assert _served() - before == 3
+        (grad_x,) = torch.autograd.grad(recorded, xg, upstream)
+        torch.testing.assert_close(grad_x, dense.t() @ upstream, rtol=0, atol=1e-12)
 
     def test_a_forward_mode_tangent_goes_to_the_python_function(self):
         import torch.autograd.forward_ad as fwad

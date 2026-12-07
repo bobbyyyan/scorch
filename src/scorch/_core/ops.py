@@ -1377,6 +1377,8 @@ _SPARSE_CSR = torch.sparse_csr
 _STRIDED = torch.strided
 _SPARSE_COO = torch.sparse_coo
 _SPARSE_CSC = torch.sparse_csc
+_SPARSE_BSR = torch.sparse_bsr
+_SPARSE_BSC = torch.sparse_bsc
 
 # start_time = time.time()
 # # Register custom classes
@@ -1886,24 +1888,46 @@ _SPGEMM_SERVES: Dict[torch.dtype, bool] = (
 # PROVISIONAL: patch A's grid measures an int32 result (half the index bytes, written by the
 # same kernel) against it, and this changes only on that measurement.
 _SPGEMM_INT64_INDICES = True
+# The torch block layouts, which from_torch adopts as blocked STensors.
+_TORCH_BLOCK_OPERANDS = frozenset({torch.sparse_bsr, torch.sparse_bsc})
+
+
+def _adopted(x: torch.Tensor) -> Union[torch.Tensor, STensor]:
+    """A torch operand as matmul hands it to the blocked route: a sparse one as the
+    STensor from_torch makes of it, a strided one as it is."""
+    return x if x.layout is _STRIDED else STensor.from_torch(x)
+
+
+# The torch layouts whose matrices' product matmul returns in torch's type
+# (_torch_compressed_product).
+_TORCH_COMPRESSED_OPERANDS = frozenset(
+    {torch.sparse_csr, torch.sparse_csc, torch.sparse_bsr, torch.sparse_bsc}
+)
 
 
 def _torch_compressed_product(a: torch.Tensor, b: torch.Tensor) -> bool:
     """Whether ``matmul`` returns ``a @ b`` in torch's type: two 2-D torch compressed matrices
-    on the CPU, CSR or CSC, at any value dtype Scorch computes (``SUPPORTED_VALUE_DTYPES``),
-    whose inner extents match (else the ordinary path raises the shape error). The caller has
-    checked the dtypes match. Without keywords such a product is the torch sparse CSR tensor
-    torch returns for it; ``matmul`` reads its keywords against ``_TORCH_RESULT_KEYWORDS`` for
-    the type with them. The dtype chooses the kernel that computes the product (the prebuilt
-    CSR x CSR kernel at the dtypes ``_torch_csr_spgemm_serves`` names, the ordinary path at
-    the others), never the type it is returned in. Torch's product of CSC with CSR, either way round, is that same CSR
-    tensor (torch 2.14.1 with MKL), so a CSC operand, which from_torch adopts, gives the type
-    CSR in its place gives. Two CSC operands never come here: they are torch's own product
+    on the CPU, CSR, CSC, BSR or BSC, at any value dtype Scorch computes
+    (``SUPPORTED_VALUE_DTYPES``), whose inner extents match (else the ordinary path raises the
+    shape error). The caller has checked the dtypes match. Without keywords the product of two
+    CSR or CSC matrices is the torch sparse CSR tensor torch returns for it; ``matmul`` reads
+    its keywords against ``_TORCH_RESULT_KEYWORDS`` for the type with them. The dtype chooses
+    the kernel that computes the product (the prebuilt CSR x CSR kernel at the dtypes
+    ``_torch_csr_spgemm_serves`` names, the ordinary path at the others), never the type it is
+    returned in. Torch's product of CSC with CSR, either way round, is that same CSR tensor
+    (torch 2.14.1 with MKL), so a CSC operand, which from_torch adopts, gives the type CSR in
+    its place gives. Two CSC operands never come here: they are torch's own product
     (``matmul``'s tier 1).
+
+    A product with a BSR or BSC operand, which torch's CPU kernels refuse
+    (``zeros_sparse_compressed`` takes no block layout), is returned in the torch compressed
+    layout that holds the blocked result: BSR with blocks of the left operand's block rows by
+    the right operand's block columns, a CSR, CSC or BSC operand's being 1 there; CSR when
+    both are 1 (``_as_torch_compressed``).
     """
     return (
-        (a.layout is _SPARSE_CSR or a.layout is _SPARSE_CSC)
-        and (b.layout is _SPARSE_CSR or b.layout is _SPARSE_CSC)
+        a.layout in _TORCH_COMPRESSED_OPERANDS
+        and b.layout in _TORCH_COMPRESSED_OPERANDS
         and a.dim() == 2
         and b.dim() == 2
         and a.device.type == "cpu"
@@ -2711,6 +2735,14 @@ def _as_torch_compressed(result: STensor) -> torch.Tensor:
     """
 
     order = tuple(result.mode_order)
+    index_dtype = torch.int64 if _SPGEMM_INT64_INDICES else torch.int32
+    if result.format._level_map is not None:
+        storage = result._storage
+        if (
+            _blocked.torch_block_layout(storage._layout, storage._mode_indices)
+            is not None
+        ):
+            return _with_index_dtype(result.to_torch(), index_dtype)
     if result.format != _CSR_RESULT_FORMAT or order not in _TORCH_COMPRESSED_LAYOUTS:
         raise ScorchNotImplementedError(
             f"matmul(): the product of two torch compressed operands came back in format "
@@ -2718,8 +2750,27 @@ def _as_torch_compressed(result: STensor) -> torch.Tensor:
             "layout here",
             code="torch_result_layout_unsupported",
         )
-    return result._to_torch_compressed(
-        torch.int64 if _SPGEMM_INT64_INDICES else torch.int32
+    return result._to_torch_compressed(index_dtype)
+
+
+def _with_index_dtype(t: torch.Tensor, index_dtype: torch.dtype) -> torch.Tensor:
+    """``t``, a torch BSR or BSC matrix, over index arrays of ``index_dtype``: itself when
+    they are already, else a tensor over its values and its index arrays converted."""
+    construct: Callable[..., torch.Tensor]
+    if t.layout is _SPARSE_BSR:
+        compressed, indices = t.crow_indices(), t.col_indices()
+        construct = torch.sparse_bsr_tensor
+    else:
+        compressed, indices = t.ccol_indices(), t.row_indices()
+        construct = torch.sparse_bsc_tensor
+    if compressed.dtype is index_dtype and indices.dtype is index_dtype:
+        return t
+    return construct(
+        compressed.to(index_dtype),
+        indices.to(index_dtype),
+        t.values(),
+        tuple(t.shape),
+        check_invariants=False,
     )
 
 
@@ -3264,19 +3315,43 @@ def _torch_tensors_product(
     """matmul of two torch tensors that are not the plain call of two strided ones.
 
     Two strided tensors with keywords, a forced schedule or a timing context, and a pair
-    whose sparse operands are all CSC, BSR or BSC, are torch's product, as they have been
-    since May 2024: what torch computes of those is computed as before, and what it
-    refuses is refused by torch as before. The exception is a BSR or BSC matrix times a
-    strided vector or matrix in the plain call, which scorch_blocked computes from the
-    operands' arrays (bsr.h), where torch without MKL refuses the product. A pair with a
-    COO or CSR operand returns ``_NOT_TORCHS``: Scorch's routes after this one take it,
-    and from_torch adopts a CSC, BSR or BSC operand there
-    (stensor.TORCH_ADOPTED_LAYOUTS, _block_from_torch). Sending CSC pairs to scorch's
-    own kernels waits for a measurement against torch's.
+    whose sparse operands are all CSC, are torch's product, as they have been since May
+    2024: what torch computes of those is computed as before, and what it refuses is
+    refused by torch as before. Sending CSC pairs to scorch's own kernels waits for a
+    measurement against torch's. A BSR or BSC matrix times a strided vector or matrix in
+    the plain call is computed by scorch_blocked from the operands' arrays (bsr.h,
+    ``blocked.torch_block_product``); every other pair with a BSR or BSC operand on the CPU
+    at a value dtype Scorch computes, its other operand of any layout, by the blocked route
+    (``_torch_block_pair_product``); one a gradient is wanted through returns ``_NOT_TORCHS``
+    for autograd.serve to record. Torch's CPU kernels refuse every product of a block
+    layout with a sparse matrix, and without MKL its product with a strided one too. Any
+    other pair with a COO or CSR operand returns ``_NOT_TORCHS``: Scorch's routes after
+    this one take it, and from_torch adopts a CSC operand there
+    (stensor.TORCH_ADOPTED_LAYOUTS).
     """
     a_layout = a.layout
     b_layout = b.layout
     if a_layout is not _STRIDED or b_layout is not _STRIDED:
+        if (
+            a_layout is _SPARSE_BSR
+            or a_layout is _SPARSE_BSC
+            or b_layout is _SPARSE_BSR
+            or b_layout is _SPARSE_BSC
+        ):
+            # A product a gradient is wanted through is autograd.serve's, after this
+            # route: it records the product of the detached operands, which comes here.
+            if _autograd.wanted(a, b):
+                return _NOT_TORCHS
+            if not kwargs:
+                product = _blocked.torch_block_product(a, b)
+                if product is not None:
+                    return product
+            if (
+                a.device.type == "cpu"
+                and b.device.type == "cpu"
+                and a.dtype in SUPPORTED_VALUE_DTYPES
+            ):
+                return _torch_block_pair_product(a, b, kwargs)
         if (
             a_layout is _SPARSE_COO
             or a_layout is _SPARSE_CSR
@@ -3284,10 +3359,6 @@ def _torch_tensors_product(
             or b_layout is _SPARSE_CSR
         ):
             return _NOT_TORCHS
-        if not kwargs:
-            product = _blocked.torch_block_product(a, b)
-            if product is not None:
-                return product
     # Keywords are honoured as on every other route (_dense_product).  Without them the
     # policy is the context's forced schedule alone.
     if kwargs:
@@ -3297,6 +3368,30 @@ def _torch_tensors_product(
     if _TIMING_OPEN[0]:
         return _timed_torch_product("torch.matmul", torch.matmul, a, b)
     return torch.matmul(a, b)
+
+
+def _torch_block_pair_product(
+    a: torch.Tensor, b: torch.Tensor, kwargs: Dict[str, Any]
+) -> Union[torch.Tensor, STensor]:
+    """``matmul(a, b, **kwargs)`` for two torch tensors on the CPU, one of them BSR or BSC
+    (``_torch_tensors_product``), by the blocked route: from_torch adopts each sparse
+    operand (a BSR or BSC one as a blocked STensor), and a strided operand is passed as it
+    is, as a caller's would be (as a dense STensor its product would take the format einsum
+    infers for two STensors, a sparse one). The product of two torch compressed operands
+    is returned in torch's type, as ``matmul`` returns it for CSR and CSC operands: unless a
+    keyword or a schedule asks for scorch's (``_TORCH_RESULT_KEYWORDS``), the torch BSR,
+    BSC or CSR tensor over its arrays (``_as_torch_compressed``)."""
+    schedule = _matmul_compile_policy(kwargs)[1] if kwargs else get_forced_schedule()
+    torch_result = (
+        schedule is None
+        and kwargs.keys() <= _TORCH_RESULT_KEYWORDS
+        and _torch_compressed_product(a, b)
+    )
+    product = cast(
+        Union[torch.Tensor, STensor], matmul(_adopted(a), _adopted(b), **kwargs)
+    )
+    # matmul's product, so a dense one is a torch tensor already.
+    return _matmul_result(product, torch_result)
 
 
 def _dense_operand(x: Any) -> Optional[torch.Tensor]:
