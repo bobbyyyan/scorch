@@ -252,3 +252,17 @@ def test_report_without_matplotlib_names_the_requirement(tmp_path, monkeypatch):
     with pytest.raises(SystemExit, match="requirements.txt"):
         report.main([str(tmp_path)])
     assert (tmp_path / "summary.md").exists()
+
+
+def test_report_writes_times_without_exponents():
+    report = bench_module("report")
+    cases = {
+        31.84: "31.8 s",
+        7.14: "7.14 s",
+        0.235: "235 ms",
+        0.0012: "1.20 ms",
+        7.79e-5: "77.9 µs",
+        1.2e-7: "0.120 µs",
+        0.0: "0 µs",
+    }
+    assert {s: report._duration(s) for s in cases} == cases

@@ -175,6 +175,17 @@ def distribution(values: List[float]) -> Dict[str, float]:
     }
 
 
+def _duration(seconds: float) -> str:
+    """A time in s, ms or µs with three significant digits and no exponent:
+    7.14 s rather than 7.14e+03 ms."""
+    for unit, scale in (("s", 1.0), ("ms", 1e-3), ("µs", 1e-6)):
+        if seconds >= scale or unit == "µs":
+            value = seconds / scale
+            break
+    digits = max(0, 2 - math.floor(math.log10(value))) if value > 0 else 0
+    return f"{value:.{digits}f} {unit}"
+
+
 def _problem_lines(problems: List[Tuple[str, ...]]) -> List[str]:
     if not problems:
         return []
@@ -270,7 +281,7 @@ def markdown(runs: List[Tuple[Path, Dict[str, Any], Dict[str, Any]]]) -> str:
                     if "median_s" not in info:
                         cells.append("—")
                         continue
-                    t = f"{info['median_s'] * 1e3:.3g} ms"
+                    t = _duration(info["median_s"])
                     if a != res["cells"][k]["baseline"] and "speedup" in info:
                         t += f" ({info['speedup']:.2f}×)"
                     cells.append(t)
