@@ -559,6 +559,51 @@ def test_a_failed_build_publishes_nothing_and_keeps_its_log(tmp_path: Path) -> N
     assert "C++17 compiler" in message
 
 
+# A failed build's log as the build script writes it: the compile command, the
+# compiler's messages, then the traceback of the exception PyTorch raises for the
+# failure, here over 100 lines long, as a traceback can be from Python 3.13 on.
+_COMPILER_LINES = [
+    "building 'probe' extension",
+    "[1/1] c++ -c probe.cpp -o probe.o -std=c++17",
+    "FAILED: probe.o",
+    "probe.cpp:18:1: error: unknown type name 'this'",
+    "   18 | this is not C++;",
+    "ninja: build stopped: subcommand failed.",
+]
+_FRAME_LINES = [f'  File "cpp_extension.py", line {n}, in _run' for n in range(100)]
+_TRACEBACK_LINES = [
+    "Traceback (most recent call last):",
+    *_FRAME_LINES[:50],
+    "subprocess.CalledProcessError: Command '['ninja', '-v']' returned 1.",
+    "",
+    "The above exception was the direct cause of the following exception:",
+    "",
+    "Traceback (most recent call last):",
+    *_FRAME_LINES[50:],
+    "RuntimeError: Error compiling objects for extension",
+]
+
+
+def test_a_failed_build_quotes_the_compilers_messages_and_not_the_traceback() -> None:
+    quoted = _native._quoted_log("\n".join(_COMPILER_LINES + _TRACEBACK_LINES) + "\n")
+    lines = quoted.splitlines()
+    assert lines[: len(_COMPILER_LINES)] == _COMPILER_LINES
+    assert lines[-1] == "RuntimeError: Error compiling objects for extension"
+    assert not set(lines) & set(_FRAME_LINES)
+
+
+def test_a_log_that_ends_without_a_traceback_is_quoted_from_its_end() -> None:
+    log = [f"line {n}" for n in range(100)]
+    quoted = _native._quoted_log("\n".join(log))
+    assert quoted.splitlines() == log[-_native._LOG_TAIL_LINES :]
+
+
+def test_a_log_that_is_only_a_traceback_is_quoted_from_its_end() -> None:
+    """With nothing before it, the traceback is what there is to read."""
+    quoted = _native._quoted_log("\n".join(_TRACEBACK_LINES))
+    assert quoted.splitlines() == _TRACEBACK_LINES[-_native._LOG_TAIL_LINES :]
+
+
 def test_a_build_directory_without_its_module_is_compiled_again(
     tmp_path: Path,
 ) -> None:

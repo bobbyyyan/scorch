@@ -615,6 +615,30 @@ def _read_log(path: str) -> str:
         return ""
 
 
+# The line with which Python starts the traceback of an uncaught exception.
+_TRACEBACK_START = "Traceback (most recent call last):"
+
+
+def _quoted_log(log: str) -> str:
+    """The part of a failed build's log its error quotes: the last ``_LOG_TAIL_LINES``
+    lines. When the compiler fails, the build script ends in an uncaught exception, so
+    the log ends in a Python traceback, and from Python 3.13 a traceback shows every
+    line of a call that spans several, which can fill the quote. The lines before the
+    traceback hold the compiler's messages: those are quoted then, and of the traceback
+    only its last line, the exception."""
+
+    lines = log.splitlines()
+    if _TRACEBACK_START in lines:
+        start = lines.index(_TRACEBACK_START)
+        if any(line.strip() for line in lines[:start]):
+            exception = next(line for line in reversed(lines) if line.strip())
+            before = lines[:start][-(_LOG_TAIL_LINES - 2) :]
+            return "\n".join(
+                before + ["(Python's traceback, left out here)", exception]
+            )
+    return "\n".join(lines[-_LOG_TAIL_LINES:])
+
+
 def _failure_advice(log: str) -> str:
     """What to do about a failed build: the advice for a known cause, if the log
     shows one, then what Scorch needs to compile at all."""
@@ -750,11 +774,11 @@ def _compile_holding(
         os.path.join(staging, library_name)
     ):
         log_text = _read_log(log_path)
-        tail = "\n".join(log_text.splitlines()[-_LOG_TAIL_LINES:])
+        quoted = _quoted_log(log_text)
         raise ScorchImportError(
             f"Scorch could not compile its native extension {extension.name} (the "
             f"build exited with status {completed.returncode}). The end of its "
-            f"log:\n\n{tail or '(the build wrote no log)'}\n\nThe whole log is "
+            f"log:\n\n{quoted or '(the build wrote no log)'}\n\nThe whole log is "
             f"{log_path}. " + _failure_advice(log_text),
             code="native_build_failed",
         )
