@@ -6029,10 +6029,22 @@ static inline void scorch_transpose_4x4_neon(const float* SCORCH_RESTRICT src,
 // Transpose the tile rows [rB0,rB1) x cols [cB0,cB1) of a contiguous [R,C] source
 // into the [C,R] destination. Uses SIMD micro-tiles where both extents allow,
 // scalar for the edges. R/C are the full source dims (= dst/src strides).
-static inline void scorch_transpose_block(const float* SCORCH_RESTRICT S,
-                                          float* SCORCH_RESTRICT D, int64_t R,
-                                          int64_t C, int64_t rB0, int64_t rB1,
-                                          int64_t cB0, int64_t cB1) {
+//
+// A function of its own on x86-64 (the AVX2 tiles). An 8x8 tile reads 8 source rows and writes
+// 8 destination rows, 16 addresses, and x86-64 has 16 general-purpose registers. Inlined into
+// scorch_transpose_2d_float_core, where the caller's own values stay live across the loop, GCC
+// 11's tile loop is 68-70 instructions: per tile it stores 7 vector registers to the stack, reads
+// them back 11 times and reloads 13 integers, on the serial path and the threaded ones alike.
+// Compiled on its own, the tile loop is 48 instructions and keeps every vector in a register, on
+// every path. AArch64 has 31 general-purpose registers and its 4x4 tiles address 8 rows, so there
+// the routine stays inline.
+#if defined(__AVX2__) && defined(__FMA__)
+__attribute__((noinline)) static void scorch_transpose_block(
+#else
+static inline void scorch_transpose_block(
+#endif
+    const float* SCORCH_RESTRICT S, float* SCORCH_RESTRICT D, int64_t R, int64_t C, int64_t rB0,
+    int64_t rB1, int64_t cB0, int64_t cB1) {
   int64_t c = cB0;
 #if defined(__AVX2__) && defined(__FMA__)
   for (; c + 8 <= cB1; c += 8) {
