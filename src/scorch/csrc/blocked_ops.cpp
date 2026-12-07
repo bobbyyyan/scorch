@@ -437,6 +437,25 @@ int paired(const char* name, torch::Tensor& compressed_a, torch::Tensor& indices
   return inner;
 }
 
+// The teams of the passes of a sum or elementwise product of two block matrices, each sized
+// by the SpMM's rule (spmm.h: at least SCORCH_GRAIN_SPMM of work per worker, at most one
+// worker per segment) on the work that pass does, counted in values read: the operands'
+// blocks of bv values each, and 16 per block for finding it (placing a block costs about
+// what reading 16 values does). One pattern: both operands' values, no index work. Two: the
+// count pass reads only indices; the fill reads the indices and the values it combines.
+struct PairTeams {
+  long nseg, bv, blocks_a, blocks_b;
+  int sized(long work) const {
+    return scorch_nthreads(work, nseg, SCORCH_GRAIN_SPMM, 1, SCORCH_SPMM_ROWS_PER_THREAD);
+  }
+  long index_work() const { return (blocks_a + blocks_b) * 16; }
+  int one_pattern() const { return sized(2 * blocks_a * bv); }
+  int count() const { return sized(index_work()); }
+  // A sum's fill reads every block of both operands; a product's, the blocks both store.
+  int sum_fill() const { return sized((blocks_a + blocks_b) * bv + index_work()); }
+  int product_fill(long blocks_c) const { return sized(2 * blocks_c * bv + index_work()); }
+};
+
 // New values for `blocks` blocks in the order of `values` inside a block (inner 0:
 // (blocks, br, bc) row-major; 1: the transpose of (blocks, bc, br) row-major).
 torch::Tensor blocks_like(const torch::Tensor& values, int inner, long blocks) {
@@ -461,8 +480,7 @@ bool block_elementwise_product_into(torch::Tensor compressed_a, torch::Tensor in
   const long nseg = (long)compressed_a.numel() - 1;
   const long bv = (long)(values_a.size(1) * values_a.size(2));
   const long blocks_a = (long)values_a.size(0), blocks_b = (long)values_b.size(0);
-  const int nthreads = scorch_nthreads((blocks_a + blocks_b) * (bv + 16), nseg,
-                                       SCORCH_GRAIN_SPMM, 1, SCORCH_SPMM_ROWS_PER_THREAD);
+  const PairTeams teams{nseg, bv, blocks_a, blocks_b};
   bool made = false;
   AT_DISPATCH_FLOATING_TYPES(values_a.scalar_type(), "block_elementwise_product", [&] {
     auto body = [&](auto index_zero) {
@@ -476,7 +494,7 @@ bool block_elementwise_product_into(torch::Tensor compressed_a, torch::Tensor in
       if (blocks_a == blocks_b && scorch_blocked::same_blocks<I>(ca, ia, cb, ib, nseg)) {
         torch::Tensor vc = blocks_like(values_a, inner, blocks_a);
         scorch_blocked::scaled_product<scalar_t>(va, vb, blocks_a * bv, vc.data_ptr<scalar_t>(),
-                                                 nthreads);
+                                                 teams.one_pattern());
         out[0] = compressed_a;
         out[1] = indices_a;
         out[2] = vc;
@@ -487,7 +505,7 @@ bool block_elementwise_product_into(torch::Tensor compressed_a, torch::Tensor in
       I* ccp = cc.data_ptr<I>();
       ccp[0] = 0;
       if (!scorch_blocked::block_sum_counts<I, true>(ca, ia, cb, ib, nseg, (long)extent,
-                                                     ccp + 1, nthreads))
+                                                     ccp + 1, teams.count()))
         return;
       for (long s = 0; s < nseg; ++s) ccp[s + 1] += ccp[s];
       const long blocks_c = (long)ccp[nseg];
@@ -496,7 +514,8 @@ bool block_elementwise_product_into(torch::Tensor compressed_a, torch::Tensor in
       if (blocks_c)
         scorch_blocked::block_product_fill<scalar_t, I>(ca, ia, va, cb, ib, vb, nseg,
                                                         (long)extent, bv, ccp, ic.data_ptr<I>(),
-                                                        vc.data_ptr<scalar_t>(), nthreads);
+                                                        vc.data_ptr<scalar_t>(),
+                                                        teams.product_fill(blocks_c));
       out[0] = cc;
       out[1] = ic;
       out[2] = vc;
@@ -613,10 +632,7 @@ bool block_sum_into(torch::Tensor compressed_a, torch::Tensor indices_a, torch::
   const long bv = (long)(values_a.size(1) * values_a.size(2));
   const long blocks_a = (long)values_a.size(0), blocks_b = (long)values_b.size(0);
   TORCH_CHECK(extent >= 0, "block_sum: extent must not be negative");
-  // Values read, plus 16 per block for its index work (placing a block costs about what
-  // adding 16 values does), at least SCORCH_GRAIN_SPMM of it per worker.
-  const int nthreads = scorch_nthreads((blocks_a + blocks_b) * (bv + 16), nseg,
-                                       SCORCH_GRAIN_SPMM, 1, SCORCH_SPMM_ROWS_PER_THREAD);
+  const PairTeams teams{nseg, bv, blocks_a, blocks_b};
   bool made = false;
   auto set = [&](const torch::Tensor& c, const torch::Tensor& i, const torch::Tensor& v) {
     out[0] = c;
@@ -639,7 +655,8 @@ bool block_sum_into(torch::Tensor compressed_a, torch::Tensor indices_a, torch::
         // entries at one position is the same however the merge would order them).
         torch::Tensor vc = values_of(blocks_a);
         scorch_blocked::scaled_sum<scalar_t>(va, vb, (scalar_t)alpha, (scalar_t)beta,
-                                             blocks_a * bv, vc.data_ptr<scalar_t>(), nthreads);
+                                             blocks_a * bv, vc.data_ptr<scalar_t>(),
+                                             teams.one_pattern());
         set(compressed_a, indices_a, vc);
         return;
       }
@@ -647,7 +664,7 @@ bool block_sum_into(torch::Tensor compressed_a, torch::Tensor indices_a, torch::
       I* ccp = cc.data_ptr<I>();
       ccp[0] = 0;
       if (!scorch_blocked::block_sum_counts<I>(ca, ia, cb, ib, nseg, (long)extent, ccp + 1,
-                                               nthreads))
+                                               teams.count()))
         return;
       for (long s = 0; s < nseg; ++s) ccp[s + 1] += ccp[s];
       const long blocks_c = (long)ccp[nseg];
@@ -655,7 +672,8 @@ bool block_sum_into(torch::Tensor compressed_a, torch::Tensor indices_a, torch::
         // Each of A and B stores every block of the union: one pattern.
         torch::Tensor vc = values_of(blocks_c);
         scorch_blocked::scaled_sum<scalar_t>(va, vb, (scalar_t)alpha, (scalar_t)beta,
-                                             blocks_c * bv, vc.data_ptr<scalar_t>(), nthreads);
+                                             blocks_c * bv, vc.data_ptr<scalar_t>(),
+                                             teams.one_pattern());
         set(compressed_a, indices_a, vc);
         return;
       }
@@ -664,7 +682,7 @@ bool block_sum_into(torch::Tensor compressed_a, torch::Tensor indices_a, torch::
       scorch_blocked::block_sum_fill<scalar_t, I>(ca, ia, va, cb, ib, vb, nseg, (long)extent, bv,
                                                   (scalar_t)alpha, (scalar_t)beta, ccp,
                                                   ic.data_ptr<I>(), vc.data_ptr<scalar_t>(),
-                                                  nthreads);
+                                                  teams.sum_fill());
       set(cc, ic, vc);
     };
     if (compressed_a.scalar_type() == torch::kInt32)
