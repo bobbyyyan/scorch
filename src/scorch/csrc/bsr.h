@@ -972,10 +972,277 @@ void scaled_sum(const T* x, const T* y, T alpha, T beta, long n, T* out, int nth
 // SDDMM at the blocks. out holds the blocks in storage order, each row-major or, with
 // ColumnInner, column-major, as the operand stores its values.
 
-template <typename T, typename I, bool ColumnInner>
-static void sddmm_segments(const I* comp, const I* idx, long s0, long s1, bool by_columns,
-                           int br, int bc, const T* SCORCH_BSR_RESTRICT X,
+// Dot products of a tile of R rows of X with C rows of Y (rows k apart), sharing their loads:
+// each step of V values loads R + C vectors for R * C multiply-adds, into V-wide partial sums
+// reduced once at the end, where one dot product at a time loads two vectors per
+// multiply-add vector and reduces every sum across its lanes. Out[r][c] goes to
+// o[r * ldr + c * ldc].
+#if defined(__aarch64__) || defined(__AVX512F__)
+constexpr int kDotRows = 4, kDotCols = 4;  // 16 of 32 vector registers hold partial sums
+#else
+constexpr int kDotRows = 4, kDotCols = 2;  // 8 of AVX2's 16
+#endif
+
+// A vector of T as wide as the target's vector registers (GCC and clang vector extensions):
+// partial sums declared as such stay in registers, where an array of scalars indexed by lane
+// was kept in memory by clang (a 4 x 4 tile of float32 dot products ran 3x slower than one
+// dot product at a time).
+template <typename T>
+struct lanes {
+  typedef T type __attribute__((vector_size(kVectorBytes)));
+  static constexpr int count = kVectorBytes / (int)sizeof(T);
+};
+
+// Independent partial sums a tile keeps in flight: enough to cover the multiply-add latency on
+// every pipe (AArch64 and AVX-512: 32 vector registers; AVX2: 16). A tile of fewer dot products
+// than this keeps several partial sums per dot product (U below): a 2 x 2 tile with one each
+// waited on its four chains, slower than one dot product at a time.
+#if defined(__aarch64__) || defined(__AVX512F__)
+constexpr int kDotChains = 16;
+#else
+constexpr int kDotChains = 8;
+#endif
+
+// R x C dot products of rows of X (xrow(r)) with rows of Y (ycol(c)), k values each, sharing
+// their loads: each step of V values loads R + C vectors for R * C multiply-adds, into V-wide
+// partial sums reduced once at the end; entry (r, c) is stored by store(r, c, value). The
+// accessors are called where a row is read, and inlined: rows at fixed strides cost address
+// arithmetic, rows gathered across blocks a pointer each.
+template <typename T, int R, int C, typename XRow, typename YCol, typename Store>
+static inline void dot_tile_with(XRow xrow, YCol ycol, long k, Store store) {
+  using Vec = typename lanes<T>::type;
+  constexpr int V = lanes<T>::count;
+  constexpr int U = R * C >= kDotChains ? 1 : kDotChains / (R * C) >= 4 ? 4
+                                            : kDotChains / (R * C) >= 2 ? 2 : 1;
+  Vec acc[U][R][C];
+  for (int u = 0; u < U; ++u)
+    for (int r = 0; r < R; ++r)
+      for (int c = 0; c < C; ++c) acc[u][r][c] = Vec{};
+  long n = 0;
+  // Whenever k fills them once.
+  const int used = U > 1 && k >= (long)U * V ? U : 1;
+  if (used > 1) {
+    for (; n + U * V <= k; n += U * V) {
+      for (int u = 0; u < U; ++u) {
+        Vec xv[R], yv[C];
+        for (int r = 0; r < R; ++r) std::memcpy(&xv[r], xrow(r) + n + u * V, sizeof(Vec));
+        for (int c = 0; c < C; ++c) std::memcpy(&yv[c], ycol(c) + n + u * V, sizeof(Vec));
+        for (int r = 0; r < R; ++r)
+          for (int c = 0; c < C; ++c) acc[u][r][c] += xv[r] * yv[c];
+      }
+    }
+  }
+  for (; n + V <= k; n += V) {
+    Vec xv[R], yv[C];
+    for (int r = 0; r < R; ++r) std::memcpy(&xv[r], xrow(r) + n, sizeof(Vec));
+    for (int c = 0; c < C; ++c) std::memcpy(&yv[c], ycol(c) + n, sizeof(Vec));
+    for (int r = 0; r < R; ++r)
+      for (int c = 0; c < C; ++c) acc[0][r][c] += xv[r] * yv[c];
+  }
+  for (int r = 0; r < R; ++r)
+    for (int c = 0; c < C; ++c) {
+      Vec total = acc[0][r][c];
+      for (int u = 1; u < used; ++u) total += acc[u][r][c];
+      T sum = T(0);
+      for (int v = 0; v < V; ++v) sum += total[v];
+      for (long m = n; m < k; ++m) sum += xrow(r)[m] * ycol(c)[m];
+      store(r, c, sum);
+    }
+}
+
+// The same tile over rows given by pointer arrays (xr, yc), as rows gathered across a segment's
+// blocks are: entry (r, c) goes to out[ro[r] + co[c]]. A loop of its own rather than
+// dot_tile_with over accessors that read the arrays, which compiled slower (2 x 2 blocks,
+// n = 512, k = 16: 58.8 us against 49.8, both builds with -falign-functions=64
+// -falign-loops=64).
+template <typename T, int R, int C>
+static inline void dot_tile(const T* const* xr, const T* const* yc, long k, T* out,
+                            const long* ro, const long* co) {
+  using Vec = typename lanes<T>::type;
+  constexpr int V = lanes<T>::count;
+  constexpr int U = R * C >= kDotChains ? 1 : kDotChains / (R * C) >= 4 ? 4
+                                            : kDotChains / (R * C) >= 2 ? 2 : 1;
+  Vec acc[U][R][C];
+  for (int u = 0; u < U; ++u)
+    for (int r = 0; r < R; ++r)
+      for (int c = 0; c < C; ++c) acc[u][r][c] = Vec{};
+  long n = 0;
+  // Whenever k fills them once.
+  const int used = U > 1 && k >= (long)U * V ? U : 1;
+  if (used > 1) {
+    for (; n + U * V <= k; n += U * V) {
+      for (int u = 0; u < U; ++u) {
+        Vec xv[R], yv[C];
+        for (int r = 0; r < R; ++r) std::memcpy(&xv[r], xr[r] + n + u * V, sizeof(Vec));
+        for (int c = 0; c < C; ++c) std::memcpy(&yv[c], yc[c] + n + u * V, sizeof(Vec));
+        for (int r = 0; r < R; ++r)
+          for (int c = 0; c < C; ++c) acc[u][r][c] += xv[r] * yv[c];
+      }
+    }
+  }
+  for (; n + V <= k; n += V) {
+    Vec xv[R], yv[C];
+    for (int r = 0; r < R; ++r) std::memcpy(&xv[r], xr[r] + n, sizeof(Vec));
+    for (int c = 0; c < C; ++c) std::memcpy(&yv[c], yc[c] + n, sizeof(Vec));
+    for (int r = 0; r < R; ++r)
+      for (int c = 0; c < C; ++c) acc[0][r][c] += xv[r] * yv[c];
+  }
+  for (int r = 0; r < R; ++r)
+    for (int c = 0; c < C; ++c) {
+      Vec total = acc[0][r][c];
+      for (int u = 1; u < used; ++u) total += acc[u][r][c];
+      T sum = T(0);
+      for (int v = 0; v < V; ++v) sum += total[v];
+      for (long m = n; m < k; ++m) sum += xr[r][m] * yc[c][m];
+      out[ro[r] + co[c]] = sum;
+    }
+}
+
+// dot_tile with R and C given at run time (1 .. kDotRows, 1 .. kDotCols).
+template <typename T>
+static inline void dot_tile_any(int rows, int cols, const T* const* xr, const T* const* yc, long k,
+                                T* out, const long* ro, const long* co) {
+  auto tile = [&](auto rr, auto cc) {
+    dot_tile<T, decltype(rr)::value, decltype(cc)::value>(xr, yc, k, out, ro, co);
+  };
+  auto with_rows = [&](auto cc) {
+    switch (rows) {
+      case 4: tile(std::integral_constant<int, 4>{}, cc); break;
+      case 3: tile(std::integral_constant<int, 3>{}, cc); break;
+      case 2: tile(std::integral_constant<int, 2>{}, cc); break;
+      default: tile(std::integral_constant<int, 1>{}, cc); break;
+    }
+  };
+  switch (cols) {
+#if defined(__aarch64__) || defined(__AVX512F__)
+    case 4: with_rows(std::integral_constant<int, 4>{}); break;
+    case 3: with_rows(std::integral_constant<int, 3>{}); break;
+#endif
+    case 2: with_rows(std::integral_constant<int, 2>{}); break;
+    default: with_rows(std::integral_constant<int, 1>{}); break;
+  }
+}
+
+// The sampled products of segments [s0, s1). A BSR segment is a block row: its blocks share the
+// block row's rows of X, and a tile takes R of those rows and C columns from the segment's blocks
+// read one after another -- C rows of Y, which may come from several blocks -- so a block of one
+// column, or of fewer columns than C, still shares its loads with its neighbours. A BSC segment
+// is a block column, the same with the roles of X and Y exchanged. FIXED is the edge of the
+// segment's own dimension (the block's rows for BSR, its columns for BSC) when it divides that
+// dimension, so every tile has it, or 0 to take it per tile.
+template <typename T, typename I, bool ByColumns, int FIXED>
+static void sddmm_segments(const I* comp, const I* idx, long s0, long s1, int br, int bc,
+                           bool column_inner, const T* SCORCH_BSR_RESTRICT X,
                            const T* SCORCH_BSR_RESTRICT Y, long k, T* SCORCH_BSR_RESTRICT out) {
+  const long base = (long)comp[0];
+  const long bv = (long)br * bc;
+  // Entry (r, c) of a block is o[r * bc + c], or o[c * br + r] for column-major blocks.
+  const long ldr = column_inner ? 1 : bc, ldc = column_inner ? br : 1;
+  // Along the segment (own) and across its blocks (run): BSR rows / columns, BSC the reverse.
+  const int own = ByColumns ? bc : br, run = ByColumns ? br : bc;
+  const long ld_own = ByColumns ? ldc : ldr, ld_run = ByColumns ? ldr : ldc;
+  constexpr int kOwnMost = ByColumns ? kDotCols : kDotRows;
+  constexpr int kRunMost = ByColumns ? kDotRows : kDotCols;
+  const T* own_base = ByColumns ? Y : X;  // the segment's rows of this matrix
+  const T* run_base = ByColumns ? X : Y;  // each block's rows of the other
+  const T* own_rows[kOwnMost];
+  const T* run_rows[kRunMost];
+  long own_off[kOwnMost], run_off[kRunMost];
+  for (long s = s0; s < s1; ++s) {
+    const long p0 = (long)comp[s] - base, p1 = (long)comp[s + 1] - base;
+    if (p0 == p1) continue;
+    if (k == 1) {
+      for (long p = p0; p < p1; ++p) {
+        const long I_ = ByColumns ? (long)idx[p] : s, J_ = ByColumns ? s : (long)idx[p];
+        T* o = out + p * bv;
+        for (int r = 0; r < br; ++r)
+          for (int c = 0; c < bc; ++c) o[(long)r * ldr + (long)c * ldc] = X[I_ * br + r] * Y[J_ * bc + c];
+      }
+      continue;
+    }
+    if constexpr (FIXED > 0) {
+      if (run % kRunMost == 0) {
+        // Every tile lies inside one block, so its rows are the block's own at fixed strides,
+        // with none gathered across blocks (4 x 4 blocks, n = 2048: 80 us, against 100
+        // gathered).
+        for (long p = p0; p < p1; ++p) {
+          const T* own0 = own_base + s * own * k;
+          const T* run0 = run_base + (long)idx[p] * run * k;
+          T* o = out + p * bv;
+          for (int a0 = 0; a0 < own; a0 += FIXED)
+            for (int b0 = 0; b0 < run; b0 += kRunMost) {
+              const T* oa = own0 + (long)a0 * k;
+              const T* rb = run0 + (long)b0 * k;
+              T* ob = o + (long)a0 * ld_own + (long)b0 * ld_run;
+              if constexpr (ByColumns)
+                dot_tile_with<T, kRunMost, FIXED>(
+                    [rb, k](int r) { return rb + (long)r * k; },
+                    [oa, k](int c) { return oa + (long)c * k; }, k,
+                    [ob, ld_run, ld_own](int r, int c, T v) {
+                      ob[(long)r * ld_run + (long)c * ld_own] = v;
+                    });
+              else
+                dot_tile_with<T, FIXED, kRunMost>(
+                    [oa, k](int r) { return oa + (long)r * k; },
+                    [rb, k](int c) { return rb + (long)c * k; }, k,
+                    [ob, ld_own, ld_run](int r, int c, T v) {
+                      ob[(long)r * ld_own + (long)c * ld_run] = v;
+                    });
+            }
+        }
+        continue;
+      }
+    }
+    const long total = (p1 - p0) * run;  // the segment's run entries, block after block
+    for (int a0 = 0; a0 < own; a0 += (FIXED > 0 ? FIXED : kOwnMost)) {
+      const int na = FIXED > 0 ? FIXED : (own - a0 < kOwnMost ? own - a0 : kOwnMost);
+      for (int a = 0; a < na; ++a) {
+        own_rows[a] = own_base + (s * own + a0 + a) * k;
+        own_off[a] = (long)(a0 + a) * ld_own;
+      }
+      long p = p0;
+      int e = 0;  // the next run entry: entry e of block p
+      for (long j0 = 0; j0 < total; j0 += kRunMost) {
+        const int nb = total - j0 < kRunMost ? (int)(total - j0) : kRunMost;
+        for (int b = 0; b < nb; ++b) {
+          run_rows[b] = run_base + ((long)idx[p] * run + e) * k;
+          run_off[b] = p * bv + (long)e * ld_run;
+          if (++e == run) {
+            e = 0;
+            ++p;
+          }
+        }
+        // X's rows first, then Y's.
+        const T* const* xr = ByColumns ? run_rows : own_rows;
+        const T* const* yc = ByColumns ? own_rows : run_rows;
+        const long* ro = ByColumns ? run_off : own_off;
+        const long* co = ByColumns ? own_off : run_off;
+        const int rows = ByColumns ? nb : na, cols = ByColumns ? na : nb;
+        if constexpr (FIXED > 0) {
+          if (nb == kRunMost) {
+            if constexpr (ByColumns)
+              dot_tile<T, kRunMost, FIXED>(xr, yc, k, out, ro, co);
+            else
+              dot_tile<T, FIXED, kRunMost>(xr, yc, k, out, ro, co);
+            continue;
+          }
+        }
+        dot_tile_any<T>(rows, cols, xr, yc, k, out, ro, co);
+      }
+    }
+  }
+}
+
+// The sampled products of segments [s0, s1), one dot product at a time (each vectorized and
+// reduced on its own). For blocks one row deep along the segment and at least a tile wide across
+// it (1 x 4 and 1 x 8 BSR blocks, 4 x 1 and 8 x 1 BSC ones): a tile then shares only that one
+// row, which this loop reloads from L1 at no cost, and costs the tile's bookkeeping (Apple M5,
+// float32: 1 x 4 blocks, k = 32, 21.9 us here against 24.1 tiled; 1 x 8, k = 16, 14.0 against
+// 19.8).
+template <typename T, typename I, bool ColumnInner>
+static void sddmm_dots(const I* comp, const I* idx, long s0, long s1, bool by_columns, int br,
+                       int bc, const T* SCORCH_BSR_RESTRICT X, const T* SCORCH_BSR_RESTRICT Y,
+                       long k, T* SCORCH_BSR_RESTRICT out) {
   const long base = (long)comp[0];
   const long bv = (long)br * bc;
   for (long s = s0; s < s1; ++s) {
@@ -985,12 +1252,6 @@ static void sddmm_segments(const I* comp, const I* idx, long s0, long s1, bool b
       T* o = out + p * bv;
       const T* x0 = X + I_ * br * k;
       const T* y0 = Y + J_ * bc * k;
-      if (k == 1) {
-        for (int r = 0; r < br; ++r)
-          for (int c = 0; c < bc; ++c)
-            o[ColumnInner ? (long)c * br + r : (long)r * bc + c] = x0[r] * y0[c];
-        continue;
-      }
       for (int r = 0; r < br; ++r) {
         const T* x = x0 + (long)r * k;
         for (int c = 0; c < bc; ++c) {
@@ -1005,16 +1266,44 @@ static void sddmm_segments(const I* comp, const I* idx, long s0, long s1, bool b
   }
 }
 
+// The tile edge, at most `most`, that divides `extent`: the largest of most .. 2 that does, the
+// extent itself when it is smaller than `most`, else 0 (no edge fits every tile).
+inline int dividing_edge(int extent, int most) {
+  for (int e = most; e >= 2; --e)
+    if (extent % e == 0) return e;
+  return extent < most ? extent : 0;
+}
+
 // out (count * br * bc values) = the sampled products above, over nseg segments (block
 // rows for BSR, block columns for BSC: by_columns).
 template <typename T, typename I>
 void block_sddmm(const I* comp, const I* idx, long nseg, bool by_columns, int br, int bc,
                  bool column_inner, const T* X, const T* Y, long k, T* out, int nthreads) {
+  const int fixed = by_columns ? dividing_edge(bc, kDotCols) : dividing_edge(br, kDotRows);
+  const int across = by_columns ? br : bc, across_most = by_columns ? kDotRows : kDotCols;
+  const bool dots = fixed == 1 && across >= across_most && k > 1;
+  auto segments = [&](auto by_cols, auto edge, long s0, long s1) {
+    sddmm_segments<T, I, decltype(by_cols)::value, decltype(edge)::value>(
+        comp, idx, s0, s1, br, bc, column_inner, X, Y, k, out);
+  };
+  auto with_edge = [&](auto by_cols, long s0, long s1) {
+    switch (fixed) {
+      case 4: segments(by_cols, std::integral_constant<int, 4>{}, s0, s1); break;
+      case 3: segments(by_cols, std::integral_constant<int, 3>{}, s0, s1); break;
+      case 2: segments(by_cols, std::integral_constant<int, 2>{}, s0, s1); break;
+      case 1: segments(by_cols, std::integral_constant<int, 1>{}, s0, s1); break;
+      default: segments(by_cols, std::integral_constant<int, 0>{}, s0, s1); break;
+    }
+  };
   auto run = [&](long s0, long s1) {
-    if (column_inner)
-      sddmm_segments<T, I, true>(comp, idx, s0, s1, by_columns, br, bc, X, Y, k, out);
+    if (dots && column_inner)
+      sddmm_dots<T, I, true>(comp, idx, s0, s1, by_columns, br, bc, X, Y, k, out);
+    else if (dots)
+      sddmm_dots<T, I, false>(comp, idx, s0, s1, by_columns, br, bc, X, Y, k, out);
+    else if (by_columns)
+      with_edge(std::true_type{}, s0, s1);
     else
-      sddmm_segments<T, I, false>(comp, idx, s0, s1, by_columns, br, bc, X, Y, k, out);
+      with_edge(std::false_type{}, s0, s1);
   };
   if (nthreads <= 1 || nseg <= 1) {
     run(0, nseg);
