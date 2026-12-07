@@ -1434,6 +1434,138 @@ class TestBlockKernelGradients:
         )
 
 
+@pytest.fixture
+def order_calls(monkeypatch):
+    """Each block-row order scorch_blocked's block_order makes during the test."""
+    module = blocked._kernels()[0]
+    calls = []
+    made = module.block_order
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return made(*args, **kwargs)
+
+    monkeypatch.setattr(module, "block_order", counted)
+    return calls
+
+
+def _gathered_operand(form, dense, block, index_dtype):
+    """A blocked STensor a dense-matrix product reads by columns: BSC on the left of
+    the product (``bsc @ dense``), BSR on its right, read as its transpose."""
+    if form == "bsc @ dense":
+        return scorch.from_torch(_block_operand("torch bsc", dense, block, index_dtype))
+    if form == "dense @ bsr":
+        return scorch.from_torch(_block_operand("torch bsr", dense, block, index_dtype))
+    return _block_operand("bsr column-major", dense, block)
+
+
+def _gathered_product(form, operand, other):
+    if form == "bsc @ dense":
+        return scorch.matmul(operand, other)
+    return scorch.matmul(other, operand)
+
+
+def _unkept_product(form, operand, other):
+    """The product as the kernel computes it with its own sort (method 1: gather) and
+    no kept order."""
+    arrays = blocked.kernel_arrays(operand._storage)
+    pattern = (
+        arrays.compressed,
+        arrays.indices,
+        arrays.blocks,
+        arrays.shape,
+        arrays.by_columns,
+    )
+    if form == "bsc @ dense":
+        return blocked.block_product(*pattern, other, method=1)
+    return blocked.dense_block_product(other, *pattern, method=1)
+
+
+class TestKeptBlockOrder:
+    """A product with a dense matrix that reads a pattern by columns gathers its blocks
+    in block-row order: a BSC matrix times a dense one, a dense one times a BSR matrix
+    (read as its transpose), and a BSR matrix's transpose in a gradient. The order is
+    made once per pair of index arrays (blocked.kernel_order) and kept with them, for
+    the operand and every result that holds the same arrays."""
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=str)
+    @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64], ids=str)
+    @pytest.mark.parametrize("block", [(1, 8), (2, 2), (3, 2), (8, 8)], ids=str)
+    @pytest.mark.parametrize(
+        "form", ["bsc @ dense", "dense @ bsr", "dense @ bsr column-major"]
+    )
+    def test_made_once_and_equal_to_the_kernels_own_sort(
+        self, form, block, index_dtype, dtype, order_calls, kernel_calls
+    ):
+        dense = _block_matrix(block, 7, 6, dtype, seed=sum(block) + 50)
+        operand = _gathered_operand(form, dense, block, index_dtype)
+        generator = torch.Generator().manual_seed(51)
+        shape = (dense.shape[1], 5) if form == "bsc @ dense" else (5, dense.shape[0])
+        other = torch.randn(shape, generator=generator, dtype=torch.float64).to(dtype)
+        first = _gathered_product(form, operand, other)
+        second = _gathered_product(form, operand, other)
+        assert len(order_calls) == 1
+        # A value map keeps the operand's arrays, and so its order.
+        scaled = _gathered_product(form, operand * 2.0, other)
+        assert len(order_calls) == 1
+        assert torch.equal(first, _unkept_product(form, operand, other))
+        assert torch.equal(second, first) and torch.equal(scaled, 2.0 * first)
+        tolerance = 1e-4 if dtype is torch.float32 else 1e-12
+        reference = _product(
+            "left" if form == "bsc @ dense" else "right",
+            dense.to(torch.float64),
+            other.to(torch.float64),
+        )
+        assert torch.allclose(
+            first.to(torch.float64), reference, rtol=tolerance, atol=tolerance
+        )
+
+    def test_another_pattern_has_its_own_order(self, order_calls):
+        first = _block_matrix((2, 2), 6, 6, torch.float64, seed=52)
+        second = _block_matrix((2, 2), 6, 6, torch.float64, seed=53)
+        other = torch.randn(12, 4, dtype=torch.float64)
+        for dense in (first, second, first):
+            operand = scorch.from_torch(dense.to_sparse_bsc((2, 2)))
+            assert torch.allclose(scorch.matmul(operand, other), dense @ other)
+        # Each conversion makes new arrays: three operands, three orders.
+        assert len(order_calls) == 3
+
+    def test_products_that_read_by_rows_or_a_vector_make_none(
+        self, order_calls, kernel_calls
+    ):
+        dense = _block_matrix((2, 3), 5, 4, torch.float64, seed=54)
+        bsr = scorch.from_torch(dense.to_sparse_bsr((2, 3)))
+        bsc = scorch.from_torch(dense.to_sparse_bsc((2, 3)))
+        right = torch.randn(12, 3, dtype=torch.float64)
+        left = torch.randn(3, 10, dtype=torch.float64)
+        assert torch.allclose(scorch.matmul(bsr, right), dense @ right)
+        assert torch.allclose(scorch.matmul(left, bsc), left @ dense)
+        # A vector product reads a by-columns pattern in its stored order (scatter).
+        assert torch.allclose(scorch.matmul(bsc, right[:, 0]), dense @ right[:, 0])
+        assert torch.allclose(scorch.matmul(left[0], bsr), left[0] @ dense)
+        assert len(kernel_calls) == 4 and not order_calls
+
+    @pytest.mark.parametrize("side", ["left", "right"])
+    def test_a_gradient_reads_the_kept_order(self, side, order_calls, kernel_calls):
+        stensor, dense, other = _grad_operands("bsr", (2, 3), side, 3, seed=55)
+        upstream = None
+        grads = []
+        for _ in range(2):
+            other.grad = None
+            result = _product(side, stensor, other)
+            if upstream is None:
+                upstream = torch.randn(result.shape, dtype=torch.float64)
+            result.backward(upstream)
+            grads.append(other.grad.clone())
+        # S @ X: the gradient of X is S^T @ upstream, S read by columns. X @ S: the
+        # product itself reads S^T by columns, and the gradient of X reads S by rows.
+        assert len(order_calls) == 1
+        reference_other = other.detach().clone().requires_grad_(True)
+        _product(side, dense, reference_other).backward(upstream)
+        assert torch.equal(grads[0], grads[1])
+        assert torch.allclose(grads[0], reference_other.grad)
+
+
 class TestBlockDense:
     """A blocked matrix the kernels read is made dense by scorch_blocked's export, in
     to_dense and to_torch(layout=torch.strided) alike."""

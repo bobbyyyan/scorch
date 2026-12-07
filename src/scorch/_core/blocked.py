@@ -17,9 +17,10 @@ from __future__ import annotations
 
 import functools
 import math
-from typing import Any, Callable, List, NamedTuple, Optional, Sequence, Tuple
+from typing import Any, Callable, List, NamedTuple, Optional, Sequence, Tuple, cast
 
 import torch
+from torch.utils.weak import WeakIdKeyDictionary
 
 from ..exceptions import TensorLayoutError
 from .format import LevelFormat, LevelType, TensorFormat
@@ -663,6 +664,64 @@ def _kernel_form(
     )
 
 
+# kernel_order's orders: a compressed array -> (the indices array, the order), dropped
+# with the compressed array.
+_KERNEL_ORDERS = WeakIdKeyDictionary()
+
+
+def kernel_order(
+    compressed: torch.Tensor,
+    indices: torch.Tensor,
+    shape: Tuple[int, int],
+    block: Tuple[int, int],
+    by_columns: bool,
+) -> Tuple[torch.Tensor, ...]:
+    """The block-row order (crow, col, perm) of a pattern read by columns
+    (scorch_blocked's block_order), for the arrays ``compressed`` and ``indices`` of a
+    BSR or BSC (``by_columns``) matrix of ``shape`` and ``block``. The order depends on
+    the two arrays alone, so it is kept with them: every matrix that holds the same two
+    array objects -- the operand, and the results of value maps and other operations
+    that keep its pattern -- uses one order, and a product that gathers a by-columns
+    read (BSC times dense, dense times BSR, a BSR matrix's transpose in a gradient)
+    sorts once per pattern instead of on every call. Like :func:`kernel_arrays`, this
+    takes a storage's arrays as unchanged while the objects are the same."""
+    kept = _KERNEL_ORDERS.get(compressed)
+    if kept is not None and kept[0] is indices:
+        return cast(Tuple[torch.Tensor, ...], kept[1])
+    rows, cols = shape
+    br, bc = block
+    other_blocks = rows // br if by_columns else cols // bc
+    unified_compressed, unified_indices = compressed, indices
+    if compressed.dtype != indices.dtype:
+        unified_compressed, unified_indices = compressed.long(), indices.long()
+    module, thread_ceiling = _kernels()
+    order = tuple(
+        module.block_order(
+            unified_compressed, unified_indices, other_blocks, thread_ceiling()
+        )
+    )
+    _KERNEL_ORDERS[compressed] = (indices, order)
+    return order
+
+
+def gathered_order(
+    compressed: torch.Tensor,
+    indices: torch.Tensor,
+    shape: Tuple[int, int],
+    block: Tuple[int, int],
+    by_columns: bool,
+    read_by_columns: bool,
+    dense: torch.Tensor,
+) -> Tuple[torch.Tensor, ...]:
+    """:func:`kernel_order` for a product that reads the pattern by columns
+    (``read_by_columns``: a BSC matrix as it is stored, or a BSR one as its transpose)
+    with a dense matrix, which gathers; an empty tuple otherwise, including a vector
+    product, which reads a by-columns pattern in stored order and sorts nothing."""
+    if not read_by_columns or dense.dim() != 2:
+        return ()
+    return kernel_order(compressed, indices, shape, block, by_columns)
+
+
 def block_product(
     compressed: torch.Tensor,
     indices: torch.Tensor,
@@ -671,6 +730,7 @@ def block_product(
     by_columns: bool,
     dense: torch.Tensor,
     method: int = 0,
+    order: Tuple[torch.Tensor, ...] = (),
 ) -> torch.Tensor:
     """``A @ dense`` for a BSR matrix A (``by_columns=False``: ``compressed`` holds the
     block rows' positions, ``indices`` each block's block column) or a BSC one
@@ -679,8 +739,9 @@ def block_product(
     by scorch_blocked's kernel (bsr.h), reading the arrays where they are; ``dense`` is a
     strided vector or matrix of A's dtype (KERNEL_DTYPES) with ``shape[1]`` rows.
     ``method`` is how a BSC operand is read: 0 chooses, 1 sorts its blocks into block-row
-    order (gather), 2 reads them in stored order (scatter). Returns a new strided
-    tensor."""
+    order (gather), 2 reads them in stored order (scatter). ``order`` is the gather's
+    block-row order when the caller keeps one (:func:`gathered_order`). Returns a new
+    strided tensor."""
     module, thread_ceiling = _kernels()
     if compressed.dtype != indices.dtype:
         compressed, indices = compressed.long(), indices.long()
@@ -694,6 +755,7 @@ def block_product(
         dense,
         thread_ceiling(),
         method,
+        list(order),
     )
 
 
@@ -705,12 +767,13 @@ def dense_block_product(
     shape: Tuple[int, int],
     by_columns: bool,
     method: int = 0,
+    order: Tuple[torch.Tensor, ...] = (),
 ) -> torch.Tensor:
     """``dense @ A`` for A as :func:`block_product` takes it and a strided vector or
     matrix ``dense`` of A's dtype with ``shape[0]`` entries in its last dimension.
     Computed by scorch_blocked as ``(A^T @ dense^T)^T`` from A's own arrays; ``method``
-    is how a BSR operand, read as its transpose, is read (as :func:`block_product`'s).
-    Returns a new strided tensor."""
+    is how a BSR operand, read as its transpose, is read (as :func:`block_product`'s), and
+    ``order`` its gather's kept block-row order. Returns a new strided tensor."""
     module, thread_ceiling = _kernels()
     if compressed.dtype != indices.dtype:
         compressed, indices = compressed.long(), indices.long()
@@ -724,6 +787,7 @@ def dense_block_product(
         by_columns,
         thread_ceiling(),
         method,
+        list(order),
     )
 
 

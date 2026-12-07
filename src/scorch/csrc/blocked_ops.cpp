@@ -62,7 +62,7 @@ template <typename T, typename I>
 void run(const torch::Tensor& compressed, const torch::Tensor& indices,
          const torch::Tensor& values, bool by_columns, bool column_inner, int64_t block_rows,
          int64_t block_cols, int64_t br, int64_t bc, const torch::Tensor& B, torch::Tensor& C,
-         bool transposed_c, int method) {
+         bool transposed_c, int method, const std::vector<torch::Tensor>& order) {
   const I* comp = compressed.data_ptr<I>();
   const I* idx = indices.data_ptr<I>();
   const T* vals = values.data_ptr<T>();
@@ -102,7 +102,19 @@ void run(const torch::Tensor& compressed, const torch::Tensor& indices,
   const I* row_ptr = comp;
   const I* col_ptr = idx;
   const I* perm_ptr = nullptr;
-  if (by_columns) {
+  if (by_columns && !order.empty()) {
+    // The block-row order block_order made for this pattern, kept by the caller.
+    TORCH_CHECK(order.size() == 3 && order[0].scalar_type() == compressed.scalar_type() &&
+                    order[1].scalar_type() == compressed.scalar_type() &&
+                    order[2].scalar_type() == compressed.scalar_type() &&
+                    order[0].is_contiguous() && order[1].is_contiguous() &&
+                    order[2].is_contiguous() && order[0].numel() == block_rows + 1 &&
+                    order[1].numel() == blocks && order[2].numel() == blocks,
+                "block_matmul: order must be block_order's (crow, col, perm) for this pattern");
+    row_ptr = order[0].data_ptr<I>();
+    col_ptr = order[1].data_ptr<I>();
+    perm_ptr = order[2].data_ptr<I>();
+  } else if (by_columns) {
     scorch_blocked::bsc_block_rows<I>(comp, idx, block_cols, block_rows, crow, col, perm,
                                       nthreads);
     row_ptr = crow.data();
@@ -158,13 +170,59 @@ void dispatch(const torch::Tensor& values, const torch::Tensor& compressed, F bo
 
 }  // namespace
 
+// The block-row order of a block matrix read by columns: (crow, col, perm) over the
+// other_blocks blocks along the dimension its indices name, perm[p] being the stored
+// position of the p-th block in that order (bsr.h, bsc_block_rows). It depends on the
+// pattern alone, so a caller that keeps it passes it to block_matmul or dense_block_matmul
+// as `order` in place of the sort a gathered by-columns read makes on every call: a BSC
+// matrix times a dense one, a dense one times a BSR matrix, and a BSR matrix's transpose
+// in a gradient.
+py::tuple block_order(torch::Tensor compressed, torch::Tensor indices, int64_t other_blocks,
+                      int64_t thread_ceiling) {
+  TORCH_CHECK(thread_ceiling > 0, "block_order: thread_ceiling must be positive");
+  TORCH_CHECK(compressed.scalar_type() == indices.scalar_type() &&
+                  (compressed.scalar_type() == torch::kInt32 ||
+                   compressed.scalar_type() == torch::kInt64),
+              "block_order: the index arrays must be int32 or int64, of one dtype");
+  TORCH_CHECK(compressed.dim() == 1 && compressed.numel() > 0 && indices.dim() == 1 &&
+                  other_blocks >= 0,
+              "block_order: compressed and indices must be one-dimensional");
+  compressed = compressed.contiguous();
+  indices = indices.contiguous();
+  const ceiling_scope scope((int)thread_ceiling);
+  const long nseg = (long)compressed.numel() - 1;
+  const long blocks = (long)indices.numel();
+  // A count and a placement per block: the SpMM's rule with one unit of work per block.
+  const int nthreads =
+      scorch_nthreads(blocks, nseg, SCORCH_GRAIN_SPMM, 1, SCORCH_SPMM_ROWS_PER_THREAD);
+  py::tuple result;
+  auto body = [&](auto index_zero) {
+    using I = decltype(index_zero);
+    std::vector<I> crow, col, perm;
+    scorch_blocked::bsc_block_rows<I>(compressed.data_ptr<I>(), indices.data_ptr<I>(), nseg,
+                                      (long)other_blocks, crow, col, perm, nthreads);
+    auto tensor_of = [&](const std::vector<I>& v) {
+      torch::Tensor out = torch::empty({(int64_t)v.size()}, compressed.options());
+      if (!v.empty()) std::memcpy(out.data_ptr<I>(), v.data(), sizeof(I) * v.size());
+      return out;
+    };
+    result = py::make_tuple(tensor_of(crow), tensor_of(col), tensor_of(perm));
+  };
+  if (compressed.scalar_type() == torch::kInt32)
+    body(int32_t(0));
+  else
+    body(int64_t(0));
+  return result;
+}
+
 // A @ B for a BSR (by_columns = false) or BSC (by_columns = true) matrix A of rows x cols
 // with blocks of br x bc, and a dense B of cols rows (a vector, or a matrix of k columns).
 // rows and cols are multiples of br and bc. thread_ceiling is scorch_ops.thread_ceiling(), the
 // most workers a team may have. Returns a new dense tensor of rows (x k).
 torch::Tensor block_matmul(torch::Tensor compressed, torch::Tensor indices, torch::Tensor values,
                            int64_t rows, int64_t cols, bool by_columns, torch::Tensor B,
-                           int64_t thread_ceiling, int64_t method) {
+                           int64_t thread_ceiling, int64_t method,
+                           const std::vector<torch::Tensor>& order) {
   int inner = 0;
   values = checked_values(compressed, indices, values, rows, cols, B, thread_ceiling, inner);
   TORCH_CHECK(B.size(0) == cols, "block_matmul: B has ", B.size(0), " rows, A has ", cols,
@@ -177,7 +235,7 @@ torch::Tensor block_matmul(torch::Tensor compressed, torch::Tensor indices, torc
   if (rows == 0 || (B.dim() == 2 && B.size(1) == 0)) return C;
   dispatch(values, compressed, [&](auto t, auto i) {
     run<decltype(t), decltype(i)>(compressed, indices, values, by_columns, inner == 1, rows / br,
-                                  cols / bc, br, bc, B, C, false, (int)method);
+                                  cols / bc, br, bc, B, C, false, (int)method, order);
   });
   return C;
 }
@@ -189,7 +247,8 @@ torch::Tensor block_matmul(torch::Tensor compressed, torch::Tensor indices, torc
 // row-major. Returns a new dense tensor of (m x) cols.
 torch::Tensor dense_block_matmul(torch::Tensor X, torch::Tensor compressed, torch::Tensor indices,
                                  torch::Tensor values, int64_t rows, int64_t cols,
-                                 bool by_columns, int64_t thread_ceiling, int64_t method) {
+                                 bool by_columns, int64_t thread_ceiling, int64_t method,
+                                 const std::vector<torch::Tensor>& order) {
   int inner = 0;
   values = checked_values(compressed, indices, values, rows, cols, X, thread_ceiling, inner);
   TORCH_CHECK(X.size(-1) == rows, "dense_block_matmul: X has ", X.size(-1), " columns, A has ",
@@ -206,7 +265,7 @@ torch::Tensor dense_block_matmul(torch::Tensor X, torch::Tensor compressed, torc
     dispatch(values, compressed, [&](auto t, auto i) {
       run<decltype(t), decltype(i)>(compressed, indices, values, transposed_by_columns,
                                     transposed_inner, cols / bc, rows / br, bc, br, x, y, false,
-                                    (int)method);
+                                    (int)method, order);
     });
     return y;
   }
@@ -217,7 +276,7 @@ torch::Tensor dense_block_matmul(torch::Tensor X, torch::Tensor compressed, torc
   dispatch(values, compressed, [&](auto t, auto i) {
     run<decltype(t), decltype(i)>(compressed, indices, values, transposed_by_columns,
                                   transposed_inner, cols / bc, rows / br, bc, br, Xt, Y, true,
-                                  (int)method);
+                                  (int)method, order);
   });
   return Y;
 }
@@ -570,11 +629,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("block_matmul", &block_matmul, py::arg("compressed"), py::arg("indices"),
         py::arg("values"), py::arg("rows"), py::arg("cols"), py::arg("by_columns"),
         py::arg("B"), py::arg("thread_ceiling"), py::arg("method") = 0,
+        py::arg("order") = std::vector<torch::Tensor>{},
         "A @ B for a BSR or BSC matrix A, read block by block (bsr.h)");
   m.def("dense_block_matmul", &dense_block_matmul, py::arg("X"), py::arg("compressed"),
         py::arg("indices"), py::arg("values"), py::arg("rows"), py::arg("cols"),
         py::arg("by_columns"), py::arg("thread_ceiling"), py::arg("method") = 0,
+        py::arg("order") = std::vector<torch::Tensor>{},
         "X @ A for a dense X and a BSR or BSC matrix A, as (A^T @ X^T)^T (bsr.h)");
+  m.def("block_order", &block_order, py::arg("compressed"), py::arg("indices"),
+        py::arg("other_blocks"), py::arg("thread_ceiling"),
+        "The block-row order of a block matrix read by columns: (crow, col, perm) (bsr.h)");
   m.def("block_sum", &block_sum, py::arg("compressed_a"), py::arg("indices_a"),
         py::arg("values_a"), py::arg("compressed_b"), py::arg("indices_b"), py::arg("values_b"),
         py::arg("alpha"), py::arg("beta"), py::arg("extent"), py::arg("thread_ceiling"),

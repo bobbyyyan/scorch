@@ -1392,6 +1392,21 @@ class _BlockOperand:
             return values.reshape(self.count, bc, br).transpose(1, 2)
         return values.reshape(self.count, br, bc)
 
+    def _order(
+        self, read_by_columns: bool, b: torch.Tensor
+    ) -> Tuple[torch.Tensor, ...]:
+        """The kept block-row order a product with ``b`` gathers by (blocked.gathered_order),
+        or an empty tuple."""
+        return _blocked.gathered_order(
+            self.compressed,
+            self.indices,
+            self.shape,
+            self.block,
+            self.by_columns,
+            read_by_columns,
+            b,
+        )
+
     def mm(self, values: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         """``A @ b`` for a dense matrix or vector ``b``: a new tensor, never a view."""
         return _blocked.block_product(
@@ -1401,6 +1416,7 @@ class _BlockOperand:
             self.shape,
             self.by_columns,
             b,
+            order=self._order(self.by_columns, b),
         )
 
     def mm_t(
@@ -1416,6 +1432,7 @@ class _BlockOperand:
             (cols, rows),
             not self.by_columns,
             b,
+            order=self._order(not self.by_columns, b),
         )
 
     def sddmm(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:

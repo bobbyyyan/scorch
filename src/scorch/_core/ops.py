@@ -3349,8 +3349,17 @@ def _blocked_kernel_product(
         compressed, indices, blocks, shape, by_columns = blocked_left
         if dense.dtype is not blocks.dtype or dense.shape[0] != shape[1]:
             return None
+        order = _blocked.gathered_order(
+            compressed,
+            indices,
+            shape,
+            (blocks.shape[1], blocks.shape[2]),
+            by_columns,
+            by_columns,
+            dense,
+        )
         return _blocked.block_product(
-            compressed, indices, blocks, shape, by_columns, dense
+            compressed, indices, blocks, shape, by_columns, dense, order=order
         )
     blocked_right = _kernel_block_arrays(b)
     if blocked_right is None:
@@ -3361,8 +3370,18 @@ def _blocked_kernel_product(
     compressed, indices, blocks, shape, by_columns = blocked_right
     if dense.dtype is not blocks.dtype or dense.shape[-1] != shape[0]:
         return None
+    # dense @ A reads A^T: by columns when A is BSR.
+    order = _blocked.gathered_order(
+        compressed,
+        indices,
+        shape,
+        (blocks.shape[1], blocks.shape[2]),
+        by_columns,
+        not by_columns,
+        dense,
+    )
     return _blocked.dense_block_product(
-        dense, compressed, indices, blocks, shape, by_columns
+        dense, compressed, indices, blocks, shape, by_columns, order=order
     )
 
 
