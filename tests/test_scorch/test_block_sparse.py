@@ -9,8 +9,10 @@ reference, and the operations that compute through a blocked tensor's unblocked
 counterpart, gradients included.
 """
 
+import gc
 import math
 import pickle
+import weakref
 
 import pytest
 import torch
@@ -1486,7 +1488,9 @@ class TestKeptBlockOrder:
     in block-row order: a BSC matrix times a dense one, a dense one times a BSR matrix
     (read as its transpose), and a BSR matrix's transpose in a gradient. The order is
     made once per pair of index arrays (blocked.kernel_order) and kept with them, for
-    the operand and every result that holds the same arrays."""
+    the operand and every result that holds the same arrays; a torch BSR or BSC operand
+    keeps it with the tensor, while its arrays' memory and version counts are
+    unchanged."""
 
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=str)
     @pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64], ids=str)
@@ -1564,6 +1568,65 @@ class TestKeptBlockOrder:
         _product(side, dense, reference_other).backward(upstream)
         assert torch.equal(grads[0], grads[1])
         assert torch.allclose(grads[0], reference_other.grad)
+
+    @pytest.mark.parametrize("form", ["torch bsc @ dense", "dense @ torch bsr"])
+    def test_a_torch_operand_keeps_its_order(self, form, order_calls, kernel_calls):
+        # Torch gives a BSR or BSC tensor's index arrays as new objects on every read:
+        # the order is kept with the tensor itself.
+        dense = _block_matrix((2, 3), 6, 5, torch.float64, seed=56)
+        left = form == "torch bsc @ dense"
+        operand = _block_operand("torch bsc" if left else "torch bsr", dense, (2, 3))
+        if left:
+            other = torch.randn(15, 4, dtype=torch.float64)
+            reference = dense @ other
+        else:
+            other = torch.randn(4, 12, dtype=torch.float64)
+            reference = other @ dense
+        for _ in range(3):
+            result = (
+                scorch.matmul(operand, other) if left else scorch.matmul(other, operand)
+            )
+            assert torch.allclose(result, reference)
+        assert len(kernel_calls) == 3 and len(order_calls) == 1
+
+    def test_a_torch_operand_whose_indices_change_in_place_is_sorted_again(
+        self, order_calls
+    ):
+        # Block row 0 stores block columns 0 and 2 of three, block row 1 column 1; then
+        # block row 0's first block moves to column 1, through an alias of the array.
+        values = torch.randn(3, 2, 2, dtype=torch.float64)
+        operand = torch.sparse_bsr_tensor(
+            torch.tensor([0, 2, 3]), torch.tensor([0, 2, 1]), values, (4, 6)
+        )
+        other = torch.randn(3, 4, dtype=torch.float64)
+        assert torch.allclose(scorch.matmul(other, operand), other @ operand.to_dense())
+        operand.col_indices()[0] = 1
+        assert torch.allclose(scorch.matmul(other, operand), other @ operand.to_dense())
+        assert torch.allclose(scorch.matmul(other, operand), other @ operand.to_dense())
+        assert len(order_calls) == 2
+
+    def test_an_inference_tensor_is_sorted_on_every_call(self, order_calls):
+        # An inference tensor counts no versions of its arrays: nothing is kept.
+        dense = _block_matrix((2, 2), 4, 4, torch.float64, seed=57)
+        with torch.inference_mode():
+            operand = dense.to_sparse_bsr((2, 2))
+            other = torch.randn(3, 8, dtype=torch.float64)
+            for _ in range(2):
+                assert torch.allclose(scorch.matmul(other, operand), other @ dense)
+        assert len(order_calls) == 2
+
+    def test_a_kept_order_does_not_keep_its_tensor(self, order_calls):
+        dense = _block_matrix((2, 2), 4, 4, torch.float64, seed=58)
+        other = torch.randn(8, 3, dtype=torch.float64)
+        torch_operand = dense.to_sparse_bsc((2, 2))
+        stensor = scorch.from_torch(dense.to_sparse_bsc((2, 2)))
+        assert torch.allclose(scorch.matmul(torch_operand, other), dense @ other)
+        assert torch.allclose(scorch.matmul(stensor, other), dense @ other)
+        assert len(order_calls) == 2
+        held = [weakref.ref(torch_operand), weakref.ref(stensor)]
+        del torch_operand, stensor
+        gc.collect()
+        assert all(reference() is None for reference in held)
 
 
 class TestBlockDense:

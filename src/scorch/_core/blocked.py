@@ -668,6 +668,38 @@ def _kernel_form(
 # with the compressed array.
 _KERNEL_ORDERS = WeakIdKeyDictionary()
 
+# kernel_order's orders for torch tensors: a torch BSR or BSC tensor -> (its compressed
+# and indices arrays as read then, their version counts, the order), dropped with the
+# tensor.
+_TORCH_ORDERS = WeakIdKeyDictionary()
+
+
+def _kept_torch_order(
+    owner: torch.Tensor, compressed: torch.Tensor, indices: torch.Tensor
+) -> Optional[Tuple[torch.Tensor, ...]]:
+    """The order kept for the torch tensor ``owner`` when its index arrays, read now as
+    ``compressed`` and ``indices``, are those it was made from: the same memory (data
+    pointers, lengths and dtypes; the kept arrays hold that memory, so no other array
+    can take its address) and unchanged since (their version counts: torch counts every
+    in-place change of an array and shares the count with the array's aliases, which is
+    what crow_indices() and its kind return)."""
+    kept = _TORCH_ORDERS.get(owner)
+    if kept is None:
+        return None
+    kept_compressed, kept_indices, compressed_version, indices_version, order = kept
+    if (
+        kept_compressed.data_ptr() == compressed.data_ptr()
+        and kept_indices.data_ptr() == indices.data_ptr()
+        and kept_compressed.numel() == compressed.numel()
+        and kept_indices.numel() == indices.numel()
+        and kept_compressed.dtype == compressed.dtype
+        and kept_indices.dtype == indices.dtype
+        and compressed._version == compressed_version
+        and indices._version == indices_version
+    ):
+        return cast(Tuple[torch.Tensor, ...], order)
+    return None
+
 
 def kernel_order(
     compressed: torch.Tensor,
@@ -675,6 +707,7 @@ def kernel_order(
     shape: Tuple[int, int],
     block: Tuple[int, int],
     by_columns: bool,
+    owner: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, ...]:
     """The block-row order (crow, col, perm) of a pattern read by columns
     (scorch_blocked's block_order), for the arrays ``compressed`` and ``indices`` of a
@@ -684,10 +717,22 @@ def kernel_order(
     that keep its pattern -- uses one order, and a product that gathers a by-columns
     read (BSC times dense, dense times BSR, a BSR matrix's transpose in a gradient)
     sorts once per pattern instead of on every call. Like :func:`kernel_arrays`, this
-    takes a storage's arrays as unchanged while the objects are the same."""
-    kept = _KERNEL_ORDERS.get(compressed)
-    if kept is not None and kept[0] is indices:
-        return cast(Tuple[torch.Tensor, ...], kept[1])
+    takes a storage's arrays as unchanged while the objects are the same.
+
+    ``owner`` is a torch BSR or BSC tensor the arrays were read from. Torch gives its
+    arrays as new objects on every read, so the order is kept with the tensor instead,
+    and checked against the arrays' memory and version counts on every call
+    (:func:`_kept_torch_order`). An inference tensor counts no versions, and its order
+    is made on every call."""
+    keep_on_owner = owner is not None and not compressed.is_inference()
+    if owner is None:
+        kept = _KERNEL_ORDERS.get(compressed)
+        if kept is not None and kept[0] is indices:
+            return cast(Tuple[torch.Tensor, ...], kept[1])
+    elif keep_on_owner:
+        kept_order = _kept_torch_order(owner, compressed, indices)
+        if kept_order is not None:
+            return kept_order
     rows, cols = shape
     br, bc = block
     other_blocks = rows // br if by_columns else cols // bc
@@ -700,7 +745,16 @@ def kernel_order(
             unified_compressed, unified_indices, other_blocks, thread_ceiling()
         )
     )
-    _KERNEL_ORDERS[compressed] = (indices, order)
+    if owner is None:
+        _KERNEL_ORDERS[compressed] = (indices, order)
+    elif keep_on_owner:
+        _TORCH_ORDERS[owner] = (
+            compressed,
+            indices,
+            compressed._version,
+            indices._version,
+            order,
+        )
     return order
 
 
@@ -712,14 +766,16 @@ def gathered_order(
     by_columns: bool,
     read_by_columns: bool,
     dense: torch.Tensor,
+    owner: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, ...]:
     """:func:`kernel_order` for a product that reads the pattern by columns
     (``read_by_columns``: a BSC matrix as it is stored, or a BSR one as its transpose)
     with a dense matrix, which gathers; an empty tuple otherwise, including a vector
-    product, which reads a by-columns pattern in stored order and sorts nothing."""
+    product, which reads a by-columns pattern in stored order and sorts nothing.
+    ``owner`` is :func:`kernel_order`'s."""
     if not read_by_columns or dense.dim() != 2:
         return ()
-    return kernel_order(compressed, indices, shape, block, by_columns)
+    return kernel_order(compressed, indices, shape, block, by_columns, owner)
 
 
 def block_product(
@@ -946,7 +1002,9 @@ def torch_block_product(a: torch.Tensor, b: torch.Tensor) -> Optional[torch.Tens
     strided vector or matrix of its dtype, in either order, by :func:`block_product` or
     :func:`dense_block_product`; ``None`` when the kernels do not take the call (another
     layout, dtype or device, a shape torch refuses, or a gradient to record), for the
-    caller's other routes to answer."""
+    caller's other routes to answer. A product that gathers a by-columns read (a BSC
+    matrix times a dense matrix, a dense matrix times a BSR one) keeps its block-row
+    order with the torch tensor (:func:`kernel_order`'s ``owner``)."""
     if torch.is_grad_enabled() and (a.requires_grad or b.requires_grad):
         return None
     if b.layout is torch.strided and b.dim() in (1, 2):
@@ -956,8 +1014,20 @@ def torch_block_product(a: torch.Tensor, b: torch.Tensor) -> Optional[torch.Tens
         if b.device.type != "cpu":
             return None
         compressed, indices, by_columns = arrays
+        values = a.values()
+        shape = (a.shape[0], a.shape[1])
+        order = gathered_order(
+            compressed,
+            indices,
+            shape,
+            (values.shape[1], values.shape[2]),
+            by_columns,
+            by_columns,
+            b,
+            owner=a,
+        )
         return block_product(
-            compressed, indices, a.values(), (a.shape[0], a.shape[1]), by_columns, b
+            compressed, indices, values, shape, by_columns, b, order=order
         )
     if a.layout is torch.strided and a.dim() in (1, 2):
         arrays = _torch_block_arrays_of(b)
@@ -966,7 +1036,20 @@ def torch_block_product(a: torch.Tensor, b: torch.Tensor) -> Optional[torch.Tens
         if a.device.type != "cpu":
             return None
         compressed, indices, by_columns = arrays
+        values = b.values()
+        shape = (b.shape[0], b.shape[1])
+        # dense @ B reads B^T: by columns when B is BSR.
+        order = gathered_order(
+            compressed,
+            indices,
+            shape,
+            (values.shape[1], values.shape[2]),
+            by_columns,
+            not by_columns,
+            a,
+            owner=b,
+        )
         return dense_block_product(
-            a, compressed, indices, b.values(), (b.shape[0], b.shape[1]), by_columns
+            a, compressed, indices, values, shape, by_columns, order=order
         )
     return None
