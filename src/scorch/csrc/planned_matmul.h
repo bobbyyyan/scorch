@@ -177,6 +177,11 @@ struct PlannedMatmul {
   // the backwards computed there, for tests (counted on autograd's threads).
   scorch_blocked_abi::Sddmm blocked_sddmm = nullptr;
   mutable std::atomic<int64_t> blocked_backward_served{0};
+  // scorch_blocked's elementwise kernels (blocked_abi.h), for a blocked STensor's arithmetic
+  // operators in C (blocked_operators.h).
+  scorch_blocked_abi::ValueMap blocked_value_map = nullptr;
+  scorch_blocked_abi::Combine blocked_combine = nullptr;
+  scorch_blocked_abi::Sample blocked_sample = nullptr;
 };
 
 // Whether a schedule is forced in the calling context: no, without a read, until
@@ -1185,6 +1190,7 @@ struct BlockedOperand {
   bool by_columns = false;
   PyObject* kept_order = nullptr;    // borrowed: the reading's one-element list; STensor only
   PyObject* reading = nullptr;       // borrowed: the reading itself; STensor only
+  PyObject* storage = nullptr;       // borrowed: the storage that holds it; STensor only
   PyObject* torch_object = nullptr;  // borrowed: the operand; torch BSR or BSC only
 };
 
@@ -1266,6 +1272,7 @@ inline bool planned_matmul_blocked_stensor(const PlannedMatmul& s, PyObject* x,
   op.by_columns = by_columns == Py_True;
   op.kept_order = kept_order;
   op.reading = kept;
+  op.storage = storage;
   return true;
 }
 
@@ -1873,6 +1880,9 @@ inline void set_planned_matmul_blocked(py::object products, const std::string& k
     throw py::error_already_set();
   s.blocked_product = table->product;
   s.blocked_sddmm = table->sddmm;
+  s.blocked_value_map = table->value_map;
+  s.blocked_combine = table->combine;
+  s.blocked_sample = table->sample;
 }
 
 // Lets the C entry point make a torch CSR operand's unplanned product itself (see

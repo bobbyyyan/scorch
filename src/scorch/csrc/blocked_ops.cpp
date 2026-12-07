@@ -367,9 +367,6 @@ at::Tensor sddmm_entry(const at::Tensor& compressed, const at::Tensor& indices, 
                      thread_ceiling);
 }
 
-const scorch_blocked_abi::BlockedProducts kProducts{scorch_blocked_abi::kVersion,
-                                                    &products_entry, &sddmm_entry};
-
 }  // namespace
 
 // A @ B for a BSR (by_columns = false) or BSC (by_columns = true) matrix A of rows x cols
@@ -448,14 +445,15 @@ torch::Tensor blocks_like(const torch::Tensor& values, int inner, long blocks) {
 }
 
 // A * B elementwise for two block matrices of one shape, block size and storage (as
-// block_sum takes them): the blocks both store, each the product of the two. Returns
-// (compressed, indices, values) of the product, its values in A's order inside the blocks
-// and, when A and B store the same blocks, A's own index arrays; an empty tuple when an
-// index array is not ascending and distinct in a segment.
-py::tuple block_elementwise_product(torch::Tensor compressed_a, torch::Tensor indices_a,
-                                  torch::Tensor values_a, torch::Tensor compressed_b,
-                                  torch::Tensor indices_b, torch::Tensor values_b,
-                                  int64_t extent, int64_t thread_ceiling) {
+// block_sum takes them): the blocks both store, each the product of the two. Sets out[0],
+// out[1] and out[2] to the compressed array, the index array and the values of the
+// product, its values in A's order inside the blocks and, when A and B store the same
+// blocks, A's own index arrays; returns false, setting nothing, when an index array is not
+// ascending and distinct in a segment.
+bool block_elementwise_product_into(torch::Tensor compressed_a, torch::Tensor indices_a,
+                                    torch::Tensor values_a, torch::Tensor compressed_b,
+                                    torch::Tensor indices_b, torch::Tensor values_b,
+                                    int64_t extent, int64_t thread_ceiling, torch::Tensor* out) {
   const int inner = paired("block_elementwise_product", compressed_a, indices_a, values_a, compressed_b,
                            indices_b, values_b, thread_ceiling);
   TORCH_CHECK(extent >= 0, "block_elementwise_product: extent must not be negative");
@@ -465,7 +463,7 @@ py::tuple block_elementwise_product(torch::Tensor compressed_a, torch::Tensor in
   const long blocks_a = (long)values_a.size(0), blocks_b = (long)values_b.size(0);
   const int nthreads = scorch_nthreads((blocks_a + blocks_b) * (bv + 16), nseg,
                                        SCORCH_GRAIN_SPMM, 1, SCORCH_SPMM_ROWS_PER_THREAD);
-  py::tuple result;
+  bool made = false;
   AT_DISPATCH_FLOATING_TYPES(values_a.scalar_type(), "block_elementwise_product", [&] {
     auto body = [&](auto index_zero) {
       using I = decltype(index_zero);
@@ -479,17 +477,18 @@ py::tuple block_elementwise_product(torch::Tensor compressed_a, torch::Tensor in
         torch::Tensor vc = blocks_like(values_a, inner, blocks_a);
         scorch_blocked::scaled_product<scalar_t>(va, vb, blocks_a * bv, vc.data_ptr<scalar_t>(),
                                                  nthreads);
-        result = py::make_tuple(compressed_a, indices_a, vc);
+        out[0] = compressed_a;
+        out[1] = indices_a;
+        out[2] = vc;
+        made = true;
         return;
       }
       torch::Tensor cc = torch::empty({nseg + 1}, compressed_a.options());
       I* ccp = cc.data_ptr<I>();
       ccp[0] = 0;
       if (!scorch_blocked::block_sum_counts<I, true>(ca, ia, cb, ib, nseg, (long)extent,
-                                                     ccp + 1, nthreads)) {
-        result = py::tuple();
+                                                     ccp + 1, nthreads))
         return;
-      }
       for (long s = 0; s < nseg; ++s) ccp[s + 1] += ccp[s];
       const long blocks_c = (long)ccp[nseg];
       torch::Tensor ic = torch::empty({blocks_c}, indices_a.options());
@@ -498,14 +497,30 @@ py::tuple block_elementwise_product(torch::Tensor compressed_a, torch::Tensor in
         scorch_blocked::block_product_fill<scalar_t, I>(ca, ia, va, cb, ib, vb, nseg,
                                                         (long)extent, bv, ccp, ic.data_ptr<I>(),
                                                         vc.data_ptr<scalar_t>(), nthreads);
-      result = py::make_tuple(cc, ic, vc);
+      out[0] = cc;
+      out[1] = ic;
+      out[2] = vc;
+      made = true;
     };
     if (compressed_a.scalar_type() == torch::kInt32)
       body(int32_t(0));
     else
       body(int64_t(0));
   });
-  return result;
+  return made;
+}
+
+// block_elementwise_product_into's product as (compressed, indices, values), or an empty
+// tuple where it returns false.
+py::tuple block_elementwise_product(torch::Tensor compressed_a, torch::Tensor indices_a,
+                                    torch::Tensor values_a, torch::Tensor compressed_b,
+                                    torch::Tensor indices_b, torch::Tensor values_b,
+                                    int64_t extent, int64_t thread_ceiling) {
+  torch::Tensor out[3];
+  if (!block_elementwise_product_into(compressed_a, indices_a, values_a, compressed_b, indices_b,
+                                      values_b, extent, thread_ceiling, out))
+    return py::tuple();
+  return py::make_tuple(out[0], out[1], out[2]);
 }
 
 // A * D elementwise for a BSR (by_columns = false) or BSC (by_columns = true) matrix A of
@@ -582,13 +597,15 @@ torch::Tensor scaled_values(torch::Tensor values, double c, int64_t op, int64_t 
 // alpha * A + beta * B for two block matrices of one shape, block size and storage (both
 // BSR or both BSC; compressed_*, indices_*, values_* as block_matmul takes them), whose
 // index arrays are ascending and distinct in each segment. extent is the number of
-// distinct indices: block columns for BSR, block rows for BSC. Returns (compressed, indices,
-// values) of the sum, its values in A's order inside the blocks; when A and B store the
-// same blocks, the returned index arrays are A's own. Returns an empty tuple when an index
-// array is not ascending and distinct in a segment.
-py::tuple block_sum(torch::Tensor compressed_a, torch::Tensor indices_a, torch::Tensor values_a,
+// distinct indices: block columns for BSR, block rows for BSC. Sets out[0], out[1] and
+// out[2] to the compressed array, the index array and the values of the sum, its values in
+// A's order inside the blocks; when A and B store the same blocks, the index arrays are
+// A's own. Returns false, setting nothing, when an index array is not ascending and
+// distinct in a segment.
+bool block_sum_into(torch::Tensor compressed_a, torch::Tensor indices_a, torch::Tensor values_a,
                     torch::Tensor compressed_b, torch::Tensor indices_b, torch::Tensor values_b,
-                    double alpha, double beta, int64_t extent, int64_t thread_ceiling) {
+                    double alpha, double beta, int64_t extent, int64_t thread_ceiling,
+                    torch::Tensor* out) {
   const int inner = paired("block_sum", compressed_a, indices_a, values_a, compressed_b,
                            indices_b, values_b, thread_ceiling);
   const ceiling_scope scope((int)thread_ceiling);
@@ -600,7 +617,13 @@ py::tuple block_sum(torch::Tensor compressed_a, torch::Tensor indices_a, torch::
   // adding 16 values does), at least SCORCH_GRAIN_SPMM of it per worker.
   const int nthreads = scorch_nthreads((blocks_a + blocks_b) * (bv + 16), nseg,
                                        SCORCH_GRAIN_SPMM, 1, SCORCH_SPMM_ROWS_PER_THREAD);
-  py::tuple result;
+  bool made = false;
+  auto set = [&](const torch::Tensor& c, const torch::Tensor& i, const torch::Tensor& v) {
+    out[0] = c;
+    out[1] = i;
+    out[2] = v;
+    made = true;
+  };
   AT_DISPATCH_FLOATING_TYPES(values_a.scalar_type(), "block_sum", [&] {
     auto body = [&](auto index_zero) {
       using I = decltype(index_zero);
@@ -617,17 +640,15 @@ py::tuple block_sum(torch::Tensor compressed_a, torch::Tensor indices_a, torch::
         torch::Tensor vc = values_of(blocks_a);
         scorch_blocked::scaled_sum<scalar_t>(va, vb, (scalar_t)alpha, (scalar_t)beta,
                                              blocks_a * bv, vc.data_ptr<scalar_t>(), nthreads);
-        result = py::make_tuple(compressed_a, indices_a, vc);
+        set(compressed_a, indices_a, vc);
         return;
       }
       torch::Tensor cc = torch::empty({nseg + 1}, compressed_a.options());
       I* ccp = cc.data_ptr<I>();
       ccp[0] = 0;
       if (!scorch_blocked::block_sum_counts<I>(ca, ia, cb, ib, nseg, (long)extent, ccp + 1,
-                                               nthreads)) {
-        result = py::tuple();
+                                               nthreads))
         return;
-      }
       for (long s = 0; s < nseg; ++s) ccp[s + 1] += ccp[s];
       const long blocks_c = (long)ccp[nseg];
       if (blocks_c == blocks_a && blocks_c == blocks_b) {
@@ -635,7 +656,7 @@ py::tuple block_sum(torch::Tensor compressed_a, torch::Tensor indices_a, torch::
         torch::Tensor vc = values_of(blocks_c);
         scorch_blocked::scaled_sum<scalar_t>(va, vb, (scalar_t)alpha, (scalar_t)beta,
                                              blocks_c * bv, vc.data_ptr<scalar_t>(), nthreads);
-        result = py::make_tuple(compressed_a, indices_a, vc);
+        set(compressed_a, indices_a, vc);
         return;
       }
       torch::Tensor ic = torch::empty({blocks_c}, indices_a.options());
@@ -644,14 +665,26 @@ py::tuple block_sum(torch::Tensor compressed_a, torch::Tensor indices_a, torch::
                                                   (scalar_t)alpha, (scalar_t)beta, ccp,
                                                   ic.data_ptr<I>(), vc.data_ptr<scalar_t>(),
                                                   nthreads);
-      result = py::make_tuple(cc, ic, vc);
+      set(cc, ic, vc);
     };
     if (compressed_a.scalar_type() == torch::kInt32)
       body(int32_t(0));
     else
       body(int64_t(0));
   });
-  return result;
+  return made;
+}
+
+// block_sum_into's sum as (compressed, indices, values), or an empty tuple where it returns
+// false.
+py::tuple block_sum(torch::Tensor compressed_a, torch::Tensor indices_a, torch::Tensor values_a,
+                    torch::Tensor compressed_b, torch::Tensor indices_b, torch::Tensor values_b,
+                    double alpha, double beta, int64_t extent, int64_t thread_ceiling) {
+  torch::Tensor out[3];
+  if (!block_sum_into(compressed_a, indices_a, values_a, compressed_b, indices_b, values_b, alpha,
+                      beta, extent, thread_ceiling, out))
+    return py::tuple();
+  return py::make_tuple(out[0], out[1], out[2]);
 }
 
 // For each stored block of a BSR (by_columns = false) or BSC (by_columns = true) matrix A
@@ -743,6 +776,51 @@ torch::Tensor block_to_dense(torch::Tensor compressed, torch::Tensor indices,
   });
   return D;
 }
+
+namespace {
+
+// The (count, br, bc) view blocked.kernel_arrays makes of a matrix's flat values: count is
+// the number of entries in its index array.
+torch::Tensor blocks_view(const scorch_blocked_abi::BlockArrays& a) {
+  const int64_t count = a.indices->numel();
+  if (a.column_inner) return a.values->view({count, a.bc, a.br}).transpose(1, 2);
+  return a.values->view({count, a.br, a.bc});
+}
+
+// The elementwise kernels for scorch_ops's operators on blocked STensors (blocked_abi.h):
+// the bindings' own functions, given what the Python functions that call the bindings pass.
+at::Tensor value_map_entry(const at::Tensor& values, double c, int64_t op,
+                           int64_t thread_ceiling) {
+  return scaled_values(values, c, op, thread_ceiling);
+}
+
+bool combine_entry(bool product, const scorch_blocked_abi::BlockArrays& a,
+                   const scorch_blocked_abi::BlockArrays& b, double alpha, double beta,
+                   int64_t extent, int64_t thread_ceiling, at::Tensor* out) {
+  if (product)
+    return block_elementwise_product_into(*a.compressed, *a.indices, blocks_view(a),
+                                          *b.compressed, *b.indices, blocks_view(b), extent,
+                                          thread_ceiling, out);
+  return block_sum_into(*a.compressed, *a.indices, blocks_view(a), *b.compressed, *b.indices,
+                        blocks_view(b), alpha, beta, extent, thread_ceiling, out);
+}
+
+at::Tensor sample_entry(const scorch_blocked_abi::BlockArrays& a, int64_t rows, int64_t cols,
+                        bool by_columns, const at::Tensor& D, int64_t thread_ceiling) {
+  torch::Tensor compressed = *a.compressed, indices = *a.indices;
+  if (compressed.scalar_type() != indices.scalar_type()) {
+    compressed = compressed.to(torch::kLong);
+    indices = indices.to(torch::kLong);
+  }
+  return block_sample(compressed, indices, blocks_view(a), rows, cols, by_columns, D,
+                      thread_ceiling);
+}
+
+const scorch_blocked_abi::BlockedProducts kProducts{
+    scorch_blocked_abi::kVersion, &products_entry, &sddmm_entry, &value_map_entry,
+    &combine_entry,               &sample_entry};
+
+}  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("block_matmul", &block_matmul, py::arg("compressed"), py::arg("indices"),

@@ -1355,6 +1355,9 @@ def _blocked_value_map(tensor: Any, number: Any, operation: int) -> Optional[STe
     if _gradient_wanted(tensor, number):
         return None
     storage = tensor._storage
+    # The kernels' reading of the storage (blocked.kernel_arrays), kept on it, which the
+    # result's storage carries: STensor's operators in C serve the next map of either.
+    _blocked.kernel_arrays(storage)
     values = _blocked.scaled_values(
         storage._value,
         0.0 if operation == _blocked.NEGATED else number,

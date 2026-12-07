@@ -9,6 +9,7 @@ reference, and the operations that compute through a blocked tensor's unblocked
 counterpart, gradients included.
 """
 
+import contextlib
 import gc
 import math
 import pickle
@@ -20,6 +21,7 @@ import torch
 import scorch
 from scorch import LevelMap, TensorFormat
 from scorch._core import blocked
+from scorch._core import ops as scorch_ops_module
 from scorch._core.layout import TensorLayout
 from scorch._core.stensor import STensor
 
@@ -949,6 +951,19 @@ def _block_operand(form, dense, block, index_dtype=torch.int64):
     return scorch.from_torch(dense).to_sparse(tensor_format)
 
 
+@contextlib.contextmanager
+def _python_operators():
+    """STensor's operators as the Python methods alone: the C methods (ops.py,
+    csrc/blocked_operators.h) hand every call to them meanwhile."""
+    enabled = scorch_ops_module._BLOCKED_OPERATORS_ENABLED
+    previous = enabled[0]
+    enabled[0] = False
+    try:
+        yield
+    finally:
+        enabled[0] = previous
+
+
 @pytest.fixture
 def kernel_calls(monkeypatch):
     """Every call of scorch_blocked's kernels during the test, in order: its two
@@ -975,8 +990,9 @@ def kernel_calls(monkeypatch):
             return _product(*args, **kwargs)
 
         monkeypatch.setattr(blocked, name, counted)
-    # The products scorch.matmul's C entry point makes itself (planned_matmul.h), under the
-    # name of the function that would otherwise have made them.
+    # The kernel calls scorch.matmul's C entry point (planned_matmul.h) and STensor's
+    # operators in C (blocked_operators.h) make themselves, under the name of the function
+    # that would otherwise have made them.
     from scorch._core import _native
 
     record = getattr(_native.load(), "set_planned_matmul_blocked_record", None)
@@ -1204,8 +1220,9 @@ def _second_operand(dense, pattern, seed):
 
 def _without_sum_kernel(monkeypatch, call):
     """``call()`` with blocked.block_sum declining every pair, so the sum takes the
-    route through the unblocked counterparts."""
-    with monkeypatch.context() as patched:
+    route through the unblocked counterparts (STensor's operators in C, which call the
+    kernel themselves, hand every call to the Python methods meanwhile)."""
+    with monkeypatch.context() as patched, _python_operators():
         patched.setattr(blocked, "block_sum", lambda *args: None)
         return call()
 
@@ -1794,7 +1811,7 @@ class TestBlockElementwiseProduct:
         assert torch.allclose(
             _dense(result).double(), reference, rtol=tolerance, atol=tolerance
         )
-        with monkeypatch.context() as patched:
+        with monkeypatch.context() as patched, _python_operators():
             patched.setattr(blocked, "block_elementwise_product", lambda *args: None)
             other_route = first * second
         assert other_route.format == result.format

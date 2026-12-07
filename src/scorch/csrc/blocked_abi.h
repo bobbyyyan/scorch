@@ -1,8 +1,11 @@
 #pragma once
 
-// The products of scorch_blocked as scorch_ops's C entry point (planned_matmul.h) calls them:
-// the product of a blocked matrix with a dense one, for a product's forward and its dense
-// operand's gradient, and the products sampled at the blocks, for its values' gradient.
+// The kernels of scorch_blocked that scorch_ops calls: for scorch.matmul's C entry point
+// (planned_matmul.h), the product of a blocked matrix with a dense one, for a product's forward
+// and its dense operand's gradient, and the products sampled at the blocks, for its values'
+// gradient; for a blocked STensor's arithmetic operators in C (blocked_operators.h), the maps
+// of its values by a number, the sum and the elementwise product of two blocked matrices, and
+// the elementwise product of one with a dense matrix.
 //
 // scorch_blocked is a module of its own, compiled the first time a blocked operand needs it, so
 // scorch_ops cannot link against it. When it loads, Python hands scorch_ops a capsule holding a
@@ -18,7 +21,7 @@
 namespace scorch_blocked_abi {
 
 // The layout's version: raise it with any change to BlockedProducts or to Product's arguments.
-constexpr int64_t kVersion = 2;
+constexpr int64_t kVersion = 3;
 
 // The capsule's name.
 constexpr const char* kCapsuleName = "scorch_blocked.products";
@@ -50,10 +53,47 @@ using Sddmm = at::Tensor (*)(const at::Tensor& compressed, const at::Tensor& ind
                              bool by_columns, const at::Tensor& x, const at::Tensor& y,
                              int64_t thread_ceiling);
 
+// A BSR or BSC matrix's arrays as blocked.kernel_arrays reads a storage: its compressed and index
+// arrays as the storage holds them, and its flat contiguous values, one block of br x bc per
+// entry of the index array, each block row-major or, when column_inner, column-major.
+struct BlockArrays {
+  const at::Tensor* compressed;
+  const at::Tensor* indices;
+  const at::Tensor* values;
+  int64_t br;
+  int64_t bc;
+  bool column_inner;
+};
+
+// A matrix's values times c (op 0), divided by c (op 1) or negated (op 2), as scorch_blocked's
+// scaled_values computes them, with the same checks: new values of the same length.
+using ValueMap = at::Tensor (*)(const at::Tensor& values, double c, int64_t op,
+                                int64_t thread_ceiling);
+
+// alpha * A + beta * B (product false) or A * B (product true) for two BSR (or two BSC) matrices
+// of one shape and block size, as scorch_blocked's block_sum and block_elementwise_product compute
+// them from kernel_arrays' (count, br, bc) views of the values, with the same checks. extent is
+// the number of distinct indices: block columns for BSR, block rows for BSC. Returns false when
+// an index array is not ascending and distinct in a segment; otherwise sets out[0], out[1] and
+// out[2] to what those bindings return: the result's compressed array, its index array and its
+// (blocks, br, bc) values in A's order inside the blocks.
+using Combine = bool (*)(bool product, const BlockArrays& a, const BlockArrays& b, double alpha,
+                         double beta, int64_t extent, int64_t thread_ceiling, at::Tensor* out);
+
+// A * D elementwise on A's blocks for a BSR (by_columns false) or BSC (by_columns true) matrix A of
+// rows x cols and a dense D of rows x cols with any strides, as blocked.block_sample makes it
+// (index arrays of two dtypes are read as int64): the (blocks, br, bc) values of the product in
+// A's order inside the blocks.
+using Sample = at::Tensor (*)(const BlockArrays& a, int64_t rows, int64_t cols, bool by_columns,
+                              const at::Tensor& D, int64_t thread_ceiling);
+
 struct BlockedProducts {
   int64_t version;
   Product product;
   Sddmm sddmm;
+  ValueMap value_map;
+  Combine combine;
+  Sample sample;
 };
 
 }  // namespace scorch_blocked_abi

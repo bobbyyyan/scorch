@@ -148,6 +148,7 @@ from .tiling import shape_is_candidate as _tiling_shape_is_candidate
 from .tiling import decided as _tiling_decided
 from .tiling import _current_level as _tiling_current_level
 from .storage import _WRAP_GRAIN as _STORAGE_WRAP_GRAIN
+from . import storage as _storage
 from .stensor import (
     STensor,
     _DirectCINKernel,
@@ -4086,6 +4087,32 @@ if _install_planned_matmul is not None:
         _ON_FIRST_SCHEDULE_FORCE.append(_set_force_seen)
         if _SCHEDULE_FORCE_SEEN[0]:
             _set_force_seen()
+
+
+# A blocked STensor's arithmetic operators in C (csrc/blocked_operators.h): S + T, S - T,
+# S * T, S * D, D * S, S * c, c * S, S / c and -S. Through the Python methods these calls
+# spent their time around a kernel of a microsecond or less (13 us for S + T of two
+# 512 x 512 BSR STensors with 1% of their 4 x 4 blocks stored, on an Apple M5). Each method
+# below is replaced by a C method that makes the same kernel call and builds the same
+# result when the call is one it serves, and hands every other call, arguments untouched,
+# to the Python method, kept here for that and for the tests that compare the two.
+# Clearing _BLOCKED_OPERATORS_ENABLED[0] sends every call to the Python methods.
+_BLOCKED_OPERATORS_ENABLED = [True]
+_STENSOR_PYTHON_OPERATORS = {
+    name: STensor.__dict__[name]
+    for name in ("__add__", "__sub__", "__mul__", "__rmul__", "__truediv__", "__neg__")
+}
+_install_blocked_operators = getattr(_scorch_ops, "install_blocked_operators", None)
+if _install_blocked_operators is not None:
+    for _name, _method in _install_blocked_operators(
+        STensor,
+        _storage.SparseStorage,
+        _STENSOR_PYTHON_OPERATORS,
+        _BLOCKED_OPERATORS_ENABLED,
+        _storage._VALIDATE_KERNEL_RESULTS,
+        _storage._validate_index_storage,
+    ).items():
+        setattr(STensor, _name, _method)
 
 
 # Activation codes for the fused Linear kernel (must match spmm.h

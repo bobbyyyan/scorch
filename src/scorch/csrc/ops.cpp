@@ -9,6 +9,7 @@
 #include "kernels.h"
 #include "plan.h"
 #include "planned_matmul.h"
+#include "blocked_operators.h"
 #include "result_builders.h"
 #include "sparse_grad.h"
 
@@ -1614,6 +1615,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("planned_matmul_blocked_backward_served", [] {
       return scorch_native::planned_matmul_state().blocked_backward_served.load(
           std::memory_order_relaxed);
+    });
+    // A blocked STensor's arithmetic operators in C (blocked_operators.h): ops.py sets what
+    // this returns as STensor's methods.
+    m.def("install_blocked_operators", &scorch_native::install_blocked_operators,
+          "Make STensor's operators for blocked operands, which hand other calls to the Python "
+          "methods",
+          py::arg("stensor_type"), py::arg("storage_type"), py::arg("python"),
+          py::arg("enabled"), py::arg("validating"), py::arg("validate"));
+    m.def("blocked_operators_served", [] {
+      return scorch_native::blocked_operators_state().served.load(std::memory_order_relaxed);
     });
     m.def("set_planned_matmul_blocked_record",
           [](py::object record) {

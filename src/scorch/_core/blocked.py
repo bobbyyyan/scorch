@@ -666,25 +666,31 @@ def kernel_arrays(storage: Any) -> Optional[KernelArrays]:
 
 
 def carry_kernel_arrays(source: Any, result: Any) -> None:
-    """Give the storage ``result`` -- a kernel's result over ``source``'s layout and index
-    arrays, with values of its own and of ``source``'s dtype -- ``source``'s kernel reading
-    with ``result``'s values, when ``source`` has one for those arrays: the form depends on
-    the layout, the arrays and the dtype alone. scorch.matmul's C entry point then serves
-    ``result``'s first product, with ``source``'s kept order."""
+    """Give the storage ``result`` -- a kernel's result over ``source``'s layout, with values
+    of its own and of ``source``'s dtype, over ``source``'s index arrays or over a compressed
+    level a kernel made (level 1 of its mode_indices; the other levels ``source``'s) -- the
+    kernels' reading of it, when ``source`` has one: ``source``'s with ``result``'s values
+    and, for arrays of its own, those arrays, their count of blocks and no kept order. It is
+    the reading :func:`kernel_arrays` would make of ``result``, without the reading: the
+    form depends on the layout, the compressed level's arrays and the dtype alone.
+    scorch.matmul's C entry point and STensor's operators in C then serve ``result``'s next
+    call, with ``source``'s kept order when the arrays are ``source``'s."""
     kept = source.__dict__.get(_KERNEL_ARRAYS)
-    if (
-        kept is not None
-        and kept[0] is result._layout
-        and kept[1] is result._mode_indices
-        and kept[3] is not None
-    ):
+    if kept is None or kept[0] is not result._layout or kept[3] is None:
+        return
+    modes = result._mode_indices
+    if kept[1] is modes:
         result.__dict__[_KERNEL_ARRAYS] = (
             kept[0],
-            kept[1],
+            modes,
             result._value,
             kept[3],
             kept[4],
         )
+        return
+    positions, coordinates = modes[1]
+    form = (positions, coordinates, int(coordinates.numel())) + kept[3][3:]
+    result.__dict__[_KERNEL_ARRAYS] = (kept[0], modes, result._value, form, [None])
 
 
 def _kernel_form(
