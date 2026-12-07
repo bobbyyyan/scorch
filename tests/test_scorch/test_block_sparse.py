@@ -2756,3 +2756,196 @@ class TestBlockedProductsRecordedInC:
         assert [served for served, _ in grads] == [0, 1]
         for got, expected in zip(grads[1][1], grads[0][1]):
             assert torch.equal(got, expected)
+
+
+def _with_negative_bit(t):
+    """``t``'s values in a tensor with PyTorch's negative bit set: its memory holds -t."""
+    view = torch._neg_view(t.neg())
+    assert view.is_neg() and torch.equal(view, t)
+    return view
+
+
+class TestNegativeBit:
+    """A tensor with PyTorch's negative bit holds its values negated and reads them through
+    the bit. Each kernel entry resolves it (blocked_ops.cpp, as_stored), so a result is the
+    one the same values without the bit give, bit for bit."""
+
+    @staticmethod
+    def _arrays(dtype, seed, block=(2, 2)):
+        dense = _block_matrix(block, 4, 3, dtype, seed=seed)
+        bsr = dense.to_sparse_bsr(block)
+        return dense, bsr.crow_indices(), bsr.col_indices(), bsr.values()
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+    @pytest.mark.parametrize(
+        "binding,argument",
+        [
+            ("block_matmul", "B"),
+            ("block_matmul", "values"),
+            ("dense_block_matmul", "X"),
+            ("dense_block_matmul", "values"),
+            ("block_sum", "values_a"),
+            ("block_sum", "values_b"),
+            ("block_elementwise_product", "values_a"),
+            ("block_elementwise_product", "values_b"),
+            ("scaled_values", "values"),
+            ("block_sample", "values"),
+            ("block_sample", "D"),
+            ("block_sddmm", "X"),
+            ("block_sddmm", "Y"),
+            ("block_to_dense", "values"),
+        ],
+    )
+    def test_each_binding_reads_the_values_a_tensor_has(self, binding, argument, dtype):
+        module, ceiling = blocked._kernels()
+        dense, crow, col, values = self._arrays(dtype, 90)
+        _, crow_b, col_b, values_b = self._arrays(dtype, 91)
+        rows, cols = dense.shape
+        g = torch.Generator().manual_seed(92)
+        B = torch.randn(cols, 3, generator=g).to(dtype)
+        X = torch.randn(5, rows, generator=g).to(dtype)
+        D = torch.randn(rows, cols, generator=g).to(dtype)
+        Xs = torch.randn(rows, 4, generator=g).to(dtype)
+        Ys = torch.randn(cols, 4, generator=g).to(dtype)
+        args = {
+            "block_matmul": dict(
+                compressed=crow,
+                indices=col,
+                values=values,
+                rows=rows,
+                cols=cols,
+                by_columns=False,
+                B=B,
+                thread_ceiling=ceiling(),
+            ),
+            "dense_block_matmul": dict(
+                X=X,
+                compressed=crow,
+                indices=col,
+                values=values,
+                rows=rows,
+                cols=cols,
+                by_columns=False,
+                thread_ceiling=ceiling(),
+            ),
+            "block_sum": dict(
+                compressed_a=crow,
+                indices_a=col,
+                values_a=values,
+                compressed_b=crow_b,
+                indices_b=col_b,
+                values_b=values_b,
+                alpha=1.0,
+                beta=-2.0,
+                extent=cols // 2,
+                thread_ceiling=ceiling(),
+            ),
+            "block_elementwise_product": dict(
+                compressed_a=crow,
+                indices_a=col,
+                values_a=values,
+                compressed_b=crow_b,
+                indices_b=col_b,
+                values_b=values_b,
+                extent=cols // 2,
+                thread_ceiling=ceiling(),
+            ),
+            "scaled_values": dict(
+                values=values.reshape(-1), c=3.0, op=0, thread_ceiling=ceiling()
+            ),
+            "block_sample": dict(
+                compressed=crow,
+                indices=col,
+                values=values,
+                rows=rows,
+                cols=cols,
+                by_columns=False,
+                D=D,
+                thread_ceiling=ceiling(),
+            ),
+            "block_sddmm": dict(
+                compressed=crow,
+                indices=col,
+                count=col.numel(),
+                br=2,
+                bc=2,
+                column_inner=False,
+                by_columns=False,
+                X=Xs,
+                Y=Ys,
+                thread_ceiling=ceiling(),
+            ),
+            "block_to_dense": dict(
+                compressed=crow,
+                indices=col,
+                values=values,
+                rows=rows,
+                cols=cols,
+                by_columns=False,
+                thread_ceiling=ceiling(),
+            ),
+        }[binding]
+        want = getattr(module, binding)(**args)
+        args[argument] = _with_negative_bit(args[argument])
+        got = getattr(module, binding)(**args)
+        want = want if isinstance(want, tuple) else (want,)
+        got = got if isinstance(got, tuple) else (got,)
+        assert len(got) == len(want) > 0
+        for g_part, w_part in zip(got, want):
+            assert not g_part.is_neg()
+            assert torch.equal(g_part, w_part)
+
+    @pytest.mark.parametrize(
+        "form", ["torch bsr", "torch bsc", "bsr", "bsc", "bsr column-major"]
+    )
+    @pytest.mark.parametrize(
+        "case", ["A @ x", "A @ X", "X @ A", "x @ A", "A * D", "D * A", "A.T @ X"]
+    )
+    def test_products_with_an_operand_with_the_negative_bit(self, form, case):
+        dense = _block_matrix((2, 2), 4, 4, torch.float64, seed=93)
+        operand = _block_operand(form, dense, (2, 2))
+        g = torch.Generator().manual_seed(94)
+        x = torch.randn(8, generator=g, dtype=torch.float64)
+        X = torch.randn(8, 3, generator=g, dtype=torch.float64)
+        D = torch.randn(8, 8, generator=g, dtype=torch.float64)
+
+        def run(x, X, D):
+            if case == "A @ x":
+                return scorch.matmul(operand, x)
+            if case == "A @ X":
+                return scorch.matmul(operand, X)
+            if case == "X @ A":
+                return scorch.matmul(X.t(), operand)
+            if case == "x @ A":
+                return scorch.matmul(x, operand)
+            if case == "A.T @ X":
+                return scorch.matmul(operand.t(), X)
+            if isinstance(operand, torch.Tensor):
+                pytest.skip("torch's own elementwise product with a dense tensor")
+            return operand * D if case == "A * D" else D * operand
+
+        def dense_of(r):
+            if isinstance(r, STensor):
+                return r.to_torch(layout=torch.strided)
+            return r.to_dense() if r.layout is not torch.strided else r
+
+        want = dense_of(run(x, X, D))
+        got = dense_of(
+            run(_with_negative_bit(x), _with_negative_bit(X), _with_negative_bit(D))
+        )
+        assert torch.equal(got, want)
+
+    def test_an_upstream_gradient_with_the_negative_bit(self):
+        """Both backwards: the first is the Python function's, the second is made in C
+        (planned_matmul_blocked_grad), each reading the upstream gradient's values."""
+        dense = _block_matrix((2, 2), 4, 4, torch.float64, seed=95)
+        g = torch.Generator().manual_seed(96)
+        X = torch.randn(8, 3, generator=g, dtype=torch.float64)
+        upstream = torch.randn(8, 3, generator=g, dtype=torch.float64)
+        grads = []
+        for given in (upstream, _with_negative_bit(upstream)) * 2:
+            operand = _block_operand("bsr", dense, (2, 2)).requires_grad_(True)
+            scorch.matmul(operand, X).backward(given)
+            grads.append(operand.grad.to_torch(layout=torch.strided))
+        for got in grads[1:]:
+            assert torch.equal(got, grads[0])

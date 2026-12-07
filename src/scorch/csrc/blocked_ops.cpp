@@ -149,6 +149,15 @@ void run(const torch::Tensor& compressed, const torch::Tensor& indices,
                                      nthreads);
 }
 
+// A tensor as the kernels read it, through its data pointer: one whose memory holds the values
+// it has. A tensor with PyTorch's negative or conjugate bit set holds them unnegated
+// (unconjugated) and applies the bit when read through PyTorch (the real part of a conjugated
+// complex tensor's imaginary part has the negative bit, for one); such a tensor is resolved
+// into a new one, as torch's own kernels resolve it.
+torch::Tensor as_stored(const torch::Tensor& t) {
+  return t.is_neg() || t.is_conj() ? t.resolve_conj().resolve_neg() : t;
+}
+
 // The checks both entries make, and the values as the kernels read them: inner is set to
 // 0 (row-major blocks) or 1 (column-major); values with other strides are made contiguous.
 torch::Tensor checked_values(const torch::Tensor& compressed, const torch::Tensor& indices,
@@ -167,6 +176,7 @@ torch::Tensor checked_values(const torch::Tensor& compressed, const torch::Tenso
               "block_matmul: the index arrays must have one dtype");
   TORCH_CHECK(compressed.is_contiguous() && indices.is_contiguous(),
               "block_matmul: the index arrays must be contiguous");
+  values = as_stored(values);
   inner = block_inner(values);
   if (inner < 0) {
     values = values.contiguous();
@@ -257,6 +267,7 @@ torch::Tensor product(const torch::Tensor& compressed, const torch::Tensor& indi
   TORCH_CHECK(B.size(0) == cols, "block_matmul: B has ", B.size(0), " rows, A has ", cols,
               " columns");
   const ceiling_scope scope((int)thread_ceiling);
+  B = as_stored(B);
   if (B.stride(-1) != 1 || (B.dim() == 2 && B.stride(0) < B.size(1))) B = B.contiguous();
   torch::Tensor C = B.dim() == 1 ? torch::empty({rows}, B.options())
                                  : torch::empty({rows, B.size(1)}, B.options());
@@ -273,11 +284,12 @@ torch::Tensor product(const torch::Tensor& compressed, const torch::Tensor& indi
 // matrix's transpose is a BSC one with each block transposed, and the other way round), X^T is
 // packed once, row-major, and the kernel stores the result transposed, so it comes out
 // row-major.
-torch::Tensor dense_product(const torch::Tensor& X, const torch::Tensor& compressed,
+torch::Tensor dense_product(const torch::Tensor& X_given, const torch::Tensor& compressed,
                             const torch::Tensor& indices, const torch::Tensor& values,
                             int64_t blocks, int64_t br, int64_t bc, bool column_inner,
                             int64_t rows, int64_t cols, bool by_columns, int64_t thread_ceiling,
                             int method, const torch::Tensor* order) {
+  const torch::Tensor X = as_stored(X_given);
   TORCH_CHECK(X.size(-1) == rows, "dense_block_matmul: X has ", X.size(-1), " columns, A has ",
               rows, " rows");
   const ceiling_scope scope((int)thread_ceiling);
@@ -325,7 +337,7 @@ at::Tensor products_entry(bool dense_left, const at::Tensor& dense, const at::Te
                           const at::Tensor& indices, const at::Tensor& values, int64_t br,
                           int64_t bc, bool column_inner, int64_t rows, int64_t cols,
                           bool by_columns, int64_t thread_ceiling, const at::Tensor* order) {
-  torch::Tensor vals = values;
+  torch::Tensor vals = as_stored(values);
   int64_t blocks = 0;
   if (br <= 0) {
     int inner = 0;
@@ -425,6 +437,8 @@ int paired(const char* name, torch::Tensor& compressed_a, torch::Tensor& indices
   indices_a = indices_a.contiguous();
   compressed_b = compressed_b.contiguous();
   indices_b = indices_b.contiguous();
+  values_a = as_stored(values_a);
+  values_b = as_stored(values_b);
   int inner = block_inner(values_a);
   if (inner < 0) {
     values_a = values_a.contiguous();
@@ -562,6 +576,8 @@ torch::Tensor block_sample(torch::Tensor compressed, torch::Tensor indices, torc
               "block_sample: the shape must be a multiple of the block size");
   compressed = compressed.contiguous();
   indices = indices.contiguous();
+  values = as_stored(values);
+  D = as_stored(D);
   int inner = block_inner(values);
   if (inner < 0) {
     values = values.contiguous();
@@ -593,6 +609,7 @@ torch::Tensor scaled_values(torch::Tensor values, double c, int64_t op, int64_t 
   TORCH_CHECK(values.dim() == 1 && values.is_contiguous(),
               "scaled_values: values must be one-dimensional and contiguous");
   TORCH_CHECK(op >= 0 && op <= 2, "scaled_values: op must be 0, 1 or 2");
+  values = as_stored(values);
   torch::Tensor out = torch::empty_like(values);
   const long n = (long)values.numel();
   if (n == 0) return out;
@@ -728,8 +745,8 @@ torch::Tensor block_sddmm(torch::Tensor compressed, torch::Tensor indices, int64
               " indices for ", count, " blocks");
   compressed = compressed.contiguous();
   indices = indices.contiguous();
-  X = X.contiguous();
-  Y = Y.contiguous();
+  X = as_stored(X).contiguous();
+  Y = as_stored(Y).contiguous();
   const long k = X.dim() == 1 ? 1 : (long)X.size(1);
   const long nseg = (long)compressed.numel() - 1;
   torch::Tensor out = torch::empty({count * br * bc}, X.options());
@@ -762,6 +779,7 @@ torch::Tensor block_to_dense(torch::Tensor compressed, torch::Tensor indices,
               "block_to_dense: the index arrays must have one dtype");
   compressed = compressed.contiguous();
   indices = indices.contiguous();
+  values = as_stored(values);
   int inner = block_inner(values);
   if (inner < 0) {
     values = values.contiguous();
