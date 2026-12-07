@@ -63,6 +63,8 @@ class KernelTiming:
     __slots__ = ("records", "_start")
 
     def __init__(self) -> None:
+        #: Every kernel the context's thread ran while it was open, in order, the
+        #: tiling selector's candidate runs included; filled when the context closes.
         self.records: List[KernelTime] = []
         self._start: Optional[int] = None
 
