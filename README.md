@@ -271,10 +271,27 @@ The [API reference](docs/source/api/index.md) lists every public name.
 
 ## Performance
 
-The [CGO 2026 paper](#citation) reports 1.05–5.80× speedups over PyTorch Sparse on
-end-to-end graph neural network, sparse autoencoder and sparse transformer
-workloads, measured on an Intel Core i9-14900K and an Apple M1 Ultra with the
-paper's version of Scorch.
+Measured in December 2026 on an Intel Core i9-14900K with 24 threads and PyTorch 2.13,
+with Scorch used through `import scorch as torch`. Each case compares Scorch with the
+fastest other implementation of that case: PyTorch's own, `F.embedding_bag`,
+FlexAttention or PyG. A speedup is that implementation's time divided by Scorch's. A
+difference inside the run's A/A noise, measured by timing one Scorch implementation
+twice, counts as neither faster nor slower.
+
+| Benchmark | Cases | Result |
+|---|---|---|
+| Graph convolutional network, 6 graphs from Cora to ogbn-products | 12 | Faster in all 12: 1.1× to 2.7× in inference, 1.4× to 10.5× in a training step |
+| Sparse autoencoder, 64 to 32,768 tokens | 14 | Decode: slower than `F.embedding_bag` in 6 of 8, by 1.15× to 2.9×, and within the noise in 2. Whole autoencoder: within the noise in all 6 |
+| Pruned autoencoder, MNIST, SVHN and STL-10, 50% to 99% zeros | 54 | Faster in 46, by up to 3.2×; within the noise in 4; slower than the dense `F.linear` in 4, by 1.07× to 2.1× |
+| Sparse attention, Longformer and BigBird, 1,024 to 16,384 tokens | 40 | Slower in all 40 under the drop-in import, by 1.75× to 4.1×. `scorch.sparse_attention` is faster in 12, by up to 1.44×; within the noise in 3; slower in 25, by up to 1.72× |
+| SpMM on SuiteSparse matrices, k = 16, 64 and 256 | 272 | Faster in all but one, which is within the noise; median speedup 2.7× to 3.3× |
+| SpMV on SuiteSparse matrices | 94 | Slower on all 48 matrices with fewer than a million nonzeros, by up to 5.8×; of the 46 with more, faster on 39, by up to 6.4×, slower on 5 and within the noise on 2 |
+| SDDMM on SuiteSparse matrices, k = 64 | 92 | Slower on 83, by up to 21×; faster on 4; median speedup 0.35× |
+| SpGEMM, A @ A, on SuiteSparse matrices | 57 | Faster on 43; slower on 13, by up to 2.6×; median speedup 1.6× |
+
+[Benchmarks](https://pyscorch.com/docs/performance/benchmarks) lists every case with every
+implementation's time and describes how to run the benchmarks on your machine; run
+times on other CPUs differ.
 
 ## Examples
 

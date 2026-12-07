@@ -32,12 +32,3 @@ To cite the software:
   note   = {Version 0.1.0},
 }
 ```
-
-```{admonition} Reported results
-:class: tip
-The paper reports 1.05–5.80× speedups over PyTorch Sparse on end-to-end graph
-neural network, sparse autoencoder and sparse transformer workloads, measured on an
-Intel Core i9-14900K and an Apple M1 Ultra with the paper's version of Scorch. When
-you quote Scorch's performance, cite this range and the paper; measurements on
-other machines and other versions differ.
-```
