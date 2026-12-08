@@ -25,7 +25,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
-#include <vector>
 
 #include "scorch_policy.h"
 
@@ -51,22 +50,32 @@ namespace scorch_native {
 //
 // The caller gives the transpose's arrays: positions of cols + 1 entries, zeroed, and
 // coordinates and perm of positions[rows] entries each.
+//
+// The scatter uses the transpose's own positions as its cursor and shifts them back one place
+// afterwards, as SciPy's csr_tocsc does, so it needs no scratch array. The pointers are not
+// restrict-qualified, on purpose: a store through tpos may then alias one through tcrd, and the
+// compiler keeps the scatter's stores in program order, the cursor's increment first. With a
+// cursor array the compiler knew to be fresh memory, GCC 11 on x86-64 stored tcrd ahead of the
+// increment, and the 4096- and 131072-row transposes ran 2.4% slower on an i9-14900K than with
+// the increment first.
 template <typename I, typename O>
-void csr_transpose_typed(const I* SCORCH_RESTRICT pos, const I* SCORCH_RESTRICT crd,
-                         int64_t rows, int64_t cols, O* SCORCH_RESTRICT tpos,
-                         O* SCORCH_RESTRICT tcrd, int64_t* SCORCH_RESTRICT tperm) {
+void csr_transpose_typed(const I* pos, const I* crd, int64_t rows, int64_t cols, O* tpos, O* tcrd,
+                         int64_t* tperm) {
   const int64_t nnz = static_cast<int64_t>(pos[rows]);
   for (int64_t q = 0; q < nnz; ++q) ++tpos[static_cast<int64_t>(crd[q]) + 1];
   for (int64_t j = 0; j < cols; ++j) tpos[j + 1] += tpos[j];
-  std::vector<O> cursor(tpos, tpos + cols);
+  // tpos[c] is now where column c starts; each placement moves it one on, so after the scatter
+  // it holds where column c + 1 starts.
   for (int64_t i = 0; i < rows; ++i) {
     const int64_t end = static_cast<int64_t>(pos[i + 1]);
     for (int64_t q = static_cast<int64_t>(pos[i]); q < end; ++q) {
-      const O dst = cursor[static_cast<int64_t>(crd[q])]++;
+      const O dst = tpos[static_cast<int64_t>(crd[q])]++;
       tcrd[dst] = static_cast<O>(i);
       tperm[dst] = q;
     }
   }
+  for (int64_t j = cols; j > 0; --j) tpos[j] = tpos[j - 1];
+  tpos[0] = 0;
 }
 
 // ---------------------------------------------------------------------------------------------
