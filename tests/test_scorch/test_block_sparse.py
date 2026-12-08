@@ -1275,6 +1275,68 @@ class TestBlockSum:
                 == ()
             )
 
+    @pytest.mark.parametrize("index_dtype", [torch.int64, torch.int32], ids=str)
+    @pytest.mark.parametrize("block", [2, 4])
+    @pytest.mark.parametrize("densities", [(0.01, 0.01), (0.2, 0.05)], ids=str)
+    def test_two_patterns_on_several_threads(self, densities, block, index_dtype):
+        # Large enough that the team rule picks several workers: each counts its own range
+        # of block rows, the ranges' totals give each worker its offsets, the calling
+        # thread allocates the result, and the fill claims block rows across the ranges
+        # (bsr.h, pair_in_one_region).
+        import scorch_ops
+
+        from scorch._core import _native
+
+        module = _native.load_blocked()
+        n, extent = 2048, 2048 // block
+        generator = torch.Generator().manual_seed(block)
+        keeps, dense = [], []
+        for density in densities:
+            keep = torch.rand(extent, extent, generator=generator) < density
+            mask = keep.repeat_interleave(block, 0).repeat_interleave(block, 1)
+            values = torch.randn(n, n, generator=generator, dtype=torch.float64)
+            keeps.append(keep)
+            dense.append(values * mask)
+        (ca, ia, va), (cb, ib, vb) = (
+            (
+                m.crow_indices().to(index_dtype),
+                m.col_indices().to(index_dtype),
+                m.values(),
+            )
+            for m in (d.to_sparse_bsr((block, block)) for d in dense)
+        )
+        threads = scorch_ops.thread_ceiling()
+
+        def dense_of(arrays):
+            return torch.sparse_bsr_tensor(*arrays, size=(n, n)).to_dense()
+
+        total = module.block_sum(ca, ia, va, cb, ib, vb, 2.0, -1.0, extent, threads)
+        assert total[0].dtype == index_dtype
+        assert torch.equal(dense_of(total), 2.0 * dense[0] - dense[1])
+        assert total[2].shape[0] == int((keeps[0] | keeps[1]).sum())
+        product = module.block_elementwise_product(
+            ca, ia, va, cb, ib, vb, extent, threads
+        )
+        assert torch.equal(dense_of(product), dense[0] * dense[1])
+        assert product[2].shape[0] == int((keeps[0] & keeps[1]).sum())
+        # Two indices swapped in a block row in the middle: refused, whichever worker
+        # counts that row.
+        rows = (keeps[0].sum(1) >= 2).nonzero().flatten()
+        row = int(rows[len(rows) // 2])
+        first = int(ca[row])
+        swapped = ia.clone()
+        swapped[first], swapped[first + 1] = ia[first + 1], ia[first]
+        assert (
+            module.block_sum(ca, swapped, va, cb, ib, vb, 1.0, 1.0, extent, threads)
+            == ()
+        )
+        assert (
+            module.block_elementwise_product(
+                ca, swapped, va, cb, ib, vb, extent, threads
+            )
+            == ()
+        )
+
     @pytest.mark.parametrize("operation", ["add", "subtract", "add alpha"])
     @pytest.mark.parametrize("pattern", ["same", "overlap", "disjoint"])
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=str)

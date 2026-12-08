@@ -451,23 +451,29 @@ int paired(const char* name, torch::Tensor& compressed_a, torch::Tensor& indices
   return inner;
 }
 
-// The teams of the passes of a sum or elementwise product of two block matrices, each sized
-// by the SpMM's rule (spmm.h: at least SCORCH_GRAIN_SPMM of work per worker, at most one
-// worker per segment) on the work that pass does, counted in values read: the operands'
-// blocks of bv values each, and 16 per block for finding it (placing a block costs about
-// what reading 16 values does). One pattern: both operands' values, no index work. Two: the
-// count pass reads only indices; the fill reads the indices and the values it combines.
+// The team of a sum or elementwise product of two block matrices, sized by the SpMM's rule
+// (spmm.h: at least SCORCH_GRAIN_SPMM of work per worker, at most one worker per segment) on
+// its work counted in values read: the operands' blocks of bv values each, and 16 per block
+// for finding it (placing a block costs about what reading 16 values does). One pattern:
+// both operands' values, no index work. Two patterns: one parallel region counts and fills
+// (scorch_blocked::pair_in_one_region), so one team does both. A sum reads every block of
+// both operands. A product reads the indices and the blocks both store, which are not known
+// until counted; the team is sized for the number two independent patterns share,
+// blocks_a * blocks_b / (segments * extent), and never for less than the index work.
 struct PairTeams {
-  long nseg, bv, blocks_a, blocks_b;
+  long nseg, bv, blocks_a, blocks_b, extent;
   int sized(long work) const {
     return scorch_nthreads(work, nseg, SCORCH_GRAIN_SPMM, 1, SCORCH_SPMM_ROWS_PER_THREAD);
   }
   long index_work() const { return (blocks_a + blocks_b) * 16; }
   int one_pattern() const { return sized(2 * blocks_a * bv); }
-  int count() const { return sized(index_work()); }
-  // A sum's fill reads every block of both operands; a product's, the blocks both store.
-  int sum_fill() const { return sized((blocks_a + blocks_b) * bv + index_work()); }
-  int product_fill(long blocks_c) const { return sized(2 * blocks_c * bv + index_work()); }
+  int sum() const { return sized((blocks_a + blocks_b) * bv + index_work()); }
+  int product() const {
+    const double positions = (double)nseg * (double)std::max<long>(extent, 1);
+    const long shared = (long)std::min<double>((double)std::min(blocks_a, blocks_b),
+                                               (double)blocks_a * (double)blocks_b / positions);
+    return sized(2 * shared * bv + index_work());
+  }
 };
 
 // New values for `blocks` blocks in the order of `values` inside a block (inner 0:
@@ -494,7 +500,7 @@ bool block_elementwise_product_into(torch::Tensor compressed_a, torch::Tensor in
   const long nseg = (long)compressed_a.numel() - 1;
   const long bv = (long)(values_a.size(1) * values_a.size(2));
   const long blocks_a = (long)values_a.size(0), blocks_b = (long)values_b.size(0);
-  const PairTeams teams{nseg, bv, blocks_a, blocks_b};
+  const PairTeams teams{nseg, bv, blocks_a, blocks_b, (long)extent};
   bool made = false;
   AT_DISPATCH_FLOATING_TYPES(values_a.scalar_type(), "block_elementwise_product", [&] {
     auto body = [&](auto index_zero) {
@@ -516,20 +522,16 @@ bool block_elementwise_product_into(torch::Tensor compressed_a, torch::Tensor in
         return;
       }
       torch::Tensor cc = torch::empty({nseg + 1}, compressed_a.options());
-      I* ccp = cc.data_ptr<I>();
-      ccp[0] = 0;
-      if (!scorch_blocked::block_sum_counts<I, true>(ca, ia, cb, ib, nseg, (long)extent,
-                                                     ccp + 1, teams.count()))
+      torch::Tensor ic, vc;
+      auto allocate = [&](long blocks_c) {
+        ic = torch::empty({blocks_c}, indices_a.options());
+        vc = blocks_like(values_a, inner, blocks_c);
+        return std::make_pair(ic.data_ptr<I>(), vc.data_ptr<scalar_t>());
+      };
+      if (!scorch_blocked::pair_in_one_region<scalar_t, I, true>(
+              ca, ia, va, cb, ib, vb, nseg, (long)extent, bv, scalar_t(1), scalar_t(1),
+              cc.data_ptr<I>(), allocate, teams.product()))
         return;
-      for (long s = 0; s < nseg; ++s) ccp[s + 1] += ccp[s];
-      const long blocks_c = (long)ccp[nseg];
-      torch::Tensor ic = torch::empty({blocks_c}, indices_a.options());
-      torch::Tensor vc = blocks_like(values_a, inner, blocks_c);
-      if (blocks_c)
-        scorch_blocked::block_product_fill<scalar_t, I>(ca, ia, va, cb, ib, vb, nseg,
-                                                        (long)extent, bv, ccp, ic.data_ptr<I>(),
-                                                        vc.data_ptr<scalar_t>(),
-                                                        teams.product_fill(blocks_c));
       out[0] = cc;
       out[1] = ic;
       out[2] = vc;
@@ -649,7 +651,7 @@ bool block_sum_into(torch::Tensor compressed_a, torch::Tensor indices_a, torch::
   const long bv = (long)(values_a.size(1) * values_a.size(2));
   const long blocks_a = (long)values_a.size(0), blocks_b = (long)values_b.size(0);
   TORCH_CHECK(extent >= 0, "block_sum: extent must not be negative");
-  const PairTeams teams{nseg, bv, blocks_a, blocks_b};
+  const PairTeams teams{nseg, bv, blocks_a, blocks_b, (long)extent};
   bool made = false;
   auto set = [&](const torch::Tensor& c, const torch::Tensor& i, const torch::Tensor& v) {
     out[0] = c;
@@ -677,29 +679,19 @@ bool block_sum_into(torch::Tensor compressed_a, torch::Tensor indices_a, torch::
         set(compressed_a, indices_a, vc);
         return;
       }
+      // Two patterns. (Two index arrays that each hold every block of the union are equal,
+      // which same_blocks has ruled out.)
       torch::Tensor cc = torch::empty({nseg + 1}, compressed_a.options());
-      I* ccp = cc.data_ptr<I>();
-      ccp[0] = 0;
-      if (!scorch_blocked::block_sum_counts<I>(ca, ia, cb, ib, nseg, (long)extent, ccp + 1,
-                                               teams.count()))
+      torch::Tensor ic, vc;
+      auto allocate = [&](long blocks_c) {
+        ic = torch::empty({blocks_c}, indices_a.options());
+        vc = values_of(blocks_c);
+        return std::make_pair(ic.data_ptr<I>(), vc.data_ptr<scalar_t>());
+      };
+      if (!scorch_blocked::pair_in_one_region<scalar_t, I, false>(
+              ca, ia, va, cb, ib, vb, nseg, (long)extent, bv, (scalar_t)alpha, (scalar_t)beta,
+              cc.data_ptr<I>(), allocate, teams.sum()))
         return;
-      for (long s = 0; s < nseg; ++s) ccp[s + 1] += ccp[s];
-      const long blocks_c = (long)ccp[nseg];
-      if (blocks_c == blocks_a && blocks_c == blocks_b) {
-        // Each of A and B stores every block of the union: one pattern.
-        torch::Tensor vc = values_of(blocks_c);
-        scorch_blocked::scaled_sum<scalar_t>(va, vb, (scalar_t)alpha, (scalar_t)beta,
-                                             blocks_c * bv, vc.data_ptr<scalar_t>(),
-                                             teams.one_pattern());
-        set(compressed_a, indices_a, vc);
-        return;
-      }
-      torch::Tensor ic = torch::empty({blocks_c}, indices_a.options());
-      torch::Tensor vc = values_of(blocks_c);
-      scorch_blocked::block_sum_fill<scalar_t, I>(ca, ia, va, cb, ib, vb, nseg, (long)extent, bv,
-                                                  (scalar_t)alpha, (scalar_t)beta, ccp,
-                                                  ic.data_ptr<I>(), vc.data_ptr<scalar_t>(),
-                                                  teams.sum_fill());
       set(cc, ic, vc);
     };
     if (compressed_a.scalar_type() == torch::kInt32)

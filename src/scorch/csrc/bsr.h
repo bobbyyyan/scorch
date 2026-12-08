@@ -29,10 +29,16 @@
 #include <omp.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <limits>
+#include <thread>
+#include <tuple>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "work_stealing.h"  // scorch_spmm_chunk, scorch_ht_claim, scorch_spmm_gen_cursor
@@ -104,6 +110,82 @@ inline void block_row_bounds(const I* crow, long block_rows, long bc, int parts,
 // computed what. per_worker(claim) runs once on each worker; claim(s0, s1) sets the next range
 // and returns false when none is left. A matrix with more segments than the cursors' 32-bit
 // positions hold takes block_row_bounds' fixed split.
+//
+// SegmentSplit and SegmentClaimer are its two parts, for a parallel region that does other
+// work before its loop (pair_in_one_region): the per-call cursors come from the thread that
+// launches the region, before it, and each worker makes its claimer once comp is final.
+
+// The boundaries of `parts` ranges of segments of about equal weight, as block_row_bounds
+// weighs them: range w is [(*this)(w), (*this)(w + 1)).
+template <typename I>
+struct SegmentSplit {
+  const I* comp;
+  long nseg, unit, base, total;
+  int parts;
+  SegmentSplit(const I* comp_, long nseg_, long unit_, int parts_)
+      : comp(comp_),
+        nseg(nseg_),
+        unit(unit_),
+        base((long)comp_[0]),
+        total(((long)comp_[nseg_] - (long)comp_[0]) * unit_ + nseg_),
+        parts(parts_) {}
+  int operator()(int w) const {
+    if (w <= 0) return 0;
+    if (w >= parts) return (int)nseg;
+    const long target = total / parts * w + (total % parts) * w / parts;
+    long lo = 0, hi = nseg;  // the first segment whose weight before it reaches target
+    while (lo < hi) {
+      const long mid = lo + (hi - lo) / 2;
+      if (((long)comp[mid] - base) * unit + mid < target)
+        lo = mid + 1;
+      else
+        hi = mid;
+    }
+    return (int)lo;
+  }
+};
+
+// Worker `me` of `team`'s claims over a split's ranges with one call's cursors: its own
+// ranges me, me + team, ... from the front, then the others' from the back.
+template <typename Split>
+class SegmentClaimer {
+ public:
+  SegmentClaimer(const Split& split, scorch_spmm_gen_cursor* cursors, uint64_t call, int chunk,
+                 int me, int team)
+      : split_(split), cursors_(cursors), call_(call), chunk_(chunk), me_(me), team_(team),
+        own_(me) {}
+  bool operator()(long& s0, long& s1) {
+    const int nsplit = split_.parts;
+    int b = 0, e = 0;
+    for (; own_ < nsplit; own_ += team_) {
+      if (scorch_spmm_gen_ready(cursors_[own_], call_, own_, split_, true) &&
+          scorch_ht_claim(cursors_[own_].ht, chunk_, true, &b, &e)) {
+        s0 = b;
+        s1 = e;
+        return true;
+      }
+    }
+    for (; victim_ < nsplit; ++victim_) {
+      const int w = (me_ + victim_) % nsplit;
+      if (scorch_spmm_gen_ready(cursors_[w], call_, w, split_, false) &&
+          scorch_ht_claim(cursors_[w].ht, chunk_, false, &b, &e)) {
+        s0 = b;
+        s1 = e;
+        return true;
+      }
+    }
+    return false;
+  }
+
+ private:
+  const Split& split_;
+  scorch_spmm_gen_cursor* cursors_;
+  uint64_t call_;
+  int chunk_, me_, team_;
+  int own_;         // the next of this worker's ranges
+  int victim_ = 1;  // the next range to steal from, at offset victim_ from me_
+};
+
 template <typename I, typename PerWorker>
 static void over_segments(const I* comp, long nseg, long unit, long work_per_block, int nthreads,
                           PerWorker per_worker) {
@@ -119,43 +201,14 @@ static void over_segments(const I* comp, long nseg, long unit, long work_per_blo
     return;
   }
   const int nsplit = nthreads;
-  const bool fixed = nseg > (long)std::numeric_limits<int>::max();
-  std::vector<long> bounds;
-  scorch_spmm_gen_cursor* cursors = nullptr;
-  uint64_t call = 0;
-  int chunk = 1;
-  const long base = (long)comp[0];
-  const long blocks = (long)comp[nseg] - base;
-  if (fixed) {
+  if (nseg > (long)std::numeric_limits<int>::max()) {
+    std::vector<long> bounds;
     block_row_bounds(comp, nseg, unit, nsplit, bounds);
-  } else {
-    cursors = scorch_spmm_cursors_for_call(nsplit, &call);
-    chunk = scorch_spmm_chunk(nseg, blocks > 0 ? blocks : 1, work_per_block, nsplit);
-  }
-  // Range w is [split_at(w), split_at(w + 1)), block_row_bounds' boundary w.
-  const long total = blocks * unit + nseg;
-  auto split_at = [&](int w) -> int {
-    if (w <= 0) return 0;
-    if (w >= nsplit) return (int)nseg;
-    const long target = total / nsplit * w + (total % nsplit) * w / nsplit;
-    long lo = 0, hi = nseg;  // the first segment whose weight before it reaches target
-    while (lo < hi) {
-      const long mid = lo + (hi - lo) / 2;
-      if (((long)comp[mid] - base) * unit + mid < target)
-        lo = mid + 1;
-      else
-        hi = mid;
-    }
-    return (int)lo;
-  };
 #pragma omp parallel num_threads(nsplit)
-  {
-    const int me = omp_get_thread_num();
-    const int team = omp_get_num_threads();
-    int own = me;     // the next of this worker's ranges: me, me + team, ...
-    int victim = 1;   // the next range to steal from, at offset victim from me
-    per_worker([&](long& s0, long& s1) {
-      if (fixed) {
+    {
+      const int team = omp_get_num_threads();
+      int own = omp_get_thread_num();  // the next of this worker's ranges: me, me + team, ...
+      per_worker([&](long& s0, long& s1) {
         for (; own < nsplit; own += team) {
           if (bounds[own] < bounds[own + 1]) {
             s0 = bounds[own];
@@ -165,27 +218,20 @@ static void over_segments(const I* comp, long nseg, long unit, long work_per_blo
           }
         }
         return false;
-      }
-      int b = 0, e = 0;
-      for (; own < nsplit; own += team) {
-        if (scorch_spmm_gen_ready(cursors[own], call, own, split_at, true) &&
-            scorch_ht_claim(cursors[own].ht, chunk, true, &b, &e)) {
-          s0 = b;
-          s1 = e;
-          return true;
-        }
-      }
-      for (; victim < nsplit; ++victim) {
-        const int w = (me + victim) % nsplit;
-        if (scorch_spmm_gen_ready(cursors[w], call, w, split_at, false) &&
-            scorch_ht_claim(cursors[w].ht, chunk, false, &b, &e)) {
-          s0 = b;
-          s1 = e;
-          return true;
-        }
-      }
-      return false;
-    });
+      });
+    }
+    return;
+  }
+  const long blocks = (long)comp[nseg] - (long)comp[0];
+  uint64_t call = 0;
+  scorch_spmm_gen_cursor* cursors = scorch_spmm_cursors_for_call(nsplit, &call);
+  const int chunk = scorch_spmm_chunk(nseg, blocks > 0 ? blocks : 1, work_per_block, nsplit);
+  const SegmentSplit<I> split(comp, nseg, unit, nsplit);
+#pragma omp parallel num_threads(nsplit)
+  {
+    SegmentClaimer<SegmentSplit<I>> claim(split, cursors, call, chunk, omp_get_thread_num(),
+                                          omp_get_num_threads());
+    per_worker([&](long& s0, long& s1) { return claim(s0, s1); });
   }
 }
 
@@ -910,10 +956,10 @@ void scatter_matmul(const I* comp, const I* idx, const T* values, long nseg, lon
 // blocks are the union of A's and B's: a block both store is alpha * a + beta * b, a block
 // one stores is that one's scaled values.
 //
-// block_sum_counts writes the number of C's blocks in each segment to counts[s] and
-// returns false when an index array is not ascending and distinct in a segment, which the
-// merge needs; block_sum_fill then writes C's index and values arrays at the offsets
-// cc (the prefix sums of counts, nseg + 1 entries).
+// segment_count gives the number of C's blocks in a segment and finds an index array that
+// is not ascending and distinct in it, which the merge needs; block_sum_fill_range then
+// writes C's index and values arrays at the offsets cc (the prefix sums of the counts,
+// nseg + 1 entries). pair_in_one_region runs both, and the elementwise product's.
 
 // Per-thread scratch for one segment at a time: bitmaps of A's and B's block indices over
 // the segment's span of 64-index words. The fills walk their set bits in index order, so
@@ -940,7 +986,7 @@ static inline bool ascending(const I* idx, long p, long pe) {
 }
 
 // Sets the bits of idx[p .. pe) over words from lo, for indices ascending within the
-// segment (block_sum_counts checks they are): each word is built in a register and stored
+// segment (segment_count checks they are): each word is built in a register and stored
 // whole, so consecutive indices in one word do not wait on each other's store and reload,
 // as `W[w] |= bit` made them.
 template <typename I>
@@ -972,51 +1018,33 @@ static long segment_bits(const I* ia, long p, long pe, const I* ib, long q, long
   return both;
 }
 
-// Intersection: count the blocks both store (the elementwise product's) instead of the
-// blocks either stores (the sum's).
-template <typename I, bool Intersection = false>
-bool block_sum_counts(const I* ca, const I* ia, const I* cb, const I* ib, long nseg,
-                      long block_cols, I* counts, int nthreads) {
-  const long base_a = (long)ca[0], base_b = (long)cb[0];
-  const long words_cap = std::min<long>(kSumBitWords, block_cols / 64 + 1);
-  int ordered = 1;
-#pragma omp parallel num_threads(nthreads) if (nthreads > 1) reduction(& : ordered)
-  {
-    SegmentBits bits(words_cap);
-#pragma omp for schedule(static)
-    for (long s = 0; s < nseg; ++s) {
-      long p = (long)ca[s] - base_a;
-      const long pe = (long)ca[s + 1] - base_a;
-      long q = (long)cb[s] - base_b;
-      const long qe = (long)cb[s + 1] - base_b;
-      if (!ascending(ia, p, pe) || !ascending(ib, q, qe)) {
-        ordered = 0;
-        counts[s] = 0;
-        continue;
-      }
-      if (p == pe || q == qe) {
-        counts[s] = Intersection ? I(0) : (I)((pe - p) + (qe - q));
-        continue;
-      }
-      const long lo = std::min<long>((long)ia[p], (long)ib[q]) >> 6;
-      const long hi = std::max<long>((long)ia[pe - 1], (long)ib[qe - 1]) >> 6;
-      if (bits_chosen(hi - lo + 1, (pe - p) + (qe - q), words_cap)) {
-        const long both = segment_bits(ia, p, pe, ib, q, qe, lo, hi - lo + 1, bits);
-        counts[s] = Intersection ? (I)both : (I)((pe - p) + (qe - q) - both);
-        continue;
-      }
-      long n = 0, both = 0;
-      while (p < pe && q < qe) {
-        const I x = ia[p], y = ib[q];
-        both += x == y;
-        p += x <= y;
-        q += y <= x;
-        ++n;
-      }
-      counts[s] = Intersection ? (I)both : (I)(n + (pe - p) + (qe - q));
-    }
+// The number of C's blocks in one segment, A's blocks [p, pe) and B's [q, qe): the blocks
+// either stores (the sum's) or, with Intersection, the blocks both store (the elementwise
+// product's). Clears `ordered` and returns 0 when an index array is not ascending and
+// distinct in the segment, which the merge and the bitmaps need.
+template <typename I, bool Intersection>
+static inline long segment_count(const I* ia, long p, long pe, const I* ib, long q, long qe,
+                                 long words_cap, SegmentBits& bits, bool& ordered) {
+  if (!ascending(ia, p, pe) || !ascending(ib, q, qe)) {
+    ordered = false;
+    return 0;
   }
-  return ordered != 0;
+  if (p == pe || q == qe) return Intersection ? 0 : (pe - p) + (qe - q);
+  const long lo = std::min<long>((long)ia[p], (long)ib[q]) >> 6;
+  const long hi = std::max<long>((long)ia[pe - 1], (long)ib[qe - 1]) >> 6;
+  if (bits_chosen(hi - lo + 1, (pe - p) + (qe - q), words_cap)) {
+    const long both = segment_bits(ia, p, pe, ib, q, qe, lo, hi - lo + 1, bits);
+    return Intersection ? both : (pe - p) + (qe - q) - both;
+  }
+  long n = 0, both = 0;
+  while (p < pe && q < qe) {
+    const I x = ia[p], y = ib[q];
+    both += x == y;
+    p += x <= y;
+    q += y <= x;
+    ++n;
+  }
+  return Intersection ? both : n + (pe - p) + (qe - q);
 }
 
 // Block-sized loops over pointers that do not overlap: a fresh output and an operand's
@@ -1112,49 +1140,6 @@ static void block_sum_fill_range(const I* ca, const I* ia, const T* va, const I*
       scaled_block<T, BV>(vc + r * bv, vb + q * bv, beta, bv);
       ic[r] = ib[q];
     }
-  }
-}
-
-template <typename T, typename I, int BV>
-static void block_sum_fill_sized(const I* ca, const I* ia, const T* va, const I* cb,
-                                 const I* ib, const T* vb, long nseg, long bv, T alpha, T beta,
-                                 const I* cc, I* ic, T* vc, long words_cap, int nthreads) {
-  std::vector<T> zero((size_t)bv, T(0));
-  if (nthreads <= 1) {
-    SegmentBits bits(words_cap);
-    block_sum_fill_range<T, I, BV>(ca, ia, va, cb, ib, vb, bv, alpha, beta, cc, ic, vc,
-                                   zero.data(), 0, nseg, bits, words_cap);
-    return;
-  }
-  // Ranges of segments with about equal numbers of the sum's blocks; a block's work is its
-  // values and about 16 for finding it (the team rule's count, blocked_ops.cpp).
-  over_segments(cc, nseg, 1L, bv + 16, nthreads, [&](auto claim) {
-    SegmentBits bits(words_cap);
-    long s0 = 0, s1 = 0;
-    while (claim(s0, s1))
-      block_sum_fill_range<T, I, BV>(ca, ia, va, cb, ib, vb, bv, alpha, beta, cc, ic, vc,
-                                     zero.data(), s0, s1, bits, words_cap);
-  });
-}
-
-template <typename T, typename I>
-void block_sum_fill(const I* ca, const I* ia, const T* va, const I* cb, const I* ib,
-                    const T* vb, long nseg, long block_cols, long bv, T alpha, T beta,
-                    const I* cc, I* ic, T* vc, int nthreads) {
-  const long words_cap = std::min<long>(kSumBitWords, block_cols / 64 + 1);
-  auto run = [&](auto size) {
-    block_sum_fill_sized<T, I, decltype(size)::value>(ca, ia, va, cb, ib, vb, nseg, bv, alpha,
-                                                      beta, cc, ic, vc, words_cap, nthreads);
-  };
-  switch (bv) {
-    case 1: run(std::integral_constant<int, 1>{}); return;
-    case 4: run(std::integral_constant<int, 4>{}); return;
-    case 9: run(std::integral_constant<int, 9>{}); return;
-    case 16: run(std::integral_constant<int, 16>{}); return;
-    case 64: run(std::integral_constant<int, 64>{}); return;
-    case 256: run(std::integral_constant<int, 256>{}); return;
-    case 1024: run(std::integral_constant<int, 1024>{}); return;
-    default: run(std::integral_constant<int, 0>{}); return;
   }
 }
 
@@ -1629,7 +1614,7 @@ void block_to_dense(const I* crow, const I* col, const I* perm, const T* values,
 
 // ---------------------------------------------------------------------------------------
 // The elementwise product of two block matrices of one block size and storage: the blocks
-// both store, each the product of the two blocks (the counts from block_sum_counts with
+// both store, each the product of the two blocks (the counts from segment_count with
 // Intersection). As the sum's fill: bitmaps and ranks where a segment's span is narrow,
 // else a merge.
 
@@ -1689,29 +1674,191 @@ static void block_product_fill_range(const I* ca, const I* ia, const T* va, cons
   }
 }
 
-template <typename T, typename I>
-void block_product_fill(const I* ca, const I* ia, const T* va, const I* cb, const I* ib,
-                        const T* vb, long nseg, long block_cols, long bv, const I* cc, I* ic,
-                        T* vc, int nthreads) {
-  const long words_cap = std::min<long>(kSumBitWords, block_cols / 64 + 1);
-  auto run = [&](auto size, long s0, long s1, SegmentBits& bits) {
-    block_product_fill_range<T, I, decltype(size)::value>(ca, ia, va, cb, ib, vb, bv, cc, ic,
-                                                          vc, s0, s1, bits, words_cap);
+// ---------------------------------------------------------------------------------------
+// The sum or the elementwise product of two block matrices in one parallel region.
+//
+// The result's blocks per segment are not known until they are counted, so a sum or product
+// counts them, takes the prefix sums, allocates the result and fills it. With a parallel
+// region for the count and another for the fill, a call started the team twice. The OpenMP
+// runtime of PyTorch's macOS builds (LLVM libomp, block time 0) puts its idle workers to
+// sleep at the end of each region, and waking them costs as much as a small call's work: on
+// an Apple M5, 7 us for 2 threads and 60 us for 18. Here one region does all of it, with
+// SpinBarrier between the steps.
+//
+// The count and the fill each claim segments as over_segments does, from the worker's own
+// range and then from the back of the others' (the count's ranges weighed by A's blocks, the
+// fill's by the sum's own blocks or, for the product, by A's); between them the calling
+// thread (worker 0) takes the prefix sums of the counts and allocates the result at its
+// exact size. With fixed ranges instead, a worker that libomp wakes last (tens of
+// microseconds after the first, at block time 0) would hold up the first barrier by its whole
+// share; with claims, the workers already running count it. Every segment is counted and
+// filled whole by one worker, so the result does not depend on the team.
+
+static inline void spin_pause() {
+#if defined(__x86_64__) || defined(__i386__)
+  __builtin_ia32_pause();
+#elif defined(__aarch64__)
+  __asm__ __volatile__("yield");
+#endif
+}
+
+// How long a worker spins at SpinBarrier before it yields its core between checks.
+constexpr long kSpinBarrierNs = 50000;
+
+// A barrier for the workers of one parallel region that waits by spinning, then by yielding
+// the core. libomp's own barrier puts a waiting worker to sleep at block time 0, and its wake
+// costs what a new region's does. After kSpinBarrierNs a waiter yields between checks, so a
+// worker that the operating system has descheduled on a loaded machine does not keep the
+// others' cores busy. wait(team) takes the region's team size, which every worker reads from
+// omp_get_num_threads(); the team may be smaller than the num_threads asked for.
+class SpinBarrier {
+ public:
+  void wait(int team) {
+    const unsigned phase = phase_.load(std::memory_order_acquire);
+    if (arrived_.fetch_add(1, std::memory_order_acq_rel) + 1 == team) {
+      arrived_.store(0, std::memory_order_relaxed);
+      phase_.store(phase + 1, std::memory_order_release);
+      return;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    bool yielding = false;
+    for (unsigned spins = 1; phase_.load(std::memory_order_acquire) == phase; ++spins) {
+      if (yielding) {
+        std::this_thread::yield();
+        continue;
+      }
+      spin_pause();
+      if ((spins & 255) == 0 &&
+          std::chrono::steady_clock::now() - start > std::chrono::nanoseconds(kSpinBarrierNs))
+        yielding = true;
+    }
+  }
+
+ private:
+  alignas(64) std::atomic<int> arrived_{0};
+  alignas(64) std::atomic<unsigned> phase_{0};
+};
+
+// C = alpha * A + beta * B (Intersection = false) or C = A * B elementwise (true; alpha and
+// beta unused) for A and B as block_sum_fill_range takes them; BV as there. cc receives C's
+// compressed array (nseg + 1 entries). allocate(blocks) runs once, on the calling thread,
+// and returns the pointers to C's index and values arrays of `blocks` blocks; an exception
+// it throws is rethrown here after the region. Returns false, with cc unspecified and
+// allocate not called, when an index array is not ascending and distinct in a segment.
+template <typename T, typename I, bool Intersection, int BV, typename Allocate>
+static bool pair_in_one_region_sized(const I* ca, const I* ia, const T* va, const I* cb,
+                                     const I* ib, const T* vb, long nseg, long words_cap,
+                                     long bv, T alpha, T beta, I* cc, Allocate& allocate,
+                                     int nthreads) {
+  const long base_a = (long)ca[0], base_b = (long)cb[0];
+  // Claims need the cursors' 32-bit positions; a matrix with more segments splits them into
+  // fixed ranges (block_row_bounds) and steals nothing.
+  const bool claims = nthreads > 1 && nseg <= (long)std::numeric_limits<int>::max();
+  uint64_t count_call = 0, fill_call = 0;
+  scorch_spmm_gen_cursor* cursors = nullptr;
+  std::vector<long> bounds;
+  if (claims) {
+    // One cursor array, a call number for each loop: the fill's cursors are taken anew.
+    scorch_spmm_cursors_for_call(nthreads, &count_call);
+    cursors = scorch_spmm_cursors_for_call(nthreads, &fill_call);
+  } else if (nthreads > 1) {
+    block_row_bounds(ca, nseg, 1L, nthreads, bounds);
+  }
+  const std::vector<T> zero(Intersection ? 0 : (size_t)bv, T(0));
+  std::atomic<bool> ordered{true}, failed{false};
+  std::exception_ptr error;
+  I* ic = nullptr;
+  T* vc = nullptr;
+  long blocks_c = 0;
+  SpinBarrier barrier;
+  auto count = [&](long s0, long s1, SegmentBits& bits, bool& mine_ordered) {
+    for (long s = s0; s < s1; ++s)
+      cc[s + 1] = (I)segment_count<I, Intersection>(
+          ia, (long)ca[s] - base_a, (long)ca[s + 1] - base_a, ib, (long)cb[s] - base_b,
+          (long)cb[s + 1] - base_b, words_cap, bits, mine_ordered);
   };
-  auto sized = [&](long s0, long s1, SegmentBits& bits) {
-    switch (bv) {
-      case 1: run(std::integral_constant<int, 1>{}, s0, s1, bits); return;
-      case 4: run(std::integral_constant<int, 4>{}, s0, s1, bits); return;
-      case 16: run(std::integral_constant<int, 16>{}, s0, s1, bits); return;
-      case 64: run(std::integral_constant<int, 64>{}, s0, s1, bits); return;
-      default: run(std::integral_constant<int, 0>{}, s0, s1, bits); return;
+  auto fill = [&](long s0, long s1, SegmentBits& bits) {
+    if constexpr (Intersection)
+      block_product_fill_range<T, I, BV>(ca, ia, va, cb, ib, vb, bv, cc, ic, vc, s0, s1, bits,
+                                         words_cap);
+    else
+      block_sum_fill_range<T, I, BV>(ca, ia, va, cb, ib, vb, bv, alpha, beta, cc, ic, vc,
+                                     zero.data(), s0, s1, bits, words_cap);
+  };
+  // Runs body over this worker's share of the segments: all of them on a team of one, its
+  // claims over split with the call's cursors, or its fixed ranges.
+  auto share = [&](int me, int team, const I* weights, long work_per_block, uint64_t call,
+                   auto body) {
+    if (team == 1) {
+      body(0L, nseg);
+    } else if (claims) {
+      const long blocks = (long)weights[nseg] - (long)weights[0];
+      const int chunk = scorch_spmm_chunk(nseg, blocks > 0 ? blocks : 1, work_per_block, nthreads);
+      const SegmentSplit<I> split(weights, nseg, 1L, nthreads);
+      SegmentClaimer<SegmentSplit<I>> claim(split, cursors, call, chunk, me, team);
+      long s0 = 0, s1 = 0;
+      while (claim(s0, s1)) body(s0, s1);
+    } else {
+      for (int w = me; w < nthreads; w += team) body(bounds[(size_t)w], bounds[(size_t)w + 1]);
     }
   };
-  over_segments(ca, nseg, 1L, bv + 16, nthreads, [&](auto claim) {
+#pragma omp parallel num_threads(nthreads) if (nthreads > 1)
+  {
+    const int me = omp_get_thread_num(), team = omp_get_num_threads();
     SegmentBits bits(words_cap);
-    long s0 = 0, s1 = 0;
-    while (claim(s0, s1)) sized(s0, s1, bits);
-  });
+    bool mine_ordered = true;
+    // The count reads both operands' indices: 16 per block, as the team rule counts it.
+    share(me, team, ca, 16, count_call,
+          [&](long s0, long s1) { count(s0, s1, bits, mine_ordered); });
+    if (!mine_ordered) ordered.store(false, std::memory_order_relaxed);
+    barrier.wait(team);
+    if (me == 0 && ordered.load(std::memory_order_relaxed)) {
+      cc[0] = 0;
+      for (long s = 0; s < nseg; ++s) cc[s + 1] += cc[s];
+      blocks_c = (long)cc[nseg];
+      try {
+        std::tie(ic, vc) = allocate(blocks_c);
+      } catch (...) {
+        error = std::current_exception();
+        failed.store(true, std::memory_order_relaxed);
+      }
+    }
+    barrier.wait(team);
+    if (ordered.load(std::memory_order_relaxed) && !failed.load(std::memory_order_relaxed) &&
+        blocks_c > 0)
+      share(me, team, Intersection ? ca : cc, bv + 16, fill_call,
+            [&](long s0, long s1) { fill(s0, s1, bits); });
+  }
+  if (error) std::rethrow_exception(error);
+  return ordered.load(std::memory_order_relaxed);
+}
+
+template <typename T, typename I, bool Intersection, typename Allocate>
+bool pair_in_one_region(const I* ca, const I* ia, const T* va, const I* cb, const I* ib,
+                        const T* vb, long nseg, long block_cols, long bv, T alpha, T beta, I* cc,
+                        Allocate allocate, int nthreads) {
+  const long words_cap = std::min<long>(kSumBitWords, block_cols / 64 + 1);
+  auto run = [&](auto size) {
+    return pair_in_one_region_sized<T, I, Intersection, decltype(size)::value>(
+        ca, ia, va, cb, ib, vb, nseg, words_cap, bv, alpha, beta, cc, allocate, nthreads);
+  };
+  // The block sizes the fills are unrolled for: the sum's as before, the product's fewer.
+  switch (bv) {
+    case 1: return run(std::integral_constant<int, 1>{});
+    case 4: return run(std::integral_constant<int, 4>{});
+    case 16: return run(std::integral_constant<int, 16>{});
+    case 64: return run(std::integral_constant<int, 64>{});
+    default: break;
+  }
+  if constexpr (!Intersection) {
+    switch (bv) {
+      case 9: return run(std::integral_constant<int, 9>{});
+      case 256: return run(std::integral_constant<int, 256>{});
+      case 1024: return run(std::integral_constant<int, 1024>{});
+      default: break;
+    }
+  }
+  return run(std::integral_constant<int, 0>{});
 }
 
 // ---------------------------------------------------------------------------------------
