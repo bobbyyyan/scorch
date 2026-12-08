@@ -21,8 +21,9 @@
 // block counts bc units and each block row one more for its stores) and take block rows from
 // the back of another's range once theirs is done (over_segments).
 //
-// Callers pass raw pointers, extents and the number of threads (blocked_ops.cpp computes it
-// with scorch_nthreads, as the CSR kernels do); nothing here takes a tensor.
+// Callers pass raw pointers, extents and the number of threads (blocked_ops.cpp computes it:
+// for the products with scorch_nthreads, as the CSR kernels do, and for the elementwise
+// kernels with scorch_blocked_team's per-host tables); nothing here takes a tensor.
 #ifndef SCORCH_BSR_H
 #define SCORCH_BSR_H
 

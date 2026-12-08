@@ -19,19 +19,20 @@ import collections
 import pathlib
 import re
 
-CEILING = "scorch-sized: scorch_nthreads, the SpMM thread decision or the zero-fill, each capped by scorch_thread_ceiling()"
+CEILING = "scorch-sized: scorch_nthreads, scorch_blocked_team, the SpMM thread decision or the zero-fill, each capped by scorch_thread_ceiling()"
 RUNTIME = "runtime-sized: no num_threads clause, so the OpenMP count -- the caller's"
 POOL = "torch's intra-op pool (at::parallel_for / at::parallel_reduce): the caller's count"
 TORCH_COUNT = "at::get_num_threads(), or 4 when fewer suit the input: the caller's count"
 PASSED = "the count its generated caller passes, the region's own team count"
 
 SITES = {
-    # scorch_blocked (bsr.h): every team is scorch_nthreads's count, or a smaller part of
-    # it, under the ceiling blocked_ops.cpp sets from scorch_ops.thread_ceiling().
-    ("bsr.h", "#pragma omp parallel num_threads(nthreads)"): (2, CEILING),
-    ("bsr.h", "#pragma omp parallel num_threads(nsplit)"): (1, CEILING),
+    # scorch_blocked (bsr.h): every team is scorch_nthreads' or scorch_blocked_team's count,
+    # or a smaller part of it, under the ceiling blocked_ops.cpp sets from
+    # scorch_ops.thread_ceiling().
+    ("bsr.h", "#pragma omp parallel num_threads(nthreads)"): (3, CEILING),
+    ("bsr.h", "#pragma omp parallel num_threads(nsplit)"): (2, CEILING),
     ("bsr.h", "#pragma omp parallel num_threads(parts)"): (3, CEILING),
-    ("bsr.h", "#pragma omp parallel num_threads(nthreads) if (nthreads > 1) reduction(& : ordered)"): (1, CEILING),
+    ("bsr.h", "#pragma omp parallel num_threads(nthreads) if (nthreads > 1)"): (1, CEILING),
     ("kernel_support.h", "#pragma omp parallel for num_threads(threads) schedule(dynamic)"): (2, PASSED),
     ("kernel_support.h", "#pragma omp parallel num_threads(thread_count)"): (1, CEILING),
     ("kernels.h", "#pragma omp parallel"): (1, RUNTIME),

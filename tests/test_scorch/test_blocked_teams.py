@@ -1,0 +1,183 @@
+"""Teams of the block-sparse elementwise kernels: the per-host tables in scorch_policy.h that
+scorch_blocked_team reads, and tools/autotune_blocked_teams.py, which fits and writes them.
+"""
+
+import math
+import platform
+import re
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "tools"))
+
+import autotune_blocked_teams as teams  # noqa: E402
+import autotune_policy  # noqa: E402
+
+POLICY_TEXT = (REPO_ROOT / "src" / "scorch" / "csrc" / "scorch_policy.h").read_text()
+
+
+def model_cells(start_cost, works, sizes):
+    """Cells timed as work / k + start_cost * k: the best team rises with work."""
+    return [(w, {k: w / k + start_cost * k for k in sizes}) for w in works]
+
+
+class TestFit:
+    SIZES = [1, 2, 4, 8, 16, 24]
+
+    def test_recovers_the_best_team_of_each_power_of_two(self):
+        works = [2**e for e in range(10, 31)]
+        cells = model_cells(4096.0, works, self.SIZES)
+        table = teams.fit_table(cells, self.SIZES)
+        assert len(table) == teams.ENTRIES
+        for w, times in cells:
+            assert teams.team_of(table, w) == min(times, key=times.get)
+
+    def test_never_decreases_on_noisy_cells(self):
+        cells = model_cells(1024.0, [2**e for e in range(10, 31)], self.SIZES)
+        # a cell in the middle whose best team is 1 cannot pull the table down there
+        noisy = [(w, dict(t)) for w, t in cells]
+        noisy[8][1][1] = min(noisy[8][1].values()) * 0.5
+        table = teams.fit_table(noisy, self.SIZES)
+        assert all(a <= b for a, b in zip(table, table[1:]))
+
+    def test_extends_the_ends(self):
+        cells = model_cells(4096.0, [2**14, 2**15], self.SIZES)
+        table = teams.fit_table(cells, self.SIZES)
+        assert table[0] == teams.team_of(table, 2**14)
+        assert table[-1] == teams.team_of(table, 2**15)
+
+    def test_regret_of_the_fitted_table_is_at_most_that_of_any_table(self):
+        cells = model_cells(2048.0, [3 * 2**e for e in range(10, 28)], self.SIZES)
+        fitted = teams.fit_table(cells, self.SIZES)
+        assert teams.regret(cells, fitted)[0] == pytest.approx(1.0)
+        assert teams.regret(cells, [1] * teams.ENTRIES)[0] > 1.5
+
+
+class TestShippedTables:
+    @pytest.mark.parametrize("apple_arm64", [True, False])
+    def test_each_table_has_every_entry_and_never_decreases(self, apple_arm64):
+        tables = teams.shipped_tables(POLICY_TEXT, apple_arm64=apple_arm64)
+        assert set(tables) == set(teams.OPS)
+        for op, table in tables.items():
+            assert len(table) == teams.ENTRIES, op
+            assert table[0] >= 1, op
+            assert all(a <= b for a, b in zip(table, table[1:])), op
+
+    def test_the_entry_count_and_first_power_match_the_header(self):
+        entries = re.search(r"#define SCORCH_BLOCKED_TEAM_ENTRIES (\d+)", POLICY_TEXT)
+        log2_min = re.search(r"#define SCORCH_BLOCKED_TEAM_LOG2_MIN (\d+)", POLICY_TEXT)
+        assert int(entries.group(1)) == teams.ENTRIES
+        assert int(log2_min.group(1)) == teams.LOG2_MIN
+
+
+@pytest.fixture(scope="module")
+def module():
+    from scorch._core import blocked
+
+    module, ceiling_of = blocked._kernels()
+    return module, ceiling_of()
+
+
+class TestKernelTeams:
+    def test_reads_this_hosts_table(self, module):
+        module, ceiling = module
+        apple = sys.platform == "darwin" and platform.machine() == "arm64"
+        tuned = REPO_ROOT / "src" / "scorch" / "csrc" / "scorch_policy_tuned.h"
+        if tuned.exists() and "SCORCH_BLOCKED_TEAMS_" in tuned.read_text():
+            pytest.skip("this host's tuned header replaces the shipped tables")
+        shipped = teams.shipped_tables(POLICY_TEXT, apple_arm64=apple)
+        for i, op in enumerate(teams.OPS):
+            for e in range(teams.ENTRIES):
+                work = 2 ** (teams.LOG2_MIN + e)
+                assert module.team(i, work, 1 << 40, ceiling) == min(
+                    shipped[op][e], ceiling
+                )
+
+    def test_never_decreases_with_work_and_respects_both_caps(self, module):
+        module, ceiling = module
+        for op in range(len(teams.OPS)):
+            got = [
+                module.team(op, int(1.5 * 2**e), 1 << 40, ceiling) for e in range(0, 40)
+            ]
+            assert all(a <= b for a, b in zip(got, got[1:]))
+            assert all(1 <= k <= ceiling for k in got)
+            assert module.team(op, 1 << 40, 3, ceiling) <= 3
+            assert module.team(op, 1 << 40, 1 << 40, 2) <= 2
+            assert module.team(op, 0, 1 << 40, ceiling) == got[0]
+
+    def test_refuses_an_unknown_operation(self, module):
+        module, ceiling = module
+        with pytest.raises(RuntimeError, match="op must be"):
+            module.team(5, 1 << 20, 1 << 20, ceiling)
+
+
+class TestTunedHeader:
+    TABLES = {op: [1] * 10 + [8] * (teams.ENTRIES - 10) for op in teams.OPS}
+
+    def test_merge_keeps_other_definitions_and_replaces_the_tables(self):
+        existing = "\n".join(
+            [
+                "// GENERATED by tools/autotune_policy.py --adopt",
+                "#pragma once",
+                "#define SCORCH_CHUNK_MIN 8L",
+                "// blocked teams: an earlier run",
+                "#define SCORCH_BLOCKED_TEAMS_MAP " + ", ".join(["2"] * teams.ENTRIES),
+            ]
+        )
+        merged = teams.merge_tuned_header(existing, self.TABLES, "this run")
+        assert "#define SCORCH_CHUNK_MIN 8L" in merged
+        assert "an earlier run" not in merged
+        assert merged.count("#define SCORCH_BLOCKED_TEAMS_MAP ") == 1
+        assert "// blocked teams: this run" in merged
+        for line in teams.header_lines(self.TABLES):
+            assert line in merged
+
+    def test_a_new_header_is_guarded(self):
+        merged = teams.merge_tuned_header("", self.TABLES, "first run")
+        assert "#pragma once" in merged
+
+    def test_the_policy_tool_keeps_the_tables(self, tmp_path, monkeypatch):
+        tuned = tmp_path / "scorch_policy_tuned.h"
+        tuned.write_text(teams.merge_tuned_header("", self.TABLES, "first run"))
+        monkeypatch.setattr(autotune_policy, "TUNED_H", tuned)
+        knobs = dict(autotune_policy.DEFAULTS)
+        knobs["SCORCH_CHUNK_MIN"] = knobs["SCORCH_CHUNK_MIN"] + 1
+        meta = {
+            "host": "h",
+            "hw": 4,
+            "tuned_score": 1.1,
+            "default_score": 1.0,
+            "gain_pct": 10.0,
+        }
+        autotune_policy.write_tuned_header(knobs, meta)
+        text = tuned.read_text()
+        assert f"#define SCORCH_CHUNK_MIN {knobs['SCORCH_CHUNK_MIN']}L" in text
+        for line in teams.header_lines(self.TABLES):
+            assert line in text
+
+
+def test_the_grid_spans_the_tables_powers_of_two():
+    works = [n * n * d for n, b, d, t in teams.grid(quick=False)]
+    assert math.log2(min(works)) < teams.LOG2_MIN + 2
+    assert math.log2(max(works)) > teams.LOG2_MIN + 10
+
+
+def test_a_grid_cell_without_a_stored_block_is_skipped():
+    # Seed 7 stores none of the 256 blocks of n = 256, b = 16 at 1%: no kernel sizes a team
+    # for it, so the sweep must skip the cell rather than read the previous cell's record.
+    assert teams.grid_matrices(256, 16, 0.01, "float32") is None
+
+
+def test_grid_operands_share_and_differ_in_pattern_as_named():
+    a, same, other, dense = teams.grid_matrices(512, 4, 0.05, "float64")
+    for m in (a, same, other):
+        assert m.layout == torch.sparse_bsr and m.values().shape[1:] == (4, 4)
+        assert m.dtype == torch.float64
+    assert torch.equal(a.crow_indices(), same.crow_indices())
+    assert torch.equal(a.col_indices(), same.col_indices())
+    assert not torch.equal(a.col_indices(), other.col_indices())
+    assert dense.shape == (512, 512) and dense.layout == torch.strided
