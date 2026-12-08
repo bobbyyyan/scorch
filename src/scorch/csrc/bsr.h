@@ -1161,23 +1161,61 @@ bool same_blocks(const I* ca, const I* ia, const I* cb, const I* ib, long nseg) 
   return ia == ib || std::memcmp(ia, ib, sizeof(I) * (size_t)blocks) == 0;
 }
 
-// body(begin, end) over [0, n): on the calling thread when nthreads <= 1, else over
-// nthreads contiguous ranges, one per thread. The streaming loops below pass a lambda
-// that holds its pointers by value: written as an OpenMP loop over the caller's
-// variables, each iteration reads them through references the stores could alias,
-// which kept clang from vectorizing (about 3 values per ns on one M5 core, against
-// torch's 17).
+// Values per segment when over_ranges claims parts of a flat range: whole segments are
+// claimed, so a claim's bounds fall on 256- or 512-byte boundaries of float32 or float64
+// values, and the count of segments stays within the cursors' 32-bit positions up to
+// 2^37 values.
+constexpr long kRangeSegment = 64;
+
+// The boundaries of `parts` ranges of nseg segments of equal length: range w is
+// [(*this)(w), (*this)(w + 1)).
+struct EqualSplit {
+  long nseg;
+  int parts;
+  int operator()(int w) const {
+    if (w <= 0) return 0;
+    if (w >= parts) return (int)nseg;
+    return (int)(nseg / parts * w + std::min<long>(w, nseg % parts));
+  }
+};
+
+// body(begin, end) over [0, n): on the calling thread when nthreads <= 1, else in claims
+// of whole kRangeSegment-value segments, each worker first taking its own contiguous range
+// and then the back of a slower worker's (SegmentClaimer). With a fixed range per thread,
+// a value map of 0.2 to 3.4 million values on an Intel Core i9-14900K took 1.6 to 2.5 times
+// longer on 12 threads than on 8: the threads past the 8 performance cores run on slower
+// ones (efficiency cores, or a performance core's second hardware thread), and each had as
+// many values as the others. Each value is computed by one claim, so the result does not
+// depend on the split. The streaming loops below pass a lambda that holds its pointers by
+// value: written as an OpenMP loop over the caller's variables, each iteration reads them
+// through references the stores could alias, which kept clang from vectorizing (about 3
+// values per ns on one M5 core, against torch's 17).
 template <typename Body>
 void over_ranges(long n, int nthreads, Body body) {
-  if (nthreads <= 1 || n <= 1) {
+  const long nseg = (n + kRangeSegment - 1) / kRangeSegment;
+  if (nthreads <= 1 || nseg <= 1) {
     body(0L, n);
     return;
   }
+  if (nseg > (long)std::numeric_limits<int>::max()) {
+#pragma omp parallel num_threads(nthreads)
+    {
+      const long t = (long)omp_get_thread_num(), parts = (long)omp_get_num_threads();
+      body(n / parts * t + std::min(t, n % parts),
+           n / parts * (t + 1) + std::min(t + 1, n % parts));
+    }
+    return;
+  }
+  uint64_t call = 0;
+  scorch_spmm_gen_cursor* cursors = scorch_spmm_cursors_for_call(nthreads, &call);
+  const int chunk = scorch_spmm_chunk(nseg, n, 1, nthreads);
+  const EqualSplit split{nseg, nthreads};
 #pragma omp parallel num_threads(nthreads)
   {
-    const long t = (long)omp_get_thread_num(), parts = (long)omp_get_num_threads();
-    body(n / parts * t + std::min(t, n % parts),
-         n / parts * (t + 1) + std::min(t + 1, n % parts));
+    SegmentClaimer<EqualSplit> claim(split, cursors, call, chunk, omp_get_thread_num(),
+                                     omp_get_num_threads());
+    long s0 = 0, s1 = 0;
+    while (claim(s0, s1)) body(s0 * kRangeSegment, std::min(s1 * kRangeSegment, n));
   }
 }
 
