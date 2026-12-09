@@ -954,3 +954,50 @@ def test_strided_plus_csr_with_rows_out_of_order_is_torchs(shape, per_row, op, d
     finally:
         torch.set_num_threads(saved)
     assert_torchs(ours, theirs)
+
+
+@pytest.mark.parametrize("layout", [torch.sparse_csr, torch.sparse_csc], ids=str)
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64], ids=str)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.int64], ids=str)
+@pytest.mark.parametrize("op", ["+", "-", "add alpha"])
+@pytest.mark.parametrize("shape, per_row", [((5, 9), 4), ((400, 3000), 40)], ids=str)
+def test_a_compressed_sum_of_rows_out_of_order_stores_each_index_once(
+    layout, index_dtype, dtype, op, shape, per_row
+):
+    """The merge reads two rows in step, which unites them only when both ascend: on rows
+    [4, 0, 2] and [2, 4, 1] it stored column 2 twice (right as a dense sum, not as a CSR
+    tensor). Rows out of order are sorted first, so each row of the sum ascends and holds each
+    index once, and the dense sum is the operands'."""
+    outer, inner = shape if layout is torch.sparse_csr else shape[::-1]
+
+    def make(seed):
+        g = torch.Generator().manual_seed(seed)
+        plain = torch.topk(torch.rand(outer, inner, generator=g), per_row, dim=1).indices
+        compressed = torch.arange(0, outer * per_row + 1, per_row)
+        values = (torch.rand(outer * per_row, generator=g, dtype=torch.float64) * 8 - 4)
+        values = values.to(dtype) if dtype.is_floating_point else (values * 10).to(dtype)
+        build = torch.sparse_csr_tensor if layout is torch.sparse_csr else torch.sparse_csc_tensor
+        return build(compressed.to(index_dtype), plain.reshape(-1).to(index_dtype), values,
+                     shape, check_invariants=False)
+
+    a, b = make(31), make(32)
+    da, db = a.to_dense(), b.to_dense()
+    T.reset_counts()
+    if op == "+":
+        ours, expected = a + b, da + db
+    elif op == "-":
+        ours, expected = a - b, da - db
+    else:
+        ours, expected = torch.add(a, b, alpha=3), torch.add(da, db, alpha=3)
+    assert T.counts()["native"] == 1
+    assert ours.layout is layout and ours.dtype == dtype
+    assert torch.equal(ours.to_dense(), expected)
+    compressed, plain = (
+        (ours.crow_indices(), ours.col_indices())
+        if layout is torch.sparse_csr
+        else (ours.ccol_indices(), ours.row_indices())
+    )
+    assert compressed.dtype == index_dtype and plain.dtype == index_dtype
+    for r in range(outer):
+        row = plain[int(compressed[r]) : int(compressed[r + 1])]
+        assert bool((row[1:] > row[:-1]).all()), f"row {r} does not ascend: {row.tolist()}"

@@ -74,6 +74,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -783,6 +784,50 @@ SCORCH_TS_INLINE void row_merge(const index_t* tc, const scalar_t* tv, int64_t i
   }
 }
 
+// An operand of compressed_sum with each row's (column's) plain indices in ascending order: the
+// operand's own arrays when they already are, else copies in which each row is sorted on its
+// own (by index, then by position, so repeats keep their order), the values gathered to match.
+// torch accepts a CSR tensor whose columns are out of order within a row (its invariant checks
+// are off by default), and the merge reads two rows in step, which unites them only when both
+// ascend: on rows [4, 0, 2] and [2, 4, 1] it stored column 2 twice. One pass finds whether any
+// row descends; only then is each row sorted, O(nnz log k) for rows of k entries.
+template <typename index_t>
+std::pair<at::Tensor, at::Tensor> rows_in_order(const at::Tensor& p, const at::Tensor& c,
+                                                const at::Tensor& values) {
+  const index_t* pp = p.data_ptr<index_t>();
+  const index_t* cp = c.data_ptr<index_t>();
+  const int64_t outer = p.numel() - 1;
+  const int64_t parts = loop_parts(c.numel(), kMergeMinPart);
+  std::atomic<bool> descends{false};
+  parallel_loop(outer, parts, outer, [&](int64_t r0, int64_t r1) {
+    for (int64_t r = r0; r < r1 && !descends.load(std::memory_order_relaxed); ++r)
+      for (int64_t k = int64_t{pp[r]} + 1; k < int64_t{pp[r + 1]}; ++k)
+        if (cp[k - 1] > cp[k]) {
+          descends.store(true, std::memory_order_relaxed);
+          return;
+        }
+  });
+  if (!descends.load()) return {c, values};
+  at::Tensor sorted = at::empty_like(c);
+  at::Tensor perm = at::empty({c.numel()}, c.options().dtype(at::kLong));
+  index_t* sp = sorted.data_ptr<index_t>();
+  int64_t* pm = perm.data_ptr<int64_t>();
+  parallel_loop(outer, parts, outer, [&](int64_t r0, int64_t r1) {
+    std::vector<std::pair<index_t, int64_t>> row;
+    for (int64_t r = r0; r < r1; ++r) {
+      const int64_t b = pp[r], e = pp[r + 1];
+      row.clear();
+      for (int64_t k = b; k < e; ++k) row.emplace_back(cp[k], k);
+      std::sort(row.begin(), row.end());
+      for (int64_t k = b; k < e; ++k) {
+        sp[k] = row[k - b].first;
+        pm[k] = row[k - b].second;
+      }
+    }
+  });
+  return {sorted, values.index_select(0, perm)};
+}
+
 // t + alpha * s for two CSR (two CSC) matrices of one shape (compressed_merge_applies): a
 // count of each compressed row's union, its prefix sum, then the rows merged, in parallel
 // over rows. The result has the operands' layout, torch's result dtype and self's index dtype
@@ -799,10 +844,15 @@ at::Tensor compressed_sum(const at::Tensor& self, const at::Tensor& other,
   const at::ScalarType self_index_dtype = tp_.scalar_type();
   const at::ScalarType index_dtype =
       tp_.scalar_type() == sp_.scalar_type() ? tp_.scalar_type() : at::kLong;
-  const at::Tensor tp = tp_.to(index_dtype).contiguous(), tc = tc_.to(index_dtype).contiguous();
-  const at::Tensor sp = sp_.to(index_dtype).contiguous(), sc = sc_.to(index_dtype).contiguous();
-  const at::Tensor t_values = plain_values(self.values(), dtype);
-  const at::Tensor s_values = plain_values(other.values(), dtype);
+  const at::Tensor tp = tp_.to(index_dtype).contiguous();
+  const at::Tensor sp = sp_.to(index_dtype).contiguous();
+  at::Tensor tc = tc_.to(index_dtype).contiguous(), sc = sc_.to(index_dtype).contiguous();
+  at::Tensor t_values = plain_values(self.values(), dtype);
+  at::Tensor s_values = plain_values(other.values(), dtype);
+  AT_DISPATCH_INDEX_TYPES(index_dtype, "scorch_compressed_sum_order", [&] {
+    std::tie(tc, t_values) = rows_in_order<index_t>(tp, tc, t_values);
+    std::tie(sc, s_values) = rows_in_order<index_t>(sp, sc, s_values);
+  });
   const int64_t outer = tp.numel() - 1;
   const int64_t total = t_values.numel() + s_values.numel();
   const int64_t parts = loop_parts(total, kMergeMinPart);
