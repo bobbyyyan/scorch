@@ -134,6 +134,7 @@ from .plan import TRANSPOSED_PLANS_ATTR as _PLAN_TRANSPOSED_ATTR
 from .plan import install as _plan_install
 from .plan import torch_operand_state as _plan_torch_operand_state
 from .prebuilt_kernels import (
+    ANY_ORDER_KERNELS,
     csr_csr_symbol,
     csr_dense_symbol,
     execute_prebuilt_binary_kernel,
@@ -1514,7 +1515,7 @@ def _spmv_owned(
     # mode order is moved first, as matmul's matrix-vector branch moves it.  The move
     # takes the call's holder, so a warm call hits its kernel with no snapshot, and the
     # key below holds the moved operand's layout.
-    if a.storage.index.mode_order not in (None, [0, 1]):
+    if list(a.storage.layout.permutation) not in (None, [0, 1]):
         a = a.copy()
         a.change_mode_order(
             [0, 1], **_conversion_kwargs(options, compilation.nested_context())
@@ -1725,7 +1726,12 @@ def _dispatch_tiled(
 
         def baseline_fn(nt):
             rc, _ = execute_prebuilt_binary_kernel(
-                resolved.fn, a, b, nthreads=nt, atparallel=atparallel
+                resolved.fn,
+                a,
+                b,
+                nthreads=nt,
+                atparallel=atparallel,
+                any_order=resolved.symbol_name in ANY_ORDER_KERNELS,
             )
             return rc
 
@@ -3310,8 +3316,14 @@ def matmul(
                 # A miss means no plan for this free dimension; None back from `run`
                 # means a plan that declined (see plan.py). Both fall through.
                 if plan is not None:
+                    # The values the plan was built with: those of rows held as the caller
+                    # gave them while the storage holds them so (storage.py, _given).
+                    given = a._storage.__dict__.get("_given")
                     served = plan.run(
-                        a._storage._value, b, _PLAN_NTHREADS(), _PLAN_ATPARALLEL
+                        a._storage._value if given is None else given[1],
+                        b,
+                        _PLAN_NTHREADS(),
+                        _PLAN_ATPARALLEL,
                     )
                     if served is not None:
                         return served
@@ -3428,9 +3440,9 @@ def matmul(
         # with its own code; pp's prebuilt path crashed on it).
         _require_output_format_rank(requested_output_format, 1, "matmul")
         default_mode_order = [0, 1]
-        if (
-            not a.format.is_dense()
-        ) and a.storage.index.mode_order != default_mode_order:
+        if (not a.format.is_dense()) and list(
+            a.storage.layout.permutation
+        ) != default_mode_order:
             a = a.copy()
             options = _matmul_options(options, kwargs, compilation_context)
             a.change_mode_order(
@@ -3474,19 +3486,19 @@ def matmul(
     if a.dim() == 2 and b.dim() == 2:
         default_mode_order = [0, 1]
         has_non_default_mode_order = (
-            a.storage.index.mode_order != default_mode_order
-            or b.storage.index.mode_order != default_mode_order
+            list(a.storage.layout.permutation) != default_mode_order
+            or list(b.storage.layout.permutation) != default_mode_order
         )
         has_sparse_input = (not a.format.is_dense()) or (not b.format.is_dense())
         if has_non_default_mode_order and has_sparse_input:
-            if a.storage.index.mode_order != default_mode_order:
+            if list(a.storage.layout.permutation) != default_mode_order:
                 a = a.copy()
                 options = _matmul_options(options, kwargs, compilation_context)
                 a.change_mode_order(
                     default_mode_order,
                     **_conversion_kwargs(options, compilation_context),
                 )
-            if b.storage.index.mode_order != default_mode_order:
+            if list(b.storage.layout.permutation) != default_mode_order:
                 b = b.copy()
                 options = _matmul_options(options, kwargs, compilation_context)
                 b.change_mode_order(
@@ -3508,6 +3520,7 @@ def matmul(
                     b,
                     nthreads=nthreads,
                     atparallel=atparallel,
+                    any_order=resolved.symbol_name in ANY_ORDER_KERNELS,
                 )
             # Fast path: a dense output kernel already produced the contiguous
             # row-major [rows, k] product, allocated in that shape (spmm.h), so it
@@ -4217,11 +4230,7 @@ def sparse_linear_fm(
     result_shape = [out_dim, batch]
 
     fn = getattr(_native, "spmm_csr_linear_fused_float", None)
-    if (
-        fn is None
-        or weight._raw_values.dtype != torch.float32
-        or x_vals.dtype != torch.float32
-    ):
+    if fn is None or weight.dtype != torch.float32 or x_vals.dtype != torch.float32:
         # Fallback (kernel unavailable / unsupported dtype): dense reference in
         # feature-major layout so the op still produces the right result.  Torch
         # operations throughout, so torch records its gradient: ``to_torch`` and
@@ -5138,7 +5147,7 @@ def _einsum_owned(
         and expression == "ij,ik,jk->ij"
         and kwargs.get("use_cache", True)
         and len(tensors) == 3
-        and cast(STensor, tensors[0])._raw_values.dtype == torch.float32
+        and cast(STensor, tensors[0]).dtype == torch.float32
         and str(tensors[0].format) == "o,o"
         and str(tensors[1].format) == "d,d"
         and str(tensors[2].format) == "d,d"

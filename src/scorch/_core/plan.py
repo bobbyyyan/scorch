@@ -393,9 +393,20 @@ def install(
         # structure's entry, which must die with them.
         mode_indices = [[], list(_native.torch_sparse_index_members(a))]
         values = a.values()
+        pin_values = False
+    elif plan_kind in ("v2", "v2_double") and a.storage.unordered_levels:
+        # Rows held as the caller gave them, unique and not in ascending order: the v2
+        # kernels read a row in any order, so the plan is built over them, with no sorted
+        # copy. It serves only these values (`pin_values`): once something reads the
+        # canonical form, the storage hands over the sorted copy's values, which the plan
+        # declines (plan.h, SpmmCsrPlan::pinned_values_).
+        modes, values = a.storage._any_order()
+        mode_indices = [list(arrays) for arrays in modes]
+        pin_values = True
     else:
         mode_indices = a._native_mode_indices()
         values = a._raw_values
+        pin_values = False
     try:
         plan = _native.make_spmm_csr_plan(
             plan_kind,
@@ -406,6 +417,7 @@ def install(
             panel_free,
             panel_contraction,
             borrow,
+            pin_values,
         )
     except Exception:
         # Nothing a plan does is load-bearing, so a refusal from the factory --

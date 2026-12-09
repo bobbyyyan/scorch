@@ -163,7 +163,7 @@ class SpmmCsrPlan {
               torch::Tensor source_positions, torch::Tensor source_coordinates,
               torch::Tensor positions, torch::Tensor coordinates,
               int64_t tile_size, int64_t panel_free, int64_t panel_contraction,
-              bool borrow = false)
+              bool borrow = false, torch::Tensor pinned_values = torch::Tensor())
       : kind_(kind),
         dtype_(dtype),
         rows_(rows),
@@ -197,6 +197,10 @@ class SpmmCsrPlan {
       for (int64_t i = 0; i < rows_; ++i) empty_rows_ += pos_[i] == pos_[i + 1] ? 1 : 0;
     }
     if (borrow) release_sources();
+    if (pinned_values.defined() && nnz_ > 0) {
+      pinned_values_ = std::move(pinned_values);
+      pinned_values_data_ = pinned_values_.data_ptr();
+    }
   }
 
   int64_t rows() const { return rows_; }
@@ -259,6 +263,9 @@ class SpmmCsrPlan {
       return c10::nullopt;
     }
     if (a_values.dim() != 1 || a_values.numel() != nnz_) return c10::nullopt;
+    if (pinned_values_data_ != nullptr && a_values.data_ptr() != pinned_values_data_) {
+      return c10::nullopt;
+    }
     if (b.dim() != 2 || b.size(0) != cols_ || b.size(1) != free_dim_) {
       return c10::nullopt;
     }
@@ -498,6 +505,9 @@ class SpmmCsrPlan {
       return false;
     }
     if (a_values.dim() != 1 || a_values.numel() != nnz_) return false;
+    if (pinned_values_data_ != nullptr && a_values.data_ptr() != pinned_values_data_) {
+      return false;
+    }
     if (b.dim() != 2 || b.size(0) != cols_ || b.size(1) != free_dim_) {
       return false;
     }
@@ -600,6 +610,14 @@ class SpmmCsrPlan {
   bool presented_coordinates_ = false;
   BorrowedArray borrowed_positions_;
   BorrowedArray borrowed_coordinates_;
+  // The values a plan over an STensor's rows held as the caller gave them was built with
+  // (storage.py, SparseStorage._given), which it serves alone. Such a storage gets its rows in
+  // canonical form (sorted) the first time a reader needs it, and then hands over the
+  // canonical values, ordered as the sorted copy is and not as this plan's arrays are: a call
+  // with any other values buffer is declined. Held, so that no other buffer can take the
+  // address. Unset (nullptr) for every other plan.
+  torch::Tensor pinned_values_;
+  const void* pinned_values_data_ = nullptr;
 };
 
 // Builds a plan, or returns nullopt when the configuration is outside what a
@@ -616,7 +634,7 @@ inline c10::optional<SpmmCsrPlan> make_spmm_csr_plan(
     const std::string& kind_name, std::vector<int64_t> a_shape,
     std::vector<std::vector<torch::Tensor>> a_mode_indices,
     const torch::Tensor& a_values, int64_t free_dim, int64_t panel_free,
-    int64_t panel_contraction, bool borrow = false) {
+    int64_t panel_contraction, bool borrow = false, bool pin_values = false) {
   SpmmPlanKind kind;
   if (!spmm_plan_kind_from_name(kind_name, kind)) return c10::nullopt;
   if (!a_values.defined()) return c10::nullopt;
@@ -654,8 +672,13 @@ inline c10::optional<SpmmCsrPlan> make_spmm_csr_plan(
 
   const torch::Tensor source_positions = a_mode_indices[1][0];
   const torch::Tensor source_coordinates = a_mode_indices[1][1];
-  const CsrInputView view = checked_csr_view(
-      a_shape, a_mode_indices, a_values, dtype, "matmul", "A");
+  // The v2 kernels sum a row's entries wherever they sit, so they take a row in any order that
+  // holds each column once; the tiled kernels find a panel's part of a row by binary search, and
+  // the reference kernel is held to the order its boundary checks.
+  const bool any_order = kind == SpmmPlanKind::V2 || kind == SpmmPlanKind::V2Double;
+  const CsrInputView view =
+      checked_csr_view(a_shape, a_mode_indices, a_values, dtype, "matmul", "A",
+                       any_order ? AbiSpanUnique : AbiSpanStrict);
   if (!spmm_plan_fits_int32(view.nnz)) return c10::nullopt;
 
   // Tile parameters, clamped exactly as the kernel boundaries clamp them, so a
@@ -670,7 +693,8 @@ inline c10::optional<SpmmCsrPlan> make_spmm_csr_plan(
   return SpmmCsrPlan(kind, dtype, a_shape[0], a_shape[1], view.nnz, free_dim,
                      source_positions, source_coordinates, view.positions,
                      view.coordinates, tile_size, panel_free,
-                     panel_contraction, borrow);
+                     panel_contraction, borrow,
+                     pin_values ? a_values : torch::Tensor());
 }
 
 }  // namespace scorch_native

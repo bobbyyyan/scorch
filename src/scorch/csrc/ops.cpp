@@ -32,7 +32,7 @@ __attribute__((noinline)) Tensor spmm_csr_v2_panelled(
                  std::vector<std::vector<torch::Tensor>> panel_levels,
                  const torch::Tensor& panel_values, torch::Tensor& into) {
     scorch_native::validate_binary_inputs(
-        op, scorch_native::BinaryContract::CsrDenseMatmulInt64Elements,
+        op, scorch_native::BinaryContract::CsrDenseMatmulInt64ElementsAnyOrder,
         single ? torch::kFloat32 : torch::kFloat64, panel_shape, panel_a_shape, panel_levels,
         panel_values, B_shape, B_mode_indices, B_values);
     const int tile = scorch_native::validate_tile_size(tile_size, op, "tile_size", B_shape[1]);
@@ -132,7 +132,7 @@ Tensor spmm_csr_v2_binding(std::vector<int64_t> result_shape, std::vector<int64_
                                           nthreads_override, atparallel);
   }
   scorch_native::validate_binary_inputs(
-      op, scorch_native::BinaryContract::CsrDenseMatmulInt64Elements,
+      op, scorch_native::BinaryContract::CsrDenseMatmulInt64ElementsAnyOrder,
       kFloat ? torch::kFloat32 : torch::kFloat64, result_shape, A_shape, A_mode_indices,
       A_values, B_shape, B_mode_indices, B_values);
   tile_size = scorch_native::validate_tile_size(tile_size, op, "tile_size", B_shape[1]);
@@ -1410,6 +1410,111 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("require_sorted") = true,
           py::arg("grain") = SCORCH_ABI_VALIDATE_GRAIN);
 
+    // The class of one compressed level's spans (native_abi.h, AbiSpanClass): 0 strictly
+    // increasing, 1 each coordinate once in some other order, 2 some coordinate twice in a span,
+    // 3 spans or bounds malformed, or anything this function does not take (the caller then
+    // checks the level itself). Kept per array identity and version, as the screen's verdicts are,
+    // under the parameter layout of the call boundary's CSR check, so a class found here serves
+    // the C entry point's question about the same arrays and the reverse.
+    m.def("abi_classify_compressed_level",
+          [](const torch::Tensor& positions, const torch::Tensor& coordinates,
+             int64_t extent, int64_t grain) -> int {
+            constexpr int kMalformed = (int)scorch_native::AbiSpanClass::kMalformed;
+            try {
+              if (!positions.defined() || !coordinates.defined()) return kMalformed;
+              if (positions.device().type() != torch::kCPU ||
+                  coordinates.device().type() != torch::kCPU) return kMalformed;
+              if (!positions.is_contiguous() || !coordinates.is_contiguous()) return kMalformed;
+              if (positions.dtype() != coordinates.dtype()) return kMalformed;
+              if (positions.dtype() != torch::kInt32 && positions.dtype() != torch::kInt64)
+                return kMalformed;
+              const int64_t count = positions.numel();
+              if (count < 1) return kMalformed;
+              const int64_t parents = count - 1;
+              const int64_t nnz = coordinates.numel();
+              if (positions.dtype() == torch::kInt32 &&
+                  nnz > (int64_t)std::numeric_limits<int32_t>::max())
+                return kMalformed;
+              const bool ends_ok = positions.dtype() == torch::kInt32
+                  ? positions.data_ptr<int32_t>()[0] == 0 &&
+                        positions.data_ptr<int32_t>()[parents] == nnz
+                  : positions.data_ptr<int64_t>()[0] == 0 &&
+                        positions.data_ptr<int64_t>()[parents] == nnz;
+              if (!ends_ok) return kMalformed;
+              scorch_native::AbiStructEntry entry;
+              entry.add(coordinates);
+              entry.add(positions);
+              entry.params = {scorch_native::AbiCheckCompressed, parents, extent, nnz,
+                              scorch_native::AbiSpanStrict};
+              for (auto c : {scorch_native::AbiSpanClass::kStrict,
+                             scorch_native::AbiSpanClass::kUnique,
+                             scorch_native::AbiSpanClass::kRepeats}) {
+                entry.params.back() = scorch_native::abi_span_order_of(c);
+                if (scorch_native::abi_struct_hit(entry)) return (int)c;
+              }
+              const scorch_native::AbiSpanClass found =
+                  positions.dtype() == torch::kInt32
+                      ? scorch_native::abi_classify_compressed_typed<int32_t>(
+                            positions.data_ptr<int32_t>(), coordinates.data_ptr<int32_t>(),
+                            parents, nnz, extent, grain)
+                      : scorch_native::abi_classify_compressed_typed<int64_t>(
+                            positions.data_ptr<int64_t>(), coordinates.data_ptr<int64_t>(),
+                            parents, nnz, extent, grain);
+              if (found != scorch_native::AbiSpanClass::kMalformed) {
+                entry.params.back() = scorch_native::abi_span_order_of(found);
+                scorch_native::abi_struct_store(std::move(entry));
+              }
+              return (int)found;
+            } catch (...) {
+              return kMalformed;
+            }
+          },
+          "Class of one compressed level's spans: 0 strictly increasing, 1 unique in another "
+          "order, 2 a coordinate repeated, 3 malformed or not taken",
+          py::call_guard<py::gil_scoped_release>(), py::arg("positions"),
+          py::arg("coordinates"), py::arg("extent"),
+          py::arg("grain") = SCORCH_ABI_VALIDATE_GRAIN);
+
+    // Each span of a compressed level sorted by coordinate (native_abi.h, abi_sort_spans_typed):
+    // (coordinates in ascending order within each span, perm, status), perm[q] being the position
+    // in `coordinates` of the entry that lands at q, so values gathered with it are in the same
+    // order. status 0: done, and no span repeats a coordinate, so this is the level's canonical
+    // form; 1: some span repeats one (the canonical form sums them; use the general path); 2: the
+    // spans or a coordinate are out of bounds. None for arrays this does not take.
+    m.def("abi_sort_compressed_level",
+          [](const torch::Tensor& positions, const torch::Tensor& coordinates, int64_t extent,
+             int64_t grain) -> py::object {
+            if (!positions.defined() || !coordinates.defined()) return py::none();
+            if (positions.device().type() != torch::kCPU ||
+                coordinates.device().type() != torch::kCPU) return py::none();
+            if (!positions.is_contiguous() || !coordinates.is_contiguous()) return py::none();
+            if (positions.dtype() != coordinates.dtype()) return py::none();
+            if (positions.dtype() != torch::kInt32 && positions.dtype() != torch::kInt64)
+              return py::none();
+            if (positions.dim() != 1 || coordinates.dim() != 1 || positions.numel() < 1)
+              return py::none();
+            const int64_t parents = positions.numel() - 1;
+            const int64_t nnz = coordinates.numel();
+            torch::Tensor sorted = torch::empty_like(coordinates);
+            torch::Tensor perm = torch::empty({nnz}, torch::dtype(torch::kInt64));
+            int status;
+            {
+              py::gil_scoped_release release;
+              if (positions.dtype() == torch::kInt32) {
+                status = scorch_native::abi_sort_spans_typed<int32_t>(
+                    positions.data_ptr<int32_t>(), coordinates.data_ptr<int32_t>(), parents,
+                    nnz, extent, sorted.data_ptr<int32_t>(), perm.data_ptr<int64_t>(), grain);
+              } else {
+                status = scorch_native::abi_sort_spans_typed<int64_t>(
+                    positions.data_ptr<int64_t>(), coordinates.data_ptr<int64_t>(), parents,
+                    nnz, extent, sorted.data_ptr<int64_t>(), perm.data_ptr<int64_t>(), grain);
+              }
+            }
+            return py::make_tuple(sorted, perm, status);
+          },
+          py::arg("positions"), py::arg("coordinates"), py::arg("extent"),
+          py::arg("grain") = SCORCH_ABI_VALIDATE_GRAIN);
+
     // "every coordinate of this level lies in [0, extent)". Same contract. Stands in
     // for a min() and a max() reduction plus two device syncs in storage.py.
     m.def("abi_screen_bounds_level",
@@ -1562,7 +1667,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "Build a CSR x dense plan, or None when one cannot serve this shape",
           py::arg("kind"), py::arg("A_shape"), py::arg("A_mode_indices"),
           py::arg("A_values"), py::arg("free_dim"), py::arg("panel_free") = 0,
-          py::arg("panel_contraction") = 0, py::arg("borrow") = false);
+          py::arg("panel_contraction") = 0, py::arg("borrow") = false,
+          py::arg("pin_values") = false);
     // scorch.matmul's planned fast path in C (planned_matmul.h). ops.py binds what this
     // returns as `matmul`; every call it does not serve goes to `ordinary` unchanged.
     scorch_native::planned_matmul_state().ordinary_spmm[0] = &spmm_csr_v2_ordinary<float>;

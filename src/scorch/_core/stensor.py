@@ -1629,13 +1629,14 @@ class STensor:
         storage = SparseStorage(
             layout, value, _audited_index=audited, _repair_coo=repair_coo
         )
-        # The storage's own values tensor, read directly: the `value` property hands
-        # out a new detached tensor per read, and two reads were 2 of this path's calls.
-        owned_value = storage._value
+        # The values' dtype and device, read off the storage: the `value` property hands
+        # out a new detached tensor per read, and two reads were 2 of this path's calls;
+        # and a storage holding rows as the caller gave them (storage._given) would build
+        # its canonical form for them.
         metadata = TensorMetadata._from_owned_layout(
             "tensor" if name is None else name,
-            owned_value.dtype,
-            owned_value.device,
+            storage.value_dtype,
+            storage.value_device,
             layout,
             requires_grad,
         )
@@ -1678,16 +1679,16 @@ class STensor:
                 "metadata and storage must reference the same layout",
                 code="stensor_state_inconsistent",
             )
-        if metadata.dtype != storage.value.dtype:
+        if metadata.dtype != storage.value_dtype:
             raise TensorStorageError(
                 f"metadata dtype {metadata.dtype} does not match values dtype "
-                f"{storage.value.dtype}",
+                f"{storage.value_dtype}",
                 code="stensor_state_inconsistent",
             )
-        if metadata.device != storage.value.device:
+        if metadata.device != storage.value_device:
             raise TensorStorageError(
                 f"metadata device {metadata.device} does not match values device "
-                f"{storage.value.device}",
+                f"{storage.value_device}",
                 code="stensor_state_inconsistent",
             )
         if recheck_storage:

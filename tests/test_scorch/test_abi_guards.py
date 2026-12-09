@@ -12,10 +12,13 @@ covers generated kernels, which compile the validator from ``native_abi.h``'s te
 inside the kernel with the JIT's compiler and flags, so a screen right in
 ``scorch_ops`` and wrong there would pass every other case.
 
-Coordinates inside a compressed span must be strictly increasing (a repeated
-coordinate would make a merged kernel miscompute), so ordering rejections carry
-"must be strictly increasing", and duplicates inside a row are violations while a
-repeat across a row boundary is legal.
+A kernel states what it needs of each row. One that merges or searches a row needs its
+coordinates strictly increasing (ordered and unique: a repeated coordinate would make a merged
+kernel miscompute), so its ordering rejections carry "must be strictly increasing"
+(``STRICT``, the legacy SpMM binding). The v2 SpMM sums a row's entries wherever they sit, so it
+takes a row in any order and refuses only a coordinate held twice, with "must be distinct within
+each CSR row" (``ANY_ORDER``). Each sortedness case runs against both. A repeat across a row
+boundary is legal for both.
 """
 
 from __future__ import annotations
@@ -34,6 +37,10 @@ import scorch_ops as ops
 from scorch import STensor
 
 ORDER_MSG = "must be strictly increasing"
+DISTINCT_MSG = "must be distinct within each CSR row"
+STRICT = "spmm_csr_float"  # needs each row ordered and unique
+ANY_ORDER = "spmm_csr_float_v2"  # needs each row unique, in any order
+KERNELS = [STRICT, ANY_ORDER]
 
 SERIAL_AND_PARALLEL = [
     pytest.param(64, 4, id="serial"),
@@ -63,8 +70,22 @@ def csr_args(M, J, N, pos, crd, val, idtype=np.int32):
     )
 
 
-def spmm(M, pos, crd, val, idtype=np.int32, J=None, N=8):
-    return ops.spmm_csr_float_v2(**csr_args(M, J or M, N, pos, crd, val, idtype))
+def spmm(M, pos, crd, val, idtype=np.int32, J=None, N=8, kernel=ANY_ORDER):
+    return getattr(ops, kernel)(**csr_args(M, J or M, N, pos, crd, val, idtype))
+
+
+def descent_is_refused(kernel, call):
+    """A row out of order: refused by a kernel that needs order, taken by one that does not."""
+    if kernel == STRICT:
+        with pytest.raises(Exception, match=ORDER_MSG):
+            call()
+    else:
+        call()
+
+
+def duplicate_is_refused(kernel, call):
+    with pytest.raises(Exception, match=ORDER_MSG if kernel == STRICT else DISTINCT_MSG):
+        call()
 
 
 def banded(M, deg):
@@ -114,14 +135,14 @@ def test_column_out_of_range(M, deg, column):
         spmm(M, pos, crd, val)
 
 
+@pytest.mark.parametrize("kernel", KERNELS)
 @pytest.mark.parametrize("M,deg", SERIAL_AND_PARALLEL)
-def test_unsorted_row(M, deg):
+def test_unsorted_row(M, deg, kernel):
     pos, crd, val = banded(M, deg)
     lo = int(pos[M // 2])
     assert crd[lo] != crd[lo + 1]
     crd[lo], crd[lo + 1] = crd[lo + 1], crd[lo]
-    with pytest.raises(Exception, match=ORDER_MSG):
-        spmm(M, pos, crd, val)
+    descent_is_refused(kernel, lambda: spmm(M, pos, crd, val, kernel=kernel))
 
 
 @pytest.mark.parametrize("M,deg", SERIAL_AND_PARALLEL)
@@ -161,53 +182,54 @@ def test_int64_coordinate_not_representable(M, deg, value):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("kernel", KERNELS)
 @pytest.mark.parametrize("M,deg", SORTEDNESS_SIZES)
-def test_descent_at_every_boundary_is_legal(M, deg):
-    spmm(M, *restarting(M, deg))
+def test_descent_at_every_boundary_is_legal(M, deg, kernel):
+    spmm(M, *restarting(M, deg), kernel=kernel)
 
 
+@pytest.mark.parametrize("kernel", KERNELS)
 @pytest.mark.parametrize("M,deg", SORTEDNESS_SIZES)
 @pytest.mark.parametrize("row", ["middle", "first", "last"])
-def test_descent_inside_a_row(M, deg, row):
+def test_descent_inside_a_row(M, deg, row, kernel):
     pos, crd, val = restarting(M, deg)
     lo = int(pos[{"middle": M // 2, "first": 0, "last": M - 1}[row]])
     crd[lo], crd[lo + 1] = crd[lo + 1], crd[lo]
-    with pytest.raises(Exception, match=ORDER_MSG):
-        spmm(M, pos, crd, val)
+    descent_is_refused(kernel, lambda: spmm(M, pos, crd, val, kernel=kernel))
 
 
+@pytest.mark.parametrize("kernel", KERNELS)
 @pytest.mark.parametrize("M,deg", SORTEDNESS_SIZES)
-def test_empty_rows(M, deg):
+def test_empty_rows(M, deg, kernel):
     # A boundary position shared by two rows must not be counted twice.
     pos, crd, val = every_other_row_empty(M, deg)
-    spmm(M, pos, crd, val)
+    spmm(M, pos, crd, val, kernel=kernel)
     mid = (len(crd) // deg // 2) * deg
     descent = crd.copy()
     descent[mid], descent[mid + 1] = descent[mid + 1], descent[mid]
-    with pytest.raises(Exception, match=ORDER_MSG):
-        spmm(M, pos, descent, val)
+    descent_is_refused(kernel, lambda: spmm(M, pos, descent, val, kernel=kernel))
     duplicate = crd.copy()
     duplicate[mid + 1] = duplicate[mid]
-    with pytest.raises(Exception, match=ORDER_MSG):
-        spmm(M, pos, duplicate, val)
+    duplicate_is_refused(kernel, lambda: spmm(M, pos, duplicate, val, kernel=kernel))
 
 
+@pytest.mark.parametrize("kernel", KERNELS)
 @pytest.mark.parametrize("M,deg", SORTEDNESS_SIZES)
 @pytest.mark.parametrize(
     "row,offset", [("middle", 1), ("middle", 2), ("first", 1), ("last", 1)]
 )
-def test_duplicate_inside_a_row(M, deg, row, offset):
+def test_duplicate_inside_a_row(M, deg, row, offset, kernel):
     # The cases that separate counting non-increases from counting descents: a screen
     # that counted only descents would accept every one of them.
     pos, crd, val = restarting(M, deg)
     lo = int(pos[{"middle": M // 2, "first": 0, "last": M - 1}[row]])
     crd[lo + offset] = crd[lo + offset - 1]
-    with pytest.raises(Exception, match=ORDER_MSG):
-        spmm(M, pos, crd, val)
+    duplicate_is_refused(kernel, lambda: spmm(M, pos, crd, val, kernel=kernel))
 
 
+@pytest.mark.parametrize("kernel", KERNELS)
 @pytest.mark.parametrize("M,deg", SORTEDNESS_SIZES)
-def test_duplicate_at_row_boundaries_is_legal(M, deg):
+def test_duplicate_at_row_boundaries_is_legal(M, deg, kernel):
     # Row i+1 starts on the column row i ended on, so most boundaries carry a repeat,
     # all legal (two rows may share a column). A screen that counted non-increases
     # without subtracting the boundary ones would reject this matrix. The starts
@@ -220,12 +242,11 @@ def test_duplicate_at_row_boundaries_is_legal(M, deg):
     repeats = int(np.sum(crd[pos[1:M] - 1] == crd[pos[1:M]]))
     assert int(crd.max()) < J and repeats > 0
     val = np.ones(M * deg)
-    spmm(M, pos, crd, val)
+    spmm(M, pos, crd, val, kernel=kernel)
     bad = crd.copy()
     lo = int(pos[M // 2])
     bad[lo + 1] = bad[lo]
-    with pytest.raises(Exception, match=ORDER_MSG):
-        spmm(M, pos, bad, val)
+    duplicate_is_refused(kernel, lambda: spmm(M, pos, bad, val, kernel=kernel))
 
 
 # ---------------------------------------------------------------------------
@@ -234,24 +255,40 @@ def test_duplicate_at_row_boundaries_is_legal(M, deg):
 
 MEMO_M, MEMO_DEG = 2000, 8
 
+# A defect each kernel refuses, put in row 1: a descent for the kernel that needs order, a
+# repeated coordinate for the one that does not. (kernel, defect, message)
+MEMO_CASES = [
+    pytest.param(STRICT, "descent", ORDER_MSG, id="strict-descent"),
+    pytest.param(ANY_ORDER, "duplicate", DISTINCT_MSG, id="any_order-duplicate"),
+]
 
-def test_memo_validates_fresh_tensors_and_reused_ones():
+
+def plant(crd, defect, at=MEMO_DEG):
+    bad = crd.copy()
+    if defect == "descent":
+        bad[at], bad[at + 1] = bad[at + 1], bad[at]
+    else:
+        bad[at + 1] = bad[at]
+    return bad
+
+
+@pytest.mark.parametrize("kernel,defect,message", MEMO_CASES)
+def test_memo_validates_fresh_tensors_and_reused_ones(kernel, defect, message):
     # Distinct tensors with the same contents are each validated (storage addresses
     # are recycled, so a cached verdict must not carry over), and reused tensors,
     # served by the memo, keep their verdict.
     pos, crd, val = restarting(MEMO_M, MEMO_DEG)
-    bad = crd.copy()
-    bad[MEMO_DEG], bad[MEMO_DEG + 1] = bad[MEMO_DEG + 1], bad[MEMO_DEG]
+    bad = plant(crd, defect)
     for _ in range(3):
-        spmm(MEMO_M, pos, crd, val)
-        with pytest.raises(Exception, match=ORDER_MSG):
-            spmm(MEMO_M, pos, bad, val)
+        spmm(MEMO_M, pos, crd, val, kernel=kernel)
+        with pytest.raises(Exception, match=message):
+            spmm(MEMO_M, pos, bad, val, kernel=kernel)
     good_args = csr_args(MEMO_M, MEMO_M, 8, pos, crd, val)
     bad_args = csr_args(MEMO_M, MEMO_M, 8, pos, bad, val)
     for _ in range(3):
-        ops.spmm_csr_float_v2(**good_args)
-        with pytest.raises(Exception, match=ORDER_MSG):
-            ops.spmm_csr_float_v2(**bad_args)
+        getattr(ops, kernel)(**good_args)
+        with pytest.raises(Exception, match=message):
+            getattr(ops, kernel)(**bad_args)
 
 
 def test_memo_blind_spot_is_only_a_kept_verdict():
@@ -267,24 +304,24 @@ def test_memo_blind_spot_is_only_a_kept_verdict():
     try:
         ops.spmm_csr_float_v2(**args)
     except Exception as exc:  # noqa: BLE001 - a rejection is the other allowed outcome
-        assert ORDER_MSG in str(exc)
+        assert ORDER_MSG in str(exc) or DISTINCT_MSG in str(exc)
 
 
-def test_memo_keeps_views_of_one_buffer_apart():
+@pytest.mark.parametrize("kernel,defect,message", MEMO_CASES)
+def test_memo_keeps_views_of_one_buffer_apart(kernel, defect, message):
     # Two coordinate tensors that view one buffer share a storage, the memo's key;
     # the recorded data pointer keeps their verdicts apart.
     M, deg, N = MEMO_M, MEMO_DEG, 8
     nnz = M * deg
     ok = np.tile(np.arange(deg, dtype=np.int32), M)
-    bad = ok.copy()
-    bad[deg], bad[deg + 1] = bad[deg + 1], bad[deg]
+    bad = plant(ok, defect, deg)
     buf = torch.from_numpy(np.concatenate([ok, bad]))
     pos = torch.from_numpy(np.arange(M + 1, dtype=np.int32) * deg)
     val = torch.ones(nnz)
     B = torch.zeros(M * N)
 
     def call(view):
-        return ops.spmm_csr_float_v2(
+        return getattr(ops, kernel)(
             result_shape=[M, N],
             A_shape=[M, M],
             A_mode_indices=[[], [pos, view]],
@@ -296,12 +333,18 @@ def test_memo_keeps_views_of_one_buffer_apart():
 
     for _ in range(3):
         call(buf[:nnz])
-        with pytest.raises(Exception, match=ORDER_MSG):
+        with pytest.raises(Exception, match=message):
             call(buf[nnz:])
 
 
-def test_memo_switch_restores_validation_on_every_call():
+@pytest.mark.parametrize("kernel,defect,message", MEMO_CASES)
+def test_memo_switch_restores_validation_on_every_call(kernel, defect, message):
     # SCORCH_ABI_VALIDATE_MEMO=0 is read once per process, so it is set in a child.
+    plant_line = (
+        "crd[deg], crd[deg + 1] = crd[deg + 1], crd[deg]\n"
+        if defect == "descent"
+        else "crd[deg + 1] = crd[deg]\n"
+    )
     src = (
         "import numpy as np, torch, scorch, scorch_ops as ops\n"
         f"M, deg = {MEMO_M}, {MEMO_DEG}\n"
@@ -311,13 +354,13 @@ def test_memo_switch_restores_validation_on_every_call():
         "         A_mode_indices=[[], [torch.from_numpy(pos), torch.from_numpy(crd)]],\n"
         "         A_values=torch.ones(M * deg), B_shape=[M, 8], B_mode_indices=[[], []],\n"
         "         B_values=torch.zeros(M * 8))\n"
-        "ops.spmm_csr_float_v2(**a)\n"
-        "crd[deg], crd[deg + 1] = crd[deg + 1], crd[deg]\n"
-        "try:\n"
-        "    ops.spmm_csr_float_v2(**a)\n"
+        f"ops.{kernel}(**a)\n"
+        + plant_line
+        + "try:\n"
+        f"    ops.{kernel}(**a)\n"
         "    print('ACCEPTED')\n"
         "except Exception as e:\n"
-        f"    print('REJECTED' if {ORDER_MSG!r} in str(e) else 'OTHER: ' + str(e))\n"
+        f"    print('REJECTED' if {message!r} in str(e) else 'OTHER: ' + str(e))\n"
     )
     env = dict(os.environ, SCORCH_ABI_VALIDATE_MEMO="0")
     run = subprocess.run(

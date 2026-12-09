@@ -91,8 +91,8 @@ def test_a_write_to_the_arrays_is_seen_on_the_next_call():
 def malformed(case):
     crow = [0, 2, 3, 5]
     col = [0, 2, 1, 0, 3]
-    if case == "unsorted":
-        col = [2, 0, 1, 0, 3]
+    if case == "repeated":
+        col = [2, 2, 1, 0, 3]
     elif case == "column_past_the_end":
         col = [0, 2, 1, 0, 4]
     elif case == "negative_column":
@@ -106,8 +106,11 @@ def malformed(case):
     return crow, col
 
 
+# A row whose columns are out of order is not among them: the v2 SpMM sums a row's entries
+# wherever they sit, so its binding takes such rows (checked_csr_view, AbiSpanUnique); a
+# column held twice in one row it refuses.
 CASES = [
-    "unsorted",
+    "repeated",
     "column_past_the_end",
     "negative_column",
     "decreasing_positions",
@@ -145,7 +148,25 @@ def test_a_malformed_int64_pair_is_reported_as_the_int32_pair_is(case):
     assert str(wide.value).splitlines()[0] == str(narrow.value).splitlines()[0]
 
 
-@pytest.mark.parametrize("case", CASES)
+def test_rows_out_of_order_give_the_int32_pairs_product():
+    crow = [0, 2, 3, 5]
+    col = [2, 0, 1, 3, 0]
+    values = torch.rand(5)
+    b = torch.rand(4, 2)
+    narrow = call("spmm_csr_float_v2", torch.tensor(crow, dtype=torch.int32),
+                  torch.tensor(col, dtype=torch.int32), values, 3, 4, b)
+    wide = call("spmm_csr_float_v2", torch.tensor(crow), torch.tensor(col), values, 3, 4, b)
+    assert torch.equal(narrow, wide)
+    want = torch.sparse_csr_tensor(torch.tensor(crow), torch.tensor(col), values,
+                                   size=(3, 4)).to_dense() @ b
+    torch.testing.assert_close(wide, want)
+
+
+# A repeated column is not malformed storage -- torch sums it, and so does Scorch's Python
+# function -- so the pass records its class (native_abi.h, AbiSpanRepeats), which answers only an
+# order-free question, and keeps the copies it made: the C entry point then finds the class
+# without a scan on the next call. Only a pair whose spans or bounds are wrong leaves nothing.
+@pytest.mark.parametrize("case", [c for c in CASES if c != "repeated"])
 def test_a_malformed_pair_is_not_remembered(case):
     crow, col = malformed(case)
     crow, col = torch.tensor(crow), torch.tensor(col)
@@ -192,7 +213,7 @@ def four_threads():
     torch.set_num_threads(before)
 
 
-@pytest.mark.parametrize("defect", [None, "unsorted", "column_past_the_end"])
+@pytest.mark.parametrize("defect", [None, "unsorted", "repeated", "column_past_the_end"])
 def test_a_pair_past_the_boundary_grain_is_narrowed_by_split_scans(
     four_threads, defect
 ):
@@ -207,14 +228,16 @@ def test_a_pair_past_the_boundary_grain_is_narrowed_by_split_scans(
     gaps = torch.randint(1, cols // deg + 1, (rows, deg), generator=generator)
     col = gaps.cumsum(dim=1) - 1
     if defect == "unsorted":
-        col[140001] = torch.arange(deg - 1, -1, -1)
+        col[140001] = col[140001].flip(0)
+    elif defect == "repeated":
+        col[140001, 3] = col[140001, 2]
     elif defect == "column_past_the_end":
         col[140001, 5] = cols
     col = col.reshape(-1)
     values = torch.rand(rows * deg, generator=generator)
     b = torch.rand(cols, 2, generator=generator)
     scorch_ops.abi_memo_clear()
-    if defect is None:
+    if defect in (None, "unsorted"):  # rows out of order are legal operands of v2
         want = call("spmm_csr_float_v2", crow.int(), col.int(), values, rows, cols, b)
         got = call(
             "spmm_csr_float_v2", crow.clone(), col.clone(), values, rows, cols, b

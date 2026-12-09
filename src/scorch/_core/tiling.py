@@ -90,6 +90,7 @@ import scorch_ops as _ops
 from .compiler.scheduler import RelayoutSpec, Schedule, TileSpec
 from .plan import invalidate_all as _plan_invalidate_all
 from .kernel_timing import candidate_runs as _candidate_runs
+from .storage import _canonical_storage
 
 # ---------------------------------------------------------------------------
 # Autotune level state (thread-local override over a process-global default).
@@ -447,13 +448,22 @@ def _ijk_params(N: int, M: int, J: int, C: int) -> Tuple[int, int]:
     return nc, jc
 
 
+def _level_arrays(a) -> Tuple[torch.Tensor, torch.Tensor]:
+    """The CSR operand's (positions, coordinates) for a statistic that reads a row's columns
+    in any order: as the caller gave them when the rows are not ordered
+    (``SparseStorage._any_order``), so that choosing among kernels does not make the sorted
+    copy only the column-panel kernels need. A row's positions are the same in both forms.
+    """
+    level = a.storage._any_order()[0][1]
+    return level[0], level[1]
+
+
 def _signature(a, N: int) -> tuple:
     """Cheap, content-stable key for the sparse operand + free dim. Samples a few
     indptr/indices entries so distinct matrices with equal (M,J,nnz) don't collide;
     stable across re-wrapped STensors of the same CSR (memo survives per-call
     re-wrapping in benchmarks/training loops)."""
-    idx = a._native_mode_indices()
-    pos, crd = idx[1][0], idx[1][1]
+    pos, crd = _level_arrays(a)
     nnz = int(crd.numel())
     M = int(pos.numel()) - 1
     J = int(a.shape[1])
@@ -463,7 +473,7 @@ def _signature(a, N: int) -> tuple:
         n = t.numel()
         return int(t[i % n].item()) if n else 0
 
-    return (
+    sig = (
         M,
         J,
         nnz,
@@ -473,6 +483,9 @@ def _signature(a, N: int) -> tuple:
         s(crd, nnz // 3),
         s(crd, 2 * nnz // 3),
     )
+    # Rows held as the caller gave them, not in ascending order: a tiled kernel pays for
+    # sorting them (_sorted_operand), so the verdict is not the one for the same rows in order.
+    return sig + (1,) if a.storage.unordered_levels else sig
 
 
 _LOC_MIN = float(os.environ.get("SCORCH_TILING_LOC_MIN", "0.3"))
@@ -514,13 +527,14 @@ def _degree_pays(J: int, nnz: int, N: int, C: int) -> bool:
 
 def _locality_ratio(a, J: int) -> float:
     """Cheap sampled LOCALITY proxy in [0,1] (stands in for the O(nnz) wavefront W*).
-    CSR rows are column-sorted, so a row's column span is crd[last]-crd[first] in
-    O(1); the mean span/J over ~64 sampled rows is ~1 for a scattered matrix (reddit
-    0.95, random 0.99) and ~0 for a well-ordered/banded one (FEM cant 0.008, band
-    0.001). This is BOTH the analytic gate (_scattered) and a learned-model feature.
-    Uses a private RNG so it never perturbs global torch RNG."""
-    idx = a._native_mode_indices()
-    pos, crd = idx[1][0], idx[1][1]
+    A row whose columns ascend has its column span crd[last]-crd[first] in O(1); a row
+    held in another order (``SparseStorage.unordered_levels``) has it as its largest
+    column less its smallest, read over the sampled rows' entries. The mean span/J over
+    ~64 sampled rows is ~1 for a scattered matrix (reddit 0.95, random 0.99) and ~0 for
+    a well-ordered/banded one (FEM cant 0.008, band 0.001). This is BOTH the analytic gate
+    (_scattered) and a learned-model feature. Uses a private RNG so it never perturbs
+    global torch RNG."""
+    pos, crd = _level_arrays(a)
     M = int(pos.numel()) - 1
     if M <= 0:
         return 0.0
@@ -534,7 +548,21 @@ def _locality_ratio(a, J: int) -> float:
         return 0.0
     b = b[nz]
     e = e[nz]
-    span = (crd[e - 1].to(torch.long) - crd[b].to(torch.long)).float().mean().item()
+    if a.storage.unordered_levels:
+        lengths = e - b
+        rows = torch.repeat_interleave(torch.arange(lengths.numel()), lengths)
+        first = torch.repeat_interleave(b, lengths)
+        within = torch.arange(int(lengths.sum())) - torch.repeat_interleave(
+            lengths.cumsum(0) - lengths, lengths
+        )
+        cols = crd[first + within].to(torch.long)
+        high = torch.full((lengths.numel(),), -1, dtype=torch.long)
+        low = torch.full((lengths.numel(),), torch.iinfo(torch.long).max)
+        high = high.scatter_reduce(0, rows, cols, "amax")
+        low = low.scatter_reduce(0, rows, cols, "amin")
+        span = (high - low).float().mean().item()
+    else:
+        span = (crd[e - 1].to(torch.long) - crd[b].to(torch.long)).float().mean().item()
     return float(span / max(1, J))
 
 
@@ -574,7 +602,7 @@ def is_candidate(a, b, level: Optional[str] = None) -> bool:
     # learned widens the gate (operand>C only) ONLY when opted-in (SCORCH_AUTOTUNE_WIDEN=1)
     # AND a per-machine model is loaded. DEFAULT: learned uses the analytic gate (no
     # widening) and only improves the within-gate pick.
-    return _gate_past_cache(J, N, C, int(a.storage._mode_indices[1][1].numel()), level)
+    return _gate_past_cache(J, N, C, int(_level_arrays(a)[1].numel()), level)
 
 
 def _gate_past_cache(J: int, N: int, C: int, nnz: int, level: str) -> bool:
@@ -624,14 +652,34 @@ def decided(a, n: int, level: Optional[str] = None, baseline_tag: str = "v2"):
     return _decision.get((_signature(a, int(n)), level, baseline_tag))
 
 
-def _tilej_args(a, b, result_shape, Jc, nthreads):
+def _sorted_operand(a, timed: bool) -> Tuple[list, torch.Tensor]:
+    """A's index arrays and values for a tiled kernel, which finds a panel's part of a row by
+    binary search and so needs each row's columns in ascending order.
+
+    A storage holding rows as the caller gave them, unique and not ordered
+    (``SparseStorage.unordered_levels``), sorts them the first time they are read this way
+    and keeps the sorted copy. A candidate ``timed`` against v2 instead sorts a fresh copy on
+    every call it times: v2 reads the rows as given, and an operand built afresh for every
+    call (a TopK sparse autoencoder's latents, say) pays the sort on every call it is served
+    by a tiled kernel. So the sort is part of the tiled side's measured time, and a verdict
+    made on such an operand is memoized apart from one made on rows in order (``_signature``).
+    """
+    if timed and a.storage.unordered_levels:
+        modes, values = a.storage._any_order()
+        modes, values = _canonical_storage(a.storage.layout, modes, values)
+        return [list(arrays) for arrays in modes], values
     # The detached values (_raw_values): native code never reads the tensor autograd
     # tracks for an STensor's values (stensor_grad).
+    return a._native_mode_indices(), a._raw_values
+
+
+def _tilej_args(a, b, result_shape, Jc, nthreads, timed: bool = False):
+    a_modes, a_values = _sorted_operand(a, timed)
     return [
         result_shape,
         a.shape,
-        a._native_mode_indices(),
-        a._raw_values,
+        a_modes,
+        a_values,
         b.shape,
         b._native_mode_indices(),
         b._raw_values,
@@ -640,12 +688,13 @@ def _tilej_args(a, b, result_shape, Jc, nthreads):
     ]
 
 
-def _tileijk_args(a, b, result_shape, Nc, Jc, nthreads):
+def _tileijk_args(a, b, result_shape, Nc, Jc, nthreads, timed: bool = False):
+    a_modes, a_values = _sorted_operand(a, timed)
     return [
         result_shape,
         a.shape,
-        a._native_mode_indices(),
-        a._raw_values,
+        a_modes,
+        a_values,
         b.shape,
         b._native_mode_indices(),
         b._raw_values,
@@ -1403,7 +1452,7 @@ def _degree_cv(a) -> float:
     """Degree-skew std/mean over ~4096 sampled rows (the discriminator between
     power-law skewed graphs -- large Jc fine -- and uniform-random -- small Jc).
     Private RNG; O(sample) from indptr, never O(nnz)."""
-    pos = a.storage._mode_indices[1][0]
+    pos = _level_arrays(a)[0]
     M = int(pos.numel()) - 1
     if M <= 0:
         return 0.0
@@ -1697,11 +1746,11 @@ def _confirm_vs_baseline(
     kernel with work it did not do."""
     if kind == "tilej":
         run = lambda: _ops.spmm_csr_float_tilej(
-            *_tilej_args(a, b, result_shape, param, nt)
+            *_tilej_args(a, b, result_shape, param, nt, timed=True)
         )
     else:
         run = lambda: _ops.spmm_csr_float_tileijk(
-            *_tileijk_args(a, b, result_shape, param[0], param[1], nt)
+            *_tileijk_args(a, b, result_shape, param[0], param[1], nt, timed=True)
         )
     win = run if epilogue is None else (lambda: epilogue(run()))
 
@@ -1796,8 +1845,7 @@ def maybe_dispatch(
     J = int(a.shape[1])
     N = int(b.shape[1])
     M = int(a.shape[0])
-    idx = a._native_mode_indices()
-    nnz = int(idx[1][1].numel())
+    nnz = int(_level_arrays(a)[1].numel())
     if nnz > _INT32_MAX:
         # The tiled kernels take int32 offsets whole. v2 runs an operand past that bound as row
         # panels (native_abi.h, abi_csr_row_panels); these kernels have no such form.
@@ -1977,7 +2025,7 @@ def maybe_dispatch(
                 jc,
                 _tailed(
                     lambda jc=jc: _ops.spmm_csr_float_tilej(
-                        *_tilej_args(a, b, result_shape, jc, nt)
+                        *_tilej_args(a, b, result_shape, jc, nt, timed=True)
                     )
                 ),
             )
@@ -1989,7 +2037,9 @@ def maybe_dispatch(
                 ijk,
                 _tailed(
                     lambda: _ops.spmm_csr_float_tileijk(
-                        *_tileijk_args(a, b, result_shape, ijk[0], ijk[1], nt)
+                        *_tileijk_args(
+                            a, b, result_shape, ijk[0], ijk[1], nt, timed=True
+                        )
                     )
                 ),
             )

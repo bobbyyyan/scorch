@@ -79,6 +79,7 @@ struct PlannedMatmul {
   PyObject* plans_attr = nullptr;    // interned plan.PLANS_ATTR
   PyObject* storage_attr = nullptr;  // interned "_storage"
   PyObject* value_attr = nullptr;    // interned "_value"
+  PyObject* given_attr = nullptr;    // interned "_given"
   // Interned "_metadata" and "requires_grad", for planned_matmul_stensor_wants_grad: static, so
   // they take no place in the state and no member's offset moves.
   static inline PyObject* metadata_attr = nullptr;
@@ -461,12 +462,30 @@ inline PyObject* planned_matmul_try(const PlannedMatmul& s, PyObject* a, PyObjec
 
   // a._storage._value, read the way the probe reads it, so a storage that computes its
   // values on access is honoured. Any failure falls through: the ordinary path raises it.
+  // A storage holding its rows as the caller gave them (storage.py, SparseStorage._given)
+  // computes `_value` by sorting them; its plan was built over those rows and their values,
+  // given[1], which are read instead, as the probe reads them.
   PyObject* storage = PyObject_GetAttr(a, s.storage_attr);
   if (storage == nullptr) {
     PyErr_Clear();
     return nullptr;
   }
-  PyObject* values = PyObject_GetAttr(storage, s.value_attr);
+  PyObject* values = nullptr;
+  if (s.given_attr != nullptr) {
+    PyObject* storage_dict = PyObject_GenericGetDict(storage, nullptr);
+    if (storage_dict == nullptr) {
+      PyErr_Clear();
+    } else {
+      PyObject* given = PyDict_GetItemWithError(storage_dict, s.given_attr);  // borrowed
+      if (given != nullptr && PyTuple_CheckExact(given) && PyTuple_GET_SIZE(given) == 3) {
+        values = PyTuple_GET_ITEM(given, 1);
+        Py_INCREF(values);
+      }
+      PyErr_Clear();
+      Py_DECREF(storage_dict);
+    }
+  }
+  if (values == nullptr) values = PyObject_GetAttr(storage, s.value_attr);
   Py_DECREF(storage);
   if (values == nullptr) {
     PyErr_Clear();
@@ -706,8 +725,17 @@ inline PyObject* planned_matmul_torch_ordinary(const PlannedMatmul& s, const at:
   if (b.size(0) != cols) return nullptr;
   abi_watch_register(positions, a);
   abi_watch_register(coordinates, a);
-  if (!abi_csr_screen(positions, coordinates, values, rows, cols, s.screen_grain)) return nullptr;
+  // The rows' class, checked per call and kept with the arrays: v2 sums a row's entries wherever
+  // they sit, so rows that hold each coordinate once in some other order -- torch.topk's indices,
+  // torch's own CSR x CSR result -- are served as they are, with no sorted copy. Rows that repeat a
+  // coordinate go to the Python function, which sums the repeats as torch does.
+  const AbiSpanClass rows_class =
+      abi_csr_screen_class(positions, coordinates, values, rows, cols, s.screen_grain);
+  if (rows_class != AbiSpanClass::kStrict && rows_class != AbiSpanClass::kUnique) return nullptr;
   if (which == 0) {
+    // A product the tiling selector's gate admits is the Python function's to decide, at either
+    // class: its column-panel kernels need ordered rows, and for rows out of order the selector
+    // weighs a sorted copy against v2 on the caller's arrays (tiling.py).
     PyObject* argv[3] = {PyLong_FromLongLong(cols), PyLong_FromLongLong(k),
                          PyLong_FromLongLong(values.numel())};
     PyObject* verdict = argv[0] && argv[1] && argv[2]
@@ -1210,6 +1238,7 @@ inline py::object install_planned_matmul(py::object ordinary, py::object stensor
   Py_XSETREF(s.probed_kwnames, Py_BuildValue("(s)", probed_kw.c_str()));
   if (s.storage_attr == nullptr) s.storage_attr = PyUnicode_InternFromString("_storage");
   if (s.value_attr == nullptr) s.value_attr = PyUnicode_InternFromString("_value");
+  if (s.given_attr == nullptr) s.given_attr = PyUnicode_InternFromString("_given");
   if (s.metadata_attr == nullptr) s.metadata_attr = PyUnicode_InternFromString("_metadata");
   if (s.requires_grad_attr == nullptr)
     s.requires_grad_attr = PyUnicode_InternFromString("requires_grad");

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import json
 import os
+import threading
 import math
 
 # Mapping/Sequence come from collections.abc, not typing: these are used for
@@ -13,7 +14,7 @@ import math
 # abc. `from __future__ import annotations` above means the annotations that
 # also use these names are never evaluated at runtime.
 from collections.abc import Container, Iterator, Mapping, Sequence
-from typing import Any, List, Optional, Tuple
+from typing import Any, List, Optional, Tuple, cast
 
 import torch
 
@@ -56,10 +57,22 @@ try:  # pragma: no cover - exercised by whichever branch this import takes
     _NATIVE_SCREEN = getattr(_native_ops, "abi_screen_compressed_level", None)
     _NATIVE_BOUNDS = getattr(_native_ops, "abi_screen_bounds_level", None)
     _NATIVE_LEX = getattr(_native_ops, "abi_screen_lex_levels", None)
+    _NATIVE_CLASSIFY = getattr(_native_ops, "abi_classify_compressed_level", None)
+    _NATIVE_SORT_SPANS = getattr(_native_ops, "abi_sort_compressed_level", None)
 except Exception:
     _NATIVE_SCREEN = None
     _NATIVE_BOUNDS = None
     _NATIVE_LEX = None
+    _NATIVE_CLASSIFY = None
+    _NATIVE_SORT_SPANS = None
+
+# Held while a storage replaces the rows it holds as given by their canonical form
+# (SparseStorage._make_canonical).
+_CANONICAL_LOCK = threading.Lock()
+
+# abi_classify_compressed_level's answer for a compressed level whose parents each hold a
+# coordinate at most once, not all in ascending order (csrc/native_abi.h, AbiSpanClass).
+_SPANS_UNIQUE = 1
 
 # How long a scan has to be before a screen splits it, for the screens *this* module
 # calls. The native call boundary keeps its own, higher value (SCORCH_ABI_VALIDATE_GRAIN,
@@ -983,6 +996,39 @@ def _validate_index_storage(
     return unordered
 
 
+def _unique_unordered_levels(
+    layout: TensorLayout, mode_indices: IndexModes
+) -> Optional[Tuple[int, ...]]:
+    """The compressed levels whose parents hold each coordinate once but not all in ascending
+    order, when every level that is not ordered is such a level; None otherwise.
+
+    For storage ``_validate_index_storage`` has just found out of order (it returned True with
+    ``allow_unordered``), so every level is dense or compressed and every span and bound is
+    valid. A compressed level is ordered when each parent's coordinates ascend and unique when
+    no parent holds a coordinate twice (Chou, Kjolstad and Amarasinghe 2018, Section 3.3). A
+    level that repeats a coordinate needs the canonical form, which sums the repeats; None
+    then, as it is when the native check is unavailable.
+    """
+    if _NATIVE_CLASSIFY is None:
+        return None
+    level_types = layout.format.level_types
+    if not all(t in (LevelType.DENSE, LevelType.COMPRESSED) for t in level_types):
+        return None
+    unordered = []
+    for level, (level_type, arrays, extent) in enumerate(
+        zip(level_types, mode_indices, layout.physical_shape)
+    ):
+        if level_type != LevelType.COMPRESSED:
+            continue
+        positions, coordinates = arrays
+        found = _NATIVE_CLASSIFY(positions, coordinates, int(extent), _WRAP_GRAIN)
+        if found == _SPANS_UNIQUE:
+            unordered.append(level)
+        elif found != 0:  # repeats, or anything the check does not take
+            return None
+    return tuple(unordered) if unordered else None
+
+
 def _sorted_distinct(
     key: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
@@ -1430,11 +1476,43 @@ def repeated_coordinate_in(
     )
 
 
+def _spans_sorted(
+    layout: TensorLayout, mode_indices: IndexModes, values: torch.Tensor
+) -> Optional[Tuple[IndexModes, torch.Tensor]]:
+    """The canonical form of a storage whose only compressed level is its last, below dense
+    levels only (CSR, and CSR batched over dense modes), when no parent of that level holds a
+    coordinate twice: each parent's coordinates sorted on their own, by the native
+    ``abi_sort_compressed_level``, with the values gathered in the same order. That is the
+    canonical form, since nothing is summed, and it costs O(nnz log k) for parents of k
+    entries, where ``_canonical_index`` sorts every entry by its whole coordinate. None when
+    the storage is of another kind, a parent repeats a coordinate, or the native sort is not
+    there: ``_canonical_storage`` then takes the general path."""
+    if _NATIVE_SORT_SPANS is None or values.dim() != 1:
+        return None
+    level_types = layout.format.level_types
+    if not level_types or level_types[-1] != LevelType.COMPRESSED:
+        return None
+    if any(t != LevelType.DENSE for t in level_types[:-1]):
+        return None
+    positions, coordinates = mode_indices[-1]
+    answer = _NATIVE_SORT_SPANS(
+        positions, coordinates, int(layout.physical_shape[-1]), _WRAP_GRAIN
+    )
+    if answer is None or answer[2] != 0:
+        return None
+    sorted_coordinates, perm, _ = answer
+    modes = tuple(mode_indices[:-1]) + ((positions.clone(), sorted_coordinates),)
+    return modes, values.index_select(0, perm)
+
+
 def _canonical_storage(
     layout: TensorLayout, mode_indices: IndexModes, values: torch.Tensor
 ) -> Tuple[IndexModes, torch.Tensor]:
     """A private copy of the storage in canonical form (``_canonical_index``), values
     included: entries at one coordinate summed."""
+    by_spans = _spans_sorted(layout, mode_indices, values)
+    if by_spans is not None:
+        return by_spans
     index, count, destination = _canonical_index(layout, mode_indices, values.numel())
     canonical_values = torch.zeros(count, dtype=values.dtype)
     if destination is not None:
@@ -1502,6 +1580,15 @@ class SparseStorage:
     # `_owned_sparse_storage` audits. A stamp is never carried across that audit -- the
     # storage it rebuilds computes its own -- so keeping it out of the audited state does
     # not let one forged stamp skip a walk.
+    #
+    # `_given` is in the __dict__ only of a caller's storage whose compressed levels hold each
+    # coordinate once per parent but not all in ascending order (``_unique_unordered_levels``):
+    # the caller's arrays and values as given, and the levels that are not ordered. Such a
+    # storage puts no `_mode_indices` or `_value` in its __dict__ until one of them is read;
+    # `__getattr__` then builds the canonical form (``_canonical_storage``) and removes
+    # `_given`, so every reader of those two sees what it always saw. A reader that reads each
+    # parent's coordinates in any order asks ``_any_order`` instead and gets the arrays as
+    # given, with no sorted copy. Every other storage's __dict__ is as it always was.
     __slots__ = ("_checked", "__dict__", "__weakref__")
 
     _layout: TensorLayout
@@ -1665,10 +1752,14 @@ class SparseStorage:
         if not _trusted_index:
             # A caller's arrays may hold a compressed level whose coordinates are out of
             # order or repeated inside a parent, which torch accepts in a CSR tensor and
-            # sums. The storage then holds a sorted, repeat-summed private copy instead
-            # (_canonical_storage), so it shares no arrays with the caller and a later
-            # write to theirs does not reach it, as with an uncoalesced COO tensor, which
-            # `from_torch` coalesces into a new one. A torch COO tensor's coordinates get
+            # sums. Where no parent repeats a coordinate, the storage keeps the caller's
+            # arrays as they are (`_given`), sharing them as it shares ordered ones, and
+            # kernels that read a row in any order run on them; the first reader that
+            # needs the canonical form gets a sorted private copy, which later writes to
+            # the caller's arrays do not reach. Where a parent repeats one, the storage
+            # holds a sorted, repeat-summed private copy at once (_canonical_storage), as
+            # with an uncoalesced COO tensor, which `from_torch` coalesces into a new
+            # one. A torch COO tensor's coordinates get
             # the same copy (`_repair_coo`) when they are out of order or repeated although
             # torch flags them coalesced. A kernel's result is never repaired: the branch
             # below makes the same defect in one an error, because it means the compiler
@@ -1680,6 +1771,21 @@ class SparseStorage:
                 allow_unordered=True,
                 repair_coo=_repair_coo,
             ):
+                unordered = (
+                    None
+                    if _repair_coo
+                    else _unique_unordered_levels(layout, normalized)
+                )
+                if unordered is not None:
+                    # Kept as given; the canonical form is made when it is first read.
+                    object.__setattr__(self, "_layout", layout)
+                    object.__setattr__(
+                        self, "_given", (normalized, owned_value, unordered)
+                    )
+                    object.__setattr__(
+                        self, "_checked", _validation_stamp(normalized, owned_value)
+                    )
+                    return
                 normalized, owned_value = _canonical_storage(
                     layout, normalized, owned_value
                 )
@@ -1696,6 +1802,68 @@ class SparseStorage:
         # rather than "these arrays were walked and passed"; both mean the same thing to
         # every reader of it, and an explicit `.validate()` still forces the walk.
         object.__setattr__(self, "_checked", _validation_stamp(normalized, owned_value))
+
+    def __getattr__(self, name: str) -> Any:
+        # Reached only when ordinary lookup fails: `_mode_indices` or `_value` of a storage
+        # that holds a caller's levels in their own order (`_given`) and has not been read.
+        if name in ("_mode_indices", "_value"):
+            given = _given_of(self)
+            if given is not None:
+                self._make_canonical(given)
+                return self.__dict__[name]
+        raise AttributeError(
+            f"{type(self).__name__!r} object has no attribute {name!r}"
+        )
+
+    def _make_canonical(
+        self, given: Tuple[IndexModes, torch.Tensor, Tuple[int, ...]]
+    ) -> None:
+        """Replace the levels held as given by their canonical form, from now on.
+
+        Under a lock, so that two threads reading the canonical form of one storage at once
+        build it once and both read that one: the second finds `_given` gone and returns.
+        """
+        with _CANONICAL_LOCK:
+            if _given_of(self) is not given:
+                return
+            layout = self.__dict__["_layout"]
+            modes, value, _ = given
+            normalized, owned_value = _canonical_storage(layout, modes, value)
+            _validate_index_storage(layout, normalized, owned_value)
+            object.__setattr__(self, "_mode_indices", normalized)
+            object.__setattr__(self, "_value", owned_value)
+            object.__setattr__(
+                self, "_checked", _validation_stamp(normalized, owned_value)
+            )
+            del self.__dict__["_given"]
+
+    def _any_order(self) -> Tuple[IndexModes, torch.Tensor]:
+        """The index arrays and values for a reader that reads each parent's coordinates in
+        any order and needs each coordinate at most once per parent: as the caller gave them
+        when they are not ordered (``_given``), else the canonical ones."""
+        given = _given_of(self)
+        if given is not None:
+            return given[0], given[1]
+        return self._mode_indices, self._value
+
+    @property
+    def value_dtype(self) -> torch.dtype:
+        """The values' dtype, read without building the canonical form."""
+        given = _given_of(self)
+        return given[1].dtype if given is not None else self._value.dtype
+
+    @property
+    def value_device(self) -> torch.device:
+        """The values' device, read without building the canonical form."""
+        given = _given_of(self)
+        return given[1].device if given is not None else self._value.device
+
+    @property
+    def unordered_levels(self) -> Tuple[int, ...]:
+        """The compressed levels held as the caller gave them, unique and not ordered; empty
+        once the canonical form has been read, and for every other storage."""
+        given = _given_of(self)
+        return given[2] if given is not None else ()
 
     @property
     def layout(self) -> TensorLayout:
@@ -1747,6 +1915,22 @@ class SparseStorage:
         half of it this second walk). :func:`_validation_stamp` says whether the
         verdict could possibly have changed; where it could, the full check runs.
         """
+        given = _given_of(self)
+        if given is not None:
+            # The arrays as given, unread: the stamp is theirs. Changed since, they are
+            # checked again; if a level now repeats a coordinate, or anything else is wrong,
+            # the canonical form is made from them, which sums the repeats or reports.
+            current = _validation_stamp(given[0], given[1])
+            if getattr(self, "_checked", None) == current:
+                return
+            _validate_index_storage(
+                self._layout, given[0], given[1], allow_unordered=True
+            )
+            if _unique_unordered_levels(self._layout, given[0]) == given[2]:
+                object.__setattr__(self, "_checked", current)
+                return
+            self._make_canonical(given)
+            return
         current = _validation_stamp(self._mode_indices, self._value)
         if getattr(self, "_checked", None) == current:
             return
@@ -1761,6 +1945,9 @@ class SparseStorage:
         validate itself once on first use, which is the same thing that happens to
         storage assembled any other way.
         """
+        given = _given_of(self)
+        if given is not None:
+            self._make_canonical(given)
         state = dict(self.__dict__)
         state.pop("_checked", None)
         return state
@@ -1769,6 +1956,11 @@ class SparseStorage:
         # The constructor detaches both retaining graphs. Passing the owned
         # values directly avoids cloning them once here and a second time in
         # their canonicalizers.
+        given = _given_of(self)
+        if given is not None:
+            # Rows held as given are copied as given; the copy classifies them again,
+            # from the verdict the native check keeps for these arrays.
+            return SparseStorage(self._layout, given[1].clone(), mode_indices=given[0])
         return SparseStorage(
             self._layout,
             self._value.clone(),
@@ -1868,6 +2060,15 @@ def _owned_sparse_storage(storage: object) -> SparseStorage:
         raise TensorStorageError(
             "storage has malformed stored state", code="value_object_state_corrupt"
         ) from error
+    given = _given_of(storage)
+    if given is not None:
+        # Levels held as the caller gave them: rebuilt from those arrays, audited as a
+        # caller's arrays are, which classifies them again.
+        if type(state) is not dict or set(state) != {"_layout", "_given"}:
+            raise TensorStorageError(
+                "storage has malformed stored state", code="value_object_state_corrupt"
+            )
+        return SparseStorage(state["_layout"], given[1], mode_indices=given[0])
     expected = {"_layout", "_mode_indices", "_value"}
     if (
         type(state) is not dict
@@ -1883,6 +2084,19 @@ def _owned_sparse_storage(storage: object) -> SparseStorage:
         state["_layout"],
         state["_value"],
         mode_indices=state["_mode_indices"],
+    )
+
+
+_STATE_OF = SparseStorage.__dict__["__dict__"].__get__
+
+
+def _given_of(
+    storage: Any,
+) -> Optional[Tuple[IndexModes, torch.Tensor, Tuple[int, ...]]]:
+    """A storage's levels held as the caller gave them (``SparseStorage._given``), or None."""
+    return cast(
+        Optional[Tuple[IndexModes, torch.Tensor, Tuple[int, ...]]],
+        _STATE_OF(storage).get("_given"),
     )
 
 

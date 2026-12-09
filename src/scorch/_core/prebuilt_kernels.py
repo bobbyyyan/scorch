@@ -192,8 +192,8 @@ def resolve_prebuilt_matmul(
         str(a.format),
         str(b.format),
         of_key,
-        a._raw_values.dtype,
-        b._raw_values.dtype,
+        a.dtype,
+        b.dtype,
     )
     cached = _resolve_matmul_cache.get(cache_key, _RESOLVE_MISS)
     if cached is not _RESOLVE_MISS:
@@ -208,7 +208,7 @@ def _resolve_prebuilt_matmul_uncached(
     b: "STensor",
     output_format: Optional[Union[TensorFormat, str, List[str]]] = None,
 ) -> Optional[ResolvedPrebuiltKernel]:
-    if a._raw_values.dtype != b._raw_values.dtype:
+    if a.dtype != b.dtype:
         return None
 
     requested_format = (
@@ -228,7 +228,7 @@ def _resolve_prebuilt_matmul_uncached(
             parse_format(spec.output_format)
         ):
             continue
-        symbols = spec.symbol_by_dtype.get(a._raw_values.dtype)
+        symbols = spec.symbol_by_dtype.get(a.dtype)
         if symbols is None:
             continue
         fn, symbol_name = _resolve_symbol(symbols)
@@ -302,13 +302,23 @@ def resolve_prebuilt_fused(
     return None
 
 
+# The prebuilt kernels that read each CSR row's entries in any order (they sum a row's entries
+# wherever they sit) and take a row that holds each column once: the drop-in SpMM, whose
+# binding checks exactly that (csrc/native_abi.h, CsrDenseMatmulInt64ElementsAnyOrder).
+ANY_ORDER_KERNELS = frozenset({"spmm_csr_float_v2", "spmm_csr_double_v2"})
+
+
 def execute_prebuilt_binary_kernel(
     kernel_fn: KernelFn,
     a: "STensor",
     b: "STensor",
     nthreads: Optional[int] = None,
     atparallel: bool = False,
+    any_order: bool = False,
 ) -> Tuple[Any, Tuple[int, ...]]:
+    """``kernel_fn``'s product of ``a`` and ``b``. ``any_order`` for a kernel in
+    ``ANY_ORDER_KERNELS``: ``a``'s rows are then passed as the caller gave them when they are
+    not ordered (``SparseStorage._any_order``), with no sorted copy."""
     if b.dim() == 2:
         result_shape: Tuple[int, ...] = (a.shape[0], b.shape[1])
     elif b.dim() == 1:
@@ -322,6 +332,11 @@ def execute_prebuilt_binary_kernel(
     args = [result_shape]
     for tensor in (a, b):
         args.append(tensor.shape)  # type: ignore[arg-type]
+        if any_order and tensor is a and a.storage.unordered_levels:
+            modes, value = a.storage._any_order()
+            args.append([list(arrays) for arrays in modes])  # type: ignore[arg-type]
+            args.append(value)  # type: ignore[arg-type]
+            continue
         args.append(tensor._native_mode_indices())  # type: ignore[arg-type]
         args.append(tensor._raw_values)  # type: ignore[arg-type]
 

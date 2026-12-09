@@ -99,7 +99,8 @@ def test_native_spmm_rejects_duplicate_csr_coordinates():
         ],
     ]
 
-    with pytest.raises(RuntimeError, match="strictly increasing"):
+    # The v2 SpMM reads a row's entries in any order but must not see a column twice.
+    with pytest.raises(RuntimeError, match="must be distinct within each CSR row"):
         scorch_ops.spmm_csr_float_v2(*args)
 
 

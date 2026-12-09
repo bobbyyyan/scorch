@@ -266,11 +266,16 @@ inline bool abi_screen_spans(const int32_t* pos, int64_t count, int64_t nnz) {
 // rather than once to check and once to convert (abi_narrow_csr_first_sight). The copies
 // are exact when the screen is clean -- every position then lies in [0, nnz] and every
 // coordinate in [0, limit), and callers check both bounds fit N -- and meaningless when not.
+//
+// `order_only`, when given, is set to whether the only violation found was order: spans and
+// bounds clean, some span not strictly increasing. Only the strict scan sets it true; the copies
+// are then exact, since every position and coordinate was in range.
 template <typename T, typename N = T>
 inline bool abi_screen_compressed_typed(
     const T* pos, const T* crd, int64_t parent_count, int64_t nnz, int64_t limit,
     bool require_sorted, int64_t grain = SCORCH_ABI_VALIDATE_GRAIN,
-    N* pos_out = nullptr, N* crd_out = nullptr) {
+    N* pos_out = nullptr, N* crd_out = nullptr, bool* order_only = nullptr) {
+  if (order_only != nullptr) *order_only = false;
   constexpr bool kCopy = !std::is_same<T, N>::value;
   int bad = 0;
   const T nnz32 = (T)nnz;  // callers check nnz fits the index width first
@@ -369,11 +374,200 @@ inline bool abi_screen_compressed_typed(
           r = r_end;
           unordered += (nonincr != 0);
         }
-        return partial + (int64_t)(out_of_range != 0) + (int64_t)unordered;
+        // Out-of-range chunks above bit 40, unordered blocks below it: a block count stays
+        // under 2^40 (nnz / kBlock), so the two never mix.
+        return partial + ((int64_t)(out_of_range != 0) << 40) + (int64_t)unordered;
       },
       [](int64_t a, int64_t b) { return a + b; });
   bad |= (unclean != 0);
+  if (order_only != nullptr) {
+    const bool bounds_clean = (unclean >> 40) == 0 && (c0 >= 0) && (c0 < lim);
+    *order_only = bad && bounds_clean && (unclean & (((int64_t)1 << 40) - 1)) != 0;
+  }
   return bad != 0;
+}
+
+// Whether some span holds one coordinate twice: the uniqueness of a compressed level whose spans
+// need not be ordered (Chou, Kjolstad and Amarasinghe 2018, Section 3.3: a level is unique when
+// no coordinate repeats within a parent, ordered when coordinates ascend). Precondition: the spans
+// partition [0, nnz] and every coordinate lies in [0, limit) -- a clean order-free screen.
+//
+// Each worker marks a span's coordinates in a bitset over [0, limit) and clears what it marked
+// before the next span, so the check is one pass over the coordinates, O(nnz), with no sort. A
+// limit past kMaxBits would make that bitset larger than a worker should hold; there each span
+// with more than one entry is copied and sorted, O(nnz log span).
+template <typename T>
+inline bool abi_spans_repeat_typed(const T* pos, const T* crd, int64_t parent_count,
+                                   int64_t nnz, int64_t limit,
+                                   int64_t grain = SCORCH_ABI_VALIDATE_GRAIN) {
+  if (parent_count <= 0 || nnz < 2) return false;
+  constexpr int64_t kMaxBits = (int64_t)1 << 23;  // 1 MiB of bits per worker
+  const bool use_bits = limit <= kMaxBits;
+  const int64_t words = use_bits ? (limit + 63) / 64 : 0;
+  // `grain` is in nonzeros, the range here in parents.
+  const int64_t mean = std::max<int64_t>(1, nnz / parent_count);
+  const int64_t parent_grain = std::max<int64_t>(1, grain / mean);
+  return abi_reduce(
+             (int64_t)0, parent_count, parent_grain, 0,
+             [&](int64_t begin, int64_t end, int partial) {
+               std::vector<uint64_t> bits;
+               std::vector<T> scratch;
+               if (use_bits) bits.assign((size_t)words, 0);
+               for (int64_t parent = begin; parent < end && !partial; ++parent) {
+                 const T start = pos[parent], stop = pos[parent + 1];
+                 if (stop - start < 2) continue;
+                 if (use_bits) {
+                   uint64_t seen = 0;
+                   for (T p = start; p < stop; ++p) {
+                     const uint64_t c = (uint64_t)crd[p];
+                     uint64_t& word = bits[c >> 6];
+                     const uint64_t mask = (uint64_t)1 << (c & 63);
+                     seen |= word & mask;
+                     word |= mask;
+                   }
+                   for (T p = start; p < stop; ++p) bits[(uint64_t)crd[p] >> 6] = 0;
+                   partial |= (seen != 0);
+                 } else {
+                   scratch.assign(crd + start, crd + stop);
+                   std::sort(scratch.begin(), scratch.end());
+                   partial |= std::adjacent_find(scratch.begin(), scratch.end()) != scratch.end();
+                 }
+               }
+               return partial;
+             },
+             [](int a, int b) { return a | b; }) != 0;
+}
+
+// Sorts each span of a compressed level by coordinate: `out_crd` gets the coordinates in ascending
+// order within each span and `perm[q]` the position in `crd` of the entry that lands at q, so a
+// caller gathers any values array with it. The result is the level's canonical form (ordered and
+// unique, Chou, Kjolstad and Amarasinghe 2018, Section 3.3) when no span repeats a coordinate;
+// returns AbiSortRepeat when one does (the canonical form then sums the repeats, which this does
+// not), and AbiSortMalformed, writing nothing a caller may use, when the spans do not partition
+// [0, nnz] or a coordinate lies outside [0, limit).
+//
+// Each span is sorted on its own, O(nnz log span) with spans run in parallel: a TopK sparse
+// autoencoder's latents (32 entries a row) sort in about a tenth of the time a sort of every
+// entry by (row, column) takes. A span is sorted as 64-bit keys, the coordinate above the
+// entry's offset in its span, when both fit in 32 bits; otherwise by comparing coordinates.
+enum AbiSortStatus : int { AbiSortDone = 0, AbiSortRepeat = 1, AbiSortMalformed = 2 };
+
+template <typename T>
+inline int abi_sort_spans_typed(const T* pos, const T* crd, int64_t parent_count, int64_t nnz,
+                                int64_t limit, T* out_crd, int64_t* perm,
+                                int64_t grain = SCORCH_ABI_VALIDATE_GRAIN) {
+  if (parent_count < 0 || nnz < 0) return AbiSortMalformed;
+  if (pos[0] != 0 || (int64_t)pos[parent_count] != nnz) return AbiSortMalformed;
+  for (int64_t parent = 0; parent < parent_count; ++parent) {
+    if (pos[parent + 1] < pos[parent]) return AbiSortMalformed;
+  }
+  if (nnz == 0) return AbiSortDone;
+  constexpr int64_t kWord = (int64_t)1 << 32;
+  const bool packed = limit <= kWord && nnz < kWord;
+  const int64_t mean = std::max<int64_t>(1, nnz / std::max<int64_t>(1, parent_count));
+  const int64_t parent_grain = std::max<int64_t>(1, grain / mean);
+  return abi_reduce(
+      (int64_t)0, parent_count, parent_grain, (int)AbiSortDone,
+      [&](int64_t begin, int64_t end, int status) {
+        std::vector<uint64_t> keys;
+        std::vector<int64_t> order;
+        for (int64_t parent = begin; parent < end && status != AbiSortMalformed; ++parent) {
+          const int64_t start = (int64_t)pos[parent], stop = (int64_t)pos[parent + 1];
+          const int64_t length = stop - start;
+          bool ascending = true;
+          for (int64_t p = start; p < stop; ++p) {
+            const int64_t c = (int64_t)crd[p];
+            if (c < 0 || c >= limit) return (int)AbiSortMalformed;
+            if (p > start && c <= (int64_t)crd[p - 1]) ascending = false;
+          }
+          if (ascending) {
+            for (int64_t p = start; p < stop; ++p) {
+              out_crd[p] = crd[p];
+              perm[p] = p;
+            }
+            continue;
+          }
+          if (packed) {
+            keys.resize((size_t)length);
+            for (int64_t i = 0; i < length; ++i) {
+              keys[(size_t)i] = ((uint64_t)crd[start + i] << 32) | (uint64_t)i;
+            }
+            std::sort(keys.begin(), keys.end());
+            for (int64_t i = 0; i < length; ++i) {
+              out_crd[start + i] = (T)(keys[(size_t)i] >> 32);
+              perm[start + i] = start + (int64_t)(keys[(size_t)i] & 0xffffffffu);
+            }
+          } else {
+            order.resize((size_t)length);
+            for (int64_t i = 0; i < length; ++i) order[(size_t)i] = start + i;
+            std::sort(order.begin(), order.end(), [&](int64_t x, int64_t y) {
+              return crd[x] < crd[y] || (crd[x] == crd[y] && x < y);
+            });
+            for (int64_t i = 0; i < length; ++i) {
+              perm[start + i] = order[(size_t)i];
+              out_crd[start + i] = crd[order[(size_t)i]];
+            }
+          }
+          for (int64_t p = start + 1; p < stop; ++p) {
+            if (out_crd[p] == out_crd[p - 1]) status = AbiSortRepeat;
+          }
+        }
+        return status;
+      },
+      [](int a, int b) { return std::max(a, b); });
+}
+
+// What a compressed level's spans are, from the strongest property down (Chou et al. 2018):
+// strictly increasing (ordered and unique), unique in some other order, or with a coordinate
+// repeated in a span. kMalformed: spans or bounds fail, which the checked path reports.
+enum class AbiSpanClass : int { kStrict = 0, kUnique = 1, kRepeats = 2, kMalformed = 3 };
+
+// What a compressed level's verdict records about its spans, the last of its params
+// (AbiCheckCompressed). 0 and 1 are the values `require_sorted` false and true have always
+// stored, so a bool passed where one of these is expected keeps its meaning. 2 and 3 are
+// recorded only by a classification (abi_classify_compressed_typed), so that a level whose class
+// is known is not scanned again: 2 says the spans are unique and not all ordered, 3 that some span
+// repeats a coordinate (spans and bounds clean). A verdict answers every weaker question
+// (abi_span_order_answers): 1 answers 2 and 0; 2 and 3 answer 0.
+enum AbiSpanOrder : int64_t {
+  AbiSpanAnyOrder = 0,  // spans and bounds: for a kernel that sums a row's entries wherever
+                        // they sit and however often a coordinate repeats
+  AbiSpanStrict = 1,    // strictly increasing within each span
+  AbiSpanUnique = 2,    // no coordinate twice within a span, in any order
+  AbiSpanRepeats = 3,   // classified: some span holds a coordinate twice
+};
+
+inline bool abi_span_order_answers(int64_t have, int64_t want) {
+  if (have == want || have == AbiSpanStrict) return true;
+  return want == AbiSpanAnyOrder && (have == AbiSpanUnique || have == AbiSpanRepeats);
+}
+
+inline int64_t abi_span_order_of(AbiSpanClass c) {
+  switch (c) {
+    case AbiSpanClass::kStrict: return AbiSpanStrict;
+    case AbiSpanClass::kUnique: return AbiSpanUnique;
+    case AbiSpanClass::kRepeats: return AbiSpanRepeats;
+    default: return -1;
+  }
+}
+
+// Classify a level's spans in at most two passes: the strict scan, which is all a sorted level
+// pays for, then, only if order was its one violation, the uniqueness check. Any other violation
+// is in the spans or the bounds, which no order of the coordinates would make valid.
+template <typename T>
+inline AbiSpanClass abi_classify_compressed_typed(const T* pos, const T* crd,
+                                                  int64_t parent_count, int64_t nnz,
+                                                  int64_t limit,
+                                                  int64_t grain = SCORCH_ABI_VALIDATE_GRAIN) {
+  bool order_only = false;
+  if (!abi_screen_compressed_typed<T, T>(pos, crd, parent_count, nnz, limit, true, grain,
+                                         static_cast<T*>(nullptr), static_cast<T*>(nullptr),
+                                         &order_only))
+    return AbiSpanClass::kStrict;
+  if (!order_only) return AbiSpanClass::kMalformed;
+  return abi_spans_repeat_typed<T>(pos, crd, parent_count, nnz, limit, grain)
+             ? AbiSpanClass::kRepeats
+             : AbiSpanClass::kUnique;
 }
 
 inline bool abi_screen_compressed(const int32_t* pos, const int32_t* crd,
@@ -1281,6 +1475,10 @@ enum class BinaryContract {
   // SpMM and its tiled forms), so their element counts are not held to int32; every extent still
   // is, since the kernels take each one as an int. See the note at checked_dense_view.
   CsrDenseMatmulInt64Elements,
+  // CsrDenseMatmulInt64Elements into a kernel that reads each row's entries in any order (the v2
+  // SpMM and its row panels: they sum a row's entries wherever they sit). A row must still hold
+  // each coordinate once (checked_csr_view, AbiSpanUnique).
+  CsrDenseMatmulInt64ElementsAnyOrder,
 };
 
 // A result's levels as its entry check sees them. DenseBoundedInKernel is a dense level below a
@@ -1614,10 +1812,18 @@ inline DenseInputView checked_dense_view(
 // only copied. Anything else -- either array already narrowed, a precondition of those checks
 // unmet, a pass that is not clean -- leaves the memos as they were, and the checks run as they
 // always have and report what they always have.
+//
+// `span_order` is the question asked (AbiSpanOrder; a bool is 0 or 1). AbiSpanUnique asks for the
+// level's class (abi_classify_compressed_typed): the strict pass that makes the copies, then, if
+// order was its only violation, the uniqueness check on the int32 copies, which the strict pass
+// left exact. The verdict recorded is then the class found -- 1, 2 or 3 -- so that a level whose
+// rows are out of order, or repeat a coordinate, is not scanned again on its next call.
 inline void abi_narrow_csr_first_sight(const torch::Tensor& positions,
                                        const torch::Tensor& coordinates,
                                        const torch::Tensor& values, int64_t rows,
-                                       int64_t cols, bool require_sorted) {
+                                       int64_t cols, int64_t span_order) {
+  const bool classify = span_order == AbiSpanUnique;
+  const bool require_sorted = classify || span_order == AbiSpanStrict;
   if (!abi_memo_enabled()) return;
   const auto plain = [](const torch::Tensor& t) {
     return t.defined() && t.device().is_cpu() && t.layout() == torch::kStrided &&
@@ -1638,23 +1844,46 @@ inline void abi_narrow_csr_first_sight(const torch::Tensor& positions,
   torch::Tensor narrowed;
   if (abi_narrow_lookup(pos_id, narrowed) || abi_narrow_lookup(crd_id, narrowed)) return;
 
-  const std::vector<int64_t> params = {AbiCheckCompressed, rows, cols, nnz,
-                                       require_sorted ? 1 : 0};
+  std::vector<int64_t> params = {AbiCheckCompressed, rows, cols, nnz,
+                                 classify ? (int64_t)AbiSpanStrict : (require_sorted ? 1 : 0)};
   AbiStructEntry source;
   source.add(coordinates);
   source.add(positions);
   source.params = params;
   torch::Tensor pos32 = torch::empty({rows + 1}, positions.options().dtype(torch::kInt32));
   torch::Tensor crd32 = torch::empty({nnz}, coordinates.options().dtype(torch::kInt32));
-  if (abi_struct_hit(source)) {
+  // A class already recorded for the source answers a classification as well as the strict
+  // question does.
+  bool known = abi_struct_hit(source);
+  if (!known && classify) {
+    for (int64_t have : {(int64_t)AbiSpanUnique, (int64_t)AbiSpanRepeats}) {
+      source.params.back() = have;
+      if (abi_struct_hit(source)) {
+        params.back() = have;
+        known = true;
+        break;
+      }
+    }
+    source.params = params;
+  }
+  if (known) {
     pos32.copy_(positions);
     crd32.copy_(coordinates);
   } else {
     // At the grain of ATen's own copy, which this pass replaces: it writes every element.
+    bool order_only = false;
     if (abi_screen_compressed_typed<int64_t, int32_t>(
             pos, crd, rows, nnz, cols, require_sorted, at::internal::GRAIN_SIZE,
-            pos32.data_ptr<int32_t>(), crd32.data_ptr<int32_t>()))
-      return;
+            pos32.data_ptr<int32_t>(), crd32.data_ptr<int32_t>(),
+            classify ? &order_only : nullptr)) {
+      if (!order_only) return;
+      // Spans and bounds clean, so the copies are exact: the uniqueness check reads them.
+      params.back() = abi_spans_repeat_typed<int32_t>(pos32.data_ptr<int32_t>(),
+                                                      crd32.data_ptr<int32_t>(), rows, nnz, cols)
+                          ? AbiSpanRepeats
+                          : AbiSpanUnique;
+      source.params = params;
+    }
     abi_struct_store(std::move(source));
   }
   AbiStructEntry copies;
@@ -1709,8 +1938,11 @@ inline bool abi_csr_screen(const torch::Tensor& positions, const torch::Tensor& 
     entry.params = params;
     if (abi_struct_hit(entry)) return true;
     if (require_sorted) return false;
-    entry.params.back() = 1;
-    return abi_struct_hit(entry);
+    for (int64_t have : {(int64_t)AbiSpanStrict, (int64_t)AbiSpanUnique, (int64_t)AbiSpanRepeats}) {
+      entry.params.back() = have;
+      if (abi_struct_hit(entry)) return true;
+    }
+    return false;
   };
   if (index_dtype == torch::kInt64) {
     abi_narrow_csr_first_sight(positions, coordinates, values, rows, cols, require_sorted);
@@ -1734,12 +1966,95 @@ inline bool abi_csr_screen(const torch::Tensor& positions, const torch::Tensor& 
   });
 }
 
+// The class of a CSR operand's rows (AbiSpanClass), for a caller that serves rows in any order with
+// one kernel and needs strictly increasing rows for another: the C entry point's drop-in SpMM,
+// whose row kernel (v2) sums a row's entries wherever they sit and whose column-panel kernels
+// (tilej, tileijk) find each panel's slice of a row by binary search. kMalformed also covers every
+// case abi_csr_screen declines (a layout or width it does not take), so that the caller hands the
+// call to the checked path, which reports. Never raises.
+//
+// A sorted operand seen before costs what abi_csr_screen costs it, one lookup of the strict
+// verdict. Any other class is looked up next, and a level classified before is not scanned again.
+inline AbiSpanClass abi_csr_screen_class(const torch::Tensor& positions,
+                                         const torch::Tensor& coordinates,
+                                         const torch::Tensor& values, int64_t rows, int64_t cols,
+                                         int64_t grain) {
+  const auto plain = [](const torch::Tensor& t) {
+    return t.defined() && t.device().is_cpu() && t.layout() == torch::kStrided &&
+           t.dim() == 1 && t.is_contiguous() && !t.is_neg() && !t.is_conj();
+  };
+  if (!plain(positions) || !plain(coordinates) || !plain(values)) return AbiSpanClass::kMalformed;
+  const auto index_dtype = positions.scalar_type();
+  if (coordinates.scalar_type() != index_dtype ||
+      (index_dtype != torch::kInt32 && index_dtype != torch::kInt64))
+    return AbiSpanClass::kMalformed;
+  constexpr int64_t kMax = std::numeric_limits<int32_t>::max();
+  const int64_t nnz = values.numel();
+  if (rows < 0 || cols < 0 || rows > kMax || cols > kMax || nnz > kMax)
+    return AbiSpanClass::kMalformed;
+  if (positions.numel() != rows + 1 || coordinates.numel() != nnz) return AbiSpanClass::kMalformed;
+  // The class recorded for this pair, strongest first, or kMalformed for none.
+  const auto recorded = [&](const torch::Tensor& crd, const torch::Tensor& pos) {
+    AbiStructEntry entry;
+    entry.add(crd);
+    entry.add(pos);
+    entry.params = {AbiCheckCompressed, rows, cols, nnz, AbiSpanStrict};
+    if (abi_struct_hit(entry)) return AbiSpanClass::kStrict;
+    entry.params.back() = AbiSpanUnique;
+    if (abi_struct_hit(entry)) return AbiSpanClass::kUnique;
+    entry.params.back() = AbiSpanRepeats;
+    if (abi_struct_hit(entry)) return AbiSpanClass::kRepeats;
+    return AbiSpanClass::kMalformed;
+  };
+  if (index_dtype == torch::kInt64) {
+    abi_narrow_csr_first_sight(positions, coordinates, values, rows, cols, AbiSpanUnique);
+    torch::Tensor pos32, crd32;
+    if (!abi_narrow_lookup(abi_identify(positions), pos32) ||
+        !abi_narrow_lookup(abi_identify(coordinates), crd32))
+      return AbiSpanClass::kMalformed;
+    const AbiSpanClass known = recorded(crd32, pos32);
+    if (known != AbiSpanClass::kMalformed) return known;
+    // Copies another route made under a weaker question (an order-free one records 0): classify
+    // them now, as the int32 route below does.
+    const int32_t* pos = pos32.data_ptr<int32_t>();
+    const int32_t* crd = crd32.data_ptr<int32_t>();
+    const AbiSpanClass found =
+        abi_classify_compressed_typed<int32_t>(pos, crd, rows, nnz, cols, grain);
+    if (found == AbiSpanClass::kMalformed) return found;
+    AbiStructEntry entry;
+    entry.add(crd32);
+    entry.add(pos32);
+    entry.params = {AbiCheckCompressed, rows, cols, nnz, abi_span_order_of(found)};
+    abi_struct_store(std::move(entry));
+    return found;
+  }
+  const int32_t* pos = positions.data_ptr<int32_t>();
+  const int32_t* crd = coordinates.data_ptr<int32_t>();
+  if (pos[0] != 0 || pos[rows] != nnz) return AbiSpanClass::kMalformed;
+  const AbiSpanClass known = recorded(coordinates, positions);
+  if (known != AbiSpanClass::kMalformed) return known;
+  const AbiSpanClass found =
+      abi_classify_compressed_typed<int32_t>(pos, crd, rows, nnz, cols, grain);
+  if (found == AbiSpanClass::kMalformed) return found;
+  AbiStructEntry entry;
+  entry.add(coordinates);
+  entry.add(positions);
+  entry.params = {AbiCheckCompressed, rows, cols, nnz, abi_span_order_of(found)};
+  abi_struct_store(std::move(entry));
+  return found;
+}
+
 template <typename Dim>
 inline CsrInputView checked_csr_view(
     const std::vector<Dim>& shape,
     std::vector<std::vector<torch::Tensor>>& mode_indices,
     const torch::Tensor& values, torch::ScalarType expected_dtype,
-    const char* op, const char* argument, bool require_sorted = true) {
+    const char* op, const char* argument, int64_t span_order = AbiSpanStrict) {
+  // `span_order` is what the kernel needs of each row (AbiSpanOrder; true and false keep their
+  // meaning, strictly increasing and spans and bounds only). AbiSpanUnique is for a kernel that
+  // reads a row's entries in any order but must not see a coordinate twice.
+  const bool require_sorted = span_order == AbiSpanStrict;
+  const bool require_unique = span_order == AbiSpanUnique;
   const auto logical_shape = checked_shape(shape, 2, op, argument);
   TORCH_CHECK(mode_indices.size() == 2, argument_name(op, argument),
               " CSR mode_indices must contain exactly 2 levels, got ",
@@ -1752,7 +2067,7 @@ inline CsrInputView checked_csr_view(
   const auto raw_positions = mode_indices[1][0];
   const auto raw_coordinates = mode_indices[1][1];
   abi_narrow_csr_first_sight(raw_positions, raw_coordinates, values, logical_shape[0],
-                             logical_shape[1], require_sorted);
+                             logical_shape[1], span_order);
   mode_indices[1][0] = checked_index_tensor(
       raw_positions, op, std::string(argument) + " positions");
   mode_indices[1][1] = checked_index_tensor(
@@ -1789,16 +2104,30 @@ inline CsrInputView checked_csr_view(
   AbiStructEntry memo_want;
   memo_want.add(coordinates);
   memo_want.add(positions);
-  memo_want.params = {AbiCheckCompressed, rows, cols, nnz, 1};
-  // A strictly increasing verdict answers an order-free question too (abi_csr_screen).
+  memo_want.params = {AbiCheckCompressed, rows, cols, nnz, AbiSpanStrict};
+  // A strictly increasing verdict answers every question (abi_csr_screen); a weaker one answers
+  // the questions abi_span_order_answers lists.
   bool memo_valid = abi_struct_hit(memo_want);
   if (!require_sorted && !memo_valid) {
-    memo_want.params.back() = 0;
-    memo_valid = abi_struct_hit(memo_want);
+    for (int64_t have : {(int64_t)AbiSpanAnyOrder, (int64_t)AbiSpanUnique,
+                         (int64_t)AbiSpanRepeats}) {
+      if (!abi_span_order_answers(have, span_order)) continue;
+      memo_want.params.back() = have;
+      if ((memo_valid = abi_struct_hit(memo_want))) break;
+    }
   }
 
-  const bool bad = !memo_valid && abi_screen_compressed(pos, crd, rows, nnz, cols,
-                                                        require_sorted);
+  // The verdict a clean scan records: the question asked, or for a uniqueness question the class
+  // found, so that a strictly increasing operand is recorded as one.
+  int64_t record = span_order;
+  bool bad = false;
+  if (!memo_valid && require_unique) {
+    const AbiSpanClass found = abi_classify_compressed_typed<int32_t>(pos, crd, rows, nnz, cols);
+    bad = found != AbiSpanClass::kStrict && found != AbiSpanClass::kUnique;
+    if (found == AbiSpanClass::kStrict) record = AbiSpanStrict;
+  } else if (!memo_valid) {
+    bad = abi_screen_compressed(pos, crd, rows, nnz, cols, require_sorted);
+  }
   if (bad) {
     int32_t previous = 0;
     for (int64_t row = 0; row < rows; ++row) {
@@ -1820,13 +2149,27 @@ inline CsrInputView checked_csr_view(
       }
       previous = end;
     }
+    if (require_unique) {
+      std::vector<int32_t> row_copy;
+      for (int64_t row = 0; row < rows; ++row) {
+        row_copy.assign(crd + pos[row], crd + pos[row + 1]);
+        std::sort(row_copy.begin(), row_copy.end());
+        const auto twice = std::adjacent_find(row_copy.begin(), row_copy.end());
+        TORCH_CHECK(twice == row_copy.end(), argument_name(op, argument),
+                    " coordinates must be distinct within each CSR row; row ", row,
+                    " holds coordinate ", twice == row_copy.end() ? 0 : *twice, " twice");
+      }
+    }
   }
   TORCH_CHECK(pos[rows] == nnz, argument_name(op, argument),
               " terminal position must equal nnz (", nnz, "), got ", pos[rows]);
   // Record only after every check has passed, so a rejected input is never cached as
   // valid — including the case where the screen flagged nothing but the terminal
   // position check above threw.
-  if (!memo_valid) abi_struct_store(std::move(memo_want));
+  if (!memo_valid) {
+    memo_want.params.back() = record;
+    abi_struct_store(std::move(memo_want));
+  }
   return CsrInputView(logical_shape, positions, coordinates, values);
 }
 
@@ -2178,10 +2521,14 @@ inline void validate_binary_inputs(
     return;
   }
 
-  if (contract == BinaryContract::CsrDenseMatmulInt64Elements) {
+  if (contract == BinaryContract::CsrDenseMatmulInt64Elements ||
+      contract == BinaryContract::CsrDenseMatmulInt64ElementsAnyOrder) {
     checked_product(checked_shape(result_shape, 2, op, "result_shape"), op, "result_shape",
                     /*require_legacy_int_capacity=*/false);
-    const auto a = checked_csr_view(a_shape, a_mode_indices, a_values, dtype, op, "A");
+    const auto a = checked_csr_view(
+        a_shape, a_mode_indices, a_values, dtype, op, "A",
+        contract == BinaryContract::CsrDenseMatmulInt64ElementsAnyOrder ? AbiSpanUnique
+                                                                         : AbiSpanStrict);
     const auto b = checked_dense_view(b_shape, b_mode_indices, b_values, dtype, 2,
                                       op, "B", /*int32_elements=*/false);
     if (C10_UNLIKELY_OR_CONST(!(a.shape[1] == b.shape[0]))) {

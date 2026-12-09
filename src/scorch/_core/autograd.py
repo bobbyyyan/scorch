@@ -62,7 +62,7 @@ from __future__ import annotations
 import functools
 import threading
 import weakref
-from typing import Any, Callable, Dict, Optional, Tuple, Type, cast
+from typing import Any, Callable, Dict, Optional, Tuple, Type, Union, cast
 
 import torch
 import torch.autograd.forward_ad as _fwad
@@ -117,6 +117,9 @@ _DTYPES = (
 _MATMUL: Optional[Callable[..., Any]] = None
 _NTHREADS: Optional[Callable[[], int]] = None
 _ATPARALLEL = False
+# scorch_ops.abi_classify_compressed_level's answer for a level whose spans hold each coordinate
+# once, not all in ascending order (csrc/native_abi.h, AbiSpanClass::kUnique).
+_SPANS_UNIQUE = 1
 _TRANSPOSE: Optional[Callable[[torch.Tensor], torch.Tensor]] = None
 
 
@@ -330,6 +333,13 @@ class _Structure:
         positions = positions.detach().contiguous()
         coordinates = coordinates.detach().contiguous()
         given = (positions, coordinates)
+        # Whether each row's columns ascend (the ordered property of the compressed level,
+        # Chou, Kjolstad and Amarasinghe 2018). Rows that hold each column once in some other
+        # order -- torch.topk's indices, torch's own CSR x CSR result -- are kept as they are:
+        # every product here reads a row's entries in any order (the drop-in SpMM's row kernel
+        # through the C entry point, the SDDMM, and the transpose, a counting sort whose rows
+        # come out ordered). Only rows that repeat a column are put in canonical form.
+        self.ordered = True
         # One screen for a well-formed structure: in range, and each row's columns strictly
         # increasing. Only when it finds something is the range checked on its own, so a row
         # whose columns are out of order or repeated -- which torch accepts and sums -- is
@@ -345,7 +355,13 @@ class _Structure:
                     f"{rows} x {cols} CSR structure",
                     code="csr_structure_invalid",
                 )
-            if _first_unsorted_parent(positions, coordinates) is not None:
+            if (
+                destination is None
+                and _native.abi_classify_compressed_level(positions, coordinates, cols)
+                == _SPANS_UNIQUE
+            ):
+                self.ordered = False
+            elif _first_unsorted_parent(positions, coordinates) is not None:
                 # Kept in canonical form, as an STensor over these arrays would be
                 # (storage._canonical_index), with the map that sums the operand's values
                 # into it and carries gradients back to the operand's own entries.
@@ -378,7 +394,9 @@ class _Structure:
         self.source = tuple(_stamp(t) for t in self.sources)
         self._transpose: Optional[Tuple[_Structure, torch.Tensor]] = None
         # dtype -> (STensor over these arrays, its values buffer)
-        self._carriers: Dict[torch.dtype, Tuple[STensor, torch.Tensor]] = {}
+        self._carriers: Dict[
+            torch.dtype, Tuple[Union[STensor, torch.Tensor], torch.Tensor]
+        ] = {}
         self._lock = threading.Lock()
 
     def describes(self, *arrays: torch.Tensor) -> bool:
@@ -452,14 +470,19 @@ class _Structure:
                 # an inference tensor cannot be refilled outside it.
                 with torch.inference_mode(False):
                     buffer = torch.empty(self.nnz, dtype=values.dtype)
-                    carrier = STensor.from_csr(
-                        torch.sparse_csr_tensor(
-                            self.positions,
-                            self.coordinates,
-                            buffer,
-                            size=(self.rows, self.cols),
-                        )
+                    over = torch.sparse_csr_tensor(
+                        self.positions,
+                        self.coordinates,
+                        buffer,
+                        size=(self.rows, self.cols),
+                        check_invariants=False,
                     )
+                    # Rows out of order are carried by the torch tensor itself: an STensor
+                    # over them holds them as given only until a reader needs them sorted
+                    # (storage.py, SparseStorage._given), and from then on a sorted private
+                    # copy of the values, which refilling `buffer` would not reach. The C
+                    # entry point reads the rows as they are (planned_matmul_torch_ordinary).
+                    carrier = STensor.from_csr(over) if self.ordered else over
                 held = self._carriers[values.dtype] = (carrier, buffer)
             carrier, buffer = held
             if perm is None:
@@ -1432,11 +1455,11 @@ def is_sparse(x: Any) -> bool:
 
 
 def _dtype_of(x: Any) -> torch.dtype:
-    return x._raw_values.dtype if type(x) is STensor else x.dtype
+    return cast(torch.dtype, x.dtype)
 
 
 def _device_of(x: Any) -> torch.device:
-    return x._raw_values.device if type(x) is STensor else x.device
+    return cast(torch.device, x.device)
 
 
 # --------------------------------------------------------------------------- #
