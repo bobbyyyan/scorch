@@ -55,12 +55,18 @@ def test_latents_csr_equals_dense():
     sae = model_mod.TopKSAE.from_openai_state_dict(_openai_state())
     with torch.no_grad():
         z, _ = sae.encode(torch.randn(30, 48))
-    csr = z.to_csr()
-    assert csr.layout == torch.sparse_csr
-    assert torch.equal(csr.crow_indices(), torch.arange(0, 30 * 8 + 1, 8))
-    cols = csr.col_indices().view(30, 8)
-    assert bool((cols.diff(dim=1) > 0).all())
-    torch.testing.assert_close(csr.to_dense(), z.to_dense())
+    for sorted_columns in (False, True):
+        csr = z.to_csr(sorted_columns=sorted_columns)
+        assert csr.layout == torch.sparse_csr
+        assert torch.equal(csr.crow_indices(), torch.arange(0, 30 * 8 + 1, 8))
+        cols = csr.col_indices().view(30, 8)
+        assert torch.equal(cols.sort(dim=1).values, z.indices.sort(dim=1).values)
+        assert bool((cols.sort(dim=1).values.diff(dim=1) > 0).all())  # distinct
+        if sorted_columns:
+            assert bool((cols.diff(dim=1) > 0).all())
+        else:
+            assert torch.equal(cols, z.indices)  # topk's order, as given
+        torch.testing.assert_close(csr.to_dense(), z.to_dense())
 
 
 def test_refuses_other_activations():

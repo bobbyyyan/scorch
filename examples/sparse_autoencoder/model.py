@@ -41,16 +41,24 @@ class Latents:
     indices: torch.Tensor
     n_latents: int
 
-    def to_csr(self) -> torch.Tensor:
-        """The latents as a ``(tokens, n_latents)`` CSR tensor (``k`` entries a row,
-        columns in increasing order)."""
+    def to_csr(self, sorted_columns: bool = False) -> torch.Tensor:
+        """The latents as a ``(tokens, n_latents)`` CSR tensor, ``k`` entries a row.
+
+        Each row's columns are the token's indices in ``torch.topk``'s order, distinct and
+        not ascending. Scorch reads such rows as they are; PyTorch's own sparse kernels
+        require each row's columns sorted, which ``sorted_columns=True`` gives, at the cost
+        of a sort of every row."""
         tokens, k = self.values.shape
-        order = torch.argsort(self.indices, dim=1)
         crow = torch.arange(0, tokens * k + 1, k, dtype=torch.int64)
+        indices, values = self.indices, self.values
+        if sorted_columns:
+            order = torch.argsort(indices, dim=1)
+            indices = torch.gather(indices, 1, order)
+            values = torch.gather(values, 1, order)
         return torch.sparse_csr_tensor(
             crow,
-            torch.gather(self.indices, 1, order).reshape(-1),
-            torch.gather(self.values, 1, order).reshape(-1),
+            indices.reshape(-1),
+            values.reshape(-1),
             (tokens, self.n_latents),
             check_invariants=False,
         )

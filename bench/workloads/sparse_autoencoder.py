@@ -97,7 +97,8 @@ def _decoder(kind: str, inputs: Dict[str, Any]):
             z.indices, w, per_sample_weights=z.values, mode="sum"
         )
     if kind == "torch_sparse":
-        return lambda z: torch.sparse.mm(z.to_csr(), w)
+        # torch's sparse kernels require each row's columns sorted.
+        return lambda z: torch.sparse.mm(z.to_csr(sorted_columns=True), w)
     import scorch
 
     return lambda z: scorch.matmul(z.to_csr(), w)
