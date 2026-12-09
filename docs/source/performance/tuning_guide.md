@@ -2,7 +2,8 @@
 
 This page lists what affects Scorch's run time in an application and what you
 can set: the kernel cache, how often sparse operands are built, the
-neural-network kernels, the thread count, and the autotune level.
+neural-network kernels, the thread count, the autotune level, and, on Linux, how
+memory for large results is allocated.
 
 In short:
 
@@ -17,6 +18,9 @@ In short:
 4. **Set the thread count with `scorch.set_num_threads`.**
 5. **Choose an autotune level** for large CSR × dense products (see
    {doc}`/user_guide/autotuning`).
+6. **On Linux, let results larger than 32 MiB reuse memory.** glibc maps each
+   such result afresh on every call; two settings of the environment remove
+   most of that cost.
 
 ---
 
@@ -229,10 +233,62 @@ must meet and each level in detail.
 
 ---
 
-## 6. Environment variables
+## 6. Reuse memory for large results (Linux)
+
+An operation that returns a new dense tensor allocates it on every call. On
+Linux, glibc's `malloc` serves a request above its mmap threshold with a new
+memory mapping and unmaps it when the tensor is freed. glibc raises the
+threshold when a mapped block is freed, but never above 32 MiB on a 64-bit
+system (`M_MMAP_THRESHOLD` in `mallopt(3)`). So each result larger than 32 MiB
+lands in new pages, and Linux zero-fills each 4 KiB page at its first write,
+with one page fault per page: 16,384 faults for a 64 MiB result. Sparse-to-dense
+conversion and the sum of a dense and a sparse tensor write each element of the
+result about once, so these faults can take most of the call. Results of 32 MiB
+or less usually come from the heap after the first call. This holds for every
+large tensor PyTorch allocates, not only for Scorch's results.
+
+Two settings remove most of this time. Both are read when the process starts,
+so set them in the environment of the command that starts Python; they apply
+to the whole process.
+
+- **Keep freed memory for reuse.** With
+
+  ```bash
+  GLIBC_TUNABLES=glibc.malloc.mmap_max=0:glibc.malloc.trim_threshold=4294967296 \
+    python app.py
+  ```
+
+  `malloc` takes every block from its heap and keeps freed memory there, so a
+  call's result reuses the pages of an earlier one. The older variables
+  `MALLOC_MMAP_MAX_=0` and `MALLOC_TRIM_THRESHOLD_=4294967296` have the same
+  effect. The cost is memory: the process does not return freed memory to the
+  system, so its resident size stays near its peak.
+- **Use 2 MiB pages.** With `THP_MEM_ALLOC_ENABLE=1`, PyTorch's CPU allocator
+  asks Linux for transparent huge pages for large tensors. New memory is still
+  zero-filled on every call, but in 2 MiB pages: a few hundred faults for a
+  64 MiB result instead of 16,384. Linux grants them only when
+  `/sys/kernel/mm/transparent_hugepage/enabled` is `always` or `madvise`.
+
+Time per call (median of 16 runs) on an AMD EPYC 9334, with the threads on 8
+cores that share one L3 cache, glibc 2.39 and PyTorch 2.13; float32 COO
+operands with 5% nonzeros:
+
+| Operation | Result | Threads | Default | Freed memory kept | 2 MiB pages |
+|-----------|--------|---------|---------|-------------------|-------------|
+| `to_dense()`, 4096 × 4096 | 64 MiB | 1 | 34.2 ms | 3.7 ms | 6.2 ms |
+| | | 8 | 10.3 ms | 0.77 ms | 2.2 ms |
+| dense + COO, 4096 × 4096 | 64 MiB | 1 | 37.5 ms | 5.0 ms | 7.9 ms |
+| | | 8 | 10.9 ms | 1.6 ms | 2.9 ms |
+| `to_dense()`, 8192 × 8192 | 256 MiB | 1 | 139 ms | 15.1 ms | 22.1 ms |
+| | | 8 | 43.1 ms | 4.7 ms | 6.9 ms |
+
+---
+
+## 7. Environment variables
 
 The Python API is the main interface. These variables are optional, and their
-defaults are the settings described on this page.
+defaults are the settings described on this page. Section 6 describes two
+settings of glibc and PyTorch for large results.
 
 | Variable | Effect |
 |----------|--------|
