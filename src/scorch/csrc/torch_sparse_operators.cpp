@@ -68,6 +68,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <cmath>
 #include <cstring>
 #include <cstdint>
@@ -1187,6 +1188,32 @@ void fill_and_accumulate(at::Tensor& result, const at::Tensor* dense, const at::
             return std::lower_bound(first, last, column,
                                     [](index_t a, int64_t b) { return int64_t{a} < b; });
           };
+          // Whether each row a piece cuts is ordered, found the first time a piece cuts it:
+          // 0 not yet known, 1 ordered, 2 not. torch accepts a CSR tensor whose columns are out
+          // of order within a row (its invariant checks are off by default), and torch's own
+          // CSR x CSR product returns one; the binary search below is right only on an ordered
+          // row, so a row out of order is read whole and only its entries inside the piece are
+          // added. Rows no piece cuts need no order and are never checked. Two pieces that
+          // check one row at once find the same answer, so the race on a flag is benign (atomic
+          // and relaxed). The flags come zeroed from calloc, which for a large block maps zero
+          // pages and so writes only the pages of rows that are cut.
+          std::unique_ptr<uint8_t, decltype(&std::free)> cut_row_order(nullptr, &std::free);
+          if (by_elements && columns > 1) {
+            cut_row_order.reset(static_cast<uint8_t*>(
+                std::calloc(static_cast<size_t>(result.size(0)), 1)));
+            TORCH_CHECK(cut_row_order != nullptr, "scorch: out of memory");
+          }
+          auto row_ordered = [&](int64_t r) {
+            std::atomic_ref<uint8_t> flag(cut_row_order.get()[r]);
+            uint8_t known = flag.load(std::memory_order_relaxed);
+            if (known == 0) {
+              bool ordered = true;
+              for (index_t k = pp[r] + 1; k < pp[r + 1]; ++k) ordered &= cp[k - 1] < cp[k];
+              known = ordered ? 1 : 2;
+              flag.store(known, std::memory_order_relaxed);
+            }
+            return known == 1;
+          };
           parallel_loop(units, parts, max_piece, [&](int64_t u0, int64_t u1) {
             fill(u0, u1);
             if (!by_elements) {
@@ -1200,9 +1227,17 @@ void fill_and_accumulate(at::Tensor& result, const at::Tensor* dense, const at::
             for (int64_t r = first; r <= last; ++r) {
               const index_t* begin = cp + pp[r];
               const index_t* end = cp + pp[r + 1];
+              scalar_t* row = rp + r * columns;
+              const int64_t lo = r == first ? u0 - r * columns : 0;
+              const int64_t hi = r == last ? u1 - r * columns : columns;
+              if ((lo > 0 || hi < columns) && !row_ordered(r)) {
+                for (int64_t k = begin - cp; k < end - cp; ++k)
+                  if (int64_t{cp[k]} >= lo && int64_t{cp[k]} < hi)
+                    loop_add(row[cp[k]], cast_value, vp[k]);
+                continue;
+              }
               if (r == first) begin = column_at_least(begin, end, u0 - r * columns);
               if (r == last) end = column_at_least(begin, end, u1 - r * columns);
-              scalar_t* row = rp + r * columns;
               for (int64_t k = begin - cp; k < end - cp; ++k) loop_add(row[cp[k]], cast_value, vp[k]);
             }
           });

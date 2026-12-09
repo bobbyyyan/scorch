@@ -910,3 +910,47 @@ def test_to_dense_gradients_are_torchs(masked_grad):
     ours, theirs = run(), torch_answer(run)
     assert ours.layout == theirs.layout
     assert torch.equal(ours.to_dense(), theirs.to_dense())
+
+
+def _rows_out_of_order(shape, per_row, dtype, seed):
+    """A torch CSR matrix whose rows hold `per_row` distinct columns each, in an order that is
+    not ascending (torch.topk's order). Legal in torch: its invariant checks are off by
+    default, and its own CSR x CSR product returns rows like these."""
+    g = torch.Generator().manual_seed(seed)
+    rows, cols = shape
+    columns = torch.topk(torch.rand(rows, cols, generator=g), per_row, dim=1).indices
+    crow = torch.arange(0, rows * per_row + 1, per_row)
+    values = (torch.rand(rows * per_row, generator=g, dtype=torch.float64) * 2 - 1).to(dtype)
+    with torch.sparse.check_sparse_tensor_invariants(False):
+        return torch.sparse_csr_tensor(crow, columns.reshape(-1), values, size=shape)
+
+
+@pytest.mark.parametrize(
+    "shape, per_row", [((3, 50_000), 400), ((600, 600), 30), ((2, 200_000), 64)], ids=str
+)
+@pytest.mark.parametrize("op", ["strided + csr", "csr + strided", "add alpha=2"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=str)
+@pytest.mark.parametrize("threads", [1, 2, 3, None], ids=str)
+def test_strided_plus_csr_with_rows_out_of_order_is_torchs(shape, per_row, op, dtype, threads):
+    """The fill finds the part of a row a piece cuts by binary search, which is right only on a
+    row whose columns ascend; a row out of order is read whole instead (fill_and_accumulate).
+    Before that, rows of 50,000 columns cut by pieces of 2^15 elements dropped and doubled
+    entries (max abs error 5 against torch)."""
+    a = _rows_out_of_order(shape, per_row, dtype, 71)
+    g = torch.Generator().manual_seed(72)
+    strided = (torch.rand(shape, generator=g, dtype=torch.float64) * 4 - 2).to(dtype)
+    call = {
+        "strided + csr": lambda: strided + a,
+        "csr + strided": lambda: a + strided,
+        "add alpha=2": lambda: torch.add(strided, a, alpha=2),
+    }[op]
+    theirs = torch_answer(call)
+    saved = torch.get_num_threads()
+    torch.set_num_threads(threads or saved)
+    try:
+        T.reset_counts()
+        ours = call()
+        assert T.counts()["native"] == 1
+    finally:
+        torch.set_num_threads(saved)
+    assert_torchs(ours, theirs)
