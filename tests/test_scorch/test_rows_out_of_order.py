@@ -590,3 +590,40 @@ def test_the_typed_bindings_take_any_order_and_refuse_a_repeat(symbol, rhs):
     torch.testing.assert_close(got, dense @ b)
     with pytest.raises(RuntimeError, match="must be distinct within each CSR row"):
         call([4, 0, 4, 3, 1])
+
+
+# -- the fused kernels on rows held as given ---------------------------------------------------
+
+
+@scorch.fuse
+def _bias_relu(a, b, bias):
+    return torch.relu(scorch.matmul(a, b) + bias)
+
+
+def test_scorch_fuse_reads_rows_as_given(monkeypatch):
+    made = _spy_canonical(monkeypatch)
+    crow, col, values = topk_rows(120, 3000, 12)
+    b = torch.rand(3000, 16, generator=torch.Generator().manual_seed(8))
+    bias = torch.rand(16, generator=torch.Generator().manual_seed(9)) - 0.5
+    a = _stensor(crow, col, values, 120, 3000)
+    got = _bias_relu(a, b, bias)
+    want = torch.relu(reference(crow, col, values, 120, 3000, b) + bias.double())
+    assert_matches(got, want)
+    assert made == [] and a.storage.unordered_levels == (1,)
+
+
+@pytest.mark.parametrize("activation", [None, "relu"])
+def test_sparse_linear_fm_reads_a_weights_rows_as_given(monkeypatch, activation):
+    from scorch._core import ops
+
+    made = _spy_canonical(monkeypatch)
+    crow, col, values = topk_rows(200, 900, 10)
+    weight = _stensor(crow, col, values, 200, 900)
+    x_fm = torch.rand(900, 24, generator=torch.Generator().manual_seed(10))
+    bias = torch.rand(200, generator=torch.Generator().manual_seed(11)) - 0.5
+    got = ops.sparse_linear_fm(x_fm, weight, bias=bias, activation=activation)
+    want = reference(crow, col, values, 200, 900, x_fm) + bias.double()[:, None]
+    if activation == "relu":
+        want = torch.relu(want)
+    assert_matches(got, want)
+    assert made == [] and weight.storage.unordered_levels == (1,)

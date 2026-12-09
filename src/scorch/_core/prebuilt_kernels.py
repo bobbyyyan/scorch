@@ -304,12 +304,13 @@ def resolve_prebuilt_fused(
 
 # The prebuilt kernels that read each CSR row's entries in any order (they sum a row's entries
 # wherever they sit) and take a row that holds each column once, which their bindings check
-# (csrc/native_abi.h, the BinaryContract values that end in AnyOrder): the drop-in SpMM, and
-# the typed SpMMs and SpMVs.
+# (csrc/native_abi.h, the BinaryContract values that end in AnyOrder): the drop-in SpMM, the
+# typed SpMMs and SpMVs, and the fused SpMM + bias (+ ReLU) kernels.
 ANY_ORDER_KERNELS = frozenset(
     {"spmm_csr_float_v2", "spmm_csr_double_v2"}
     | {f"prebuilt_spmm_csr_{t}" for t in ("f32", "f64", "i32", "i64")}
     | {f"prebuilt_spmv_csr_{t}" for t in ("f32", "f64", "i32", "i64")}
+    | {"spmm_csr_bias_relu_float", "spmm_csr_bias_float"}
 )
 
 
@@ -336,14 +337,10 @@ def execute_prebuilt_binary_kernel(
 
     args = [result_shape]
     for tensor in (a, b):
+        modes, values = tensor._native_operand(any_order and tensor is a)
         args.append(tensor.shape)  # type: ignore[arg-type]
-        if any_order and tensor is a and a.storage.unordered_levels:
-            modes, value = a.storage._any_order()
-            args.append([list(arrays) for arrays in modes])  # type: ignore[arg-type]
-            args.append(value)  # type: ignore[arg-type]
-            continue
-        args.append(tensor._native_mode_indices())  # type: ignore[arg-type]
-        args.append(tensor._raw_values)  # type: ignore[arg-type]
+        args.append(modes)  # type: ignore[arg-type]
+        args.append(values)  # type: ignore[arg-type]
 
     # nthreads/atparallel are only supplied for the drop-in SpMM -- spmm_csr_float_v2
     # and spmm_csr_double_v2, the two instantiations of the one kernel that accepts

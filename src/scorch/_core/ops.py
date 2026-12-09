@@ -4321,12 +4321,14 @@ def sparse_linear_fm(
             weight, x_vals.reshape(in_dim, batch), bias_t, act, kernel, torch_weight
         )
 
+    # The kernel reads each of the weight's rows in any order (spmm_csr_linear_fused_float
+    # uses v2's row routines), so rows held as the caller gave them are passed as they are.
+    weight_modes, weight_values = weight._native_operand(any_order=True)
     result_cpp = fn(
         result_shape,
         list(weight.shape),
-        weight._native_mode_indices(),
-        # The detached values: native code never reads autograd's tensor.
-        weight._raw_values,
+        weight_modes,
+        weight_values,
         [in_dim, batch],
         _EMPTY_MODE_INDICES,
         x_vals if isinstance(x_fm, torch.Tensor) else x_fm._raw_values,

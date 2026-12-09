@@ -264,9 +264,11 @@ def _prebuilt_inputs(
 
     if type(a) is not STensor or a.dim() != 2 or str(a.format) != "d,s":
         return None
-    if a.storage.index.mode_order != [0, 1]:
+    # Read off the layout and the values as held: the index or the stored values of rows
+    # held as the caller gave them would be built in canonical form (storage.py, _given).
+    if list(a.storage.layout.permutation) != [0, 1]:
         return None
-    if a.device.type != "cpu" or not a._raw_values.is_contiguous():
+    if a.device.type != "cpu" or not a.storage._any_order()[1].is_contiguous():
         return None
 
     # A torch.Tensor or an nn.Parameter (plan.PLAIN_TENSOR_TYPES): a layer's weight and bias
@@ -285,7 +287,7 @@ def _prebuilt_inputs(
         if (
             b.dim() != 2
             or str(b.format) != "d,d"
-            or b.storage.index.mode_order != [0, 1]
+            or list(b.storage.layout.permutation) != [0, 1]
             or b.device.type != "cpu"
             or not b._raw_values.is_contiguous()
         ):
@@ -316,17 +318,20 @@ def _prebuilt_inputs(
     ):
         return None
 
-    # ``values``, not ``_raw_values``: the tensor autograd tracks for an STensor's values
-    # where it has one, which is the tensor a forward-mode tangent would be on.
+    # The tensor autograd tracks for an STensor's values where it has one, which is the
+    # tensor a forward-mode tangent would be on; else the values the kernel will read
+    # (_fused_kernel_args), so that rows held as the caller gave them are not sorted for
+    # the check (STensor.values would build their canonical form).
+    a_values = a._values_as_read(any_order=True)
     b_values = b.values if isinstance(b, STensor) else b
     if any(
-        tensor.is_neg() or tensor.is_conj() for tensor in (a.values, b_values, bias)
+        tensor.is_neg() or tensor.is_conj() for tensor in (a_values, b_values, bias)
     ):
         return None
     if torch.autograd.forward_ad._current_level >= 0:
         if any(
             torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None
-            for tensor in (a.values, b_values, bias)
+            for tensor in (a_values, b_values, bias)
         ):
             return None
     b_stensor = b if isinstance(b, STensor) else STensor.from_torch(b)
@@ -391,13 +396,17 @@ def _fused_kernel_args(
 
     Both the ordinary fused call and the baseline the tiling selector times against
     need it, and they must be the same call or the selector is comparing against
-    something the library would not run."""
+    something the library would not run.
+
+    The fused kernels (spmm_csr_bias_act) read each row's entries in any order, so a's
+    rows held as the caller gave them are passed as they are (STensor._native_operand).
+    """
+    a_modes, a_values = a._native_operand(any_order=True)
     return (
         result_shape,
         list(a.shape),
-        a._native_mode_indices(),
-        # The detached values: native code never reads autograd's tensor.
-        a._raw_values,
+        a_modes,
+        a_values,
         list(b.shape),
         b._native_mode_indices(),
         b._raw_values,

@@ -707,8 +707,9 @@ void bind_experimental_spmm_variants(py::module_& m) {
            torch::Tensor B_values, torch::Tensor bias_values, int act,
            int tile_size, int nthreads_override, bool atparallel) {
           constexpr const char* op = "spmm_csr_linear_fused_float";
+          // The kernel reads each row's entries in any order (v2's row routines).
           scorch_native::validate_binary_inputs(
-              op, scorch_native::BinaryContract::CsrDenseMatmul,
+              op, scorch_native::BinaryContract::CsrDenseMatmulAnyOrder,
               torch::kFloat32, result_shape, A_shape, A_mode_indices, A_values,
               B_shape, B_mode_indices, B_values);
           scorch_native::check_flat_values(bias_values, torch::kFloat32,
@@ -957,8 +958,9 @@ void bind_fused_kernel(py::module_& m, const char* name, FusedKernelFn fn,
           // The kernel's name, owned by this function object: `name` may point into a
           // temporary of the caller's (bind_typed_prebuilt_kernels builds its names).
           const char* const op = label.c_str();
+          // spmm_csr_bias_act sums each row's entries wherever they sit.
           scorch_native::validate_binary_inputs(
-              op, scorch_native::BinaryContract::CsrDenseMatmul,
+              op, scorch_native::BinaryContract::CsrDenseMatmulAnyOrder,
               torch::kFloat32, result_shape, A_shape, A_mode_indices, A_values,
               B_shape, B_mode_indices, B_values);
           scorch_native::check_flat_values(bias, torch::kFloat32, B_shape[1],

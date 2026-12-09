@@ -1884,6 +1884,33 @@ class STensor:
         """Return trusted internal index handles for native kernel calls."""
         return self.storage._native_mode_indices()
 
+    def _native_operand(
+        self, any_order: bool = False
+    ) -> Tuple[List[List[torch.Tensor]], torch.Tensor]:
+        """The index arrays and values a native kernel takes for this tensor.
+
+        ``any_order`` for a kernel that reads each row's entries in any order and needs
+        each coordinate at most once in a row (its binding's contract ends in AnyOrder,
+        csrc/native_abi.h): rows held as the caller gave them, unique and not ordered,
+        are passed as they are (``SparseStorage._any_order``), with no sorted copy.
+        Otherwise the canonical arrays, as ``_native_mode_indices`` gives them, and the
+        stored values, never the tensor autograd tracks (stensor_grad)."""
+        if any_order and self._storage.unordered_levels:
+            modes, values = self._storage._any_order()
+            return [list(arrays) for arrays in modes], values
+        return self._native_mode_indices(), self._raw_values
+
+    def _values_as_read(self, any_order: bool = False) -> torch.Tensor:
+        """The tensor autograd tracks for the values where it has one, as ``values``
+        gives it; else the values a native kernel reads (``_native_operand``). For a
+        question about the values a kernel will be given (a lazy negation or
+        conjugation, a forward-mode tangent) that must not put rows held as the caller
+        gave them in canonical form, which ``values`` would."""
+        values = self.__dict__.get(_AUTOGRAD_VALUES)
+        if values is not None:
+            return values
+        return self._native_operand(any_order)[1]
+
     @property
     def format(self) -> TensorFormat:
         """The storage format.
