@@ -303,9 +303,14 @@ def resolve_prebuilt_fused(
 
 
 # The prebuilt kernels that read each CSR row's entries in any order (they sum a row's entries
-# wherever they sit) and take a row that holds each column once: the drop-in SpMM, whose
-# binding checks exactly that (csrc/native_abi.h, CsrDenseMatmulInt64ElementsAnyOrder).
-ANY_ORDER_KERNELS = frozenset({"spmm_csr_float_v2", "spmm_csr_double_v2"})
+# wherever they sit) and take a row that holds each column once, which their bindings check
+# (csrc/native_abi.h, the BinaryContract values that end in AnyOrder): the drop-in SpMM, and
+# the typed SpMMs and SpMVs.
+ANY_ORDER_KERNELS = frozenset(
+    {"spmm_csr_float_v2", "spmm_csr_double_v2"}
+    | {f"prebuilt_spmm_csr_{t}" for t in ("f32", "f64", "i32", "i64")}
+    | {f"prebuilt_spmv_csr_{t}" for t in ("f32", "f64", "i32", "i64")}
+)
 
 
 def execute_prebuilt_binary_kernel(

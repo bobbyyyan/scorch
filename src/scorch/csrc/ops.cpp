@@ -497,9 +497,11 @@ void bind_typed_prebuilt_kernels(py::module_& m) {
   const std::string spmspm_name = "prebuilt_spmspm_csr_" + suffix;
   const std::string spmv_name = "prebuilt_spmv_csr_" + suffix;
 
+  // The typed SpMM and SpMV sum each row's entries wherever they sit (spmm_csr_typed_core,
+  // scorch_spmv_row), so they take a row in any order that holds each column once.
   bind_binary_kernel_with_tile(m, spmm_name.c_str(), &prebuilt_spmm_csr<scalar_t>,
                                "Typed prebuilt SpMM kernel (CSR x dense)", 32,
-                               scorch_native::BinaryContract::CsrDenseMatmul,
+                               scorch_native::BinaryContract::CsrDenseMatmulAnyOrder,
                                scorch_torch_dtype<scalar_t>());
   bind_binary_kernel(m, spmspm_name.c_str(), &prebuilt_spmspm_csr<scalar_t>,
                      "Typed prebuilt SpGEMM kernel (CSR x CSR)",
@@ -507,7 +509,7 @@ void bind_typed_prebuilt_kernels(py::module_& m) {
                      scorch_torch_dtype<scalar_t>());
   bind_binary_kernel(m, spmv_name.c_str(), &prebuilt_spmv_csr<scalar_t>,
                      "Typed prebuilt SpMV kernel (CSR x dense vector)",
-                     scorch_native::BinaryContract::CsrDenseMatvec,
+                     scorch_native::BinaryContract::CsrDenseMatvecAnyOrder,
                      scorch_torch_dtype<scalar_t>());
 }
 

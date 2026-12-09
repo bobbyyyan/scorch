@@ -3455,7 +3455,10 @@ def matmul(
             )
             if resolved is not None:
                 result_cpp, result_shape = execute_prebuilt_binary_kernel(
-                    resolved.fn, a, b
+                    resolved.fn,
+                    a,
+                    b,
+                    any_order=resolved.symbol_name in ANY_ORDER_KERNELS,
                 )
                 result: Union[torch.Tensor, STensor] = _wrap_generated_result(
                     shape=result_shape,

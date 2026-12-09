@@ -541,3 +541,52 @@ def test_the_selector_keeps_rows_out_of_order_apart_and_charges_their_sort():
     torch.testing.assert_close(held.view(64, 16), values.view(64, 16).gather(1, order))
     tiling._sorted_operand(a, timed=False)
     assert a.storage.unordered_levels == ()
+
+
+# -- SpMV and the typed SpMMs on rows held as given -----------------------------------------
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.int32, torch.int64])
+def test_a_matrix_vector_product_reads_rows_as_given(monkeypatch, dtype):
+    made = _spy_canonical(monkeypatch)
+    crow, col, values = topk_rows(80, 2000, 9)
+    values = (values * 50).to(dtype)
+    x = (torch.rand(2000, generator=torch.Generator().manual_seed(5)) * 50).to(dtype)
+    a = _stensor(crow, col, values, 80, 2000)
+    got = scorch.matmul(a, x)
+    want = reference(crow, col, values, 80, 2000, x.unsqueeze(1)).squeeze(1)
+    assert_matches(got, want)
+    assert made == [] and a.storage.unordered_levels == (1,)
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_an_integer_product_reads_rows_as_given(monkeypatch, dtype):
+    made = _spy_canonical(monkeypatch)
+    crow, col, values = topk_rows(80, 2000, 9)
+    values = (values * 50).to(dtype)
+    b = (torch.rand(2000, 6, generator=torch.Generator().manual_seed(6)) * 50).to(dtype)
+    a = _stensor(crow, col, values, 80, 2000)
+    got = scorch.matmul(a, b)
+    assert torch.equal(got.long(), reference(crow, col, values, 80, 2000, b).round().long())
+    assert made == [] and a.storage.unordered_levels == (1,)
+
+
+@pytest.mark.parametrize("symbol, rhs", [("prebuilt_spmv_csr_f32", (5,)),
+                                         ("prebuilt_spmm_csr_f32", (5, 3))])
+def test_the_typed_bindings_take_any_order_and_refuse_a_repeat(symbol, rhs):
+    fn = getattr(scorch_ops, symbol)
+    crow = torch.tensor([0, 3, 5], dtype=torch.int32)
+    b = torch.rand(rhs)
+    result = [2] + list(rhs[1:])
+
+    def call(col):
+        return fn(result, [2, 5], [[], [crow, torch.tensor(col, dtype=torch.int32)]],
+                  torch.tensor([1.0, 2.0, 3.0, 4.0, 5.0]), list(rhs), [[]] * len(rhs),
+                  b.reshape(-1))
+
+    dense = torch.zeros(2, 5)
+    dense[0, 4], dense[0, 0], dense[0, 2], dense[1, 3], dense[1, 1] = 1, 2, 3, 4, 5
+    got = call([4, 0, 2, 3, 1]).storage.value.reshape(2, *rhs[1:])
+    torch.testing.assert_close(got, dense @ b)
+    with pytest.raises(RuntimeError, match="must be distinct within each CSR row"):
+        call([4, 0, 4, 3, 1])

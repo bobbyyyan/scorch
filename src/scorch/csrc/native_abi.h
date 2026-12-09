@@ -1479,6 +1479,10 @@ enum class BinaryContract {
   // SpMM and its row panels: they sum a row's entries wherever they sit). A row must still hold
   // each coordinate once (checked_csr_view, AbiSpanUnique).
   CsrDenseMatmulInt64ElementsAnyOrder,
+  // CsrDenseMatmul and CsrDenseMatvec into kernels that read each row's entries in any order: the
+  // typed SpMMs and SpMVs, plain sums over a row. A row must still hold each coordinate once.
+  CsrDenseMatmulAnyOrder,
+  CsrDenseMatvecAnyOrder,
 };
 
 // A result's levels as its entry check sees them. DenseBoundedInKernel is a dense level below a
@@ -2508,8 +2512,11 @@ inline void validate_binary_inputs(
     const torch::Tensor& a_values, const std::vector<Dim>& b_shape,
     std::vector<std::vector<torch::Tensor>>& b_mode_indices,
     const torch::Tensor& b_values) {
-  if (contract == BinaryContract::CsrDenseMatvec) {
-    const auto a = checked_csr_view(a_shape, a_mode_indices, a_values, dtype, op, "A");
+  if (contract == BinaryContract::CsrDenseMatvec ||
+      contract == BinaryContract::CsrDenseMatvecAnyOrder) {
+    const auto a = checked_csr_view(
+        a_shape, a_mode_indices, a_values, dtype, op, "A",
+        contract == BinaryContract::CsrDenseMatvecAnyOrder ? AbiSpanUnique : AbiSpanStrict);
     const auto b = checked_dense_view(b_shape, b_mode_indices, b_values, dtype, 1,
                                       op, "B");
     check_legacy_output_shape(result_shape, 1, op);
@@ -2541,9 +2548,12 @@ inline void validate_binary_inputs(
   }
   // The logical size of the result bounds only the kernels that address a dense result
   // with `int` offsets. A sparse result is bounded by what its levels store.
-  if (contract == BinaryContract::CsrDenseMatmul) {
+  if (contract == BinaryContract::CsrDenseMatmul ||
+      contract == BinaryContract::CsrDenseMatmulAnyOrder) {
     check_legacy_output_shape(result_shape, 2, op);
-    const auto a = checked_csr_view(a_shape, a_mode_indices, a_values, dtype, op, "A");
+    const auto a = checked_csr_view(
+        a_shape, a_mode_indices, a_values, dtype, op, "A",
+        contract == BinaryContract::CsrDenseMatmulAnyOrder ? AbiSpanUnique : AbiSpanStrict);
     const auto b = checked_dense_view(b_shape, b_mode_indices, b_values, dtype, 2,
                                       op, "B");
     if (C10_UNLIKELY_OR_CONST(!(a.shape[1] == b.shape[0]))) {
