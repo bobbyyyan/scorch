@@ -66,6 +66,15 @@ except Exception:
     _NATIVE_CLASSIFY = None
     _NATIVE_SORT_SPANS = None
 
+
+class _StorageAttributeError(AttributeError):
+    """An attribute a SparseStorage does not have (``SparseStorage.__getattr__``): an
+    AttributeError, as ``getattr`` and ``hasattr`` expect, with a code, as every error an
+    entry point can raise carries one."""
+
+    code = "storage_attribute_missing"
+
+
 # Held while a storage replaces the rows it holds as given by their canonical form
 # (SparseStorage._make_canonical).
 _CANONICAL_LOCK = threading.Lock()
@@ -1811,7 +1820,7 @@ class SparseStorage:
             if given is not None:
                 self._make_canonical(given)
                 return self.__dict__[name]
-        raise AttributeError(
+        raise _StorageAttributeError(
             f"{type(self).__name__!r} object has no attribute {name!r}"
         )
 
