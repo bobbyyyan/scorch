@@ -359,3 +359,37 @@ def test_inference_tensors_are_served(plans_on):
         got = scorch.matmul(csr(crow, col, values, 80, 70), b)
     assert served() == before + 1
     torch.testing.assert_close(got, csr(crow, col, values, 80, 70).to_dense() @ b)
+
+
+@pytest.mark.parametrize("reused", ["coordinates", "positions"])
+@pytest.mark.parametrize("order", ["ascending", "topk"])
+def test_a_csr_rebuilt_over_one_reused_index_array_is_made_here(reused, order):
+    """A CSR tensor built for every call over the same coordinates and new positions -- a sparse
+    autoencoder's decode over ``torch.topk``'s indices -- or the reverse. The reused array has its
+    int32 copy from the first call; the new one's copy is made alone (native_abi.h,
+    abi_narrow_csr_first_sight), so the C entry point makes every product. Before, the lookup of
+    the missing copy failed and every call went to the Python function."""
+    rows, cols, per_row, k = 64, 4096, 8, 16
+    generator = torch.Generator().manual_seed(3)
+    col = torch.topk(
+        torch.rand(rows, cols, generator=generator), per_row, dim=1
+    ).indices
+    values = torch.rand(rows, per_row, dtype=torch.float64, generator=generator)
+    if order == "ascending":
+        col, perm = col.sort(dim=1)
+        values = values.gather(1, perm)
+    col, values = col.reshape(-1), values.reshape(-1)
+    crow = torch.arange(0, rows * per_row + 1, per_row)
+    b = rhs(cols, k, torch.float64)
+    want = python_product(crow, col, values, rows, cols, b)
+
+    def operand():
+        if reused == "coordinates":
+            return csr(crow.clone(), col, values, rows, cols)
+        return csr(crow, col.clone(), values, rows, cols)
+
+    scorch.matmul(operand(), b)  # the reused array's copy is made here
+    before = served()
+    for _ in range(4):
+        assert torch.equal(scorch.matmul(operand(), b), want)
+    assert served() - before == 4

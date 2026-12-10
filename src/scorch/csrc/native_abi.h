@@ -1639,6 +1639,27 @@ inline void check_flat_values(const torch::Tensor& values,
               argument_name(op, argument), " byte size overflows size_t");
 }
 
+// The least and greatest of `n` int64 values (0 when n is 0): whether every one is
+// int32-representable is exactly "least >= INT32_MIN and greatest <= INT32_MAX", so one
+// branchless min/max reduction answers it for a whole array. 0 is representable, so it is a
+// safe reduction identity.
+inline std::pair<int64_t, int64_t> abi_int64_range(const int64_t* data, int64_t n) {
+  return at::parallel_reduce(
+      (int64_t)0, n, abi_split(n, SCORCH_ABI_VALIDATE_GRAIN), std::pair<int64_t, int64_t>(0, 0),
+      [&](int64_t begin, int64_t end, std::pair<int64_t, int64_t> partial) {
+        for (int64_t i = begin; i < end; ++i) {
+          const int64_t v = data[i];
+          if (v < partial.first) partial.first = v;
+          if (v > partial.second) partial.second = v;
+        }
+        return partial;
+      },
+      [](std::pair<int64_t, int64_t> a, std::pair<int64_t, int64_t> b) {
+        return std::pair<int64_t, int64_t>(std::min(a.first, b.first),
+                                          std::max(a.second, b.second));
+      });
+}
+
 inline torch::Tensor checked_index_tensor(torch::Tensor index,
                                           const char* op,
                                           const std::string& argument) {
@@ -1673,24 +1694,8 @@ inline torch::Tensor checked_index_tensor(torch::Tensor index,
 
     const int64_t* data = index.data_ptr<int64_t>();
     const int64_t n = index.numel();
-    // Screen: "every element is int32-representable" is exactly "min >= INT32_MIN
-    // and max <= INT32_MAX", so one branchless min/max reduction replaces n
-    // TORCH_CHECKs. 0 is representable, so it is a safe reduction identity.
-    const std::pair<int64_t, int64_t> range = at::parallel_reduce(
-        (int64_t)0, n, abi_split(n, SCORCH_ABI_VALIDATE_GRAIN),
-        std::pair<int64_t, int64_t>(0, 0),
-        [&](int64_t begin, int64_t end, std::pair<int64_t, int64_t> partial) {
-          for (int64_t i = begin; i < end; ++i) {
-            const int64_t v = data[i];
-            if (v < partial.first) partial.first = v;
-            if (v > partial.second) partial.second = v;
-          }
-          return partial;
-        },
-        [](std::pair<int64_t, int64_t> a, std::pair<int64_t, int64_t> b) {
-          return std::pair<int64_t, int64_t>(std::min(a.first, b.first),
-                                            std::max(a.second, b.second));
-        });
+    // One branchless min/max reduction (abi_int64_range) in place of n TORCH_CHECKs.
+    const std::pair<int64_t, int64_t> range = abi_int64_range(data, n);
     const int64_t lo = range.first, hi = range.second;
     if (lo < (int64_t)std::numeric_limits<int32_t>::min() ||
         hi > (int64_t)std::numeric_limits<int32_t>::max()) {
@@ -1813,7 +1818,8 @@ inline DenseInputView checked_dense_view(
 // verdict for the copies in the structural memo -- and the verdict for the int64 arrays, so the
 // checks that follow find all three and do no further work. A pair whose structure is already
 // known (the construction-time screen, storage.py, records it under the same parameters) is
-// only copied. Anything else -- either array already narrowed, a precondition of those checks
+// only copied. A new pair one of whose arrays already has its copy gets a copy of the other alone
+// (see below). Anything else -- both arrays already narrowed, a precondition of those checks
 // unmet, a pass that is not clean -- leaves the memos as they were, and the checks run as they
 // always have and report what they always have.
 //
@@ -1846,7 +1852,26 @@ inline void abi_narrow_csr_first_sight(const torch::Tensor& positions,
   AbiArrayId pos_id = abi_identify(positions);
   AbiArrayId crd_id = abi_identify(coordinates);
   torch::Tensor narrowed;
-  if (abi_narrow_lookup(pos_id, narrowed) || abi_narrow_lookup(crd_id, narrowed)) return;
+  const bool pos_narrowed = abi_narrow_lookup(pos_id, narrowed);
+  const bool crd_narrowed = abi_narrow_lookup(crd_id, narrowed);
+  if (pos_narrowed && crd_narrowed) return;
+  if (pos_narrowed || crd_narrowed) {
+    // A new pair, one of whose arrays has its copy already: a CSR tensor built for every call
+    // over the same coordinates with new positions, as a sparse autoencoder's decode builds one
+    // over torch.topk's indices. The other array's copy is made alone, exact when every value fits
+    // int32. Which structure the pair has is a question about the pair, which the caller asks
+    // next of the two copies (abi_csr_screen_class classifies them; a checked path checks them).
+    // Without this copy the lookup of it failed, the C entry point declined, and every such call
+    // went to the Python function: 258 Python calls a product, 2.2x a product over new arrays at
+    // 64 rows on the M5, 3.1x a sparse autoencoder's decode at 64 tokens on an Intel i9-14900K.
+    const torch::Tensor& missing = pos_narrowed ? coordinates : positions;
+    const std::pair<int64_t, int64_t> range =
+        abi_int64_range(missing.data_ptr<int64_t>(), missing.numel());
+    if (range.first < 0 || range.second > kMax) return;
+    abi_narrow_store(pos_narrowed ? std::move(crd_id) : std::move(pos_id),
+                     missing.to(torch::kInt32));
+    return;
+  }
 
   std::vector<int64_t> params = {AbiCheckCompressed, rows, cols, nnz,
                                  classify ? (int64_t)AbiSpanStrict : (require_sorted ? 1 : 0)};
