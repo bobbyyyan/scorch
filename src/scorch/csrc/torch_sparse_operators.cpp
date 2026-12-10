@@ -1253,14 +1253,16 @@ void fill_and_accumulate(at::Tensor& result, const at::Tensor* dense, const at::
                 std::calloc(static_cast<size_t>(result.size(0)), 1)));
             TORCH_CHECK(cut_row_order != nullptr, "scorch: out of memory");
           }
+          // The compiler's atomic builtins (GCC and Clang) rather than std::atomic_ref, which
+          // is C++20: torch builds extensions as C++17 up to 2.11.
           auto row_ordered = [&](int64_t r) {
-            std::atomic_ref<uint8_t> flag(cut_row_order.get()[r]);
-            uint8_t known = flag.load(std::memory_order_relaxed);
+            uint8_t* flag = cut_row_order.get() + r;
+            uint8_t known = __atomic_load_n(flag, __ATOMIC_RELAXED);
             if (known == 0) {
               bool ordered = true;
               for (index_t k = pp[r] + 1; k < pp[r + 1]; ++k) ordered &= cp[k - 1] < cp[k];
               known = ordered ? 1 : 2;
-              flag.store(known, std::memory_order_relaxed);
+              __atomic_store_n(flag, known, __ATOMIC_RELAXED);
             }
             return known == 1;
           };

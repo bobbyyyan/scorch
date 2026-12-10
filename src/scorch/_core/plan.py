@@ -60,6 +60,9 @@ PLANS_ATTR = "_scorch_spmm_plans"
 SEEN_ATTR = "_scorch_spmm_seen"
 # Created only if a plan ever declines, so the ordinary path never touches it.
 DECLINES_ATTR = "_scorch_spmm_declines"
+# The keys of an STensor's plans built over rows it holds in the caller's order, which
+# serve only those rows' values (plan.h, pinned_values_; see install).
+PINNED_ATTR = "_scorch_spmm_pinned"
 # The CSR structure autograd.py builds for an operand a gradient flows through (its
 # transpose, and the STensors its products run on). Kept and dropped with the plans, for
 # the same reasons: it is only valid for this structure and it must die with the operand.
@@ -265,6 +268,7 @@ def forget(tensor: Any) -> None:
     state.pop(PLANS_ATTR, None)
     state.pop(SEEN_ATTR, None)
     state.pop(DECLINES_ATTR, None)
+    state.pop(PINNED_ATTR, None)
     state.pop(GRAD_ATTR, None)
     state.pop(TRANSPOSED_PLANS_ATTR, None)
 
@@ -294,6 +298,20 @@ def _account_for_a_decline(state: Dict[str, Any], plans: Dict[Any, Any], key: An
     """
     if plans[key] is None:
         return None  # withdrawn on an earlier call
+    pinned = state.get(PINNED_ATTR)
+    if pinned is not None and key in pinned:
+        storage = state.get("_storage")
+        if storage is not None and not storage.unordered_levels:
+            # Built over rows held in the caller's order, which the storage has since put
+            # in canonical form: the plan serves only the values it was built with, so it
+            # would decline every call from now on. Dropped, so the product's next
+            # sighting builds a plan over the rows as they are held now.
+            del plans[key]
+            pinned.discard(key)
+            counts = state.get(DECLINES_ATTR)
+            if counts is not None:
+                counts.pop(key, None)
+            return None
     counts = state.get(DECLINES_ATTR)
     if counts is None:
         counts = state[DECLINES_ATTR] = {}
@@ -433,6 +451,8 @@ def install(
     if plans is None:
         plans = state[PLANS_ATTR] = {}
     plans[key] = plan
+    if pin_values:
+        state.setdefault(PINNED_ATTR, set()).add(key)
     return plan
 
 

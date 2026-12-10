@@ -70,6 +70,7 @@ from .plan import (
     SEEN_ATTR as _PLAN_SEEN_ATTR,
     DECLINES_ATTR as _PLAN_DECLINES_ATTR,
     GRAD_ATTR as _PLAN_GRAD_ATTR,
+    PINNED_ATTR as _PLAN_PINNED_ATTR,
 )
 from .storage import (
     AuditedIndex,
@@ -1707,6 +1708,7 @@ class STensor:
             state.pop(_PLANS_ATTR, None)
             state.pop(_PLAN_SEEN_ATTR, None)
             state.pop(_PLAN_DECLINES_ATTR, None)
+            state.pop(_PLAN_PINNED_ATTR, None)
         state.pop(_PLAN_GRAD_ATTR, None)
 
     def __getstate__(self) -> dict:
@@ -1725,6 +1727,7 @@ class STensor:
         state.pop(_PLANS_ATTR, None)
         state.pop(_PLAN_SEEN_ATTR, None)
         state.pop(_PLAN_DECLINES_ATTR, None)
+        state.pop(_PLAN_PINNED_ATTR, None)
         # autograd.py's structure for this operand: memoized work like a plan, and it
         # holds a lock, which cannot be pickled.
         state.pop(_PLAN_GRAD_ATTR, None)

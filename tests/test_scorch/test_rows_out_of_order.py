@@ -320,8 +320,9 @@ def test_an_stensor_keeps_rows_out_of_order_as_given_until_read():
     storage = a.storage
     assert storage.unordered_levels == (1,)
     modes, held = storage._any_order()
-    assert modes[1][1].data_ptr() == col.data_ptr()  # the caller's array, not a copy
-    assert held.data_ptr() == values.data_ptr()
+    # A private copy in the caller's order, not the caller's arrays.
+    assert torch.equal(modes[1][1], col) and modes[1][1].data_ptr() != col.data_ptr()
+    assert torch.equal(held, values) and held.data_ptr() != values.data_ptr()
     # Read the ordinary way: the canonical form, each row sorted, from then on.
     canonical = a._native_mode_indices()[1][1]
     assert bool((canonical.view(64, 16).diff(dim=1) > 0).all())
@@ -365,16 +366,40 @@ def test_a_repeated_column_is_put_in_canonical_form_at_once():
     torch.testing.assert_close(a.to_torch().to_dense(), csr(crow, col, values, 10, 300).to_dense())
 
 
-def test_a_write_that_repeats_a_column_is_seen_before_the_next_read():
+def test_a_write_to_the_callers_arrays_does_not_reach_the_operand():
     crow, col, values = topk_rows(10, 300, 6)
     col = col.clone()
+    want = csr(crow, col.clone(), values.clone(), 10, 300).to_dense()
     a = _stensor(crow, col, values, 10, 300)
     assert a.storage.unordered_levels == (1,)
     with torch.no_grad():
         col[7] = col[6]
+        values.mul_(5)
     a.storage.validate_unless_already_checked()
+    assert a.storage.unordered_levels == (1,)
+    torch.testing.assert_close(a.to_torch().to_dense(), want)
+
+
+def test_a_write_through_the_operands_values_is_seen_once_sorted(plans_on):
+    """Reading ``values`` puts the rows in canonical form; a write through it reaches every
+    later product, and the plan built over the rows as held is replaced, not kept
+    declining (plan.py, PINNED_ATTR)."""
+    crow, col, values = topk_rows(96, 3000, 12)
+    b = torch.rand(3000, 8)
+    a = _stensor(crow, col, values, 96, 3000)
+    want = reference(crow, col, values, 96, 3000, b)
+    for _ in range(3):
+        scorch.matmul(a, b)
+    assert len(plan_mod.plans_of(a)) == 1
+    with torch.no_grad():
+        a.values.mul_(2)
     assert a.storage.unordered_levels == ()
-    torch.testing.assert_close(a.to_torch().to_dense(), csr(crow, col, values, 10, 300).to_dense())
+    for _ in range(4):
+        assert_matches(scorch.matmul(a, b), 2 * want)
+    plans = plan_mod.plans_of(a)
+    assert len(plans) == 1
+    assert not a.__dict__.get(plan_mod.PINNED_ATTR)  # the new plan is over the sorted rows
+    assert plan_mod.refused_of(a) == set()
 
 
 def test_pickling_and_the_storage_audit_keep_the_values():
@@ -389,7 +414,10 @@ def test_pickling_and_the_storage_audit_keep_the_values():
     want = csr(crow, col, values, 20, 500).to_dense()
     torch.testing.assert_close(scorch.STensor(storage=rebuilt).to_torch().to_dense(), want)
     restored = pickle.loads(pickle.dumps(a))
+    assert a.storage.unordered_levels == (1,)  # pickling leaves the original as it was
+    assert restored.storage.unordered_levels == ()
     assert a.storage == restored.storage
+    # to_torch() last: it converts the STensor it is called on to dense, in place.
     torch.testing.assert_close(restored.to_torch().to_dense(), want)
 
 
@@ -478,10 +506,12 @@ def test_an_stensors_plan_serves_its_rows_as_given(plans_on, monkeypatch, dtype)
         assert_matches(scorch.matmul(a, b), want)
     plans = plan_mod.plans_of(a)
     assert len(plans) == 1 and made == []
-    # A write through the caller's values reaches the operand and its plan.
+    # The operand holds its own copy: a write through the caller's values does not reach
+    # it, before or after it sorts its rows, as with any operand whose rows are out of
+    # order.
     with torch.no_grad():
         values.mul_(2)
-    assert_matches(scorch.matmul(a, b), 2 * want)
+    assert_matches(scorch.matmul(a, b), want)
 
 
 def test_a_plan_over_rows_as_given_declines_once_they_are_sorted(plans_on):

@@ -1598,6 +1598,9 @@ class SparseStorage:
     # `_given`, so every reader of those two sees what it always saw. A reader that reads each
     # parent's coordinates in any order asks ``_any_order`` instead and gets the arrays as
     # given, with no sorted copy. Every other storage's __dict__ is as it always was.
+    # A kernel that sums a row's entries sums them in the order held, so a product's last
+    # bits can change once the rows are put in canonical form (a float sum depends on its
+    # order), as they differ between any two kernels that sum in different orders.
     __slots__ = ("_checked", "__dict__", "__weakref__")
 
     _layout: TensorLayout
@@ -1761,14 +1764,14 @@ class SparseStorage:
         if not _trusted_index:
             # A caller's arrays may hold a compressed level whose coordinates are out of
             # order or repeated inside a parent, which torch accepts in a CSR tensor and
-            # sums. Where no parent repeats a coordinate, the storage keeps the caller's
-            # arrays as they are (`_given`), sharing them as it shares ordered ones, and
-            # kernels that read a row in any order run on them; the first reader that
-            # needs the canonical form gets a sorted private copy, which later writes to
-            # the caller's arrays do not reach. Where a parent repeats one, the storage
-            # holds a sorted, repeat-summed private copy at once (_canonical_storage), as
-            # with an uncoalesced COO tensor, which `from_torch` coalesces into a new
-            # one. A torch COO tensor's coordinates get
+            # sums. The storage then holds a private copy, so it shares no arrays with
+            # the caller and a later write to theirs does not reach it, as with an
+            # uncoalesced COO tensor, which `from_torch` coalesces into a new one. Where
+            # no parent repeats a coordinate the copy keeps the caller's order
+            # (`_given`), kernels that read a row in any order run on it, and the first
+            # reader that needs the canonical form sorts it; where a parent repeats one,
+            # the copy is sorted and its repeats summed at once (_canonical_storage). A
+            # torch COO tensor's coordinates get
             # the same copy (`_repair_coo`) when they are out of order or repeated although
             # torch flags them coalesced. A kernel's result is never repaired: the branch
             # below makes the same defect in one an error, because it means the compiler
@@ -1780,19 +1783,22 @@ class SparseStorage:
                 allow_unordered=True,
                 repair_coo=_repair_coo,
             ):
+                # A private copy in the caller's order: what the storage holds stays its
+                # own whatever the caller later writes, and whether or not it is ever put
+                # in canonical form, as the sorted copy below is its own. The copy, not
+                # the caller's arrays, is classified, so the verdict the native check
+                # keeps is the one a kernel reading the copy looks up.
+                held = tuple(tuple(a.clone() for a in arrays) for arrays in normalized)
+                held_value = owned_value.clone()
                 unordered = (
-                    None
-                    if _repair_coo
-                    else _unique_unordered_levels(layout, normalized)
+                    None if _repair_coo else _unique_unordered_levels(layout, held)
                 )
                 if unordered is not None:
-                    # Kept as given; the canonical form is made when it is first read.
+                    # Held as given; the canonical form is made when it is first read.
                     object.__setattr__(self, "_layout", layout)
+                    object.__setattr__(self, "_given", (held, held_value, unordered))
                     object.__setattr__(
-                        self, "_given", (normalized, owned_value, unordered)
-                    )
-                    object.__setattr__(
-                        self, "_checked", _validation_stamp(normalized, owned_value)
+                        self, "_checked", _validation_stamp(held, held_value)
                     )
                     return
                 normalized, owned_value = _canonical_storage(
@@ -1956,7 +1962,10 @@ class SparseStorage:
         """
         given = _given_of(self)
         if given is not None:
-            self._make_canonical(given)
+            # The canonical form, made for the copy: this storage keeps its rows as it
+            # holds them, so pickling or copying it changes nothing about it.
+            modes, value = _canonical_storage(self._layout, given[0], given[1])
+            return {"_layout": self._layout, "_mode_indices": modes, "_value": value}
         state = dict(self.__dict__)
         state.pop("_checked", None)
         return state
@@ -2064,16 +2073,27 @@ def _owned_sparse_storage(storage: object) -> SparseStorage:
             "storage must be a SparseStorage", code="storage_type_invalid"
         )
     try:
-        state = SparseStorage.__dict__["__dict__"].__get__(storage, SparseStorage)
+        live = SparseStorage.__dict__["__dict__"].__get__(storage, SparseStorage)
+        # One snapshot, under the lock a storage putting its rows in canonical form holds
+        # (SparseStorage._make_canonical), so the state read is one the storage was in.
+        with _CANONICAL_LOCK:
+            state = dict(live) if type(live) is dict else live
     except Exception as error:
         raise TensorStorageError(
             "storage has malformed stored state", code="value_object_state_corrupt"
         ) from error
-    given = _given_of(storage)
-    if given is not None:
-        # Levels held as the caller gave them: rebuilt from those arrays, audited as a
-        # caller's arrays are, which classifies them again.
-        if type(state) is not dict or set(state) != {"_layout", "_given"}:
+    if type(state) is dict and "_given" in state:
+        # Rows held in the caller's order: rebuilt from them, audited as a caller's
+        # arrays are, which classifies them again.
+        given = state["_given"]
+        if (
+            set(state) != {"_layout", "_given"}
+            or type(given) is not tuple
+            or len(given) != 3
+            or type(given[0]) is not tuple
+            or any(type(arrays) is not tuple for arrays in given[0])
+            or not isinstance(given[1], torch.Tensor)
+        ):
             raise TensorStorageError(
                 "storage has malformed stored state", code="value_object_state_corrupt"
             )
