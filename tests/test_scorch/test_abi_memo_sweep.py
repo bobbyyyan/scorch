@@ -6,6 +6,11 @@ abi_bound_map). Now a sweep runs once the inserts since the last one reach what 
 least 32), and for the int32 copies of int64 index arrays also once the bytes copied since reach
 the live copies' bytes (at least 1 MiB). These tests hold the bounds that replaced sweeping on
 every insert: dead entries and dead copies never pile up.
+
+The drop-in SpMM reads an int64 pair as it is and makes no copy (native_abi.h,
+abi_csr_reads_wide), so the tests of the copies drive the legacy CSR x dense binding, which reads
+int32 index arrays and so narrows the pair; the drop-in leaves a verdict per pair, and the last
+test holds the same bound for those.
 """
 
 import gc
@@ -31,9 +36,19 @@ def _int64_csr(rows, cols, nnz_per_row, seed):
 
 
 def _first_call(a, b):
-    torch.testing.assert_close(
-        scorch.matmul(a, b), a.to_dense() @ b, rtol=1e-5, atol=1e-5
-    )
+    """A product through a kernel that reads int32 index arrays, so an int64 pair is narrowed."""
+    rows, cols = a.shape
+    k = b.shape[1]
+    got = scorch_ops.spmm_csr_float(
+        [rows, k],
+        [rows, cols],
+        [[], [a.crow_indices(), a.col_indices()]],
+        a.values(),
+        [cols, k],
+        [[], []],
+        b.reshape(-1),
+    ).storage.value.reshape(rows, k)
+    torch.testing.assert_close(got, a.to_dense() @ b, rtol=1e-5, atol=1e-5)
 
 
 def test_dead_small_copies_are_swept_by_count():
@@ -82,3 +97,23 @@ def test_live_structures_stay_memoized_and_dead_ones_do_not_outnumber_them():
         gc.collect()
     # The 600 dead copies are gone once as many inserts have followed the sweep that kept them.
     assert scorch_ops.abi_narrow_held()[0] <= 2 * SWEEP_FLOOR + 2
+
+
+def test_dead_verdicts_of_pairs_read_in_place_are_swept_by_count():
+    """The drop-in SpMM keeps no copy of a new int64 pair, only its verdict; dead verdicts are
+    swept by count as dead copies are."""
+    scorch_ops.abi_memo_clear()
+    b = torch.rand(30, 4)
+    peak = 0
+    for seed in range(500):
+        a = _int64_csr(40, 30, 3, seed)
+        torch.testing.assert_close(
+            scorch.matmul(a, b), a.to_dense() @ b, rtol=1e-5, atol=1e-5
+        )
+        del a
+        gc.collect()
+        assert scorch_ops.abi_narrow_held()[0] == 0
+        peak = max(peak, scorch_ops.abi_memo_size())
+    assert (
+        peak <= SWEEP_FLOOR + 2
+    ), f"{peak} verdicts held for at most one live structure"

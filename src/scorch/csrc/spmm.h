@@ -2051,6 +2051,26 @@ Tensor spmm_csr_float_neon4(std::vector<int> result_shape, std::vector<int> A_sh
 #endif  // SCORCH_SPMM_KERNELS_ONLY
 
 
+#if defined(__AVX2__)
+// Eight consecutive entries of an int64 index array as eight int32 lanes, for the kernels that load
+// coordinates or positions a vector at a time: two loads and a pack of each entry's low half, exact
+// because every array a kernel reads holds values in [0, INT32_MAX] (the extents and the nonzero
+// count are each checked to fit int32 before any kernel is called).
+//
+// An int32 array is the one load these kernels always made, and each call site writes that load
+// itself (`if constexpr` on the index type) rather than through a function that also takes int32:
+// with the load behind a call, GCC 11 allocated the k=1 gather kernel's registers differently,
+// and the int32 kernels are meant to compile to exactly the machine code they did.
+static inline __m256i scorch_idx8_epi32(const int64_t* p) {
+  const __m256i low_halves = _mm256_setr_epi32(0, 2, 4, 6, 1, 3, 5, 7);
+  const __m256i a = _mm256_permutevar8x32_epi32(
+      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)), low_halves);
+  const __m256i b = _mm256_permutevar8x32_epi32(
+      _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 4)), low_halves);
+  return _mm256_permute2x128_si256(a, b, 0x20);
+}
+#endif
+
 // ---------------------------------------------------------------------------
 // NOT guarded on SCORCH_TUNE_HOOKS. The dispatch site for this kernel is unguarded so
 // that it can ship, and a definition visible only under the hooks left a hookless x86
@@ -2101,9 +2121,9 @@ Tensor spmm_csr_float_neon4(std::vector<int> result_shape, std::vector<int> A_sh
 // is already mask-free, and the grid confirms this kernel is neutral there. Float k=1
 // is instantiated but not routed by default -- the nonzero-axis gather kernel owns it
 // and measures better -- so the two stay separately attributable.
-template <typename T, int K, int UNROLL>
+template <typename T, int K, int UNROLL, typename Crd = int>
 static inline void scorch_spmm_row_narrow_exact(
-    const int* SCORCH_RESTRICT A1_crd, const T* SCORCH_RESTRICT A_val,
+    const Crd* SCORCH_RESTRICT A1_crd, const T* SCORCH_RESTRICT A_val,
     const T* SCORCH_RESTRICT B_val, T* SCORCH_RESTRICT C_row,
     int pA_begin, int pA_end) {
   T acc[UNROLL][K];
@@ -2305,9 +2325,9 @@ static inline void scorch_narrow_rowvec_store(
 // Loading the row as one register removes the reason to vectorize across
 // nonzeros: one B-row load and one FMA per nonzero, whatever K is.
 // A row of up to 16 bytes is a 128-bit register, up to 32 bytes a 256-bit one.
-template <typename T, int K, int UNROLL>
+template <typename T, int K, int UNROLL, typename Crd = int>
 static inline void scorch_spmm_row_narrow_rowvec(
-    const int* SCORCH_RESTRICT A1_crd, const T* SCORCH_RESTRICT A_val,
+    const Crd* SCORCH_RESTRICT A1_crd, const T* SCORCH_RESTRICT A_val,
     const T* SCORCH_RESTRICT B_val, T* SCORCH_RESTRICT C_row,
     int pA_begin, int pA_end) {
   using VH = scorch_simd_half<T>;
@@ -2405,9 +2425,10 @@ static inline void scorch_spmm_row_narrow_rowvec(
 #  define SCORCH_SPMM_PFLIM_PARAM
 #  define SCORCH_SPMM_PFLIM(x)
 #endif
-template <typename T, int NVEC, bool FULL_LAST, typename V = scorch_simd<T>, bool LONG = false>
+template <typename T, int NVEC, bool FULL_LAST, typename V = scorch_simd<T>, bool LONG = false,
+          typename Crd = int>
 static inline void scorch_spmm_row_regblock(
-    const int* SCORCH_RESTRICT A1_crd, const T* SCORCH_RESTRICT A_val,
+    const Crd* SCORCH_RESTRICT A1_crd, const T* SCORCH_RESTRICT A_val,
     const T* SCORCH_RESTRICT B_val, int B1_size,
     T* SCORCH_RESTRICT C_row, int pA_begin, int pA_end SCORCH_SPMM_PFLIM_PARAM,
     typename V::mask mask_last) {
@@ -2569,9 +2590,9 @@ static inline void scorch_spmm_row_regblock(
 //
 // float only. The double path would need _mm256_i32gather_pd at 4 lanes, which
 // halves the instruction saving; it stays on the regblock kernel.
-template <int K>
+template <int K, typename Crd = int>
 static inline void scorch_spmm_row_gather_f32(
-    const int* SCORCH_RESTRICT A1_crd, const float* SCORCH_RESTRICT A_val,
+    const Crd* SCORCH_RESTRICT A1_crd, const float* SCORCH_RESTRICT A_val,
     const float* SCORCH_RESTRICT B_val,
     float* SCORCH_RESTRICT C_row, int pA_begin, int pA_end) {
   __m256 acc[K];
@@ -2579,8 +2600,11 @@ static inline void scorch_spmm_row_gather_f32(
 
   int pA = pA_begin;
   for (; pA + 8 <= pA_end; pA += 8) {
-    const __m256i idx = _mm256_loadu_si256(
-        reinterpret_cast<const __m256i*>(A1_crd + pA));
+    __m256i idx;
+    if constexpr (std::is_same<Crd, int>::value)
+      idx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(A1_crd + pA));
+    else
+      idx = scorch_idx8_epi32(A1_crd + pA);
     // element offset of column c's row in B is c*K; the gather's scale covers
     // the 4-byte element size, so the index has to carry the K stride.
     const __m256i off = (K == 1) ? idx
@@ -2640,9 +2664,9 @@ static inline void scorch_spmm_row_gather_f32(
 // Kept, not deleted: it is the only way to re-price stream depth from a shipped
 // binary, and the null is the useful part of it. S == 1 is what ships and routes to
 // the single-stream kernel above, byte for byte.
-template <int K, int S>
+template <int K, int S, typename Crd = int>
 static inline void scorch_spmm_row_gather_f32_ms(
-    const int* SCORCH_RESTRICT A1_crd, const float* SCORCH_RESTRICT A_val,
+    const Crd* SCORCH_RESTRICT A1_crd, const float* SCORCH_RESTRICT A_val,
     const float* SCORCH_RESTRICT B_val,
     float* SCORCH_RESTRICT C_row, int pA_begin, int pA_end) {
   __m256 acc[K][S];
@@ -2659,8 +2683,11 @@ static inline void scorch_spmm_row_gather_f32_ms(
     __m256 av[S];
     #pragma unroll
     for (int t = 0; t < S; t++) {
-      const __m256i idx = _mm256_loadu_si256(
-          reinterpret_cast<const __m256i*>(A1_crd + pA + 8 * t));
+      __m256i idx;
+      if constexpr (std::is_same<Crd, int>::value)
+        idx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(A1_crd + pA + 8 * t));
+      else
+        idx = scorch_idx8_epi32(A1_crd + pA + 8 * t);
       off[t] = (K == 1) ? idx
                         : _mm256_mullo_epi32(idx, _mm256_set1_epi32(K));
       av[t] = _mm256_loadu_ps(A_val + pA + 8 * t);
@@ -2675,8 +2702,11 @@ static inline void scorch_spmm_row_gather_f32_ms(
   }
   // Whatever is left of the row that still fills one vector, single-stream.
   for (; pA + 8 <= pA_end; pA += 8) {
-    const __m256i idx = _mm256_loadu_si256(
-        reinterpret_cast<const __m256i*>(A1_crd + pA));
+    __m256i idx;
+    if constexpr (std::is_same<Crd, int>::value)
+      idx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(A1_crd + pA));
+    else
+      idx = scorch_idx8_epi32(A1_crd + pA);
     const __m256i off0 = (K == 1) ? idx
                                   : _mm256_mullo_epi32(idx, _mm256_set1_epi32(K));
     const __m256 a = _mm256_loadu_ps(A_val + pA);
@@ -2730,9 +2760,9 @@ static inline void scorch_spmm_row_gather_f32_ms(
 // the thing measured there. With V supplied by the caller the depth question can be asked at the
 // width the shipped kernel actually uses.
 template <typename T, int NVEC, bool FULL_LAST, int UNROLL, bool PF = false,
-          typename V = scorch_simd<T>>
+          typename V = scorch_simd<T>, typename Crd = int>
 static inline void scorch_spmm_row_regblock_deep(
-    const int* SCORCH_RESTRICT A1_crd, const T* SCORCH_RESTRICT A_val,
+    const Crd* SCORCH_RESTRICT A1_crd, const T* SCORCH_RESTRICT A_val,
     const T* SCORCH_RESTRICT B_val, int B1_size,
     T* SCORCH_RESTRICT C_row, int pA_begin, int pA_end,
     typename V::mask mask_last) {
@@ -2852,7 +2882,8 @@ static inline void scorch_spmm_row_regblock_deep(
 //
 // The loop folds for the instantiated depths, and A1_pos[i..i+rows] is what the caller's own
 // admission test already reads either side of.
-static inline bool scorch_multirow_prefix_ok(const int* SCORCH_RESTRICT A1_pos, int i, int rows,
+template <typename Pos = int>
+static inline bool scorch_multirow_prefix_ok(const Pos* SCORCH_RESTRICT A1_pos, int i, int rows,
                                              int ragged) {
   int minlen = A1_pos[i + 1] - A1_pos[i];
   for (int r = 1; r < rows; r++) {
@@ -2863,9 +2894,10 @@ static inline bool scorch_multirow_prefix_ok(const int* SCORCH_RESTRICT A1_pos, 
   return (long)rows * (long)minlen * (long)ragged >= total;
 }
 
-template <typename T, int NVEC, bool FULL_LAST, int ROWS, typename V = scorch_simd<T>>
+template <typename T, int NVEC, bool FULL_LAST, int ROWS, typename V = scorch_simd<T>,
+          typename Pos = int, typename Crd = int>
 static inline void scorch_spmm_multirow_regblock(
-    const int* SCORCH_RESTRICT A1_pos, const int* SCORCH_RESTRICT A1_crd,
+    const Pos* SCORCH_RESTRICT A1_pos, const Crd* SCORCH_RESTRICT A1_crd,
     const T* SCORCH_RESTRICT A_val, const T* SCORCH_RESTRICT B_val, int B1_size,
     T* SCORCH_RESTRICT C_values, size_t C1_size, int i0,
     typename V::mask mask_last) {
@@ -2940,9 +2972,9 @@ static inline void scorch_spmm_multirow_regblock(
 // a ~40-cycle L3 hit, and a deeper distance is the cheapest thing that could. PFD
 // is in NONZEROS, so the prefetch issued while working on pA lands PFD/2
 // iterations early; it is clamped to the row, so a short row issues none.
-template <typename T, int NVEC, bool FULL_LAST, int PFD>
+template <typename T, int NVEC, bool FULL_LAST, int PFD, typename Crd = int>
 static inline void scorch_spmm_row_regblock_pf(
-    const int* SCORCH_RESTRICT A1_crd, const T* SCORCH_RESTRICT A_val,
+    const Crd* SCORCH_RESTRICT A1_crd, const T* SCORCH_RESTRICT A_val,
     const T* SCORCH_RESTRICT B_val, int B1_size,
     T* SCORCH_RESTRICT C_row, int pA_begin, int pA_end,
     typename scorch_simd<T>::mask mask_last) {
@@ -3016,9 +3048,9 @@ static int g_scorch_regtile_base = 0;
 // Result: 9-29% fewer cycles on partial-tile K (K%64 != 0), full-64-multiple K
 // untouched (kw==0 -> this path never runs). Correctness bit-identical to the
 // runtime-nv form (verified K=33/63/65/100/120/127 checksum-parity + the suite).
-template <typename T, int NV, bool ACCUM = false>
+template <typename T, int NV, bool ACCUM = false, typename Crd = int>
 static inline void scorch_spmm_row_regtile_partial(
-    const int* SCORCH_RESTRICT A1_crd, const T* SCORCH_RESTRICT A_val,
+    const Crd* SCORCH_RESTRICT A1_crd, const T* SCORCH_RESTRICT A_val,
     const T* SCORCH_RESTRICT B_val, int B1_size,
     T* SCORCH_RESTRICT C_row, int pA_begin, int pA_end,
     int k0, typename scorch_simd<T>::mask mask, bool full) {
@@ -3096,9 +3128,9 @@ static inline void scorch_spmm_row_regtile_partial(
 // have, so there was nothing to skip. Not worth an alignment gate, a store fence
 // and a fault mode (vmovntps faults on a misaligned address and has no unaligned
 // form).
-template <typename T>
+template <typename T, typename Crd = int>
 static inline void scorch_spmm_row_regtile(
-    const int* SCORCH_RESTRICT A1_crd, const T* SCORCH_RESTRICT A_val,
+    const Crd* SCORCH_RESTRICT A1_crd, const T* SCORCH_RESTRICT A_val,
     const T* SCORCH_RESTRICT B_val, int B1_size,
     T* SCORCH_RESTRICT C_row, int pA_begin, int pA_end) {
   using V = scorch_simd<T>;
@@ -3235,9 +3267,10 @@ template <> struct scorch_neon<double> {
 // One strip of the output row: NV vector accumulators plus TAIL scalar ones, all
 // live across a single pass over [pA_begin, pA_end). NV and TAIL are template
 // parameters so the loops fully unroll and the tail costs nothing when TAIL == 0.
-template <typename T, int NV, int TAIL, bool ALLOW_DUAL = true, bool ACCUM = false>
+template <typename T, int NV, int TAIL, bool ALLOW_DUAL = true, bool ACCUM = false,
+          typename Crd = int>
 static inline void scorch_spmm_row_neon_strip(
-    const int* SCORCH_RESTRICT A1_crd, const T* SCORCH_RESTRICT A_val,
+    const Crd* SCORCH_RESTRICT A1_crd, const T* SCORCH_RESTRICT A_val,
     const T* SCORCH_RESTRICT B_val, int B1_size,
     T* SCORCH_RESTRICT C_row, int pA_begin, int pA_end, int k0) {
   using V = scorch_neon<T>;
@@ -3354,9 +3387,9 @@ static inline void scorch_spmm_row_neon_strip(
 // Dispatch a strip of `width` columns (width <= 8 * lanes) to the instantiation
 // that covers it. Straight-line once selected; the switch is on a value that is
 // loop-invariant per call.
-template <typename T, bool ALLOW_DUAL = true, bool ACCUM = false>
+template <typename T, bool ALLOW_DUAL = true, bool ACCUM = false, typename Crd = int>
 static inline void scorch_spmm_row_neon_dispatch(
-    const int* SCORCH_RESTRICT A1_crd, const T* SCORCH_RESTRICT A_val,
+    const Crd* SCORCH_RESTRICT A1_crd, const T* SCORCH_RESTRICT A_val,
     const T* SCORCH_RESTRICT B_val, int B1_size,
     T* SCORCH_RESTRICT C_row, int pA_begin, int pA_end, int k0, int width) {
   using V = scorch_neon<T>;
@@ -3400,9 +3433,9 @@ static inline void scorch_spmm_row_neon_dispatch(
 // is left, vectors and scalars together. A row narrower than one strip is a single
 // dispatch -- one pass over the nonzeros, which is the case the fused kernel's
 // per-column scalar tail gets wrong.
-template <typename T, bool ALLOW_DUAL = true, bool ACCUM = false>
+template <typename T, bool ALLOW_DUAL = true, bool ACCUM = false, typename Crd = int>
 static inline void scorch_spmm_row_neon(
-    const int* SCORCH_RESTRICT A1_crd, const T* SCORCH_RESTRICT A_val,
+    const Crd* SCORCH_RESTRICT A1_crd, const T* SCORCH_RESTRICT A_val,
     const T* SCORCH_RESTRICT B_val, int B1_size,
     T* SCORCH_RESTRICT C_row, int pA_begin, int pA_end) {
   constexpr int NV_FULL = scorch_neon<T>::strip_vecs;
@@ -3423,9 +3456,9 @@ static inline void scorch_spmm_row_neon(
 // alone, so each row runs one straight-line instantiation rather than re-deriving
 // the split -- the same reason the AVX2 arm switches on a loop-invariant nvec.
 // Templated on ALLOW_DUAL so a release build instantiates exactly one version.
-template <typename T, bool ALLOW_DUAL>
+template <typename T, bool ALLOW_DUAL, typename Crd = int>
 static inline void scorch_spmm_row_neon_hoisted(
-    const int* SCORCH_RESTRICT A1_crd, const T* SCORCH_RESTRICT A_val,
+    const Crd* SCORCH_RESTRICT A1_crd, const T* SCORCH_RESTRICT A_val,
     const T* SCORCH_RESTRICT B_val, int B1_size,
     T* SCORCH_RESTRICT C_row, int pA_begin, int pA_end,
     bool neon_single, int neon_nv, int neon_tail) {
@@ -3812,7 +3845,8 @@ static inline bool scorch_spmm_gen_ready(scorch_spmm_gen_cursor& c, uint64_t cal
 
 // One past the last row of the run of empty rows that starts at `i` (A1_pos[i] == A1_pos[i + 1]),
 // bounded by `end`, the chunk's last row. A run of empty rows leaves the position array flat.
-static inline int scorch_spmm_empty_run_end(const int* SCORCH_RESTRICT A1_pos, int i, int end) {
+template <typename Pos = int>
+static inline int scorch_spmm_empty_run_end(const Pos* SCORCH_RESTRICT A1_pos, int i, int end) {
   const int p = A1_pos[i + 1];
   int run = i + 1;
   while (run < end && A1_pos[run + 1] == p) run++;
@@ -3821,11 +3855,16 @@ static inline int scorch_spmm_empty_run_end(const int* SCORCH_RESTRICT A1_pos, i
 
 // One past the last row of a run of empty rows that is known to continue at row i, bounded by `end`:
 // the first row from i on whose upper bound is not the run's `p`. Eight bounds a step under AVX2.
-static inline int scorch_spmm_flat_end(const int* SCORCH_RESTRICT A1_pos, int i, int end, int p) {
+template <typename Pos = int>
+static inline int scorch_spmm_flat_end(const Pos* SCORCH_RESTRICT A1_pos, int i, int end, int p) {
 #if defined(__AVX2__)
   const __m256i pv = _mm256_set1_epi32(p);
   for (; i + 8 <= end; i += 8) {
-    const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(A1_pos + i + 1));
+    __m256i b;
+    if constexpr (std::is_same<Pos, int>::value)
+      b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(A1_pos + i + 1));
+    else
+      b = scorch_idx8_epi32(A1_pos + i + 1);
     const unsigned eq =
         (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpeq_epi32(b, pv)));
     if (eq != 0xFFu) return i + __builtin_ctz(~eq);
@@ -3864,9 +3903,9 @@ static inline int scorch_spmm_flat_end(const int* SCORCH_RESTRICT A1_pos, int i,
 #ifndef SCORCH_SPMM_ZERO_RUN_BYTES
 #define SCORCH_SPMM_ZERO_RUN_BYTES 256
 #endif
-template <size_t ROW_BYTES, typename ZeroRow>
+template <size_t ROW_BYTES, typename ZeroRow, typename Pos = int>
 __attribute__((always_inline)) static inline int scorch_spmm_zero_run(
-    const int* SCORCH_RESTRICT A1_pos, int i, int end, char* C_base, size_t row_bytes,
+    const Pos* SCORCH_RESTRICT A1_pos, int i, int end, char* C_base, size_t row_bytes,
     ZeroRow zero_row) {
   // ROW_BYTES bounds row_bytes from above, so a run never stores past the switch in bytes.
   constexpr int ROWS = SCORCH_SPMM_ZERO_RUN_BYTES / ROW_BYTES > 8
@@ -3896,8 +3935,8 @@ __attribute__((always_inline)) static inline int scorch_spmm_zero_run(
 // Inlined at width 1, the float64 loop spilled two values and read 1.10-1.34x on case39_A_06 and
 // 1.06-1.09x on extr1b_A_30 (Intel Core i9-14900K, three replicates each), matrices with no empty
 // row at all.
-template <typename T, int KK>
-__attribute__((noinline)) static int scorch_spmm_zero_walk(const int* SCORCH_RESTRICT A1_pos,
+template <typename T, int KK, typename Pos = int>
+__attribute__((noinline)) static int scorch_spmm_zero_walk(const Pos* SCORCH_RESTRICT A1_pos,
                                                            T* SCORCH_RESTRICT C_values, int i,
                                                            int end) {
   return scorch_spmm_zero_run<sizeof(T) * KK>(A1_pos, i, end, reinterpret_cast<char*>(C_values),
@@ -3938,11 +3977,11 @@ __attribute__((noinline)) static int scorch_spmm_zero_walk(const int* SCORCH_RES
 // gdb); the peeled loop had read 0.51-0.52 of the plain loop on them.
 static inline float scorch_spmm_fma(float a, float b, float c) { return __builtin_fmaf(a, b, c); }
 static inline double scorch_spmm_fma(double a, double b, double c) { return __builtin_fma(a, b, c); }
-template <typename T>
+template <typename T, typename Crd = int>
 __attribute__((always_inline)) static inline T scorch_spmm_short_sum_k1(
-    const int* SCORCH_RESTRICT A1_crd, const T* SCORCH_RESTRICT A_val,
+    const Crd* SCORCH_RESTRICT A1_crd, const T* SCORCH_RESTRICT A_val,
     const T* SCORCH_RESTRICT B_val, int pb, unsigned len) {
-  const int* SCORCH_RESTRICT c = A1_crd + pb;
+  const Crd* SCORCH_RESTRICT c = A1_crd + pb;
   const T* SCORCH_RESTRICT a = A_val + pb;
   T s = a[0] * B_val[c[0]];
   if (len > 1) {
@@ -3970,8 +4009,9 @@ __attribute__((always_inline)) static inline T scorch_spmm_short_sum_k1(
 // source order and from the same zero (the fold of an all-zero accumulator is +0.0), without the
 // 256-bit accumulator it would zero and fold for nothing. MKL's k=1 loop is that sum and nothing
 // else, and on Spielman_k200_A_01 (2.69M rows, degree 3) it ran 706 us to the general loop's 1025.
+template <typename Pos = int, typename Crd = int>
 __attribute__((noinline)) static void scorch_spmm_rows_gather_k1(
-    const int* SCORCH_RESTRICT A1_pos, const int* SCORCH_RESTRICT A1_crd,
+    const Pos* SCORCH_RESTRICT A1_pos, const Crd* SCORCH_RESTRICT A1_crd,
     const float* SCORCH_RESTRICT A_val, const float* SCORCH_RESTRICT B_val,
     float* SCORCH_RESTRICT C_values, int start, int end) {
   for (int i = start; i < end; i++) {
@@ -4015,8 +4055,9 @@ __attribute__((noinline)) static void scorch_spmm_rows_gather_k1(
 // loop; single-threaded on the EPYC 9334 that read 0.67 of the plain loop's time back to back on
 // 8081 one-nonzero rows, 0.70-0.93 on Pd_b, m3plates and TSOPF_RS_b162_c3_b (0.77-0.93 cold), and
 // 0.96-0.98 on rajat29, Hardesty2 and Spielman_k200_A_01 (rotated order, 4 rounds).
+template <typename Pos = int, typename Crd = int>
 __attribute__((noinline)) static void scorch_spmm_rows_short_k1_f64(
-    const int* SCORCH_RESTRICT A1_pos, const int* SCORCH_RESTRICT A1_crd,
+    const Pos* SCORCH_RESTRICT A1_pos, const Crd* SCORCH_RESTRICT A1_crd,
     const double* SCORCH_RESTRICT A_val, const double* SCORCH_RESTRICT B_val,
     double* SCORCH_RESTRICT C_values, int start, int end) {
   for (int i = start; i < end; i++) {
@@ -4032,11 +4073,17 @@ __attribute__((noinline)) static void scorch_spmm_rows_short_k1_f64(
     }
   }
 }
+// Its int32 instance, instantiated where the function was defined when it took int32 arrays
+// only. Left to its point of use, the instance moved in GCC 11's order of the translation unit's
+// functions, and that alone changed GCC's code for the fused Linear kernel (which does not call
+// it); the int32 kernels are meant to compile to exactly the machine code they did.
+template void scorch_spmm_rows_short_k1_f64<int, int>(const int*, const int*, const double*,
+                                                      const double*, double*, int, int);
 
 // The exact-width kernel (k <= 3) at the unroll the call resolved to.
-template <typename T, int KK, int UN>
+template <typename T, int KK, int UN, typename Pos = int, typename Crd = int>
 __attribute__((noinline)) static void scorch_spmm_rows_exact(
-    const int* SCORCH_RESTRICT A1_pos, const int* SCORCH_RESTRICT A1_crd,
+    const Pos* SCORCH_RESTRICT A1_pos, const Crd* SCORCH_RESTRICT A1_crd,
     const T* SCORCH_RESTRICT A_val, const T* SCORCH_RESTRICT B_val,
     T* SCORCH_RESTRICT C_values, int start, int end) {
   // Rows alternate between runs that hold nonzeros and runs that do not. The inner loop computes a
@@ -4064,15 +4111,22 @@ __attribute__((noinline)) static void scorch_spmm_rows_exact(
 // nonzeros in all cannot, and that is answered from its two end bounds: without it the scan cost
 // 4-8% on rail_5177_B (5177 rows, mostly empty, a 2-3 us call), where it reads as many bounds as the
 // row loop it precedes. Otherwise eight row lengths per step, the answer taken at the first hit.
-static inline bool scorch_rows_reach(const int* SCORCH_RESTRICT A1_pos, int start, int end,
+template <typename Pos = int>
+static inline bool scorch_rows_reach(const Pos* SCORCH_RESTRICT A1_pos, int start, int end,
                                      int len) {
   if (A1_pos[end] - A1_pos[start] < len) return false;
   int i = start;
 #if defined(__AVX2__)
   const __m256i below = _mm256_set1_epi32(len - 1);
   for (; i + 8 <= end; i += 8) {
-    const __m256i lo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(A1_pos + i));
-    const __m256i hi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(A1_pos + i + 1));
+    __m256i lo, hi;
+    if constexpr (std::is_same<Pos, int>::value) {
+      lo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(A1_pos + i));
+      hi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(A1_pos + i + 1));
+    } else {
+      lo = scorch_idx8_epi32(A1_pos + i);
+      hi = scorch_idx8_epi32(A1_pos + i + 1);
+    }
     if (_mm256_movemask_epi8(_mm256_cmpgt_epi32(_mm256_sub_epi32(hi, lo), below))) return true;
   }
 #endif
@@ -4085,8 +4139,8 @@ static inline bool scorch_rows_reach(const int* SCORCH_RESTRICT A1_pos, int star
 // first rows written by the stores the kernel writes a row's result with -- NV vectors of V, the
 // last one masked when the width is not a whole number of vectors (the mask is rebuilt here from
 // the width, so the call takes no vector argument).
-template <typename T, int NV, bool FULL, typename V>
-__attribute__((noinline)) static int scorch_spmm_zero_walk_vec(const int* SCORCH_RESTRICT A1_pos,
+template <typename T, int NV, bool FULL, typename V, typename Pos = int>
+__attribute__((noinline)) static int scorch_spmm_zero_walk_vec(const Pos* SCORCH_RESTRICT A1_pos,
                                                                T* SCORCH_RESTRICT C_values,
                                                                int width, int i, int end) {
   const typename V::vec z = V::zero();
@@ -4110,9 +4164,10 @@ __attribute__((noinline)) static int scorch_spmm_zero_walk_vec(const int* SCORCH
 // LONG is the copy whose kernel runs four nonzero streams on rows of at least
 // SCORCH_SPMM_REGBLOCK_LONGROW nonzeros (see scorch_spmm_row_regblock); the callers reach it only
 // through scorch_spmm_rows_regblock_any below.
-template <typename T, int NV, bool FULL, typename V = scorch_simd<T>, bool LONG = false>
+template <typename T, int NV, bool FULL, typename V = scorch_simd<T>, bool LONG = false,
+          typename Pos = int, typename Crd = int>
 __attribute__((noinline)) static void scorch_spmm_rows_regblock(
-    const int* SCORCH_RESTRICT A1_pos, const int* SCORCH_RESTRICT A1_crd,
+    const Pos* SCORCH_RESTRICT A1_pos, const Crd* SCORCH_RESTRICT A1_crd,
     const T* SCORCH_RESTRICT A_val, const T* SCORCH_RESTRICT B_val, int B1_size,
     T* SCORCH_RESTRICT C_values, int start, int end SCORCH_SPMM_PFLIM_PARAM,
     typename V::mask mask_last) {
@@ -4160,9 +4215,9 @@ __attribute__((noinline)) static void scorch_spmm_rows_regblock(
 // chunk's row bounds -- the ones the loop reads next -- and tail-calls one copy, so neither copy's
 // emission changes and the call sites change only their target. Past two vectors a row the kernel
 // has no LONG form and the plain loop is called directly, as before.
-template <typename T, int NV, bool FULL, typename V>
+template <typename T, int NV, bool FULL, typename V, typename Pos = int, typename Crd = int>
 __attribute__((noinline)) static void scorch_spmm_rows_regblock_scan(
-    const int* SCORCH_RESTRICT A1_pos, const int* SCORCH_RESTRICT A1_crd,
+    const Pos* SCORCH_RESTRICT A1_pos, const Crd* SCORCH_RESTRICT A1_crd,
     const T* SCORCH_RESTRICT A_val, const T* SCORCH_RESTRICT B_val, int B1_size,
     T* SCORCH_RESTRICT C_values, int start, int end SCORCH_SPMM_PFLIM_PARAM,
     typename V::mask mask_last) {
@@ -4176,9 +4231,9 @@ __attribute__((noinline)) static void scorch_spmm_rows_regblock_scan(
                                                      SCORCH_SPMM_PFLIM(pA_limit), mask_last);
 }
 
-template <typename T, int NV, bool FULL, typename V = scorch_simd<T>>
+template <typename T, int NV, bool FULL, typename V = scorch_simd<T>, typename Pos = int, typename Crd = int>
 static inline void scorch_spmm_rows_regblock_any(
-    const int* SCORCH_RESTRICT A1_pos, const int* SCORCH_RESTRICT A1_crd,
+    const Pos* SCORCH_RESTRICT A1_pos, const Crd* SCORCH_RESTRICT A1_crd,
     const T* SCORCH_RESTRICT A_val, const T* SCORCH_RESTRICT B_val, int B1_size,
     T* SCORCH_RESTRICT C_values, int start, int end SCORCH_SPMM_PFLIM_PARAM,
     typename V::mask mask_last) {
@@ -4206,9 +4261,9 @@ static inline void scorch_spmm_rows_regblock_any(
 // +1.2% then -2.0% back to back on DLMC in two jobs, and -1.1% then +1.3% cold: the same two
 // binaries move up to 1.7% each between jobs, in opposite directions, so that width is neutral
 // within what one job can resolve, and a one-job reading of it is not evidence either way.
-template <typename T>
+template <typename T, typename Pos = int, typename Crd = int>
 __attribute__((noinline)) static void scorch_spmm_rows_regtile(
-    const int* SCORCH_RESTRICT A1_pos, const int* SCORCH_RESTRICT A1_crd,
+    const Pos* SCORCH_RESTRICT A1_pos, const Crd* SCORCH_RESTRICT A1_crd,
     const T* SCORCH_RESTRICT A_val, const T* SCORCH_RESTRICT B_val, int B1_size,
     T* SCORCH_RESTRICT C_values, int start, int end) {
   for (int i = start; i < end; i++) {
@@ -4251,11 +4306,12 @@ inline void scorch_spmm_gather(const ScorchGatherCall<T>* g, T* SCORCH_RESTRICT 
 // WideT is ScorchWideRows except for a gathered call, whose ScorchGatherCall also carries the
 // values A_val is to hold. That instance alone contains the fill (GATHERED below), so every other
 // call runs exactly the code it ran before.
-template <typename scalar_t, bool REDIRECT = false, typename WideT = ScorchWideRows>
+template <typename scalar_t, bool REDIRECT = false, typename WideT = ScorchWideRows,
+          typename Pos = int, typename Crd = int>
 torch::Tensor spmm_csr_v2_core(
                 int C0_size, int C1_size, int A0_size,
-                const int* SCORCH_RESTRICT A1_pos,
-                const int* SCORCH_RESTRICT A1_crd,
+                const Pos* SCORCH_RESTRICT A1_pos,
+                const Crd* SCORCH_RESTRICT A1_crd,
                 const scalar_t* SCORCH_RESTRICT A_val,
                 int B1_size, const scalar_t* SCORCH_RESTRICT B_val,
                 int tile_size, int nthreads_override, bool atparallel,
@@ -5389,7 +5445,7 @@ torch::Tensor spmm_csr_v2_core(
     // bounds and the output; a segment of a wide row runs it on a two-entry bounds array -- the
     // segment's first and one-past-last nonzero -- and a scratch row, which is the same kernel on
     // the same nonzeros. Only meaningful where rows_unswitched says the call resolved to one.
-    [[maybe_unused]] auto scorch_spmm_run_rows = [&](const int* SCORCH_RESTRICT pos,
+    [[maybe_unused]] auto scorch_spmm_run_rows = [&](const auto* SCORCH_RESTRICT pos,
                                                      scalar_t* SCORCH_RESTRICT cv, int rs, int re) {
       if (regtile_rows) {
         scorch_spmm_rows_regtile<scalar_t>(pos, A1_crd, A_val, B_val, B1_size, cv, rs, re);
@@ -6527,11 +6583,11 @@ torch::Tensor spmm_csr_v2_core(
 // under one segment produces exactly its own rows and is bit-identical to today.
 //
 // Off by default: SCORCH_SPMM_SPLIT_MIN_IMBALANCE is 0 until the grid says what it should be.
-template <typename scalar_t, typename WideT = ScorchWideRows>
+template <typename scalar_t, typename WideT = ScorchWideRows, typename Pos = int, typename Crd = int>
 torch::Tensor spmm_csr_v2_rowsplit(
                 int C0_size, int C1_size, int A0_size,
-                const int* SCORCH_RESTRICT A1_pos,
-                const int* SCORCH_RESTRICT A1_crd,
+                const Pos* SCORCH_RESTRICT A1_pos,
+                const Crd* SCORCH_RESTRICT A1_crd,
                 const scalar_t* SCORCH_RESTRICT A_val,
                 int B1_size, const scalar_t* SCORCH_RESTRICT B_val,
                 int tile_size, int nthreads_override, bool atparallel,
@@ -6780,6 +6836,24 @@ void spmm_csr_double_v2_panel_core(int C0_size, int C1_size, int A0_size,
                                    const double* SCORCH_RESTRICT A_val, int B1_size,
                                    const double* SCORCH_RESTRICT B_val, int tile_size,
                                    int nthreads_override, bool atparallel, double* out);
+
+// The v2 SpMM over int64 index arrays, read as they are: the same kernels at an int64 index type,
+// for an operand whose arrays have no int32 copies (abi_csr_reads_wide), so that no call spends a
+// pass and an allocation on a copy it reads once. Every value in the arrays is in [0, INT32_MAX]:
+// the extents and the nonzero count are checked to fit int32 first. Defined in spmm_int64.cpp, a
+// translation unit of its own, so the int32 instances ops.cpp compiles keep exactly their callers.
+torch::Tensor spmm_csr_float_v2_core_int64(int C0_size, int C1_size, int A0_size,
+                                           const int64_t* SCORCH_RESTRICT A1_pos,
+                                           const int64_t* SCORCH_RESTRICT A1_crd,
+                                           const float* SCORCH_RESTRICT A_val, int B1_size,
+                                           const float* SCORCH_RESTRICT B_val, int tile_size,
+                                           int nthreads_override, bool atparallel);
+torch::Tensor spmm_csr_double_v2_core_int64(int C0_size, int C1_size, int A0_size,
+                                            const int64_t* SCORCH_RESTRICT A1_pos,
+                                            const int64_t* SCORCH_RESTRICT A1_crd,
+                                            const double* SCORCH_RESTRICT A_val, int B1_size,
+                                            const double* SCORCH_RESTRICT B_val, int tile_size,
+                                            int nthreads_override, bool atparallel);
 
 #ifndef SCORCH_SPMM_KERNELS_ONLY
 // The float32 entry every existing caller uses. A one-line forwarder, so plan.h and

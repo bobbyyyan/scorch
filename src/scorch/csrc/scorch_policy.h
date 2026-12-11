@@ -2832,7 +2832,8 @@ inline int scorch_spmm_v2_workers(long nnz, long empty_rows, long width, long ou
 // that is worth keeping, so the decision is stated against a constant and the same matrix splits
 // the same way on every host. The cost is that a host with fewer workers than the reference may
 // build a split it cannot use; the cost of that is the scratch traffic, which is bounded below.
-inline int scorch_spmm_row_imbalance(const int* A1_pos, long rows, long refn) {
+template <typename Pos = int>
+inline int scorch_spmm_row_imbalance(const Pos* A1_pos, long rows, long refn) {
   if (!A1_pos || rows <= 0 || refn <= 1) return 1;
   const long nnz = (long)A1_pos[rows];
   if (nnz <= 0) return 1;
@@ -2888,7 +2889,8 @@ inline int scorch_spmm_row_imbalance(const int* A1_pos, long rows, long refn) {
 // matrices with many short rows. Even a parallel two-pass scan cost 42% of a 111-microsecond kernel
 // on a 40216-row matrix, most of it two thread-pool launches for five blocks of trivial work.
 // Returns the number of rows written, ascending, or -1 if they do not fit in cap.
-inline long scorch_spmm_wide_rows(const int* A1_pos, long rows, long refn, long min_deg,
+template <typename Pos = int>
+inline long scorch_spmm_wide_rows(const Pos* A1_pos, long rows, long refn, long min_deg,
                                  int* out, long cap) {
   if (!A1_pos || rows <= 0 || refn <= 1 || !out || cap <= 0) return 0;
   const long nnz = (long)A1_pos[rows];
@@ -2966,7 +2968,8 @@ struct ScorchSplitPlan {
 // would use, or 0 for "leave the rows whole". A harness that restated these four screens instead of
 // calling this reported a firing set that put two firing matrices in its inert group and reversed
 // the sign of its own conclusion.
-inline long scorch_spmm_split_seg(const int* A1_pos, long rows, long k, long elem_size) {
+template <typename Pos = int>
+inline long scorch_spmm_split_seg(const Pos* A1_pos, long rows, long k, long elem_size) {
   long min_imb = SCORCH_SPMM_SPLIT_MIN_IMBALANCE;
   long min_nnz = SCORCH_SPMM_SPLIT_MIN_NNZ;
   long refn    = SCORCH_SPMM_SPLIT_REFN;

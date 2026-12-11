@@ -131,16 +131,33 @@ Tensor spmm_csr_v2_binding(std::vector<int64_t> result_shape, std::vector<int64_
                                           B_shape, B_mode_indices, B_values, tile_size,
                                           nthreads_override, atparallel);
   }
+  // The kernel reads int64 index arrays as they are: an int64 operand without int32 copies stays
+  // int64 through the check (checked_csr_view, reads_int64), and is read in place below.
   scorch_native::validate_binary_inputs(
       op, scorch_native::BinaryContract::CsrDenseMatmulInt64ElementsAnyOrder,
       kFloat ? torch::kFloat32 : torch::kFloat64, result_shape, A_shape, A_mode_indices,
-      A_values, B_shape, B_mode_indices, B_values);
+      A_values, B_shape, B_mode_indices, B_values, /*reads_int64=*/true);
   tile_size = scorch_native::validate_tile_size(tile_size, op, "tile_size", B_shape[1]);
   scorch_native::validate_thread_override(nthreads_override, op);
   const auto c_shape = scorch_native::narrow_legacy_shape(result_shape, op, "result_shape");
   const auto a_shape = scorch_native::narrow_legacy_shape(A_shape, op, "A_shape");
   const auto b_shape = scorch_native::narrow_legacy_shape(B_shape, op, "B_shape");
   scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, op);
+  if (A_mode_indices[1][0].scalar_type() == torch::kInt64) {
+    const int64_t* pos = A_mode_indices[1][0].data_ptr<int64_t>();
+    const int64_t* crd = A_mode_indices[1][1].data_ptr<int64_t>();
+    Tensor C;
+    C.storage.index.mode_indices = {{}, {}};
+    if constexpr (kFloat)
+      C.storage.value = spmm_csr_float_v2_core_int64(
+          c_shape[0], c_shape[1], a_shape[0], pos, crd, A_values.data_ptr<float>(), b_shape[1],
+          B_values.data_ptr<float>(), tile_size, nthreads_override, atparallel);
+    else
+      C.storage.value = spmm_csr_double_v2_core_int64(
+          c_shape[0], c_shape[1], a_shape[0], pos, crd, A_values.data_ptr<double>(), b_shape[1],
+          B_values.data_ptr<double>(), tile_size, nthreads_override, atparallel);
+    return C;
+  }
   if constexpr (kFloat)
     return spmm_csr_float_v2(c_shape, a_shape, A_mode_indices, A_values, b_shape,
                              B_mode_indices, B_values, tile_size, nthreads_override, atparallel);

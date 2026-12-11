@@ -56,6 +56,7 @@ SOURCES: Tuple[str, ...] = (
     "ops.cpp",
     "spmm_gathered.cpp",
     "spmm_panelled.cpp",
+    "spmm_int64.cpp",
     "sealed_values.cpp",
     "schedule_key.cpp",
     "generated_kernel.cpp",

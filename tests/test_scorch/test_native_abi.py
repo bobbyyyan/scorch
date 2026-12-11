@@ -112,15 +112,27 @@ def test_native_shape_overflow_reaches_torch_checked_boundary():
         scorch_ops.spmm_csr_float_v2(*args)
 
 
-def test_native_spmm_rejects_int64_index_narrowing_overflow():
+@pytest.mark.parametrize(
+    "kernel, message",
+    [
+        # Reads int32 index arrays: the narrowing of the int64 pair reports the value.
+        ("spmm_csr_float", "cannot be represented as int32"),
+        # Reads an int64 pair as it is: the pair's own check reports it.
+        (
+            "spmm_csr_float_v2",
+            r"coordinate 1099511627776 at position 1 is outside \[0, 3\)",
+        ),
+    ],
+)
+def test_native_spmm_rejects_int64_index_narrowing_overflow(kernel, message):
     args = list(_spmm_args(torch.int64))
     args[2] = [
         [],
         [args[2][1][0], torch.tensor([0, 2**40, 1], dtype=torch.int64)],
     ]
 
-    with pytest.raises(RuntimeError, match="cannot be represented as int32"):
-        scorch_ops.spmm_csr_float_v2(*args)
+    with pytest.raises(RuntimeError, match=message):
+        getattr(scorch_ops, kernel)(*args)
 
 
 def test_native_spmm_rejects_mixed_index_dtypes():

@@ -729,8 +729,10 @@ inline PyObject* planned_matmul_torch_ordinary(const PlannedMatmul& s, const at:
   // they sit, so rows that hold each coordinate once in some other order -- torch.topk's indices,
   // torch's own CSR x CSR result -- are served as they are, with no sorted copy. Rows that repeat a
   // coordinate go to the Python function, which sums the repeats as torch does.
-  const AbiSpanClass rows_class =
-      abi_csr_screen_class(positions, coordinates, values, rows, cols, s.screen_grain);
+  // The kernel reads int64 arrays as they are, so an int64 operand without int32 copies is
+  // classified where it is, with no copy (abi_csr_reads_wide).
+  const AbiSpanClass rows_class = abi_csr_screen_class(positions, coordinates, values, rows, cols,
+                                                       s.screen_grain, /*reads_int64=*/true);
   if (rows_class != AbiSpanClass::kStrict && rows_class != AbiSpanClass::kUnique) return nullptr;
   if (which == 0) {
     // A product the tiling selector's gate admits is the Python function's to decide, at either
