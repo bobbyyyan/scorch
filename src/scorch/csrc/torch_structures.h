@@ -26,7 +26,8 @@
 // reference on each storage's Python object, whose callback erases it (torch keeps one Python
 // object per storage for the storage's whole life, the property autograd._TRANSPOSES relies on);
 // or, for an entry that never got those -- a first sighting made by the C entry, which must cost
-// what it did before (see torch_structure_sight) -- by a sweep once the registry has doubled.
+// what it did before (see torch_structure_sight) -- by the registry's next insert if it is one of
+// the last few added (TorchStructures::recent), or else by a sweep once the registry has doubled.
 //
 // Every operand found here is recorded as a write witness of its arrays (native_abi.h): any
 // object over the arrays may write them through its accessors, and every cache over them must see
@@ -154,19 +155,28 @@ struct TorchStructureEntry {
   // containers the garbage collector tracks for as long as the arrays live (199 first sightings
   // kept 450 more tracked objects that way, and fewer than 20 this way). The plan installed on a
   // second sighting is all a sighting is for, and most structures never have one.
-  std::vector<TorchSighting> sighted;
+  RecordVector<TorchSighting> sighted;
 
   bool live() const { return !positions_alive.expired() && !coordinates_alive.expired(); }
 };
 
+// The registry's tables are in record memory (record_memory.h), so that the entries of operands
+// it has merely seen are never placed among the caller's tensors.
+using TorchStructureMap =
+    RecordMap<TorchStructureKey, TorchStructureEntry, TorchStructureKeyHash>;
+
 struct TorchStructures {
-  std::unordered_map<TorchStructureKey, TorchStructureEntry, TorchStructureKeyHash> entries;
-  std::unordered_map<uint64_t, TorchStructureKey> by_id;  // for the callbacks
+  TorchStructureMap entries;
+  RecordMap<uint64_t, TorchStructureKey> by_id;  // for the callbacks
   uint64_t next_id = 1;
   size_t swept_at = 0;
+  // The last entries added, so that those whose arrays have died are dropped at the next insert
+  // (AbiRecentEntries, native_abi.h): a first sighting has no weak references on the storages'
+  // Python objects to drop it, and until it is dropped it keeps both storage objects allocated.
+  AbiRecentEntries<TorchStructureKey, AbiStorageExpiry> recent;
   // The weak references of entries dropped by their own callback, released on the next insert:
   // a callback must not free the weak reference that is calling it.
-  std::vector<py::object> graveyard;
+  RecordVector<py::object> graveyard;
   // plan.SEEN_ATTR, interned, from planned_matmul.h's installer: the key `sighted` is moved under.
   py::object seen_attr;
   // The entry the last successful find returned, and its key. A product over one structure made
@@ -226,9 +236,7 @@ inline void torch_structure_witness(TorchStructureEntry& entry, const at::Tensor
 
 // Removes the entry `it` names, releasing its state only once the maps are consistent again
 // (releasing it can free plans, and with them run arbitrary destructors).
-inline void torch_structure_erase(
-    std::unordered_map<TorchStructureKey, TorchStructureEntry, TorchStructureKeyHash>::iterator
-        it) {
+inline void torch_structure_erase(TorchStructureMap::iterator it) {
   TorchStructures& r = torch_structures();
   if (r.last_entry == &it->second) r.last_entry = nullptr;
   py::object state = std::move(it->second.state);
@@ -377,6 +385,10 @@ inline TorchStructureEntry* torch_structure_entry(const at::Tensor& a, TorchStru
   }
   TorchStructures& r = torch_structures();
   r.graveyard.clear();
+  r.recent.release_expired([&r](const TorchStructureKey& dead_key) {
+    auto dead = r.entries.find(dead_key);
+    if (dead != r.entries.end() && !dead->second.live()) torch_structure_erase(dead);
+  });
   if (r.entries.size() >= 2 * std::max<size_t>(r.swept_at, 64)) torch_structure_sweep();
   TorchStructureEntry entry;
   entry.positions_alive = c10::weak_intrusive_ptr<c10::StorageImpl>(
@@ -387,7 +399,9 @@ inline TorchStructureEntry* torch_structure_entry(const at::Tensor& a, TorchStru
           found.coordinates->storage().unsafeGetStorageImpl()));
   entry.id = r.next_id++;
   r.by_id.emplace(entry.id, key);
+  AbiStorageExpiry expiry(entry.positions_alive, entry.coordinates_alive);
   found.entry = &r.entries.emplace(key, std::move(entry)).first->second;
+  r.recent.remember(key, std::move(expiry));
   return found.entry;
 }
 
@@ -467,7 +481,8 @@ inline PyObject* torch_structure_create(const at::Tensor& a) {
 // does; otherwise the sighting is kept as plain data, at most `bound` of them, and nullptr is
 // returned. Nothing else is made: an operand built over new arrays for every call only ever makes
 // first sightings, so they are most of what such a call costs. The entry holds no Python object,
-// records no witness and has no weak references; a sweep drops it once its arrays are gone.
+// records no witness and has no weak references; once its arrays are gone it is dropped by the
+// next insert or, if it is no longer among the last few added, by a sweep.
 inline PyObject* torch_structure_sight(const at::Tensor& a, const TorchSighting& sighting,
                                        size_t bound) {
   TorchStructureFound found;

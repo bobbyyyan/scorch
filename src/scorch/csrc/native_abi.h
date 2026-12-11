@@ -3,6 +3,7 @@
 #include <torch/extension.h>
 
 #include "kernel_support.h"
+#include "record_memory.h"
 
 namespace scorch_native {
 // kernel_support.h's refusals end here in scorch_ops: a c10::Error, which Python sees as a
@@ -775,7 +776,7 @@ struct AbiStorageWatch {
   // list (a plan, AbiWatchCopy below) can tell without the lock that its copy is still
   // the whole list.
   std::atomic<uint64_t> list_version{0};
-  std::vector<AbiWitness> witnesses;  // under abi_watch_mutex()
+  RecordVector<AbiWitness> witnesses;  // under abi_watch_mutex()
 
   explicit AbiStorageWatch(c10::StorageImpl* impl)
       : alive(c10::intrusive_ptr<c10::StorageImpl>::reclaim_copy(impl)) {}
@@ -812,7 +813,7 @@ inline std::mutex& abi_watch_mutex() {
   return m;
 }
 
-using AbiWatchMap = std::unordered_map<const void*, std::shared_ptr<AbiStorageWatch>>;
+using AbiWatchMap = RecordMap<const void*, std::shared_ptr<AbiStorageWatch>>;
 inline AbiWatchMap& abi_watch_map() {
   static AbiWatchMap m;
   return m;
@@ -830,12 +831,83 @@ inline void abi_sweep_when_doubled(Map& map, size_t& swept_at, Dead dead) {
   swept_at = map.size();
 }
 
+// A weak reference to one or two storages, expired once either has died: what tells a table
+// that an entry it added has outlived its arrays.
+struct AbiStorageExpiry {
+  c10::weak_intrusive_ptr<c10::StorageImpl> first{c10::intrusive_ptr<c10::StorageImpl>()};
+  c10::weak_intrusive_ptr<c10::StorageImpl> second{c10::intrusive_ptr<c10::StorageImpl>()};
+  bool has_second = false;
+
+  AbiStorageExpiry() = default;
+  explicit AbiStorageExpiry(const c10::weak_intrusive_ptr<c10::StorageImpl>& a) : first(a) {}
+  AbiStorageExpiry(const c10::weak_intrusive_ptr<c10::StorageImpl>& a,
+                   const c10::weak_intrusive_ptr<c10::StorageImpl>& b)
+      : first(a), second(b), has_second(true) {}
+
+  bool expired() const { return first.expired() || (has_second && second.expired()); }
+};
+
+// The last N entries a table added, each with a reference that expires when the entry's arrays
+// die (AbiStorageExpiry, or a std::weak_ptr), so that a table releases the entries of an operand
+// the caller has dropped when it next adds one, instead of when it next sweeps.
+//
+// A sweep runs once a table has doubled, which bounds its cost but not how long a dead entry
+// stays. A program that builds a new torch CSR operand for every call -- a sparse autoencoder's
+// decode -- adds entries on every call and drops their arrays after it, so up to a sweep's worth
+// of dead entries were held: 32 to 64 calls' worth. Their records are in memory of their own
+// (record_memory.h), but what they hold is not: a weak reference to a storage keeps torch's
+// storage object, and a copy of a version counter keeps the counter, both in the C heap among
+// the caller's tensors, where under glibc they stop a freed output from being reused
+// (record_memory.h says how). With this, the entries of the operand of one call are released by
+// the next call's first insert, and each call reuses what the call before it freed.
+//
+// Each slot holds its own reference, so it can be tested without a lookup; one that has not
+// expired is let go when its slot is reused, and the entry is then the sweep's. `release(key)`
+// must erase the entry under `key` only if that entry is dead: the key may name another entry by
+// then. A slot is emptied before `release` is called, so a release that adds an entry to the same
+// table finds the slots consistent. Under the table's lock.
+template <typename Key, typename Ref, size_t N = 8>
+struct AbiRecentEntries {
+  struct Slot {
+    Key key{};
+    Ref ref{};
+    bool used = false;
+  };
+  Slot slots[N];
+  size_t next = 0;
+
+  template <typename Release>
+  void release_expired(Release&& release) {
+    for (Slot& slot : slots) {
+      if (!slot.used || !slot.ref.expired()) continue;
+      const Key key = slot.key;
+      slot = Slot{};
+      release(key);
+    }
+  }
+
+  void remember(const Key& key, Ref ref) {
+    slots[next] = Slot{key, std::move(ref), true};
+    next = (next + 1) % N;
+  }
+
+  void forget_all() {
+    for (Slot& slot : slots) slot = Slot{};
+    next = 0;
+  }
+};
+
 // Every witnessed counter, by identity, so the watches of several storages share one
 // copy.
-using AbiCounterRefs = std::unordered_map<const void*, std::weak_ptr<AbiCounterRef>>;
+using AbiCounterRefs = RecordMap<const void*, std::weak_ptr<AbiCounterRef>>;
 inline AbiCounterRefs& abi_counter_refs() {
   static AbiCounterRefs m;
   return m;
+}
+
+inline AbiRecentEntries<const void*, std::weak_ptr<AbiCounterRef>>& abi_counter_refs_recent() {
+  static AbiRecentEntries<const void*, std::weak_ptr<AbiCounterRef>> recent;
+  return recent;
 }
 
 // Under abi_watch_mutex(). The shared copy of `counter`, made if there is none.
@@ -847,19 +919,25 @@ inline std::shared_ptr<AbiCounterRef> abi_counter_ref_locked(
     if (std::shared_ptr<AbiCounterRef> held = it->second.lock()) return held;
     refs.erase(it);
   }
+  abi_counter_refs_recent().release_expired([&refs](const void* key) {
+    auto dead = refs.find(key);
+    if (dead != refs.end() && dead->second.expired()) refs.erase(dead);
+  });
   static size_t swept_at = 0;
   abi_sweep_when_doubled(refs, swept_at,
                          [](const std::weak_ptr<AbiCounterRef>& r) { return r.expired(); });
-  auto ref = std::make_shared<AbiCounterRef>(AbiCounterRef{counter, id});
+  auto ref = record_make_shared<AbiCounterRef>(AbiCounterRef{counter, id});
   refs.emplace(id, ref);
+  abi_counter_refs_recent().remember(id, ref);
   return ref;
 }
 
 // Under abi_watch_mutex(). The watch on this storage, made if `create`; null otherwise.
 // An entry whose storage died is replaced: its address may now be another storage's.
-// Dead entries are swept once the map has doubled since the last sweep; live ones are
-// never cleared, because a plan holding one must keep receiving the witnesses registered
-// after it was built.
+// Dead entries are released by the next insert if they are among the last few added
+// (AbiRecentEntries), and otherwise swept once the map has doubled since the last sweep;
+// live ones are never cleared, because a plan holding one must keep receiving the
+// witnesses registered after it was built.
 inline std::shared_ptr<AbiStorageWatch> abi_watch_locked(c10::StorageImpl* impl,
                                                          bool create) {
   auto& map = abi_watch_map();
@@ -869,12 +947,18 @@ inline std::shared_ptr<AbiStorageWatch> abi_watch_locked(c10::StorageImpl* impl,
     map.erase(it);
   }
   if (!create) return nullptr;
+  static AbiRecentEntries<const void*, AbiStorageExpiry> recent;
+  recent.release_expired([&map](const void* key) {
+    auto dead = map.find(key);
+    if (dead != map.end() && !dead->second->live()) map.erase(dead);
+  });
   static size_t swept_at = 0;
   abi_sweep_when_doubled(map, swept_at, [](const std::shared_ptr<AbiStorageWatch>& w) {
     return !w->live();
   });
-  auto watch = std::make_shared<AbiStorageWatch>(impl);
+  auto watch = record_make_shared<AbiStorageWatch>(impl);
   map.emplace(impl, watch);
+  recent.remember(impl, AbiStorageExpiry(watch->alive));
   return watch;
 }
 
@@ -984,6 +1068,13 @@ inline uint64_t abi_epoch_of(const torch::Tensor& t) {
   return t.has_storage() ? abi_epoch_of_impl(t.storage().unsafeGetStorageImpl()) : 0;
 }
 
+// The write-witness tables' entries, dead ones included until they are released: (storages
+// watched, counters witnessed). For tests.
+inline std::pair<int64_t, int64_t> abi_watch_size() {
+  std::lock_guard<std::mutex> guard(abi_watch_mutex());
+  return {(int64_t)abi_watch_map().size(), (int64_t)abi_counter_refs().size()};
+}
+
 #else
 #error "native_abi.h is built into scorch_ops only (SCORCH_ABI_WATCH_OWNER); a generated kernel holds kernel_support.h"
 #endif  // SCORCH_ABI_WATCH_OWNER
@@ -1038,7 +1129,8 @@ inline std::mutex& abi_memo_mutex() {
 
 // The int32 copy made for an int64 caller array, held strongly so it outlives the
 // call that made it. It dies with its source: when the source storage goes, the weak
-// reference expires and the sweep below drops the entry and the copy with it.
+// reference expires, and the next insert (if the entry is among the last few added:
+// AbiRecentEntries) or the sweep below drops the entry and the copy with it.
 struct AbiNarrowEntry {
   AbiArrayId source;
   torch::Tensor narrowed;
@@ -1092,8 +1184,8 @@ struct AbiStructEntry {
   }
 };
 
-inline std::unordered_map<const void*, AbiNarrowEntry>& abi_narrow_map() {
-  static std::unordered_map<const void*, AbiNarrowEntry> m;
+inline RecordMap<const void*, AbiNarrowEntry>& abi_narrow_map() {
+  static RecordMap<const void*, AbiNarrowEntry> m;
   return m;
 }
 
@@ -1120,9 +1212,67 @@ inline AbiStructKey abi_struct_key(const AbiStructEntry& entry) {
   return {entry.arrays[0].data, entry.params.empty() ? 0 : entry.params[0]};
 }
 
-inline std::unordered_map<AbiStructKey, AbiStructEntry, AbiStructKeyHash>& abi_struct_map() {
-  static std::unordered_map<AbiStructKey, AbiStructEntry, AbiStructKeyHash> m;
+// A verdict as the memo keeps it: an AbiStructEntry's arrays and parameters, in record memory
+// (record_memory.h). The entry a call builds to ask with is the call's own and stays where it is.
+struct AbiStructRecord {
+  RecordVector<AbiArrayId> arrays;
+  RecordVector<int64_t> params;
+
+  explicit AbiStructRecord(AbiStructEntry&& entry)
+      : arrays(std::make_move_iterator(entry.arrays.begin()),
+               std::make_move_iterator(entry.arrays.end())),
+        params(entry.params.begin(), entry.params.end()) {}
+
+  bool live() const {
+    for (const auto& a : arrays) {
+      if (a.alive.expired()) return false;
+    }
+    return true;
+  }
+
+  bool same(const AbiStructEntry& want) const {
+    if (arrays.size() != want.arrays.size() || params.size() != want.params.size() ||
+        !std::equal(params.begin(), params.end(), want.params.begin()))
+      return false;
+    for (size_t i = 0; i < arrays.size(); ++i) {
+      if (!abi_same_array(arrays[i], want.arrays[i])) return false;
+    }
+    return true;
+  }
+
+  // What tells the memo the verdict has outlived its arrays (AbiRecentEntries): its first two.
+  AbiStorageExpiry expiry() const {
+    if (arrays.size() >= 2) return AbiStorageExpiry(arrays[0].alive, arrays[1].alive);
+    return AbiStorageExpiry(arrays[0].alive);
+  }
+};
+
+inline RecordMap<AbiStructKey, AbiStructRecord, AbiStructKeyHash>& abi_struct_map() {
+  static RecordMap<AbiStructKey, AbiStructRecord, AbiStructKeyHash> m;
   return m;
+}
+
+// The memo's last inserts (AbiRecentEntries), one list per map. Under abi_memo_mutex().
+inline AbiRecentEntries<const void*, AbiStorageExpiry>& abi_narrow_recent() {
+  static AbiRecentEntries<const void*, AbiStorageExpiry> recent;
+  return recent;
+}
+inline AbiRecentEntries<AbiStructKey, AbiStorageExpiry>& abi_struct_recent() {
+  static AbiRecentEntries<AbiStructKey, AbiStorageExpiry> recent;
+  return recent;
+}
+inline AbiRecentEntries<const void*, AbiStorageExpiry>& abi_panel_positions_recent() {
+  static AbiRecentEntries<const void*, AbiStorageExpiry> recent;
+  return recent;
+}
+
+// Releases the entries `recent` remembers whose arrays have died. Under abi_memo_mutex().
+template <typename Map, typename Recent>
+inline void abi_memo_release_recent(Map& map, Recent& recent) {
+  recent.release_expired([&map](const typename Map::key_type& key) {
+    auto dead = map.find(key);
+    if (dead != map.end() && !dead->second.live()) map.erase(dead);
+  });
 }
 
 // When a memo map next sweeps out the entries whose arrays have died, and what that sweep left.
@@ -1142,6 +1292,10 @@ inline std::unordered_map<AbiStructKey, AbiStructEntry, AbiStructKeyHash>& abi_s
 // least kAbiMemoSweepBytes): the dead copies it holds never exceed the live ones' bytes, or that
 // floor, plus the newest. A program that replaces one large structure per call holds at most
 // one dead copy, as before.
+//
+// Besides the sweeps, every insert first releases the dead ones among the last few entries
+// added (AbiRecentEntries), which is where the entries of a program that drops each structure
+// after its call are: such a program holds the dead entries of one call, not of a sweep's worth.
 constexpr int64_t kAbiMemoSweepBytes = 1 << 20;
 
 struct AbiMemoSweep {
@@ -1154,7 +1308,7 @@ struct AbiMemoSweep {
 inline int64_t abi_entry_bytes(const AbiNarrowEntry& e) {
   return e.narrowed.defined() ? (int64_t)e.narrowed.nbytes() : 0;
 }
-inline int64_t abi_entry_bytes(const AbiStructEntry&) { return 0; }
+inline int64_t abi_entry_bytes(const AbiStructRecord&) { return 0; }
 
 // Called before every insert, with the bytes the new entry owns. Wholesale clearing remains
 // the backstop for a program holding more LIVE arrays than SCORCH_ABI_MEMO_MAX: it applies
@@ -1216,13 +1370,16 @@ inline void abi_narrow_store(AbiArrayId source, torch::Tensor narrowed) {
   if (!abi_memo_enabled()) return;
   std::lock_guard<std::mutex> guard(abi_memo_mutex());
   auto& map = abi_narrow_map();
+  abi_memo_release_recent(map, abi_narrow_recent());
   abi_bound_map(map, abi_narrow_sweep(),
                 narrowed.defined() ? (int64_t)narrowed.nbytes() : 0);
   const void* key = source.data;
+  AbiStorageExpiry expiry(source.alive);
   AbiNarrowEntry entry;
   entry.source = std::move(source);
   entry.narrowed = std::move(narrowed);
   map.insert_or_assign(key, std::move(entry));
+  abi_narrow_recent().remember(key, std::move(expiry));
 }
 
 // True when exactly these arrays, under exactly these parameters, have already been
@@ -1244,9 +1401,13 @@ inline void abi_struct_store(AbiStructEntry entry) {
   if (!abi_memo_enabled() || entry.arrays.empty()) return;
   std::lock_guard<std::mutex> guard(abi_memo_mutex());
   auto& map = abi_struct_map();
+  abi_memo_release_recent(map, abi_struct_recent());
   abi_bound_map(map, abi_struct_sweep(), 0);
   const AbiStructKey key = abi_struct_key(entry);
-  map.insert_or_assign(key, std::move(entry));
+  AbiStructRecord record(std::move(entry));
+  AbiStorageExpiry expiry = record.expiry();
+  map.insert_or_assign(key, std::move(record));
+  abi_struct_recent().remember(key, std::move(expiry));
 }
 
 // A panel's positions, rebased to start at 0, made once per panel and array version: the
@@ -1267,8 +1428,8 @@ inline int64_t abi_entry_bytes(const AbiPanelPositions& e) {
   return e.rebased.defined() ? (int64_t)e.rebased.nbytes() : 0;
 }
 
-inline std::unordered_map<const void*, AbiPanelPositions>& abi_panel_positions_map() {
-  static std::unordered_map<const void*, AbiPanelPositions> m;
+inline RecordMap<const void*, AbiPanelPositions>& abi_panel_positions_map() {
+  static RecordMap<const void*, AbiPanelPositions> m;
   return m;
 }
 
@@ -1297,6 +1458,9 @@ inline void abi_memo_clear() {
   abi_narrow_map().clear();
   abi_struct_map().clear();
   abi_panel_positions_map().clear();
+  abi_narrow_recent().forget_all();
+  abi_struct_recent().forget_all();
+  abi_panel_positions_recent().forget_all();
   abi_narrow_sweep() = AbiMemoSweep{};
   abi_struct_sweep() = AbiMemoSweep{};
   abi_panel_positions_sweep() = AbiMemoSweep{};
@@ -1387,12 +1551,14 @@ inline torch::Tensor abi_panel_positions(const torch::Tensor& slice, int64_t bas
   if (!abi_memo_enabled()) return rebased;
   std::lock_guard<std::mutex> guard(abi_memo_mutex());
   auto& map = abi_panel_positions_map();
+  abi_memo_release_recent(map, abi_panel_positions_recent());
   abi_bound_map(map, abi_panel_positions_sweep(), (int64_t)rebased.nbytes());
   AbiPanelPositions entry;
   entry.source = want;
   entry.base = base;
   entry.rebased = rebased;
   map.insert_or_assign(want.data, std::move(entry));
+  abi_panel_positions_recent().remember(want.data, AbiStorageExpiry(want.alive));
   return rebased;
 }
 

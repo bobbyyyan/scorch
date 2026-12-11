@@ -1108,7 +1108,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("abi_memo_clear", &scorch_native::abi_memo_clear,
           "Drop every cached index-validation verdict and narrowed index copy");
     m.def("abi_memo_size", &scorch_native::abi_memo_size,
-          "Entries across both ABI validation memos (dead ones until the next sweep)");
+          "Entries across both ABI validation memos (dead ones until they are released)");
+    m.def("abi_watch_size", &scorch_native::abi_watch_size,
+          "(storages watched, counters witnessed) by the write-witness tables, dead ones until "
+          "they are released. For tests");
+    m.def("record_memory_in_use", &scorch_native::record_memory_in_use,
+          "Bytes the tables' records occupy in their own memory (record_memory.h). For tests");
     m.def("abi_narrow_held", &scorch_native::abi_narrow_held,
           "(entries, bytes) the narrowing memo holds, its arrays live or not. For tests");
     // CSR operands past the int32 offset bound run as row panels (native_abi.h). The bound is
