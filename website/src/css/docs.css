@@ -22,7 +22,6 @@ html[data-theme="dark"] .footer .brand-dark { display: block; }
   height: calc(100vh - var(--nav-h)); overflow-y: auto;
   padding: 26px 18px 40px var(--gutter);
   border-right: 1px solid var(--line);
-  scrollbar-width: thin;
 }
 .side-group { margin-bottom: 6px; }
 .side-group summary {
@@ -289,7 +288,7 @@ ul.seealso { padding-left: 1.1em; }
   .has-panes .prose > * { max-width: none; }
   .has-panes .pane-code {
     position: sticky; top: var(--nav-h); height: calc(100vh - var(--nav-h));
-    overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin;
+    overflow-y: auto; overscroll-behavior: contain;
     padding: 24px 56px 0 48px; min-width: 0;
   }
   .has-panes .pane-code:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }

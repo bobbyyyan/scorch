@@ -179,6 +179,33 @@ code, kbd, pre, samp { font-family: var(--font-mono); font-size: 0.875em; font-v
 }
 .skip-link:focus { top: 12px; }
 
+/* ---------- Scrollbars ----------
+   Every scrolling area (the page, code blocks, tables, the docs sidebar and outline,
+   search results) has a thin rounded thumb on a clear track, tinted from the text color
+   of the surface it sits on, so it matches light, dark and the dark panels. Chrome, Edge
+   and Safari draw it from the ::-webkit-scrollbar rules. Firefox has no such
+   pseudo-elements and takes scrollbar-width and scrollbar-color instead; those two are
+   set only where the pseudo-elements are unsupported, because Chrome ignores
+   ::-webkit-scrollbar on any element that sets either of them. */
+.kx-panel, .on-char { --sb-ink: var(--char-text); }
+@supports not selector(::-webkit-scrollbar) {
+  * { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--sb-ink, var(--fg)) 28%, transparent) transparent; }
+}
+::-webkit-scrollbar { width: 12px; height: 12px; background: transparent; }
+::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+/* The horizontal track stops short of the rounded corners of code blocks and panels. */
+::-webkit-scrollbar-track:horizontal { margin: 0 8px; }
+::-webkit-scrollbar-thumb {
+  background-color: color-mix(in srgb, var(--sb-ink, var(--fg)) 26%, transparent);
+  background-clip: padding-box;
+  border: 3px solid transparent;
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover, ::-webkit-scrollbar-thumb:active {
+  background-color: color-mix(in srgb, var(--sb-ink, var(--fg)) 46%, transparent);
+  border-width: 2px;
+}
+
 /* ---------- Navigation ---------- */
 
 .nav {
