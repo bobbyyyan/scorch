@@ -90,6 +90,12 @@
 
   color-scheme: light;
 }
+/* On a wide screen the nav, the landing body, the docs layout and the footer reach the
+   edges of the window, up to 2560 px; the docs keep their text at a reading width
+   (docs.css). */
+@media (min-width: 1600px) {
+  :root { --maxw: 2560px; }
+}
 
 html[data-theme="dark"] {
   --bg: var(--char);

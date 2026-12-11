@@ -421,6 +421,22 @@ tbody .cmp-first:not(:first-child) > * { border-top: 1px solid var(--line); }
 .cov-more > summary { cursor: pointer; font-weight: 600; font-size: var(--t-sm); color: var(--fg); }
 .cov-more[open] > summary { margin-bottom: 24px; }
 
+/* ---------- wide screens ----------
+   From 1600 px the page spans the window (site.css raises --maxw). The hero's text keeps
+   to the left edge and its matrix, drawn larger but still above the fold with its
+   caption, to the right edge. The format levels and the kernel panel's vectors keep
+   their widths instead of stretching or drifting to the far edge. */
+@media (min-width: 1600px) {
+  .hero-copy { max-width: 720px; }
+  .hero-title { font-size: clamp(6.4rem, 5vw, 8rem); }
+  .hero-figure { justify-items: end; }
+  .spy-frame, .spy-caption {
+    width: min(100%, calc(100svh - var(--nav-h) - 250px), max(760px, calc(100svh - var(--nav-h) - 370px)), 960px);
+  }
+  .fx > :last-child { max-width: 56rem; }
+  .kx-vectors { grid-template-columns: minmax(0, 300px) auto auto; justify-content: start; gap: 18px 32px; }
+}
+
 /* ---------- responsive ---------- */
 @media (max-width: 1080px) {
   .cov-panels, .cmp-panels { grid-template-columns: minmax(0, 1fr); }

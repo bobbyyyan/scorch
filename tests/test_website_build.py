@@ -145,3 +145,25 @@ def test_every_include_in_the_docs_resolves(build):
             assert code.strip(), f"{docname}: {m.group(2)}"
             found += 1
     assert found, "no literalinclude found in docs/source"
+
+
+CODE_BLOCK = '<div class="code hl"><pre>x = 1</pre></div>'
+
+
+@pytest.mark.parametrize(
+    "path, body, paned",
+    [
+        ("tutorials/page", f"<p>Build it:</p>{CODE_BLOCK}", True),
+        ("tutorials/index", "<p>Each tutorial is one script.</p>", False),
+        ("user_guide/page", f"<p>Build it:</p>{CODE_BLOCK}", False),
+    ],
+)
+def test_only_tutorials_with_code_get_the_code_pane(site, path, body, paned):
+    """docs.js moves the code of a page whose article has data-panes into a pane
+    beside the text on a wide screen: tutorials only, and only when they have code."""
+    page = site.DOCS / f"{path}.md"
+    page.parent.mkdir(parents=True, exist_ok=True)
+    page.write_text("# Page\n\nBuild it.\n")
+    html = site.docs_page(path, "Page", body, [], [], [], "../../", False, False, [])
+    article = re.search(r"<article\b[^>]*>", html).group(0)
+    assert ("data-panes" in article) == paned

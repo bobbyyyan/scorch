@@ -1259,6 +1259,14 @@ def text_of(html_s: str) -> str:
     return re.sub(r"\s+", " ", html.unescape(s)).strip()
 
 
+def code_pane(path, body):
+    """Whether docs.js puts the page's code in a pane beside its text on a wide screen:
+    the tutorials, each a sequence of code blocks that run in order as one script. Guide
+    and API pages tie each short example to the sentence before it, so their code stays
+    in the text."""
+    return path.startswith("tutorials/") and '<div class="code' in body
+
+
 def docs_page(path, title, body, toc, sections, flat, root, has_math, has_mermaid, crumbs, has_bench=False):
     cur_section = next((cap for cap, ps in sections if path in ps), "")
     # two pages with one title ("Operations" in the guide and the API reference) are
@@ -1315,7 +1323,7 @@ def docs_page(path, title, body, toc, sections, flat, root, has_math, has_mermai
   </aside>
   <main id="main" class="docs-main">
     <nav class="crumbs" aria-label="Breadcrumb">{crumb}</nav>
-    <article class="prose">
+    <article class="prose"{" data-panes" if code_pane(path, body) else ""}>
 {body}
     </article>
     <nav class="pager" aria-label="Previous and next page">{pager}</nav>

@@ -242,6 +242,86 @@ ul.seealso { padding-left: 1.1em; }
 .home-group li a:hover { color: var(--link); text-decoration: underline; }
 .home-group li p { margin: 2px 0 0; font-size: var(--t-sm); color: var(--fg-2); line-height: 1.5; }
 
+/* ---------- wide screens ----------
+   From 1600 px the layout spans the window (site.css raises --maxw). Paragraphs, lists
+   and notes keep their 46rem line length; code, tables, figures, diagrams, card grids
+   and API signatures widen to an 80rem column, which is centered between the sidebar
+   and the page outline. Text and blocks share its left edge. */
+@media (min-width: 1600px) {
+  .docs-layout { grid-template-columns: 18rem minmax(0, 1fr) 16rem; }
+  .docs-main { padding: 32px 64px 96px; }
+  .crumbs, .prose, .pager, .edit { max-width: 80rem; }
+  .prose > * { max-width: 46rem; }
+  .prose > :is(h1, .code, .table-wrap, figure, .bx-set, .card-grid, .home-group, .api-obj) { max-width: none; }
+  .api-obj :is(p, ul, ol, dl, blockquote, .admonition, .api-section) { max-width: 46rem; }
+  .prose .code pre { padding: 18px 22px; }
+  .card-grid { grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); gap: 16px; }
+  .card { padding: 18px 20px 6px; }
+  .home-group ul { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .docs-toc { padding-top: 34px; }
+}
+
+/* ---------- tutorials: the code in a pane beside the text ----------
+   From 1760 px docs.js moves every code block of a tutorial, in order, into a pane to the
+   right of the text and leaves a marker where each one was. The pane stays in view; as
+   the reader scrolls, it brings the block for the text at the reading line to its top
+   and dims the others. "On this page" moves into the sidebar, under the current page.
+   Without JavaScript the page keeps the wide layout above. */
+@media (min-width: 1760px) {
+  html { --pane: #ebebe5; --pane-code: #f7f7f3; }
+  html[data-theme="dark"] { --pane: #0b0b0b; --pane-code: #151515; }
+  .docs-layout.has-panes { grid-template-columns: 18rem minmax(0, 1fr); }
+  .has-panes .docs-toc { display: none; }
+  .has-panes .docs-main {
+    --tw: 44rem; --tp: 56px; --split: calc(var(--tw) + 2 * var(--tp));
+    padding: 0 0 96px;
+    background: linear-gradient(to right,
+      transparent var(--split), var(--line) var(--split),
+      var(--line) calc(var(--split) + 1px), var(--pane) calc(var(--split) + 1px));
+  }
+  .has-panes :is(.crumbs, .pager, .edit) { max-width: var(--tw); margin-left: var(--tp); margin-right: 0; }
+  .has-panes .crumbs { margin-top: 0; padding-top: 32px; }
+  .has-panes .prose {
+    max-width: none; margin: 0;
+    display: grid; grid-template-columns: var(--split) minmax(0, 1fr); align-items: start;
+  }
+  .has-panes .pane-text { padding: 0 var(--tp); min-width: 0; }
+  .has-panes .prose > * { max-width: none; }
+  .has-panes .pane-code {
+    position: sticky; top: var(--nav-h); height: calc(100vh - var(--nav-h));
+    overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin;
+    padding: 24px 56px 0 48px; min-width: 0;
+  }
+  .has-panes .pane-code:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+  .pane-block { max-width: 64rem; margin: 0 0 14px; opacity: 0.36; cursor: pointer; transition: opacity 180ms ease; }
+  .pane-block:hover { opacity: 0.6; }
+  .pane-block.is-active { opacity: 1; cursor: auto; }
+  .pane-block .code { margin: 0; background: var(--pane-code); border: 1px solid var(--line); }
+  .pane-block.is-active .code { border-color: var(--line-2); }
+  .pane-end { height: calc(100vh - var(--nav-h) - 180px); }
+  .code-mark {
+    display: flex; align-items: center; gap: 12px;
+    width: calc(100% + var(--tp)); margin: 0.2em 0 1.3em; padding: 4px 0;
+    font: 500 var(--t-xs)/1.2 var(--font-sans); color: var(--fg-3);
+    background: none; border: 0; cursor: pointer; text-align: left;
+  }
+  .code-mark::after { content: ""; flex: 1; border-top: 1px dashed var(--line-2); }
+  .code-mark:hover { color: var(--fg); }
+  .code-mark.is-active { color: var(--accent); }
+  .code-mark.is-active::after { border-top: 1px solid var(--accent); }
+  .code-mark:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+  /* the page outline under the current page in the sidebar */
+  .side-group ul.side-toc { margin: 2px 0 6px 12px; padding: 0; }
+  .side-group .side-toc a { font-size: var(--t-xs); padding: 3px 10px; color: var(--fg-3); }
+  .side-group .side-toc li.toc-l3 a { padding-left: 22px; }
+  .side-group .side-toc a code { font-size: 0.92em; background: none; border: 0; padding: 0; }
+  .side-group .side-toc a:hover, .side-group .side-toc a.is-active { color: var(--fg); }
+  .side-group .side-toc a.is-active { border-left-color: var(--accent-strong); }
+}
+@media (min-width: 1760px) and (prefers-reduced-motion: reduce) {
+  .pane-block { transition: none; }
+}
+
 /* ---------- responsive ---------- */
 @media (max-width: 1240px) {
   .docs-layout { grid-template-columns: 256px minmax(0, 1fr); }
