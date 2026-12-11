@@ -168,13 +168,20 @@ def test_invalid_span(M, deg, where):
         spmm(M, pos, crd, val)
 
 
+# A kernel that reads int32 index arrays narrows an int64 pair and refuses a coordinate int32
+# cannot hold; the v2 SpMM reads the pair as it is, and refuses the same coordinate as one
+# outside the operand's columns.
+INT64_REFUSAL = {STRICT: "cannot be represented as int32", ANY_ORDER: "is outside"}
+
+
+@pytest.mark.parametrize("kernel", KERNELS)
 @pytest.mark.parametrize("M,deg", SERIAL_AND_PARALLEL)
 @pytest.mark.parametrize("value", [2**31 + 7, -(2**31) - 7])
-def test_int64_coordinate_not_representable(M, deg, value):
+def test_int64_coordinate_not_representable(M, deg, value, kernel):
     pos, crd, val = banded(M, deg)
     crd[len(crd) // 2] = value
-    with pytest.raises(Exception, match="cannot be represented as int32"):
-        spmm(M, pos, crd, val, np.int64)
+    with pytest.raises(Exception, match=INT64_REFUSAL[kernel]):
+        spmm(M, pos, crd, val, np.int64, kernel=kernel)
 
 
 # ---------------------------------------------------------------------------
@@ -431,14 +438,15 @@ def test_narrowed_indices_stay_correct_and_unshared():
     )
 
 
-def test_unnarrowable_indices_are_rejected_on_every_call():
-    # No verdict may be cached for an array that failed to narrow.
+@pytest.mark.parametrize("kernel", KERNELS)
+def test_unnarrowable_indices_are_rejected_on_every_call(kernel):
+    # No verdict may be cached for an array that failed to narrow, or failed its bounds check.
     M, deg = 512, 8
     pos, crd, val = banded(M, deg)
     crd[len(crd) // 2] = 2**31
     for _ in range(2):
-        with pytest.raises(Exception, match="cannot be represented"):
-            spmm(M, pos, crd, val, np.int64)
+        with pytest.raises(Exception, match=INT64_REFUSAL[kernel]):
+            spmm(M, pos, crd, val, np.int64, kernel=kernel)
 
 
 # ---------------------------------------------------------------------------

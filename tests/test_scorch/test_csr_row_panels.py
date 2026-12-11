@@ -233,11 +233,24 @@ class _Huge:
         return self.n
 
 
+class _HugeStorage:
+    """The storage of a stand-in operand: rows in order, as the selector reads them."""
+
+    unordered_levels = False
+
+    def __init__(self, modes):
+        self.modes = modes
+
+    def _any_order(self):
+        return self.modes, None
+
+
 class _HugeOperand:
     shape = (1 << 20, 1 << 20)
 
     def __init__(self, nnz):
         self.nnz = nnz
+        self.storage = _HugeStorage(self._native_mode_indices())
 
     def _native_mode_indices(self):
         return [[], [_Huge(self.shape[0] + 1), _Huge(self.nnz)]]
