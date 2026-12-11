@@ -81,22 +81,32 @@ def test_it_leaves_one_copy_per_array_and_finds_them_again():
 
 
 @pytest.mark.parametrize("kernel, dtype", IN_PLACE)
-def test_v2_reads_a_new_int64_pair_in_place_and_keeps_no_copy(kernel, dtype):
+def test_v2_reads_a_new_int64_pair_in_place_and_narrows_it_when_it_comes_back(
+    kernel, dtype
+):
+    """First sighting: no copy, one verdict for the int64 pair. Second: the pair has shown it is
+    reused, so it is narrowed (without a second scan). After that, nothing more is kept.
+    """
     rows, cols = 300, 200
     crow, col, values, dense = parts(rows, cols, 0.05, dtype)
     b = torch.rand(cols, 4, dtype=dtype)
     crow, col = crow.long().clone(), col.long().clone()
     scorch_ops.abi_memo_clear()
-    held = scorch_ops.abi_narrow_held()
+    entries, held = scorch_ops.abi_narrow_held()
     size = scorch_ops.abi_memo_size()
     first = call(kernel, crow, col, values, rows, cols, b)
-    # No copy of either array, and one verdict, recorded for the int64 pair itself.
-    assert scorch_ops.abi_narrow_held() == held
+    assert scorch_ops.abi_narrow_held() == (entries, held)
     assert scorch_ops.abi_memo_size() == size + 1
-    again = call(kernel, crow, col, values, rows, cols, b)
-    assert scorch_ops.abi_memo_size() == size + 1
-    assert scorch_ops.abi_narrow_held() == held
-    assert torch.equal(first, again)
+    second = call(kernel, crow, col, values, rows, cols, b)
+    after = scorch_ops.abi_narrow_held()
+    assert after[0] - entries == 2
+    assert after[1] - held == 4 * (rows + 1) + 4 * col.numel()
+    size = scorch_ops.abi_memo_size()
+    third = call(kernel, crow, col, values, rows, cols, b)
+    assert scorch_ops.abi_narrow_held() == after
+    assert scorch_ops.abi_memo_size() == size
+    # The int64 and int32 instances of the kernel give the same bits.
+    assert torch.equal(first, second) and torch.equal(second, third)
     torch.testing.assert_close(first, dense @ b)
 
 

@@ -125,6 +125,24 @@ def test_a_repeated_coordinate_at_int64_is_summed_as_torch_sums_it(dtype):
     torch.testing.assert_close(scorch.matmul(a, b), a.to_dense() @ b)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_a_reused_operand_is_narrowed_on_its_second_call(dtype):
+    """The drop-in on one torch CSR operand, three calls: the first reads it in place, and from the
+    second it is read through int32 copies (or a plan's), with the same bits every time.
+    """
+    crow, col, values, dense = operands("uniform", dtype, seed=3)
+    a = csr(crow.long().clone(), col.long().clone(), values, dense.shape)
+    b = torch.randn(dense.shape[1], 8, dtype=dtype)
+    scorch_ops.abi_memo_clear()
+    held = scorch_ops.abi_narrow_held()
+    first = scorch.matmul(a, b)
+    assert scorch_ops.abi_narrow_held() == held
+    second = scorch.matmul(a, b)
+    third = scorch.matmul(a, b)
+    assert torch.equal(first, second) and torch.equal(second, third)
+    assert_matches_float64_reference(first, dense, b)
+
+
 def test_the_binding_reads_an_int64_pair_in_place():
     """The binding Python calls for a CSR x dense product: the same answer at either width, and
     no copy of the int64 pair."""

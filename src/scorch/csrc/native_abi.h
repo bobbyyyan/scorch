@@ -1932,19 +1932,56 @@ inline void abi_narrow_csr_first_sight(const torch::Tensor& positions,
   abi_struct_store(std::move(copies));
 }
 
-// Whether a kernel that reads index arrays of either width should read this int64 pair as it is:
-// true unless both arrays already have int32 copies (the narrowing memo), which an int32 read
-// takes at half the bytes. Reading the pair as it is spends no pass and no allocation on a copy;
-// for a pair seen once -- a CSR tensor built for every call, as torch.topk's indices are -- the
-// copy (a read of 8 bytes and a write of 4 per entry) is more memory traffic than the kernel's own
-// read of the indices it replaces, and nothing reads it again.
-inline bool abi_csr_reads_wide(const torch::Tensor& positions, const torch::Tensor& coordinates) {
+// How a check takes an int64 CSR pair (checked_csr_view, abi_csr_screen_class, abi_csr_reads_wide).
+enum AbiReadsInt64 : int {
+  // The kernel reads int32 index arrays only: the pair is narrowed to int32 copies.
+  AbiInt32Only = 0,
+  // The kernel also reads int64 arrays as they are, and this is the call's first check of the
+  // pair: it is read in place the first time it is seen, and narrowed once it is seen again.
+  AbiInt64FirstCheck = 1,
+  // A later check in the same call, which takes the first check's choice: the pair is read in
+  // place exactly when it has no int32 copies.
+  AbiInt64AsChosen = 2,
+};
+
+// Whether a verdict is recorded for the pair under these extents: it has been checked before.
+inline bool abi_csr_pair_seen(const torch::Tensor& positions, const torch::Tensor& coordinates,
+                              int64_t rows, int64_t cols, int64_t nnz) {
+  AbiStructEntry entry;
+  entry.add(coordinates);
+  entry.add(positions);
+  entry.params = {AbiCheckCompressed, rows, cols, nnz, AbiSpanStrict};
+  for (int64_t have : {(int64_t)AbiSpanStrict, (int64_t)AbiSpanUnique, (int64_t)AbiSpanRepeats,
+                       (int64_t)AbiSpanAnyOrder}) {
+    entry.params.back() = have;
+    if (abi_struct_hit(entry)) return true;
+  }
+  return false;
+}
+
+// Whether a kernel that reads index arrays of either width reads this int64 pair as it is (true)
+// or through int32 copies (false). An int32 read takes half the bytes: on reused operands the v2
+// SpMM's int64 instance took up to 1.6x its int32 instance's time where the indices are much of
+// what a row reads (narrow k, an Intel i9-14900K). But a copy costs a pass that reads 8 bytes and
+// writes 4 per entry, and an allocation: for a pair seen once -- a CSR tensor built for every
+// call, as over torch.topk's indices -- that is more than the kernel's own extra reads, and
+// nothing reads the copy again. So a pair is read in place on its first sighting and narrowed on
+// its second, once it has shown it is reused; the copies then serve every call after. That bounds
+// the cost of either guess: a pair used once pays no copy, and a reused one pays one in-place
+// call before its copy.
+inline bool abi_csr_reads_wide(const torch::Tensor& positions, const torch::Tensor& coordinates,
+                               int64_t rows, int64_t cols, int64_t nnz, int reads_int64) {
+  if (reads_int64 == AbiInt32Only) return false;
   if (positions.scalar_type() != torch::kInt64 || coordinates.scalar_type() != torch::kInt64)
     return false;
+  // With the memos off nothing is kept between calls, so every call is a first sighting.
   if (!abi_memo_enabled()) return true;
   torch::Tensor copy;
-  return !(abi_narrow_lookup(abi_identify(positions), copy) &&
-           abi_narrow_lookup(abi_identify(coordinates), copy));
+  if (abi_narrow_lookup(abi_identify(positions), copy) &&
+      abi_narrow_lookup(abi_identify(coordinates), copy))
+    return false;
+  if (reads_int64 == AbiInt64AsChosen) return true;
+  return !abi_csr_pair_seen(positions, coordinates, rows, cols, nnz);
 }
 
 // Whether a CSR operand over these arrays is one every check made of it would clear -- the native
@@ -2028,13 +2065,13 @@ inline bool abi_csr_screen(const torch::Tensor& positions, const torch::Tensor& 
 // A sorted operand seen before costs what abi_csr_screen costs it, one lookup of the strict
 // verdict. Any other class is looked up next, and a level classified before is not scanned again.
 //
-// `reads_int64` is for a caller whose kernels read int64 index arrays as they are: an int64 pair
-// abi_csr_reads_wide hands such a kernel is classified in place, with no int32 copy, and its class
-// recorded for the pair itself.
+// `reads_int64` (AbiReadsInt64) is for a caller whose kernels read int64 index arrays as they are:
+// an int64 pair abi_csr_reads_wide hands such a kernel is classified in place, with no int32 copy,
+// and its class recorded for the pair itself.
 inline AbiSpanClass abi_csr_screen_class(const torch::Tensor& positions,
                                          const torch::Tensor& coordinates,
                                          const torch::Tensor& values, int64_t rows, int64_t cols,
-                                         int64_t grain, bool reads_int64 = false) {
+                                         int64_t grain, int reads_int64 = AbiInt32Only) {
   const auto plain = [](const torch::Tensor& t) {
     return t.defined() && t.device().is_cpu() && t.layout() == torch::kStrided &&
            t.dim() == 1 && t.is_contiguous() && !t.is_neg() && !t.is_conj();
@@ -2080,7 +2117,7 @@ inline AbiSpanClass abi_csr_screen_class(const torch::Tensor& positions,
     abi_struct_store(std::move(entry));
     return found;
   };
-  if (reads_int64 && abi_csr_reads_wide(positions, coordinates))
+  if (abi_csr_reads_wide(positions, coordinates, rows, cols, nnz, reads_int64))
     return classify_in_place(int64_t{0});
   if (index_dtype == torch::kInt64) {
     abi_narrow_csr_first_sight(positions, coordinates, values, rows, cols, AbiSpanUnique);
@@ -2200,15 +2237,15 @@ inline CsrInputView checked_csr_view(
     std::vector<std::vector<torch::Tensor>>& mode_indices,
     const torch::Tensor& values, torch::ScalarType expected_dtype,
     const char* op, const char* argument, int64_t span_order = AbiSpanStrict,
-    bool reads_int64 = false) {
+    int reads_int64 = AbiInt32Only) {
   // `span_order` is what the kernel needs of each row (AbiSpanOrder; true and false keep their
   // meaning, strictly increasing and spans and bounds only). AbiSpanUnique is for a kernel that
   // reads a row's entries in any order but must not see a coordinate twice.
   //
-  // `reads_int64` is for a kernel that reads int64 index arrays as they are: an int64 pair
-  // abi_csr_reads_wide hands it stays in `mode_indices` as the caller's arrays, checked where they
-  // are, and the view's `pos` and `crd` are null. Every other pair is narrowed to the int32 copies
-  // the kernels read, as for every other caller.
+  // `reads_int64` (AbiReadsInt64) is for a kernel that reads int64 index arrays as they are: an
+  // int64 pair abi_csr_reads_wide hands it stays in `mode_indices` as the caller's arrays, checked
+  // where they are, and the view's `pos` and `crd` are null. Every other pair is narrowed to the
+  // int32 copies the kernels read, as for every other caller.
   const auto logical_shape = checked_shape(shape, 2, op, argument);
   TORCH_CHECK(mode_indices.size() == 2, argument_name(op, argument),
               " CSR mode_indices must contain exactly 2 levels, got ",
@@ -2220,7 +2257,10 @@ inline CsrInputView checked_csr_view(
 
   const auto raw_positions = mode_indices[1][0];
   const auto raw_coordinates = mode_indices[1][1];
-  const bool wide = reads_int64 && abi_csr_reads_wide(raw_positions, raw_coordinates);
+  const bool wide =
+      raw_positions.defined() && raw_coordinates.defined() && values.defined() &&
+      abi_csr_reads_wide(raw_positions, raw_coordinates, logical_shape[0], logical_shape[1],
+                         values.numel(), reads_int64);
   if (wide) {
     check_index_tensor_layout(raw_positions, op, std::string(argument) + " positions");
     check_index_tensor_layout(raw_coordinates, op, std::string(argument) + " coordinates");
@@ -2595,9 +2635,10 @@ inline void validate_binary_inputs(
     std::vector<std::vector<torch::Tensor>>& a_mode_indices,
     const torch::Tensor& a_values, const std::vector<Dim>& b_shape,
     std::vector<std::vector<torch::Tensor>>& b_mode_indices,
-    const torch::Tensor& b_values, bool reads_int64 = false) {
-  // `reads_int64`: the kernel reads int64 index arrays as they are (checked_csr_view). Taken by the
-  // contracts of the v2 SpMM, whose binding dispatches on the width the check leaves.
+    const torch::Tensor& b_values, int reads_int64 = AbiInt32Only) {
+  // `reads_int64` (AbiReadsInt64): the kernel reads int64 index arrays as they are
+  // (checked_csr_view). Taken by the contracts of the v2 SpMM, whose binding dispatches on the
+  // width the check leaves.
   if (contract == BinaryContract::CsrDenseMatvec ||
       contract == BinaryContract::CsrDenseMatvecAnyOrder) {
     const auto a = checked_csr_view(

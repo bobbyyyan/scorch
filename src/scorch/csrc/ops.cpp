@@ -113,13 +113,17 @@ Tensor prebuilt_spmv_csr(
 // without a plan (spmm_csr_v2_ordinary). One template so the two paths cannot drift apart.
 constexpr int kSpmmV2DefaultTile = 256;
 
+//
+// `reads_int64` (AbiReadsInt64) is how the check takes an int64 operand: Python's call is the
+// first check of it (AbiInt64FirstCheck); the C entry point's has already screened it
+// (abi_csr_screen_class) and passes AbiInt64AsChosen, so that both read it at the same width.
 template <typename scalar_t>
-Tensor spmm_csr_v2_binding(std::vector<int64_t> result_shape, std::vector<int64_t> A_shape,
+Tensor spmm_csr_v2_checked(std::vector<int64_t> result_shape, std::vector<int64_t> A_shape,
                            std::vector<std::vector<torch::Tensor>> A_mode_indices,
                            torch::Tensor A_values, std::vector<int64_t> B_shape,
                            std::vector<std::vector<torch::Tensor>> B_mode_indices,
                            torch::Tensor B_values, int tile_size, int nthreads_override,
-                           bool atparallel) {
+                           bool atparallel, int reads_int64) {
   constexpr bool kFloat = std::is_same<scalar_t, float>::value;
   constexpr const char* op = kFloat ? "spmm_csr_float_v2" : "spmm_csr_double_v2";
   // More nonzeros than an int32 offset holds: run as row panels that each fit
@@ -131,12 +135,12 @@ Tensor spmm_csr_v2_binding(std::vector<int64_t> result_shape, std::vector<int64_
                                           B_shape, B_mode_indices, B_values, tile_size,
                                           nthreads_override, atparallel);
   }
-  // The kernel reads int64 index arrays as they are: an int64 operand without int32 copies stays
-  // int64 through the check (checked_csr_view, reads_int64), and is read in place below.
+  // The kernel reads int64 index arrays as they are: an int64 operand the check reads in place
+  // (checked_csr_view, abi_csr_reads_wide) stays int64 in A_mode_indices and is read so below.
   scorch_native::validate_binary_inputs(
       op, scorch_native::BinaryContract::CsrDenseMatmulInt64ElementsAnyOrder,
       kFloat ? torch::kFloat32 : torch::kFloat64, result_shape, A_shape, A_mode_indices,
-      A_values, B_shape, B_mode_indices, B_values, /*reads_int64=*/true);
+      A_values, B_shape, B_mode_indices, B_values, reads_int64);
   tile_size = scorch_native::validate_tile_size(tile_size, op, "tile_size", B_shape[1]);
   scorch_native::validate_thread_override(nthreads_override, op);
   const auto c_shape = scorch_native::narrow_legacy_shape(result_shape, op, "result_shape");
@@ -167,6 +171,19 @@ Tensor spmm_csr_v2_binding(std::vector<int64_t> result_shape, std::vector<int64_
                               atparallel);
 }
 
+template <typename scalar_t>
+Tensor spmm_csr_v2_binding(std::vector<int64_t> result_shape, std::vector<int64_t> A_shape,
+                           std::vector<std::vector<torch::Tensor>> A_mode_indices,
+                           torch::Tensor A_values, std::vector<int64_t> B_shape,
+                           std::vector<std::vector<torch::Tensor>> B_mode_indices,
+                           torch::Tensor B_values, int tile_size, int nthreads_override,
+                           bool atparallel) {
+  return spmm_csr_v2_checked<scalar_t>(
+      std::move(result_shape), std::move(A_shape), std::move(A_mode_indices),
+      std::move(A_values), std::move(B_shape), std::move(B_mode_indices), std::move(B_values),
+      tile_size, nthreads_override, atparallel, scorch_native::AbiInt64FirstCheck);
+}
+
 // A torch CSR operand's product as the C entry point makes it without a plan
 // (planned_matmul_torch_ordinary): the call execute_prebuilt_binary_kernel makes for it -- the
 // operand's member arrays, B flattened, the default tile, the composition hints -- and the result
@@ -179,9 +196,10 @@ torch::Tensor spmm_csr_v2_ordinary(const torch::Tensor& positions,
                                    int64_t rows, int64_t cols, int64_t nthreads,
                                    bool atparallel) {
   const int64_t k = b.size(1);
-  Tensor c = spmm_csr_v2_binding<scalar_t>(
+  Tensor c = spmm_csr_v2_checked<scalar_t>(
       {rows, k}, {rows, cols}, {{}, {positions, coordinates}}, values, {cols, k}, {{}, {}},
-      b.reshape(-1), kSpmmV2DefaultTile, static_cast<int>(nthreads), atparallel);
+      b.reshape(-1), kSpmmV2DefaultTile, static_cast<int>(nthreads), atparallel,
+      scorch_native::AbiInt64AsChosen);
   return std::move(c.storage.value);
 }
 
