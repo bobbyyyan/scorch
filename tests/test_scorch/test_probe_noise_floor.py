@@ -361,12 +361,12 @@ class tilej_raises:
     def __enter__(self):
         self.original = tiling._tilej_args
 
-        def fake(a, b, result_shape, jc, nthreads):
+        def fake(a, b, result_shape, jc, nthreads, timed=False):
             n = self.runs.get(jc, 0)
             self.runs[jc] = n + 1
             if (self.width is None or jc == self.width) and n >= self.after:
                 raise PlantedFailure(f"planted at width {jc}")
-            return self.original(a, b, result_shape, jc, nthreads)
+            return self.original(a, b, result_shape, jc, nthreads, timed=timed)
 
         tiling._tilej_args = fake
         return self
