@@ -137,10 +137,10 @@ def test_results_are_correct_through_the_shared_wrapper():
     """The consolidation must not have changed any answer."""
     left = STensor.from_torch(sparse_csr(24, 24, 4), "L").to_sparse("ds")
     dense = torch.rand(24, 6)
-    reference = left.to_torch() @ dense
+    reference = left.to_torch(layout=torch.strided) @ dense
     got = scorch.matmul(left, dense)
     torch.testing.assert_close(
-        got if isinstance(got, torch.Tensor) else got.to_torch(),
+        got if isinstance(got, torch.Tensor) else got.to_torch(layout=torch.strided),
         reference,
         atol=1e-3,
         rtol=1e-3,
@@ -188,9 +188,9 @@ def test_sddmm_reaches_the_prebuilt_kernel(monkeypatch):
         "reaches it, so test_sddmm_result_does_not_alias_its_operand proves nothing"
     )
     # Sampled dense-dense product: the mask times A @ B.T, elementwise.
-    reference = sampled.to_torch().to_dense() * (left.to_torch() @ right.to_torch().T)
+    reference = sampled.to_torch(layout=torch.strided).to_dense() * (left.to_torch(layout=torch.strided) @ right.to_torch(layout=torch.strided).T)
     torch.testing.assert_close(
-        result.to_torch().to_dense(), reference, atol=1e-3, rtol=1e-3
+        result.to_torch(layout=torch.strided).to_dense(), reference, atol=1e-3, rtol=1e-3
     )
 
 
@@ -559,5 +559,5 @@ def test_einsum_dense_result_is_correct_and_repeatable():
         B = torch.rand(48, 6)
         out = scorch.einsum("ik,kj->ij", A, B, format="dd")
         torch.testing.assert_close(
-            out.to_torch(in_place=False), dense @ B, atol=1e-3, rtol=1e-3
+            out.to_torch(layout=torch.strided), dense @ B, atol=1e-3, rtol=1e-3
         )

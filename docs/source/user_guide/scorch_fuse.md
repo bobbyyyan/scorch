@@ -38,7 +38,7 @@ def gcn_layer(adj, x, bias):
 
 out = gcn_layer(adj, x, bias)   # torch.Tensor of shape [64, 16]
 
-expected = torch.relu(adj.to_torch(in_place=False) @ x + bias)
+expected = torch.relu(adj.to_torch(layout=torch.strided) @ x + bias)
 assert torch.allclose(out, expected, atol=1e-4)
 ```
 
@@ -176,7 +176,7 @@ def fused(adj, x, bias):
 
 
 out = fused(adj_coo, x, bias)
-expected = torch.relu(adj_coo.to_torch(in_place=False) @ x + bias)
+expected = torch.relu(adj_coo.to_torch(layout=torch.strided) @ x + bias)
 assert torch.allclose(out, expected, atol=1e-4)
 ```
 

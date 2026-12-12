@@ -673,7 +673,7 @@ def test_parallel_assembly_matches_the_serial_assembly_exactly(b_fmt, density):
 
     parallel = run(chunked_options(jit=True))
     assert torch.allclose(
-        parallel.to_torch(in_place=False).to(torch.float64),
+        parallel.to_torch(layout=torch.strided).to(torch.float64),
         reference,
         atol=1e-3,
         rtol=1e-3,
@@ -713,7 +713,7 @@ def test_three_compressed_levels_assemble_in_parallel():
 
     parallel = run(chunked_options(jit=True))
     assert torch.allclose(
-        parallel.to_torch(in_place=False).to(torch.float64),
+        parallel.to_torch(layout=torch.strided).to(torch.float64),
         dense.to(torch.float64).sum(dim=3),
         atol=1e-3,
         rtol=1e-3,

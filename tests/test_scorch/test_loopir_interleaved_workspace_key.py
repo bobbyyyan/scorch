@@ -120,7 +120,7 @@ def _check_against_reference(cell, tensor, dense, got):
     result_shape = tuple(shape[operand.index(name)] for name in result)
     reference = torch.einsum(f"{operand}->{result}", dense.to(torch.float64))
     torch.testing.assert_close(
-        got.to_torch(in_place=False).to(torch.float64),
+        got.to_torch(layout=torch.strided).to(torch.float64),
         reference,
         atol=ATOL,
         rtol=RTOL,

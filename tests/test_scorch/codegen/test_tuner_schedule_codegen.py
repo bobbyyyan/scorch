@@ -724,4 +724,4 @@ def test_scheduled_matmul_honors_output_format_alias():
 
     assert isinstance(result, STensor)
     assert str(result.format) == "d,s"
-    assert torch.allclose(result.to_torch(), a @ b, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(result.to_torch(layout=torch.strided), a @ b, atol=1e-3, rtol=1e-3)

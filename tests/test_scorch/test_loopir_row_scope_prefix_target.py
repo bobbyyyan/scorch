@@ -506,7 +506,7 @@ def test_execution_matches_the_oracle_and_pytorch(cell, holes):
     reference = (
         dense.to(torch.float64).sum(dim=axes) if axes else dense.to(torch.float64)
     )
-    got_dense = result.to_torch(in_place=False).to(torch.float64)
+    got_dense = result.to_torch(layout=torch.strided).to(torch.float64)
     assert torch.allclose(got_dense, reference, atol=1e-3, rtol=1e-3)
 
 
@@ -527,7 +527,7 @@ def test_degenerate_extents_keep_both_catch_up_bounds_correct(shape, result_fmt)
         compile_options=auto_options(False, jit=True),
     )
     reference = dense.to(torch.float64).sum(dim=3)
-    got = result.to_torch(in_place=False).to(torch.float64)
+    got = result.to_torch(layout=torch.strided).to(torch.float64)
     assert torch.allclose(got, reference, atol=1e-3, rtol=1e-3)
 
 
@@ -554,7 +554,7 @@ def test_the_csr_row_scope_matmul_matches_pytorch():
         compile_options=auto_options(False, jit=True),
     )
     reference = a_dense.to(torch.float64) @ b_dense.to(torch.float64)
-    got = result.to_torch(in_place=False).to(torch.float64)
+    got = result.to_torch(layout=torch.strided).to(torch.float64)
     assert torch.allclose(got, reference, atol=1e-3, rtol=1e-3)
 
 
@@ -585,7 +585,7 @@ def test_the_row_scope_ttm_matches_pytorch(c_fmt):
     reference = torch.einsum(
         "ijk,kl->ijl", a_dense.to(torch.float64), b_dense.to(torch.float64)
     )
-    got = result.to_torch(in_place=False).to(torch.float64)
+    got = result.to_torch(layout=torch.strided).to(torch.float64)
     assert torch.allclose(got, reference, atol=1e-3, rtol=1e-3)
 
 
@@ -604,7 +604,7 @@ def test_a_row_whose_contributions_cancel_is_still_stored():
         compile_options=auto_options(False, jit=True),
     )
     assert [float(v) for v in result.values.tolist()] == [0.0]
-    got = result.to_torch(in_place=False).to(torch.float64)
+    got = result.to_torch(layout=torch.strided).to(torch.float64)
     assert torch.allclose(got, dense.to(torch.float64).sum(dim=3), atol=1e-3, rtol=1e-3)
 
 

@@ -48,7 +48,7 @@ def test_dense_from_torch_cached_matches_first_build():
     warm = STensor.from_torch(x, "A")  # assembles from the cache
     assert _fields(cold) == _fields(warm)
     assert torch.equal(cold.values, warm.values)
-    assert torch.equal(cold.to_torch(in_place=False), warm.to_torch(in_place=False))
+    assert torch.equal(cold.to_torch(layout=torch.strided), warm.to_torch(layout=torch.strided))
 
 
 def test_dense_from_torch_cache_key_separates_shape_dtype_name_and_order():
@@ -125,7 +125,7 @@ def test_matmul_result_unchanged_across_repeated_calls():
     reference = torch.matmul(dense.double(), B.double()).float()
     outs = [scorch.matmul(A, B) for _ in range(3)]
     for out in outs:
-        got = out if isinstance(out, torch.Tensor) else out.to_torch(in_place=False)
+        got = out if isinstance(out, torch.Tensor) else out.to_torch(layout=torch.strided)
         torch.testing.assert_close(got, reference, atol=1e-3, rtol=1e-3)
         torch.testing.assert_close(got, outs[0], atol=0, rtol=0)
 
@@ -608,7 +608,7 @@ def test_matmul_against_a_transposed_operand_agrees_across_arms(
     reference = dense.double() @ base.T.double()
     for _ in range(3):
         out = scorch.matmul(A, base.T)
-        got = out if isinstance(out, torch.Tensor) else out.to_torch(in_place=False)
+        got = out if isinstance(out, torch.Tensor) else out.to_torch(layout=torch.strided)
         torch.testing.assert_close(got, reference.float(), atol=1e-3, rtol=1e-3)
 
 

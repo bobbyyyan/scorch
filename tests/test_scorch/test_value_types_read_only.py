@@ -52,7 +52,14 @@ KINDS = ("level", "format", "layout", "metadata")
 # Every field each class's base holds, the derived ones included.
 FIELDS = {
     "level": ("_mode", "_bit_width"),
-    "format": ("_level_formats", "_level_types", "_is_dense", "_str", "_canonical"),
+    "format": (
+        "_level_formats",
+        "_level_map",
+        "_level_types",
+        "_is_dense",
+        "_str",
+        "_canonical",
+    ),
     "layout": (
         "logical_shape",
         "physical_shape",
@@ -103,7 +110,9 @@ LEGACY_REPR = {
 
 LEGACY_FIELDS = {
     "level": ["_mode", "_bit_width"],
-    "format": ["_level_formats"],
+    # A format's level map (None for every format that splits no dimension into blocks)
+    # is part of its value: two formats with the same levels and different maps differ.
+    "format": ["_level_formats", "_level_map"],
     "layout": [
         "logical_shape",
         "physical_shape",
@@ -636,12 +645,12 @@ def test_pickles_written_before_the_change_load():
         with pytest.raises(AttributeError):
             object.__setattr__(loaded, FIELDS[kind][0], None)
     dense = _legacy("dense_p2")
-    assert torch.equal(dense.to_torch(), torch.arange(6.0).reshape(2, 3))
+    assert torch.equal(dense.to_torch(layout=torch.strided), torch.arange(6.0).reshape(2, 3))
     expected = torch.tensor([[0.0, 2.0, 0.0], [1.0, 0.0, 3.0]])
     for name in ("csr_p2", "csr_p4"):
         csr = _legacy(name)
         assert str(csr.format) == "d,s"
-        assert torch.equal(csr.to_torch().to_dense(), expected)
+        assert torch.equal(csr.to_torch(layout=torch.strided).to_dense(), expected)
 
 
 _PICKLES_864745D = {
@@ -758,7 +767,7 @@ def test_pickles_with_format_memos_load():
     csr = _legacy_864745d("csr_p2")
     assert str(csr.format) == "d,s"
     assert torch.equal(
-        csr.to_torch().to_dense(), torch.tensor([[0.0, 2.0, 0.0], [1.0, 0.0, 3.0]])
+        csr.to_torch(layout=torch.strided).to_dense(), torch.tensor([[0.0, 2.0, 0.0], [1.0, 0.0, 3.0]])
     )
 
 

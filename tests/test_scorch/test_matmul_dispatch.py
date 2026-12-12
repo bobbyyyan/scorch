@@ -23,7 +23,7 @@ def test_sparse_stensor_spmm_does_not_call_torch_matmul(use_cache, monkeypatch):
     monkeypatch.setattr(scorch_ops.torch, "matmul", _forbidden_matmul)
 
     out = scorch.matmul(a, b, format="dd", use_cache=use_cache)
-    out_torch = out if isinstance(out, torch.Tensor) else out.to_torch()
+    out_torch = out if isinstance(out, torch.Tensor) else out.to_torch(layout=torch.strided)
     assert torch.allclose(out_torch, expected, atol=1e-3, rtol=1e-3)
 
 
@@ -44,5 +44,5 @@ def test_sparse_stensor_spgemm_does_not_call_torch_matmul(use_cache, monkeypatch
     monkeypatch.setattr(scorch_ops.torch, "matmul", _forbidden_matmul)
 
     out = scorch.matmul(a, b, format="dd", use_cache=use_cache)
-    out_torch = out if isinstance(out, torch.Tensor) else out.to_torch()
+    out_torch = out if isinstance(out, torch.Tensor) else out.to_torch(layout=torch.strided)
     assert torch.allclose(out_torch, expected, atol=1e-3, rtol=1e-3)

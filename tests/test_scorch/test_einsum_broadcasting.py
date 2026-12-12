@@ -304,7 +304,7 @@ def test_compile_only_broadcasts_its_specs():
 
 def _loss(result: Any, weights: torch.Tensor) -> torch.Tensor:
     if isinstance(result, STensor):
-        result = result.to_torch(in_place=False)
+        result = result.to_torch(layout=torch.strided)
     if result.layout != torch.strided:
         result = result.to_dense()
     return (result * weights).sum()

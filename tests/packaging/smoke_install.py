@@ -130,7 +130,7 @@ def _assert_jit_kernel() -> None:
     rhs_torch = torch.tensor([3.0, 4.0, 0.0])
     lhs = scorch.from_torch(lhs_torch, "jit_lhs")
     rhs = scorch.from_torch(rhs_torch, "jit_rhs")
-    actual = (lhs + rhs).to_torch()
+    actual = (lhs + rhs).to_torch(layout=torch.strided)
 
     torch.testing.assert_close(actual, lhs_torch + rhs_torch)
     after = _shared_objects(jit_dir)
@@ -177,7 +177,7 @@ def _assert_workspace_pool_kernel() -> None:
     )
 
     before = _shared_objects(jit_dir)
-    actual = ops.lower_and_exec_cin(program, (3, 2), lhs, rhs).to_torch()
+    actual = ops.lower_and_exec_cin(program, (3, 2), lhs, rhs).to_torch(layout=torch.strided)
     torch.testing.assert_close(actual, lhs_torch @ rhs_torch)
     built = _shared_objects(jit_dir) - before
     sources = [path.parent / "main.cpp" for path in built]

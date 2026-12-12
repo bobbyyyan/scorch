@@ -34,6 +34,12 @@ from ..exceptions import (
     TensorFormatError,
     TensorTypeError,
 )
+from .level_map import (
+    LevelMap,
+    is_level_map_text,
+    owned_level_map,
+    parse_level_map_text,
+)
 
 if TYPE_CHECKING:
     from .compiler import llir
@@ -356,6 +362,7 @@ if TYPE_CHECKING:
     _LevelFormatFields = object
 
     class _TensorFormatFields:
+        _level_map: Optional[LevelMap]
         _level_types: Tuple[LevelType, ...]
         _is_dense: bool
         _str: str
@@ -365,10 +372,34 @@ else:
     _LevelFormatFields = _sealed_type("LevelFormatFields", ("_mode", "_bit_width"))
     _TensorFormatFields = _sealed_type(
         "TensorFormatFields",
-        ("_level_formats", "_level_types", "_is_dense", "_str", "_canonical"),
+        (
+            "_level_formats",
+            "_level_map",
+            "_level_types",
+            "_is_dense",
+            "_str",
+            "_canonical",
+        ),
     )
 _LEVEL_MODE = _LevelFormatFields.__dict__["_mode"]
 _LEVEL_BIT_WIDTH = _LevelFormatFields.__dict__["_bit_width"]
+
+
+# torch.fx and formats
+# --------------------
+# A traced call can take a format or a level format as an argument, as in
+# ``scorch.matmul(a, b, format=TensorFormat("ds"))``. torch.fx records a dataclass
+# argument as a call of its class with its fields as keywords, which these classes do not
+# take (their constructors read level strings and level types), so the graph failed when
+# it ran. ``__fx_create_arg__``, which torch.fx asks before anything else, records instead
+# one call of the constructor with the arguments that rebuild the value: the format's text,
+# or its levels when they carry bit widths. ``scorch.fuse`` evaluates those calls to read
+# the format (trace.py, ``_folded``).
+#
+# Not PyTorch's opaque value types (``register_opaque_type(cls, typ="value")``), which
+# would put the value itself in the graph: TorchDynamo makes any attribute read on such an
+# object a hard error unless the attribute is declared, and it traces into Scorch's own
+# Python code, which reads the formats' fields on every call.
 
 
 @dataclass(frozen=True, init=False)
@@ -490,6 +521,22 @@ class LevelFormat(_LevelFormatFields):
     def __reduce__(self):
         return _reduce_value(self, (self._mode, self._bit_width))
 
+    def _fx_arguments(self) -> Tuple[Any, ...]:
+        """The constructor arguments that rebuild this level as an exact LevelFormat,
+        read through the base's descriptors, so a subclass's accessors are not run."""
+        mode = _LEVEL_MODE.__get__(self)
+        bit_width = _LEVEL_BIT_WIDTH.__get__(self)
+        if bit_width is None:
+            return (mode,)
+        return (mode, int.__int__(bit_width))
+
+    def __fx_create_arg__(self, tracer: Any) -> Any:
+        """The graph node of this level as a traced call's argument: a call of
+        LevelFormat that rebuilds it (see "torch.fx and formats")."""
+        return tracer.create_node(
+            "call_function", LevelFormat, self._fx_arguments(), {}
+        )
+
     def __setstate__(self, state):
         _restore_value(
             self,
@@ -517,6 +564,7 @@ class LevelPack:
 
 
 _FORMAT_LEVELS = _TensorFormatFields.__dict__["_level_formats"]
+_FORMAT_MAP = _TensorFormatFields.__dict__["_level_map"]
 # The derived fields that trees before the read-only fields memoized in a format's
 # instance state on first use, and so wrote into its pickles (some did; later ones kept
 # them out).
@@ -530,12 +578,19 @@ _FORMAT_MEMOS = tuple(
 _LEVEL_TEXT = {level_type: str(level_type.value) for level_type in LevelType}
 
 
-def _format_fields(levels: Tuple[LevelFormat, ...]) -> Tuple[Any, ...]:
-    """A format's stored state: its levels, and what the op layer asks of them on every
-    call (the level types, whether every mode is dense, the string form), derived once
-    here because nothing can change them afterwards. The last field says whether the
-    format is already what ``owned_format`` would make of it: exact LevelFormat levels
-    with exact-int (or no) bit widths."""
+def _format_fields(
+    levels: Tuple[LevelFormat, ...], level_map: Optional[LevelMap] = None
+) -> Tuple[Any, ...]:
+    """A format's stored state: its levels, its level map (``None`` for a format whose
+    level ``k`` stores mode ``k`` of the layout's mode order), and what the op layer asks
+    of them on every call (the level types, whether the format is dense, the string
+    form), derived once here because nothing can change them afterwards. The last field
+    says whether the format is already what ``owned_format`` would make of it: exact
+    LevelFormat levels with exact-int (or no) bit widths.
+
+    A format is dense when every level is dense and no dimension is split into blocks:
+    a blocked format with dense levels only stores its values in level order, with
+    padding, which is not the row-major array every dense path reads."""
     canonical = True
     level_types = []
     texts = []
@@ -553,11 +608,21 @@ def _format_fields(levels: Tuple[LevelFormat, ...]) -> Tuple[Any, ...]:
             texts.append(str(level))
             canonical = False
     derived = tuple(level_types)
+    if level_map is not None and level_map.level_count != len(levels):
+        raise TensorFormatError(
+            f"the level map has {level_map.level_count} levels and the format "
+            f"{len(levels)}",
+            code="level_map_level_count_mismatch",
+        )
+    if level_map is not None and level_map.is_identity:
+        level_map = None
     return (
         levels,
+        level_map,
         derived,
-        all(level_type == LevelType.DENSE for level_type in derived),
-        ",".join(texts),
+        all(level_type == LevelType.DENSE for level_type in derived)
+        and (level_map is None or not level_map.is_blocked),
+        ",".join(texts) if level_map is None else level_map.text(texts),
         canonical,
     )
 
@@ -633,11 +698,14 @@ class TensorFormat(_TensorFormatFields):
     """
 
     # Read-only fields held by TensorFormatFields: see "Read-only stored state" above. The
-    # only declared field, and so the only one equality and hashing see, is _level_formats;
-    # the others are derived from it at construction (_format_fields).
+    # declared fields, and so the only ones equality and hashing see, are _level_formats
+    # and _level_map (None unless the format splits a dimension into blocks or states the
+    # order of the dimensions); the others are derived from them at construction
+    # (_format_fields).
     __slots__ = ()
 
     _level_formats: Tuple[LevelFormat, ...]
+    _level_map: Optional[LevelMap]
 
     # Fill value default to 0.0
     # TODO: extend to support other fill values
@@ -653,13 +721,32 @@ class TensorFormat(_TensorFormatFields):
                 str,
             ]
         ] = None,
+        level_map: Optional[LevelMap] = None,
     ):
         # Only an exact str is looked up: a str subclass could answer __hash__ and __eq__.
-        text = level_formats if type(level_formats) is str else None
+        text = (
+            level_formats if type(level_formats) is str and level_map is None else None
+        )
         fields = None if text is None else _TEXT_FIELDS.get(text)
         if fields is None:
+            owned_map = None if level_map is None else owned_level_map(level_map)
             try:
-                normalized = _normalize_level_formats(level_formats)
+                map_text = (
+                    str.__str__(level_formats)  # type: ignore[arg-type]
+                    if issubclass(type(level_formats), str)
+                    and is_level_map_text(str.__str__(level_formats))  # type: ignore[arg-type]
+                    else None
+                )
+                if map_text is not None:
+                    if owned_map is not None:
+                        raise TensorFormatError(
+                            "a format written as a level map takes no level_map argument",
+                            code="level_map_given_twice",
+                        )
+                    owned_map, kinds = parse_level_map_text(map_text)
+                    normalized = tuple(LevelFormat(kind) for kind in kinds)
+                else:
+                    normalized = _normalize_level_formats(level_formats)
             except (TensorFormatError, TensorTypeError):
                 raise
             except Exception as error:
@@ -672,7 +759,9 @@ class TensorFormat(_TensorFormatFields):
                     code="tensor_format_malformed",
                 ) from error
             try:
-                fields = _format_fields(normalized)
+                fields = _format_fields(normalized, owned_map)
+            except TensorFormatError:
+                raise
             except Exception as error:
                 # Only a LevelFormat subclass's own accessors run here.
                 raise TensorFormatError(
@@ -715,6 +804,85 @@ class TensorFormat(_TensorFormatFields):
         """
         return self._level_types
 
+    @property
+    def level_map(self) -> Optional[LevelMap]:
+        """Which digit of which dimension each level stores, or ``None``.
+
+        ``None`` when level ``k`` stores mode ``k`` of the layout's mode order whole, as
+        every format did before blocks. A blocked format, such as BSR, has a map with
+        more levels than dimensions.
+        """
+        return self._level_map
+
+    @property
+    def is_blocked(self) -> bool:
+        """Whether some dimension is split into blocks across levels."""
+        return self._level_map is not None and self._level_map.is_blocked
+
+    @property
+    def dimension_count(self) -> int:
+        """The order of a tensor in this format: the number of levels unless the
+        format's level map splits dimensions into blocks."""
+        if self._level_map is None:
+            return len(self._level_formats)
+        return self._level_map.dimension_count
+
+    @classmethod
+    def blocked(
+        cls,
+        level_formats: Union[str, Sequence[Union[LevelFormat, LevelType, str]]],
+        block_shape: Sequence[int],
+        inner: Union[str, Sequence[int]] = "row",
+    ) -> "TensorFormat":
+        """A format of blocks: ``level_formats`` for the block coordinates, then a
+        dense level for each dimension split into blocks.
+
+        Parameters
+        ----------
+        level_formats : str or sequence
+            One level type per dimension, for the levels of the block coordinates, as
+            for an unblocked format: ``"ds"`` gives BSR, ``"ss"`` doubly compressed
+            blocks, ``"oo"`` a COO list of blocks.
+        block_shape : sequence of int
+            The extent of a block in each dimension. 1 leaves the dimension whole.
+        inner : "row", "column" or sequence of int
+            The order of the positions inside a block: row-major (the last dimension
+            varies fastest), column-major, or the dimensions in the order given.
+
+        Examples
+        --------
+        >>> from scorch import TensorFormat
+        >>> print(TensorFormat.blocked("ds", (2, 3)))
+        (d0, d1) -> (d0 // 2 : d, d1 // 3 : s, d0 % 2 : d, d1 % 3 : d)
+        >>> TensorFormat.blocked("ds", (1, 1)) == TensorFormat("ds")
+        True
+        """
+        outer = _normalize_level_formats(level_formats)
+        shape = tuple(block_shape)
+        if len(outer) != len(shape):
+            raise TensorFormatError(
+                f"{len(outer)} level types for a block shape of {len(shape)} dimensions",
+                code="block_shape_rank_mismatch",
+            )
+        count = len(shape)
+        if isinstance(inner, str):
+            if inner == "row":
+                inner_order: List[int] = list(range(count))
+            elif inner == "column":
+                inner_order = list(reversed(range(count)))
+            else:
+                raise TensorFormatError(
+                    f"inner must be 'row', 'column' or a sequence of dimensions, got {inner!r}",
+                    code="level_map_order_invalid",
+                )
+        else:
+            inner_order = list(inner)
+        level_map = LevelMap.blocked(shape, inner_order=inner_order)
+        levels = tuple(outer) + tuple(
+            LevelFormat(LevelType.DENSE) for _ in range(level_map.level_count - count)
+        )
+        return cls(levels, level_map)
+
     def get_order(self) -> int:
         """Return the number of modes.
 
@@ -749,13 +917,16 @@ class TensorFormat(_TensorFormatFields):
         # A format of exact levels without bit widths is pickled as its text, which parses
         # back to it: loading one then costs a lookup in _TEXT_FIELDS rather than a
         # LevelType, a LevelFormat and a validation per level, and the pickle is smaller.
+        # A format with a level map has a text form too, which parses back to it.
         if (
             type(self) is TensorFormat
             and self._canonical
             and all(level._bit_width is None for level in self._level_formats)
         ):
             return (TensorFormat, (self._str,))
-        return _reduce_value(self, (self._level_formats,))
+        if self._level_map is None:
+            return _reduce_value(self, (self._level_formats,))
+        return _reduce_value(self, (self._level_formats, self._level_map))
 
     def __setstate__(self, state):
         _restore_value(
@@ -770,12 +941,31 @@ class TensorFormat(_TensorFormatFields):
     def __repr__(self):
         return f"TensorFormat({str(self)!r})"
 
+    def __fx_create_arg__(self, tracer: Any) -> Any:
+        """The graph node of this format as a traced call's argument: a call of
+        TensorFormat that rebuilds it from its text, as it is pickled, or from its
+        levels when they carry bit widths (see "torch.fx and formats"). A subclass is
+        rebuilt as the exact format it holds (``owned_format``)."""
+        owned = owned_format(self)
+        if all(level._bit_width is None for level in owned._level_formats):
+            arguments: Tuple[Any, ...] = (owned._str,)
+        else:
+            arguments = ([tracer.create_arg(level) for level in owned._level_formats],)
+        return tracer.create_node("call_function", TensorFormat, arguments, {})
+
     def to_dict(self) -> Mapping[str, Any]:
-        """Return a JSON-compatible canonical representation."""
-        return {
+        """Return a JSON-compatible canonical representation.
+
+        A format with a level map adds ``"level_map"``; one without has exactly the
+        keys it always had, so its serialized form and cache keys are unchanged.
+        """
+        data: Dict[str, Any] = {
             "levels": [level.to_dict() for level in self._level_formats],
             "fill_value": self._fill_value,
         }
+        if self._level_map is not None:
+            data["level_map"] = self._level_map.to_dict()
+        return data
 
     def serialize(self) -> str:
         """Serialize deterministically for metadata and compiler cache keys."""
@@ -815,7 +1005,10 @@ class TensorFormat(_TensorFormatFields):
                         "each serialized tensor level must contain a 'type'"
                     )
                 parsed.append(LevelFormat(level["type"], level.get("bit_width")))
-            return cls(parsed)
+            serialized_map = data.get("level_map")
+            if serialized_map is None:
+                return cls(parsed)
+            return cls(parsed, LevelMap.from_dict(serialized_map))
         except (TensorFormatError, TensorTypeError):
             raise
         except Exception as error:
@@ -1022,4 +1215,13 @@ def owned_format(tensor_format: TensorFormat) -> TensorFormat:
             "tensor format has malformed stored state",
             code="value_object_state_corrupt",
         )
-    return TensorFormat(owned_levels)
+    try:
+        level_map = _FORMAT_MAP.__get__(tensor_format)
+    except AttributeError:
+        raise TensorFormatError(
+            "tensor format has malformed stored state",
+            code="value_object_state_corrupt",
+        ) from None
+    if level_map is None:
+        return TensorFormat(owned_levels)
+    return TensorFormat(owned_levels, owned_level_map(level_map))

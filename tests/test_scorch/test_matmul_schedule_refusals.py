@@ -221,7 +221,7 @@ def test_without_a_schedule_a_dense_product_runs(product):
     a, b = operands()
     result = scorch.matmul(a, b)
     if isinstance(result, STensor):
-        result = result.to_torch(in_place=False)
+        result = result.to_torch(layout=torch.strided)
     torch.testing.assert_close(result, reference(), rtol=1e-12, atol=1e-12)
 
 
@@ -234,7 +234,7 @@ def test_without_a_schedule_a_matrix_vector_product_runs(product, entry):
     else:
         result = scorch.matmul(a, b)
     if isinstance(result, STensor):
-        result = result.to_torch(in_place=False)
+        result = result.to_torch(layout=torch.strided)
     elif result.layout != torch.strided:
         result = result.to_dense()
     assert result.dtype == torch.float64

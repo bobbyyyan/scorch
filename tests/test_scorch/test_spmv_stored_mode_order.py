@@ -100,14 +100,14 @@ def test_spmv_of_a_transposed_matrix_is_its_product(
 ) -> None:
     dense = _dense_matrix()
     x = _vector(vector_format)
-    expected = dense @ x.copy().to_torch()
+    expected = dense @ x.copy().to_torch(layout=torch.strided)
     for transposed in (False, True):
         a = _stored(dense, matrix_format, transposed)
         order = a.storage.index.mode_order
         before = (None if order is None else list(order), a.values.clone())
         result = spmv(a, x, output_format=output_format)
         assert tuple(result.shape) == (ROWS,), transposed
-        torch.testing.assert_close(result.to_torch(), expected, rtol=0, atol=0)
+        torch.testing.assert_close(result.to_torch(layout=torch.strided), expected, rtol=0, atol=0)
         # The operand is moved on a copy: the caller's tensor is unchanged.
         assert a.storage.index.mode_order == before[0]
         assert torch.equal(a.values, before[1])

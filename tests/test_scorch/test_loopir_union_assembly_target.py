@@ -282,7 +282,7 @@ def test_compiled_execution_matches_every_reference(regblock_enabled, fmt):
         regblock_enabled,
     )
     pieces, values = validated_storage_pieces(result, fmt, shape)
-    assert torch.allclose(result.to_torch(), dense_a + dense_b, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(result.to_torch(layout=torch.strided), dense_a + dense_b, atol=1e-3, rtol=1e-3)
 
     kernel = compile_cin_via_loopir(
         cin,
@@ -320,7 +320,7 @@ def test_one_sided_supports_execute_exactly(fmt, fixture_builder):
         False,
     )
     pieces, values = validated_storage_pieces(result, fmt, shape)
-    assert torch.allclose(result.to_torch(), dense_a + dense_b, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(result.to_torch(layout=torch.strided), dense_a + dense_b, atol=1e-3, rtol=1e-3)
 
     kernel = compile_cin_via_loopir(
         build_union_cin(fmt),
@@ -356,7 +356,7 @@ def test_one_sided_exhaustion_from_the_start(fmt, empty_side):
         False,
     )
     validated_storage_pieces(result, fmt, shape)
-    assert torch.allclose(result.to_torch(), dense_a + dense_b, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(result.to_torch(layout=torch.strided), dense_a + dense_b, atol=1e-3, rtol=1e-3)
 
 
 def test_rank4_union_executes():
@@ -368,7 +368,7 @@ def test_rank4_union_executes():
         False,
     )
     validated_storage_pieces(result, "ssss", _SHAPES["ssss"])
-    assert torch.allclose(result.to_torch(), dense_a + dense_b, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(result.to_torch(layout=torch.strided), dense_a + dense_b, atol=1e-3, rtol=1e-3)
 
 
 def test_float64_execution_matches_reference():
@@ -379,7 +379,7 @@ def test_float64_execution_matches_reference():
         (sparse(dense_a, "A", "ss"), sparse(dense_b, "B", "ss")),
         False,
     )
-    assert torch.allclose(result.to_torch(), dense_a + dense_b, atol=1e-9, rtol=1e-9)
+    assert torch.allclose(result.to_torch(layout=torch.strided), dense_a + dense_b, atol=1e-9, rtol=1e-9)
 
 
 def test_cancellation_retains_the_explicit_zero():
@@ -501,7 +501,7 @@ def test_deterministic_storage_and_repeated_compiled_differential():
             (sparse(dense_a, "A", "sss"), sparse(dense_b, "B", "sss")),
             False,
         )
-        assert torch.allclose(result.to_torch(), reference, atol=1e-3, rtol=1e-3)
+        assert torch.allclose(result.to_torch(layout=torch.strided), reference, atol=1e-3, rtol=1e-3)
         snapshots.append(
             (
                 [
@@ -879,7 +879,7 @@ def test_unions_lowered_since_2026_10_12_execute(
         regblock_enabled,
     )
     pieces, values = validated_storage_pieces(result, fmt, shape)
-    assert torch.allclose(result.to_torch(), sum(denses), atol=1e-6, rtol=1e-5)
+    assert torch.allclose(result.to_torch(layout=torch.strided), sum(denses), atol=1e-6, rtol=1e-5)
 
     kernel = compile_cin_via_loopir(
         cin,

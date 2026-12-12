@@ -35,11 +35,12 @@ print(A.shape)     # (2, 3)
 print(A.dim())     # 2
 print(A.values)    # tensor([2., 1., 3.])
 
-assert torch.equal(A.to_torch(in_place=False), dense)
+assert torch.equal(A.to_torch().to_dense(), dense)
 ```
 
-`to_torch()` returns a dense `torch.Tensor`. By default it also converts the
-`STensor` itself to a dense format; `in_place=False` keeps the format.
+`to_torch()` returns the `torch.Tensor` in the format's own layout, here
+`torch.sparse_csr` over `A`'s arrays; `to_torch(layout=torch.strided)` returns a
+dense copy. Neither changes `A`.
 
 :::{note}
 `STensor` defines no `@` operator; call {func}`~scorch.matmul`. It has no `.ndim`

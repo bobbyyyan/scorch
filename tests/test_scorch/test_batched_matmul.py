@@ -87,7 +87,7 @@ def _stensor(dense, fmt, mode_order=None):
 
 def _as_dense(x):
     if type(x) is STensor:
-        return x.to_torch(in_place=False)
+        return x.to_torch(layout=torch.strided)
     if x.layout is not torch.strided:
         return x.to_dense()
     return x
@@ -392,7 +392,7 @@ def _start(template):
 
 def _dense_of(result):
     if type(result) is STensor:
-        return result.to_torch(in_place=False)
+        return result.to_torch(layout=torch.strided)
     return result
 
 
@@ -576,7 +576,7 @@ def test_the_stacked_matrix_adopts_the_operands_arrays():
         coo._native_mode_indices()[-1][0].data_ptr()
     )
     torch.testing.assert_close(
-        from_coo.to_torch(in_place=False).reshape(3, R, I), coo.to_torch(in_place=False)
+        from_coo.to_torch(layout=torch.strided).reshape(3, R, I), coo.to_torch(layout=torch.strided)
     )
 
 

@@ -177,6 +177,13 @@ class _Structure:
         if self._keys is not None:
             return self._keys
         self.check()
+        if self.layout.format.level_map is not None:
+            # A blocked layout: its levels store digits, read through its level map;
+            # padding gets keys that match no position of the shape.
+            from .blocked import linear_keys
+
+            self._keys = linear_keys(self.layout, self.mode_indices, self.count)
+            return self._keys
         coordinates = stored_coordinates(self.layout, self.mode_indices, self.count)
         logical_shape = self.layout.logical_shape
         permutation = self.layout.permutation
@@ -225,6 +232,9 @@ def _positions(
     ordered, order = torch.sort(target_keys)
     slot = torch.searchsorted(ordered, source_keys).clamp_(max=ordered.numel() - 1)
     found = ordered[slot] == source_keys
+    # Negative keys mark a blocked layout's padding, which is never an entry: nothing
+    # moves to or from it.
+    found &= source_keys >= 0
     return found, order[slot]
 
 

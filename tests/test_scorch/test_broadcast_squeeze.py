@@ -151,7 +151,7 @@ def test_a_squeezed_stensor_keeps_its_values_history(fmt, shape):
     modes = [mode for mode in range(2) if shape[mode] == 1]
     out = broadcasting.squeeze(tensor, modes)
     weights = _random(tuple(out.logical_shape), 1.0, 12)
-    (out.to_torch(in_place=False) * weights).sum().backward()
+    (out.to_torch(layout=torch.strided) * weights).sum().backward()
     # An STensor's gradient is on its stored coordinates, which include the explicit
     # zeros a dense level stores (``sd`` keeps a stored row whole).
     pattern = tensor.detach()._over_structure(

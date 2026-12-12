@@ -870,5 +870,5 @@ def test_einsum_2d_discordant_coo():
     b = STensor.from_torch(tensor_b_torch, "b", [1, 0]).to_sparse("oo")
     result_cpp = einsum("ik,jk->ji", a, b, format="oo")
 
-    result_dense = result_cpp.to_torch()
+    result_dense = result_cpp.to_torch(layout=torch.strided)
     assert torch.allclose(result_dense, expected), f"Values differ:\n{result_dense}\nvs\n{expected}"

@@ -604,11 +604,11 @@ PUBLIC_ENTRIES = textwrap.dedent("""
         out["einsum ss ss -> ss, elementwise"] = scorch.einsum("ij,ij->ij", a, a, format="ss")
         out["conversion to oo"] = a.to_sparse("oo")
         out["change_mode_order"] = a.change_mode_order([1, 0])
-        out["to_torch"] = a.to_torch()
+        out["to_torch"] = a.to_torch(layout=torch.strided)
         return {k: dense(v) for k, v in out.items()}
 
     def dense(value):
-        value = value.to_torch() if hasattr(value, "to_torch") else value
+        value = value.to_torch(layout=torch.strided) if hasattr(value, "to_torch") else value
         return value.to_dense() if value.layout != torch.strided else value
 
     def build_refused(*args, **kwargs):

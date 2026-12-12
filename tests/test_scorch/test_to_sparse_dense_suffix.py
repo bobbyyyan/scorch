@@ -55,7 +55,7 @@ def test_dense_suffix_conversion_round_trips(fmt):
     dense = (torch.rand(shape) < 0.25) * torch.randn(shape)
     converted = STensor.from_torch(dense.clone(), "A").to_sparse(fmt)
     assert str(converted.format) == ",".join(fmt)
-    assert torch.equal(converted.to_torch(), dense)
+    assert torch.equal(converted.to_torch(layout=torch.strided), dense)
 
 
 @pytest.mark.parametrize(
@@ -107,14 +107,14 @@ def test_float64_conversion_preserves_dtype_and_values():
     dense = ((torch.rand(4, 5) < 0.3) * torch.randn(4, 5)).double()
     converted = STensor.from_torch(dense.clone(), "A").to_sparse("sd")
     assert converted.storage.value.dtype == torch.float64
-    assert torch.equal(converted.to_torch(), dense)
+    assert torch.equal(converted.to_torch(layout=torch.strided), dense)
 
 
 def test_sparse_sources_reconvert_through_densification():
     dense = torch.tensor([[0.0, 5.0], [3.0, 0.0], [0.0, 0.0]])
     converted = STensor.from_torch(dense.clone(), "A").to_sparse("ss").to_sparse("sd")
     assert str(converted.format) == "s,d"
-    assert torch.equal(converted.to_torch(), dense)
+    assert torch.equal(converted.to_torch(layout=torch.strided), dense)
 
 
 @pytest.mark.parametrize("field", ["options", "context"])
@@ -174,7 +174,7 @@ def test_sparse_source_densification_uses_the_supplied_context(fresh_kernel_cach
         _compilation_context=context,
     )
 
-    assert torch.equal(converted.to_torch(), dense)
+    assert torch.equal(converted.to_torch(layout=torch.strided), dense)
     assert context.stage_run_records
     assert context.llir_pass_run_records
 
@@ -192,7 +192,7 @@ def test_sparse_source_densification_uses_the_supplied_context(fresh_kernel_cach
     assert all(stensor_module._GENERATED_KERNELS[key] is kept[key] for key in kept)
     assert warm_context.stage_run_records == ()
     assert warm_context.llir_pass_run_records == ()
-    assert torch.equal(warm.to_torch(), dense)
+    assert torch.equal(warm.to_torch(layout=torch.strided), dense)
 
 
 def test_dense_suffix_conversion_is_exception_atomic(monkeypatch):
@@ -208,7 +208,7 @@ def test_dense_suffix_conversion_is_exception_atomic(monkeypatch):
         source.to_sparse("sd")
 
     assert tensor_snapshot(source) == before
-    assert torch.equal(source.to_torch(), dense)
+    assert torch.equal(source.to_torch(layout=torch.strided), dense)
 
 
 def test_compressed_leaf_formats_keep_the_kernel_path():
@@ -244,7 +244,7 @@ def test_nonidentity_mode_order_materializes_in_physical_order(shape, mode_order
     assert tuple(tensor.storage.index.mode_order) == tuple(mode_order)
     assert tensor.logical_shape == shape
     assert tensor.physical_shape == tuple(shape[mode] for mode in mode_order)
-    assert torch.equal(tensor.to_torch(), dense)
+    assert torch.equal(tensor.to_torch(layout=torch.strided), dense)
 
 
 def test_nonidentity_sparse_source_materializes_without_losing_logical_axes():
@@ -261,7 +261,7 @@ def test_nonidentity_sparse_source_materializes_without_losing_logical_axes():
 
     assert str(tensor.format) == "d,d,s"
     assert tuple(tensor.storage.index.mode_order) == (2, 0, 1)
-    assert torch.equal(tensor.to_torch(), dense)
+    assert torch.equal(tensor.to_torch(layout=torch.strided), dense)
 
 
 def test_converted_inputs_execute_through_the_compiled_mixed_route():
@@ -285,7 +285,7 @@ def test_converted_inputs_execute_through_the_compiled_mixed_route():
         compile_options=auto_options(False, jit=True),
     )
     result = out[0] if isinstance(out, tuple) else out
-    assert torch.allclose(result.to_torch(), dense, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(result.to_torch(layout=torch.strided), dense, atol=1e-3, rtol=1e-3)
 
 
 # --- The widened directly-materialized family ---------------------------
@@ -404,7 +404,7 @@ def test_the_caller_format_cannot_change_the_materialized_one():
 
     assert str(converted.format) == "s,d"
     assert converted.format.get_level_formats()[0].bit_width == 64
-    assert torch.equal(converted.to_torch(), dense)
+    assert torch.equal(converted.to_torch(layout=torch.strided), dense)
     converted.storage.validate()
 
 

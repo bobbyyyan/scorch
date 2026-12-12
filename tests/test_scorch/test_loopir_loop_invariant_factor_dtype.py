@@ -155,7 +155,7 @@ def _max_relative_error(
     )
     # The kernel under test is one in which the pass fired.
     assert len(_FACTOR_DECLARATION.findall(kernel.cpp_source)) == 1
-    actual = result.to_torch(in_place=False).double()
+    actual = result.to_torch(layout=torch.strided).double()
     assert actual.shape == expected.shape
     return float(((actual - expected).abs() / expected.abs()).max())
 

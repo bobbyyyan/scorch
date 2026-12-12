@@ -519,7 +519,7 @@ def _judge(program: Program, result, reference, structure) -> None:
         got = result.to(DTYPE)
     else:
         result.copy()  # the library's own storage validation
-        got = result.to_torch(in_place=False).to(DTYPE)
+        got = result.to_torch(layout=torch.strided).to(DTYPE)
     scale = max(1.0, float(reference.abs().max())) if reference.numel() else 1.0
     error = float((got - reference).abs().max()) if reference.numel() else 0.0
     assert error <= TOLERANCE * scale, f"max error {error:.3e} at scale {scale:.3e}"

@@ -422,7 +422,7 @@ def test_a_post_op_tensor_must_hold_the_result() -> None:
             print(count, "|", outcome(call))
             if count == 18:
                 want = a @ b + extra.reshape(6, 3)
-                error = (call().to_torch() - want).abs().max().item()
+                error = (call().to_torch(layout=torch.strided) - want).abs().max().item()
                 print(count, "value |", error <= 1e-12)
         """)
     # 18 values, the result's cells, pass the entry check, and the bias is added to every

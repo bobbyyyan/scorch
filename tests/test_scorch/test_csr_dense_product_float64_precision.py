@@ -60,7 +60,7 @@ def _operands(
 
 def _dense(result: Any) -> torch.Tensor:
     if isinstance(result, STensor):
-        result = result.to_torch()
+        result = result.to_torch(layout=torch.strided)
     return result if result.layout == torch.strided else result.to_dense()
 
 

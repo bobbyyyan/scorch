@@ -1495,10 +1495,10 @@ def test_rank_one_reduction_matches_the_sound_legacy_route(
     assert str(result.format) == str(legacy.format) == "s"
     assert compiled_storage(result) == compiled_storage(legacy)
     assert torch.equal(
-        result.to_torch(in_place=False),
-        legacy.to_torch(in_place=False),
+        result.to_torch(layout=torch.strided),
+        legacy.to_torch(layout=torch.strided),
     )
-    assert torch.equal(result.to_torch(in_place=False), dense.sum(dim=0))
+    assert torch.equal(result.to_torch(layout=torch.strided), dense.sum(dim=0))
 
     legacy_source = legacy_generated_cpp(
         reduction_cin(operand_fmt, "s", "ij", "j", dtype),
@@ -1589,8 +1589,8 @@ def test_higher_rank_reduction_matches_the_legacy_route(cell, pattern, dtype, ar
     assert str(result.format) == str(legacy.format) == ",".join(result_fmt)
     assert compiled_storage(result) == compiled_storage(legacy)
     assert torch.equal(
-        result.to_torch(in_place=False),
-        legacy.to_torch(in_place=False),
+        result.to_torch(layout=torch.strided),
+        legacy.to_torch(layout=torch.strided),
     )
     assert kernel.cpp_source != legacy_generated_cpp(
         cin,
@@ -1643,8 +1643,8 @@ def test_ttm_matches_the_legacy_route(cell, pattern, dtype, arm):
     assert str(result.format) == str(legacy.format) == ",".join(c_fmt)
     assert compiled_storage(result) == compiled_storage(legacy)
     assert torch.equal(
-        result.to_torch(in_place=False),
-        legacy.to_torch(in_place=False),
+        result.to_torch(layout=torch.strided),
+        legacy.to_torch(layout=torch.strided),
     )
     assert kernel.cpp_source != legacy_generated_cpp(
         cin,
@@ -1793,7 +1793,7 @@ def assert_matches_oracle_and_pytorch(
         assert got == pytest.approx(want, abs=1e-4, rel=1e-4)
 
     assert_ordered_hierarchy(got_levels, tuple(result_shape))
-    dense_result = result.to_torch(in_place=False).to(torch.float64)
+    dense_result = result.to_torch(layout=torch.strided).to(torch.float64)
     assert torch.allclose(dense_result, reference, atol=1e-3, rtol=1e-3)
 
 

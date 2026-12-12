@@ -81,7 +81,7 @@ def test_conversion_between_layouts_matches(source, target):
 def test_to_torch_matches(source):
     dense = _dense(len(source), 59)
 
-    result = stored(dense, source, "A").to_torch()
+    result = stored(dense, source, "A").to_torch(layout=torch.strided)
 
     assert isinstance(result, torch.Tensor)
     assert torch.equal(result.to(torch.float64), dense)

@@ -98,6 +98,6 @@ def test_a_few_row_product_beside_a_torch_op_creates_no_threads():
         torch.mul(X, 2.0, out=Y)              # a full-width torch region after every call
 
     got = scorch.matmul(A, B)
-    got = got if isinstance(got, torch.Tensor) else got.to_torch()
+    got = got if isinstance(got, torch.Tensor) else got.to_torch(layout=torch.strided)
     assert torch.allclose(got, dense @ B, atol=1e-3, rtol=1e-3)
     assert not _threads_replaced(step)

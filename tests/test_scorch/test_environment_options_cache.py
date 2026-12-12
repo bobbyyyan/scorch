@@ -434,7 +434,7 @@ def _coo_operand(rows: int) -> tuple[STensor, torch.Tensor, torch.Tensor]:
 
 
 def _dense(result: Any) -> torch.Tensor:
-    return result.to_torch() if isinstance(result, STensor) else result
+    return result.to_torch(layout=torch.strided) if isinstance(result, STensor) else result
 
 
 def test_a_warm_einsum_call_makes_no_compilation_context(

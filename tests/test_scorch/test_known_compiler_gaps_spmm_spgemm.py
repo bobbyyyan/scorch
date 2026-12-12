@@ -30,7 +30,7 @@ def _run_matmul(
         b = b.to_sparse(fmt_b)
 
     out = scorch.matmul(a, b, format=output_fmt, use_cache=use_cache)
-    return out if isinstance(out, torch.Tensor) else out.to_torch()
+    return out if isinstance(out, torch.Tensor) else out.to_torch(layout=torch.strided)
 
 
 @pytest.mark.parametrize("use_cache", [True, False])

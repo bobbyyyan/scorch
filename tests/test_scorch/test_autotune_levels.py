@@ -491,7 +491,7 @@ def test_all_levels_bit_correct_on_eligible_shape():
         T._decision.clear()
         scorch.set_autotune(lvl)
         out = scorch.matmul(A_st, B_st)
-        out = out if isinstance(out, torch.Tensor) else out.to_torch()
+        out = out if isinstance(out, torch.Tensor) else out.to_torch(layout=torch.strided)
         assert torch.allclose(out, ref, atol=1e-3, rtol=1e-3), f"level={lvl}"
 
 
@@ -560,7 +560,7 @@ def test_ineligible_shape_never_a_candidate_at_any_level():
         scorch.set_autotune(lvl)
         assert T.is_candidate(A_st, B_st, level=lvl) is False
         out = scorch.matmul(A_st, B_st)
-        out = out if isinstance(out, torch.Tensor) else out.to_torch()
+        out = out if isinstance(out, torch.Tensor) else out.to_torch(layout=torch.strided)
         assert torch.allclose(out, ref, atol=1e-3, rtol=1e-3), f"level={lvl}"
 
 
@@ -604,7 +604,7 @@ def test_persistent_cache_roundtrip(tmp_path, monkeypatch):
     assert T._persist_get(sig) is not None  # reloaded from disk
 
     out = scorch.matmul(A_st, B_st)
-    out = out if isinstance(out, torch.Tensor) else out.to_torch()
+    out = out if isinstance(out, torch.Tensor) else out.to_torch(layout=torch.strided)
     assert torch.allclose(out, ref, atol=1e-3, rtol=1e-3)
 
 
@@ -617,7 +617,7 @@ def test_cache_disabled_by_env(tmp_path, monkeypatch):
     A_st, B_st, ref = _make_eligible()
     scorch.set_autotune("max")
     out = scorch.matmul(A_st, B_st)  # must not crash without a cache
-    out = out if isinstance(out, torch.Tensor) else out.to_torch()
+    out = out if isinstance(out, torch.Tensor) else out.to_torch(layout=torch.strided)
     assert torch.allclose(out, ref, atol=1e-3, rtol=1e-3)
 
 

@@ -130,6 +130,9 @@ from .layout import SUPPORTED_VALUE_DTYPES, TensorMetadata, common_value_dtype
 from . import result_bound as _result_bound
 from . import stensor as _stensor
 from .result_bound import EntryBound, entry_bound
+from . import blocked as _blocked
+from .blocked import padding_mask
+from .level_map import LevelMap
 from .stensor import (
     STensor,
     _call_compilation,
@@ -477,7 +480,7 @@ def _as_torch_layout(
     have one, so a torch constructor's own backward carries the history on."""
 
     if layout is torch.strided:
-        dense = cast(torch.Tensor, result.to_torch(in_place=False))
+        dense = cast(torch.Tensor, result.to_torch(layout=torch.strided))
         return _ops._not_a_view(dense)
     values = _values_of(result)
     if values.dtype != result.dtype:
@@ -1055,7 +1058,7 @@ class _SumProgram:
                 )
             part = _sum_kernel([term], self.shape, self.format, self.order, self.dtype)
             if self.result_structure is None:
-                values = cast(torch.Tensor, part.to_torch(in_place=False))
+                values = cast(torch.Tensor, part.to_torch(layout=torch.strided))
             else:
                 found, at = _positions(_Structure.of(part), self.result_structure)
                 values = _gather(part._storage._value, found, at)
@@ -1196,8 +1199,229 @@ def _sum(
     )
     if not shape:
         return _scalar_sum(operands, coefficients, dtype, stensor_result)
+    if not kwargs:
+        summed = _blocked_kernel_sum(first, second, coefficients[1])
+        if summed is not None:
+            return summed
+    # An STensor operand in a blocked format is computed through its unblocked
+    # counterpart (ops._blocked_entry); the format's field, read in place.
+    if (
+        (
+            operands[0].kind == _STENSOR
+            and first._metadata.layout.format._level_map is not None
+        )
+        or (
+            operands[1].kind == _STENSOR
+            and second._metadata.layout.format._level_map is not None
+        )
+        or (kwargs and _ops._blocked_request(kwargs))
+    ):
+        # Through the operands' unblocked counterparts (ops._blocked_entry).
+        return _ops._blocked_entry(
+            lambda x, y, **keywords: _sum(entry, x, y, alpha, negate, None, keywords),
+            (first, second),
+            kwargs,
+            lambda result: _ops._aligned_sources((first, second), len(result.shape)),
+            "sum",
+        )
     layout = None if stensor_result else _torch_layout(operands, len(shape), False)
     return _summed(entry, operands, coefficients, shape, dtype, kwargs, layout)
+
+
+def _blocked_kernel_sum(first: Any, second: Any, beta: Any) -> Optional[STensor]:
+    """``first + beta * second`` by scorch_blocked's block sum (``blocked.block_sum``)
+    for two blocked STensors stored in one of PyTorch's block layouts with no batch or
+    dense dimensions (``ops._kernel_block_arrays``), of one shape, dtype, index dtype,
+    block size and storage (both BSR or both BSC), with no gradient to record: an STensor
+    of ``first``'s format, as the route through the unblocked counterparts gives, whose
+    blocks are the union of the operands'. It shares ``first``'s index arrays when both
+    store the same blocks. ``None`` for every other pair, and for index arrays that are
+    not ascending within a block row, which that route answers."""
+
+    a = _ops._kernel_block_arrays(first)
+    if a is None:
+        return None
+    b = _ops._kernel_block_arrays(second)
+    if b is None:
+        return None
+    compressed_a, indices_a, blocks_a, shape_a, by_columns_a = a
+    compressed_b, indices_b, blocks_b, shape_b, by_columns_b = b
+    if (
+        shape_a != shape_b
+        or by_columns_a != by_columns_b
+        or blocks_a.shape[1:] != blocks_b.shape[1:]
+        or blocks_a.dtype is not blocks_b.dtype
+        or compressed_a.dtype is not compressed_b.dtype
+        or isinstance(beta, complex)
+    ):
+        return None
+    if _gradient_wanted(first, second):
+        return None  # recorded by the route through the unblocked counterparts
+    br, bc = blocks_a.shape[1], blocks_a.shape[2]
+    summed = _blocked.block_sum(
+        (compressed_a, indices_a, blocks_a),
+        (compressed_b, indices_b, blocks_b),
+        1.0,
+        float(beta),
+        shape_a[0] // br if by_columns_a else shape_a[1] // bc,
+    )
+    if summed is None:
+        return None
+    return _blocked_result(first, *summed)
+
+
+def _blocked_result(
+    first: STensor,
+    compressed: torch.Tensor,
+    indices: torch.Tensor,
+    blocks: torch.Tensor,
+) -> STensor:
+    """An STensor of ``first``'s layout (a blocked STensor the kernels read) over the
+    compressed level's arrays and the (count, br, bc) blocks a scorch_blocked kernel
+    returned, in ``first``'s order inside the blocks. The arrays are not copied: a kernel
+    that keeps ``first``'s pattern returns ``first``'s own."""
+
+    # The stored values in storage order: blocks is row-major, or the transpose of a
+    # row-major (blocks, bc, br) for column-major blocks.
+    if blocks.is_contiguous():
+        values = blocks.reshape(-1)
+    else:
+        values = blocks.transpose(1, 2).reshape(-1)
+    source = first._storage
+    arrays = source._mode_indices
+    if arrays[1][0] is not compressed or arrays[1][1] is not indices:
+        arrays = arrays[:1] + ((compressed, indices),) + arrays[2:]
+    result = first._kernel_result(arrays, values)
+    _blocked.carry_kernel_arrays(source, result._storage)
+    return result
+
+
+# Python ints a blocked value map takes to scorch_blocked: those a double holds exactly,
+# so the kernel's cast to float32 rounds once, as torch's cast of an int does.
+_EXACT_INTEGER = 2**53
+_PLAIN_NUMBERS = frozenset({int, float})
+_BLOCK_KERNEL_DTYPES = (torch.float32, torch.float64)
+# Under round-to-nearest-even, a double cast to float32 is infinite from this magnitude
+# up (FLT_MAX plus half its ulp, a tie that rounds to the even 2**128) and zero up to
+# 2**-150 (half the least subnormal, a tie that rounds to the even zero).
+_FLOAT32_INFINITE_FROM = 2.0**128 - 2.0**103
+_FLOAT32_ZERO_UP_TO = 2.0**-150
+
+
+def _keeps_padding_zero(number: float, operation: int, dtype: torch.dtype) -> bool:
+    """Whether ``0 * number`` (or ``0 / number`` for blocked.DIVIDED) is zero once
+    ``number`` is cast to ``dtype``, as the kernel casts it: whether the cast is finite,
+    and for a quotient also nonzero. NaN is neither."""
+
+    magnitude = abs(number)
+    if dtype is torch.float32:
+        if not magnitude < _FLOAT32_INFINITE_FROM:
+            return False
+        return operation != _blocked.DIVIDED or magnitude > _FLOAT32_ZERO_UP_TO
+    if not magnitude < math.inf:
+        return False
+    return operation != _blocked.DIVIDED or magnitude > 0
+
+
+def _blocked_value_map(tensor: Any, number: Any, operation: int) -> Optional[STensor]:
+    """``tensor * number``, ``tensor / number`` or ``-tensor`` (``operation``: one of
+    blocked.SCALED, DIVIDED, NEGATED) by scorch_blocked, for an STensor in a blocked
+    format whose values are float32 or float64, with no gradient or tangent to record,
+    and a Python float or int (``number``; ignored for NEGATED): new values over the
+    tensor's own index arrays (``STensor._over_structure``), each the value torch
+    computes. ``None`` for every other call, which the general route answers; it is the
+    one that masks padding where the number would leave it nonzero (0 * inf, 0 / 0)."""
+
+    if type(tensor) is not STensor:
+        return None
+    metadata = tensor._metadata
+    if (
+        metadata.layout.format._level_map is None
+        or metadata.dtype not in _BLOCK_KERNEL_DTYPES
+    ):
+        return None
+    if operation != _blocked.NEGATED:
+        kind = type(number)
+        if not (
+            kind is float
+            or (kind is int and -_EXACT_INTEGER <= number <= _EXACT_INTEGER)
+        ):
+            return None
+        if not _keeps_padding_zero(number, operation, metadata.dtype):
+            layout = metadata.layout
+            level_map = cast(LevelMap, layout.format._level_map)
+            if level_map.has_padding(layout.logical_shape):
+                return None
+    if _gradient_wanted(tensor, number):
+        return None
+    storage = tensor._storage
+    # The kernels' reading of the storage (blocked.kernel_arrays), kept on it, which the
+    # result's storage carries: STensor's operators in C serve the next map of either.
+    _blocked.kernel_arrays(storage)
+    values = _blocked.scaled_values(
+        storage._value,
+        0.0 if operation == _blocked.NEGATED else number,
+        operation,
+    )
+    result = tensor._kernel_result(storage._mode_indices, values)
+    _blocked.carry_kernel_arrays(storage, result._storage)
+    return result
+
+
+def _blocked_kernel_mul(
+    first: Any, second: Any, shape: Tuple[int, ...]
+) -> Optional[STensor]:
+    """``first * second`` by scorch_blocked, with no gradient or tangent to record: for
+    two blocked STensors the kernels read (``ops._kernel_block_arrays``) of one shape,
+    dtype, index dtype, block size and storage, the blocks both store
+    (``blocked.block_elementwise_product``), in ``first``'s format; for one such STensor
+    and a dense operand of its dtype (a strided torch tensor or an unblocked dense
+    STensor) that broadcasts to its shape, in either order, the blocked operand's blocks
+    times the dense operand at their entries (``blocked.block_sample``), in the blocked
+    operand's format over its own index arrays. ``None`` for every other pair, which the
+    route through the unblocked counterparts answers."""
+
+    if _gradient_wanted(first, second):
+        return None
+    a = _ops._kernel_block_arrays(first)
+    b = _ops._kernel_block_arrays(second)
+    if a is not None and b is not None:
+        compressed_a, indices_a, blocks_a, shape_a, by_columns_a = a
+        compressed_b, indices_b, blocks_b, shape_b, by_columns_b = b
+        if (
+            shape_a != shape_b
+            or by_columns_a != by_columns_b
+            or blocks_a.shape[1:] != blocks_b.shape[1:]
+            or blocks_a.dtype is not blocks_b.dtype
+            or compressed_a.dtype is not compressed_b.dtype
+        ):
+            return None
+        br, bc = blocks_a.shape[1], blocks_a.shape[2]
+        product = _blocked.block_elementwise_product(
+            (compressed_a, indices_a, blocks_a),
+            (compressed_b, indices_b, blocks_b),
+            shape_a[0] // br if by_columns_a else shape_a[1] // bc,
+        )
+        return None if product is None else _blocked_result(first, *product)
+    if a is not None:
+        blocked_operand, dense_operand = first, second
+    elif b is not None:
+        blocked_operand, dense_operand = second, first
+    else:
+        return None
+    arrays = _blocked.kernel_arrays(blocked_operand._storage)
+    dense = _ops._dense_operand(dense_operand)
+    if (
+        arrays is None
+        or dense is None
+        or dense.dtype is not arrays.blocks.dtype
+        or dense.device.type != "cpu"
+        or dense.dim() > 2
+        or tuple(shape) != arrays.shape
+    ):
+        return None
+    sampled = _blocked.block_sample(arrays, dense.broadcast_to(arrays.shape))
+    return _blocked_result(blocked_operand, arrays.compressed, arrays.indices, sampled)
 
 
 def _summed(
@@ -1231,7 +1455,7 @@ def _summed(
         inputs = [_recorded_input(op) for op in operands]
         if layout is torch.strided:
             program = _SumProgram(records, None, shape, tensor_format, order, dtype)
-            dense = cast(torch.Tensor, result.to_torch(in_place=False))
+            dense = cast(torch.Tensor, result.to_torch(layout=torch.strided))
             return cast(
                 torch.Tensor, _SumValues.apply(dense, program, operands, *inputs)
             )
@@ -1306,22 +1530,41 @@ def _with_values(tensor: STensor, values: torch.Tensor) -> STensor:
     values = values.contiguous()
     storage = tensor._storage
     layout = storage.layout
-    arrays = tuple(
-        tuple(array.clone() for array in level) for level in storage._mode_indices
-    )
-    built = SparseStorage(
-        layout,
-        values.detach(),
-        _trusted_index=True,
-        _audited_index=(layout.format, arrays, layout.permutation, layout.index_dtype),
-    )
-    metadata = TensorMetadata._from_owned_layout(
-        tensor._metadata.name, built._value.dtype, built._value.device, layout, False
-    )
-    result = STensor._from_validated(metadata, built)
-    if values.requires_grad:
-        attach(result, values)
-    elif _tangent_of(values):
+    if layout.format._level_map is not None:
+        # Padding past the shape stays zero whatever the map gives it (0 * inf).
+        padding = padding_mask(layout, storage._mode_indices, values.numel())
+        if padding is not None:
+            values = values.masked_fill(padding, 0)
+        # A blocked tensor's map keeps its pattern: the result shares its arrays, as the
+        # results of scorch_blocked's kernels share an operand's (_blocked_result).
+        result = tensor._over_structure(values)
+    else:
+        arrays = tuple(
+            tuple(array.clone() for array in level) for level in storage._mode_indices
+        )
+        built = SparseStorage(
+            layout,
+            values.detach(),
+            _trusted_index=True,
+            _audited_index=(
+                layout.format,
+                arrays,
+                layout.permutation,
+                layout.index_dtype,
+            ),
+        )
+        metadata = TensorMetadata._from_owned_layout(
+            tensor._metadata.name,
+            built._value.dtype,
+            built._value.device,
+            layout,
+            False,
+        )
+        result = object.__new__(STensor)
+        result._set_state(metadata, built, fresh_storage=True)
+        if values.requires_grad:
+            attach(result, values)
+    if not values.requires_grad and _tangent_of(values):
         raise STensorForwardTangentError(
             "the result is an STensor, which carries a forward-mode tangent only with "
             "the history of its values: make an operand require grad as well"
@@ -1408,6 +1651,16 @@ def mul(input: Any, other: Any, *, out: Any = None, **kwargs: Any) -> Any:
         if out is None:
             return torch.mul(input, other, **kwargs)
         return torch.mul(input, other, out=out, **kwargs)
+    if out is None and not kwargs:
+        # A blocked STensor and a number, in either order (_blocked_value_map).
+        if type(other) in _PLAIN_NUMBERS:
+            mapped = _blocked_value_map(input, other, _blocked.SCALED)
+            if mapped is not None:
+                return mapped
+        elif type(input) in _PLAIN_NUMBERS:
+            mapped = _blocked_value_map(other, input, _blocked.SCALED)
+            if mapped is not None:
+                return mapped
     entry = "mul"
     if out is not None:
         raise ElementwiseOutError(
@@ -1440,6 +1693,26 @@ def mul(input: Any, other: Any, *, out: Any = None, **kwargs: Any) -> Any:
             if stensor_result and not isinstance(scaled, STensor):
                 scaled = STensor.from_torch(scaled)
             return scaled
+    if not kwargs:
+        on_blocks = _blocked_kernel_mul(input, other, shape)
+        if on_blocks is not None:
+            return on_blocks
+    # An STensor operand in a blocked format is computed through its unblocked
+    # counterpart (ops._blocked_entry); the format's field, read in place. A value map
+    # such as ``S * 2.5`` returned above, keeping the blocks.
+    if (
+        (a.kind == _STENSOR and input._metadata.layout.format._level_map is not None)
+        or (b.kind == _STENSOR and other._metadata.layout.format._level_map is not None)
+        or (kwargs and _ops._blocked_request(kwargs))
+    ):
+        # Through the operands' unblocked counterparts (ops._blocked_entry).
+        return _ops._blocked_entry(
+            mul,
+            (input, other),
+            kwargs,
+            lambda result: _ops._aligned_sources((input, other), len(result.shape)),
+            "product",
+        )
     rank = len(shape)
     if rank > len(_LABELS):
         raise BroadcastShapeError(
@@ -1538,6 +1811,10 @@ def div(
         if out is None:
             return torch.div(input, other, rounding_mode=rounding_mode)
         return torch.div(input, other, rounding_mode=rounding_mode, out=out)
+    if out is None and rounding_mode is None and type(other) in _PLAIN_NUMBERS:
+        mapped = _blocked_value_map(input, other, _blocked.DIVIDED)
+        if mapped is not None:
+            return mapped
     return _divided("div", input, other, rounding_mode, out)
 
 
@@ -1551,6 +1828,10 @@ def true_divide(input: Any, other: Any, *, out: Any = None) -> Any:
         if out is None:
             return torch.true_divide(input, other)
         return torch.true_divide(input, other, out=out)
+    if out is None and type(other) in _PLAIN_NUMBERS:
+        mapped = _blocked_value_map(input, other, _blocked.DIVIDED)
+        if mapped is not None:
+            return mapped
     return _divided("true_divide", input, other, None, out)
 
 
@@ -1580,6 +1861,9 @@ def neg(input: Any, *, out: Any = None) -> Any:
             "neg(): out= is not taken when Scorch computes the call; use the returned "
             "tensor"
         )
+    mapped = _blocked_value_map(input, None, _blocked.NEGATED)
+    if mapped is not None:
+        return mapped
     return _mapped(_Operand(input, "neg"), torch.neg)
 
 
@@ -1802,6 +2086,15 @@ def broadcast_to(input: Any, size: Any, **kwargs: Any) -> Any:
         return torch.broadcast_to(input, size)
     if kwargs:
         _ops._entry_keywords(kwargs, _KEYWORDS, entry)
+    if _ops._blocked_stensor(input) or (kwargs and _ops._blocked_request(kwargs)):
+        # Through the operand's unblocked counterpart (ops._blocked_entry).
+        return _ops._blocked_entry(
+            lambda x, **keywords: broadcast_to(x, size, **keywords),
+            (input,),
+            kwargs,
+            lambda result: _ops._aligned_sources((input,), len(result.shape)),
+            "sum",
+        )
     operand = _Operand(input, entry)
     if operand.kind == _NUMBER:
         raise ElementwiseOperandTypeError(

@@ -26,6 +26,8 @@ from .exceptions import (
     TensorValidationError,
 )
 from ._core.format import LevelFormat, LevelType, TensorFormat, parse_format
+from ._core.level_map import LevelMap
+from ._core.blocked import bsc, bsr
 from ._core.layout import TensorLayout, TensorMetadata, TensorSpec
 from ._core.storage import SparseStorage, TensorIndex
 from ._core.compiler.scheduler import RelayoutSpec, Schedule, TileSpec, schedule_force
@@ -111,6 +113,9 @@ __all__ = [
     "TensorFormat",
     "LevelFormat",
     "LevelType",
+    "LevelMap",
+    "bsr",
+    "bsc",
     "parse_format",
     "ScorchError",
     "TensorValidationError",

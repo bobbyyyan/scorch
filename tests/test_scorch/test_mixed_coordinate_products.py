@@ -38,7 +38,7 @@ def _sparse(m, n, density, seed, dtype):
 
 
 def _dense(result):
-    return result.to_torch() if isinstance(result, STensor) else result
+    return result.to_torch(layout=torch.strided) if isinstance(result, STensor) else result
 
 
 def _levels(*types):

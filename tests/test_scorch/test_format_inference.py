@@ -22,7 +22,7 @@ def test_spmm_oo_dd_fmtinf(use_cache):
     if isinstance(result, torch.Tensor):
         assert torch.allclose(result, result_torch)
     elif isinstance(result, STensor):
-        assert torch.allclose(result.to_torch(), result_torch)
+        assert torch.allclose(result.to_torch(layout=torch.strided), result_torch)
     else:
         raise ValueError(f"Unexpected result type: {type(result)}")
 
@@ -44,6 +44,6 @@ def test_spmm_ds_dd_fmtinf(use_cache):
     if isinstance(result, torch.Tensor):
         assert torch.allclose(result, result_torch)
     elif isinstance(result, STensor):
-        assert torch.allclose(result.to_torch(), result_torch)
+        assert torch.allclose(result.to_torch(layout=torch.strided), result_torch)
     else:
         raise ValueError(f"Unexpected result type: {type(result)}")

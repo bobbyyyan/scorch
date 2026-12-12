@@ -192,7 +192,7 @@ def test_sparse_linear_fm_s_product_is_not_a_view():
     linear = ops.sparse_linear_fm(x_fm, a, bias=bias)
     assert linear.shape == (ROWS, K)
     torch.testing.assert_close(
-        linear, _reference(a.to_torch(), x_fm) + bias[:, None], rtol=1e-5, atol=1e-5
+        linear, _reference(a.to_torch(layout=torch.strided), x_fm) + bias[:, None], rtol=1e-5, atol=1e-5
     )
     assert linear._base is None, "sparse_linear_fm's product is a view"
 

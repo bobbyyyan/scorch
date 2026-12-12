@@ -500,7 +500,7 @@ def test_a_summands_gradient_is_summed_over_its_broadcast_modes(
     sa = _leaf(_operand(a, "d,s", "A"))
     operand = _leaf(_operand(small, kind, "B"))
     result = elementwise.sub(sa, operand, alpha=1.5, format=result_format)
-    (result.to_torch(in_place=False) * weights).sum().backward()
+    (result.to_torch(layout=torch.strided) * weights).sum().backward()
     reference_a = a.clone().requires_grad_(True)
     reference = small.clone().requires_grad_(True)
     ((reference_a - 1.5 * reference) * weights).sum().backward()
@@ -546,7 +546,7 @@ def _values_function(entry, base_a, base_b, result_format, **kwargs):
         a = base_a._over_structure(va)
         b = base_b._over_structure(vb)
         result = entry(a, b, format=result_format, **kwargs)
-        return result.to_torch(in_place=False)
+        return result.to_torch(layout=torch.strided)
 
     return function
 
@@ -613,8 +613,8 @@ def test_a_forward_mode_tangent_is_the_operands_tangents_summed_and_broadcast(
         a, b = base_a._over_structure(va), base_b._over_structure(vb)
         total = elementwise.add(a, b, alpha=3.0, **kwargs)
         product = elementwise.mul(a, b, **kwargs)
-        sum_tangent = fwad.unpack_dual(total.to_torch(in_place=False)).tangent
-        product_tangent = fwad.unpack_dual(product.to_torch(in_place=False)).tangent
+        sum_tangent = fwad.unpack_dual(total.to_torch(layout=torch.strided)).tangent
+        product_tangent = fwad.unpack_dual(product.to_torch(layout=torch.strided)).tangent
     stored_sum = ((da != 0) | (db != 0)).to(F64)
     torch.testing.assert_close(
         sum_tangent, (dense_ta + 3.0 * dense_tb) * stored_sum, **EXACT
@@ -664,7 +664,7 @@ def test_an_in_place_sum_that_adds_coordinates_replaces_the_storage():
     assert str(w.format) == "d,s" and w.requires_grad and w.is_leaf
     torch.testing.assert_close(_dense(w), d + other, **EXACT)
     # The new leaf takes gradients over its new structure.
-    (w.to_torch(in_place=False).sum()).backward()
+    (w.to_torch(layout=torch.strided).sum()).backward()
     assert w.grad.values.numel() == w.values.numel()
 
 
@@ -677,7 +677,7 @@ def test_in_place_operations_record_their_history_in_grad_mode():
     c.mul_(3.0)
     c.sub_(a, alpha=0.5)
     weights = _random((5, 6), 1.0, 3)
-    (c.to_torch(in_place=False) * weights).sum().backward()
+    (c.to_torch(layout=torch.strided) * weights).sum().backward()
     ra = da.clone().requires_grad_(True)
     rb = db.clone().requires_grad_(True)
     (((ra * 2.0 + rb) * 3.0 - 0.5 * ra) * weights).sum().backward()

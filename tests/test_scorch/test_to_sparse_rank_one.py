@@ -59,7 +59,7 @@ def test_dense_source_compresses_to_stored_coordinates():
     assert coordinates(tensor) == [1, 4]
     assert positions(tensor) == [0, 2]
     assert tensor.storage.value.tolist() == [1.0, 2.0]
-    assert tensor.to_torch().tolist() == VECTOR
+    assert tensor.to_torch(layout=torch.strided).tolist() == VECTOR
 
 
 def test_sparse_receiver_reconverts_without_corruption():
@@ -69,7 +69,7 @@ def test_sparse_receiver_reconverts_without_corruption():
     before = snapshot(tensor)
     tensor.to_sparse("s")
     assert snapshot(tensor) == before
-    assert tensor.to_torch().tolist() == VECTOR
+    assert tensor.to_torch(layout=torch.strided).tolist() == VECTOR
 
 
 def test_repeated_reconversion_is_idempotent():
@@ -77,7 +77,7 @@ def test_repeated_reconversion_is_idempotent():
     for _ in range(3):
         tensor.to_sparse("s")
     assert coordinates(tensor) == [1, 4]
-    assert tensor.to_torch().tolist() == VECTOR
+    assert tensor.to_torch(layout=torch.strided).tolist() == VECTOR
 
 
 def test_default_format_still_compresses():
@@ -123,7 +123,7 @@ def test_requested_format_and_nested_level_cannot_change_the_result():
 
     assert str(tensor.format) == "s"
     assert tensor.format.get_level_formats()[0].bit_width == 64
-    assert tensor.to_torch().tolist() == VECTOR
+    assert tensor.to_torch(layout=torch.strided).tolist() == VECTOR
     tensor.storage.validate()
 
 
@@ -134,7 +134,7 @@ def test_level_sequence_input_cannot_change_the_result():
         object.__setattr__(level, "_mode", LevelType.DENSE)
     assert str(tensor.format) == "o"
     assert tensor.format.get_level_formats()[0].bit_width == 32
-    assert tensor.to_torch().tolist() == VECTOR
+    assert tensor.to_torch(layout=torch.strided).tolist() == VECTOR
 
 
 def test_tensor_format_subclass_fails_closed_without_mutating_receiver():
@@ -168,7 +168,7 @@ def test_format_structure_cannot_be_forged(malformation):
 
     tensor = STensor.from_torch(torch.tensor(VECTOR), "A").to_sparse(requested)
     assert str(tensor.format) == "s"
-    assert tensor.to_torch().tolist() == VECTOR
+    assert tensor.to_torch(layout=torch.strided).tolist() == VECTOR
 
 
 def test_a_format_that_was_never_built_fails_closed():
@@ -229,7 +229,7 @@ def test_coordinate_rank_one_request_round_trips_sparse_source():
     tensor = STensor.from_torch(dense.clone(), "A").to_sparse("s").to_sparse("o")
     assert str(tensor.format) == "o"
     assert tensor.storage.index.mode_indices[0][0].tolist() == [1, 4]
-    assert torch.equal(tensor.to_torch(), dense)
+    assert torch.equal(tensor.to_torch(layout=torch.strided), dense)
 
 
 def test_dense_rank_one_source_does_not_take_the_densification_path(monkeypatch):
@@ -280,14 +280,14 @@ def test_rank2_mixed_coordinate_request_fails_atomically(mixed_format):
     assert tensor.metadata is metadata
     assert tensor.storage is storage
     assert torch.equal(tensor.storage.value, values)
-    assert torch.equal(tensor.to_torch(), dense)
+    assert torch.equal(tensor.to_torch(layout=torch.strided), dense)
 
 
 def test_rank2_all_coordinate_request_still_round_trips():
     dense = torch.tensor([[0.0, 2.0, 0.0], [3.0, 0.0, 4.0]])
     tensor = STensor.from_torch(dense.clone(), "A").to_sparse("oo")
     assert str(tensor.format) == "o,o"
-    assert torch.equal(tensor.to_torch(), dense)
+    assert torch.equal(tensor.to_torch(layout=torch.strided), dense)
 
 
 @pytest.mark.parametrize("bad", [object(), "options", 3])
@@ -355,7 +355,7 @@ def test_conversion_is_exception_atomic(monkeypatch):
         tensor.to_sparse("s")
 
     assert snapshot(tensor) == before
-    assert tensor.to_torch().tolist() == VECTOR
+    assert tensor.to_torch(layout=torch.strided).tolist() == VECTOR
 
 
 def test_all_zero_and_empty_vectors_convert_canonically():
@@ -373,7 +373,7 @@ def test_float64_and_explicit_zero_values_are_preserved():
     tensor = STensor.from_torch(dense.clone(), "A").to_sparse("s")
     assert tensor.storage.value.dtype is torch.float64
     assert tensor.storage.value.tolist() == [3.5, -2.25]
-    assert torch.equal(tensor.to_torch(), dense)
+    assert torch.equal(tensor.to_torch(layout=torch.strided), dense)
 
 
 def test_produced_values_do_not_alias_the_source():

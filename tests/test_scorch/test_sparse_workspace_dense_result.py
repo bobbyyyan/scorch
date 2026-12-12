@@ -239,7 +239,7 @@ def _rank3_operands() -> Tuple[STensor, STensor, torch.Tensor, torch.Tensor]:
 
 
 def _dense(result: Any) -> torch.Tensor:
-    values = result.to_torch()
+    values = result.to_torch(layout=torch.strided)
     return values if values.layout == torch.strided else values.to_dense()
 
 

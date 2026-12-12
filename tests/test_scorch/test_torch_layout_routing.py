@@ -1,18 +1,28 @@
 """matmul and from_torch with torch's CSC, BSR and BSC layouts (patch 0073a).
 
 matmul's first test (its tier 1) sends two torch tensors to torch.matmul unless one is COO
-or CSR: torch sets `is_sparse` only for COO and `is_sparse_csr` only for CSR. So a pair
-whose sparse operands are all CSC, BSR or BSC has always been torch's product, keywords
-included, and it still is: what torch computes of those, scorch.matmul gives as torch gives
-it, gradient included, and what torch refuses, torch still refuses. Sending CSC products to
-scorch's own kernels waits for a measurement against torch's (patch 0073b).
+or CSR, or one is BSR or BSC on the CPU at a value dtype Scorch computes. A pair whose
+sparse operands are all CSC has always been torch's product, keywords included, and it
+still is: what torch computes of those, scorch.matmul gives as torch gives it, gradient
+included, and what torch refuses, torch still refuses. Sending CSC products to scorch's own
+kernels waits for a measurement against torch's (patch 0073b).
+
+A pair with a BSR or BSC operand is Scorch's: torch's CPU kernels refuse every product of a
+block layout with a sparse matrix, and without MKL its product with a strided one too.
+from_torch adopts the block operand as a blocked STensor. A block matrix and a strided
+vector or matrix are scorch_blocked's kernels'; every other pair is the blocked route's,
+with a strided operand passed as it is, so each keyword gives the type it gives two dense
+operands. Two compressed operands' product is a torch compressed tensor: BSR with blocks of
+the left operand's block rows by the right one's block columns (an unblocked operand's
+being 1), CSR when both are 1, BSC for output_mode_order=[1, 0]. A block operand's gradient
+is the unmasked one, dense and strided, as a CSC operand's is: torch's AccumulateGrad takes
+no gradient of those layouts for a leaf of them.
 
 What changes is from_torch: it adopts a 2-D CSC tensor with no copy, as the CSR arrays of
 its transpose stored at mode order [1, 0]. So a CSC operand with a COO or CSR one, which
 from_torch used to refuse by code, is computed by scorch, and so is every STensor operation
 on an adopted CSC tensor (matmul, einsum, to_torch). Gradients through those products
-behave as the same products with CSR in place of CSC do. BSR and BSC stay refused by
-from_torch's code: they need blocked levels.
+behave as the same products with CSR in place of CSC do.
 
 Two COO operands that are not both matrices are series step 19's (test_coo_operand_rank.py).
 
@@ -80,7 +90,7 @@ def _as_layout(dense, layout):
 
 def _to_dense(x):
     if isinstance(x, scorch.STensor):
-        return x.to_torch(in_place=False)
+        return x.to_torch(layout=torch.strided)
     if x.layout is not torch.strided:
         return x.to_dense()
     return x
@@ -178,6 +188,8 @@ def test_the_adopted_layouts():
         torch.sparse_coo,
         torch.sparse_csr,
         torch.sparse_csc,
+        torch.sparse_bsr,
+        torch.sparse_bsc,
     )
 
 
@@ -194,11 +206,13 @@ def test_tier_one_lets_only_coo_and_csr_past(layout):
 
 
 @pytest.mark.parametrize("layout", ["bsr", "bsc"])
-def test_from_torch_refuses_the_block_layouts_by_code(layout):
+def test_from_torch_adopts_the_block_layouts(layout):
+    """Refused by code (torch_layout_unsupported) until blocked formats existed; now
+    stored in the blocked format whose arrays are torch's (test_block_sparse.py)."""
     x = _as_layout(_dense_matrix(ROWS, INNER, torch.float64, 1), layout)
-    with pytest.raises(ScorchError) as error:
-        scorch.from_torch(x)
-    assert error.value.code == "torch_layout_unsupported"
+    s = scorch.from_torch(x)
+    assert s.format.is_blocked
+    torch.testing.assert_close(_to_dense(s), x.to_dense(), rtol=0, atol=0)
 
 
 # --------------------------------------------------------------------------- #
@@ -220,7 +234,7 @@ def test_csc_is_adopted_as_the_transposes_csr_with_no_copy(layout, dtype):
     assert stored[0].data_ptr() == ccol.data_ptr()
     assert stored[1].data_ptr() == row.data_ptr()
     assert s._raw_values.data_ptr() == a.values().data_ptr()
-    torch.testing.assert_close(s.to_torch(in_place=False), dense, rtol=0, atol=0)
+    torch.testing.assert_close(s.to_torch(layout=torch.strided), dense, rtol=0, atol=0)
 
 
 def test_csc_members_are_the_caller_arrays():
@@ -251,7 +265,9 @@ def test_csc_natural_order_and_explicit_orders():
     assert list(row_major.storage.index.mode_order or [0, 1]) == [0, 1]
     assert tuple(row_major.shape) == (ROWS, INNER)
     for s in (natural, explicit, row_major):
-        torch.testing.assert_close(s.to_torch(in_place=False), dense, rtol=0, atol=0)
+        torch.testing.assert_close(
+            s.to_torch(layout=torch.strided), dense, rtol=0, atol=0
+        )
 
 
 @pytest.mark.parametrize("kind", ["batched", "hybrid"])
@@ -267,16 +283,124 @@ def test_csc_of_another_rank_is_refused_by_code(kind):
 
 
 # --------------------------------------------------------------------------- #
-# Pairs with no COO or CSR operand: torch's product, as always
+# Pairs with no COO or CSR operand: torch's product when every sparse operand is CSC;
+# scorch_blocked's for a block matrix and a strided vector or matrix, in either order;
+# the blocked route's for every other pair with a block operand
 # --------------------------------------------------------------------------- #
 
+SCORCH_BLOCK_PAIRS = [
+    (left, right) for left in ("bsr", "bsc") for right in ("dense", "vector")
+] + [(left, right) for left in ("dense", "vector") for right in ("bsr", "bsc")]
 TORCH_PAIRS = [
+    (left, right)
+    for left in ("dense", "vector", "csc", "csc32")
+    for right in ("dense", "vector", "batch", "csc", "csc32")
+    if {left, right} & {"csc", "csc32"}
+    and not (left == "vector" and right in ("vector", "batch", "dense"))
+]
+BLOCKED_ROUTE_PAIRS = [
     (left, right)
     for left in ("dense", "vector", "csc", "csc32", "bsr", "bsc")
     for right in ("dense", "vector", "batch", "csc", "csc32", "bsr", "bsc")
-    if {left, right} & {"csc", "csc32", "bsr", "bsc"}
+    if {left, right} & {"bsr", "bsc"}
     and not (left == "vector" and right in ("vector", "batch", "dense"))
+    and (left, right) not in SCORCH_BLOCK_PAIRS
 ]
+
+
+@pytest.mark.parametrize("left,right", SCORCH_BLOCK_PAIRS, ids=lambda p: str(p))
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_a_block_matrix_and_a_strided_operand_are_scorchs(
+    left, right, dtype, matmul_calls
+):
+    """scorch_blocked computes it from the operands' arrays, where torch without MKL
+    refuses the product: torch.matmul is not called, and the result is the strided
+    tensor torch returns where it computes the product."""
+    calls, _ = matmul_calls
+    a, b, a64, b64 = _operands(left, right, dtype, 30)
+    got = scorch.matmul(a, b)
+    assert not calls
+    assert type(got) is torch.Tensor and got.layout is torch.strided
+    assert got.dtype is dtype and got.shape == (a64 @ b64).shape
+    _assert_within_bound(got, a64, b64, dtype)
+
+
+def _block_of(layout):
+    """The block size a layout of _as_layout stores its matrix in: (1, 1) unblocked."""
+    return BLOCK if layout in ("bsr", "bsc") else (1, 1)
+
+
+@pytest.mark.parametrize("left,right", BLOCKED_ROUTE_PAIRS, ids=lambda p: str(p))
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_every_other_pair_with_a_block_operand_is_scorchs(
+    left, right, dtype, matmul_calls
+):
+    """No sparse operand reaches torch.matmul, and the result is torch's type: for two
+    compressed matrices the torch BSR tensor with blocks of the left operand's block rows
+    by the right one's block columns, over int64 index arrays whatever the operands'; for
+    a block matrix times a batch of dense matrices the strided batch."""
+    calls, _ = matmul_calls
+    a, b, a64, b64 = _operands(left, right, dtype, 33)
+    got = scorch.matmul(a, b)
+    assert all(
+        x.layout is torch.strided
+        for args in calls
+        for x in args
+        if isinstance(x, torch.Tensor)
+    )
+    assert type(got) is torch.Tensor and got.dtype is dtype
+    if right == "batch":
+        assert got.layout is torch.strided
+    else:
+        assert got.layout is torch.sparse_bsr
+        assert tuple(got.values().shape[1:]) == (
+            _block_of(left)[0],
+            _block_of(right)[1],
+        )
+        assert got.crow_indices().dtype is torch.int64
+        assert got.col_indices().dtype is torch.int64
+    _assert_within_bound(got, a64, b64, dtype)
+
+
+@pytest.mark.parametrize(
+    "left,right", [("bsr", "bsr"), ("bsc", "csc"), ("csc32", "bsc")]
+)
+def test_a_block_pairs_product_stored_by_columns_is_bsc(left, right):
+    """output_mode_order=[1, 0] stores the product's columns outermost: torch's BSC."""
+    a, b, a64, b64 = _operands(left, right, torch.float64, 34)
+    got = scorch.matmul(a, b, output_mode_order=[1, 0])
+    assert type(got) is torch.Tensor and got.layout is torch.sparse_bsc
+    assert tuple(got.values().shape[1:]) == (_block_of(left)[0], _block_of(right)[1])
+    _assert_within_bound(got, a64, b64, torch.float64)
+
+
+@pytest.mark.parametrize(
+    "keywords,result",
+    [({"format": "ds"}, "stensor"), ({"format": "dd"}, "strided")],
+    ids=lambda k: str(k),
+)
+def test_a_result_format_on_a_block_pair_gives_scorchs_type(keywords, result):
+    a, b, a64, b64 = _operands("bsr", "bsc", torch.float64, 35)
+    got = scorch.matmul(a, b, **keywords)
+    if result == "stensor":
+        assert isinstance(got, scorch.STensor) and str(got.format) == "d,s"
+    else:
+        assert type(got) is torch.Tensor and got.layout is torch.strided
+    _assert_within_bound(got, a64, b64, torch.float64)
+
+
+def test_out_is_refused_for_a_block_pairs_sparse_product():
+    a, b, _, _ = _operands("bsr", "bsr", torch.float64, 36)
+    with pytest.raises(ScorchError) as caught:
+        scorch.matmul(a, b, out=torch.empty(ROWS, COLS, dtype=torch.float64))
+    assert caught.value.code == "out_requires_dense_result"
+
+
+@pytest.mark.parametrize("left,right", [("coo", "bsr"), ("bsc", "coo")])
+def test_a_coo_operand_with_a_block_one_is_computed(left, right):
+    """The type follows the rule for a COO operand with any other sparse one."""
+    a, b, a64, b64 = _operands(left, right, torch.float64, 37)
+    _assert_within_bound(scorch.matmul(a, b), a64, b64, torch.float64)
 
 
 @pytest.mark.parametrize("left,right", TORCH_PAIRS, ids=lambda p: str(p))
@@ -325,32 +449,31 @@ KEYWORDS = [
 def test_keywords_on_those_pairs_do_what_they_do_for_dense_operands(
     left, right, keywords, matmul_calls
 ):
-    """With a keyword these pairs take the route two dense tensors take (_dense_product):
-    torch's product of the operands themselves, the keywords honoured on its result. So
-    the result is what the same call gives for the operands' dense values, to rounding;
-    and where torch does not multiply the pair, the call raises what torch raises.
+    """The result is what the same call gives for the operands' dense values, to rounding:
+    its type, format, mode order and strides.
 
-    The one exception is that route's own: a sparse format with an output mode order is
-    the generated kernel's, on the operands as from_torch makes them. That refused a CSC
-    operand by code (torch_layout_unsupported), and now computes it; a block operand is
-    refused by that code still."""
+    With a keyword a CSC pair takes the route two dense tensors take (_dense_product):
+    torch's product of the operands themselves, the keywords honoured on its result; and
+    where torch does not multiply the pair, the call raises what torch raises. The one
+    exception is that route's own: a sparse format with an output mode order is the
+    generated kernel's, on the operands as from_torch makes them.
+
+    A block pair is the blocked route's, which computes it through the block operand's
+    unblocked counterpart with the strided operand as it is."""
     calls, real = matmul_calls
     a, b, a64, b64 = _operands(left, right, torch.float64, 31)
     got = _outcome(lambda: scorch.matmul(a, b, **keywords))
     generated = keywords.get("format") == "ds" and "output_mode_order" in keywords
     block = {left, right} & {"bsr", "bsc"}
-    if generated and block:
-        assert got[0] == "raises" and got[1][1] == "torch_layout_unsupported"
-        return
-    if not generated:
+    if block:
+        assert got[0] == "value"
+    elif not generated:
         torch_calls = list(calls)
         if _outcome(lambda: real(a, b))[0] == "raises":
             assert got[0] == "raises" and got[1] == _outcome(lambda: real(a, b))[1]
             return
         assert torch_calls and torch_calls[0][0] is a and torch_calls[0][1] is b
-    want = _outcome(
-        lambda: scorch.matmul(_to_dense(a), _to_dense(b), **keywords)
-    )
+    want = _outcome(lambda: scorch.matmul(_to_dense(a), _to_dense(b), **keywords))
     assert got[0] == want[0] == "value"
     out, ref = got[1], want[1]
     assert type(out) is type(ref)
@@ -367,13 +490,7 @@ def test_keywords_on_those_pairs_do_what_they_do_for_dense_operands(
 
 
 @pytest.mark.parametrize(
-    "left,right",
-    [
-        (left, right)
-        for left in ("dense", "csc", "bsr", "bsc")
-        for right in ("dense", "csc", "bsr", "bsc")
-        if {left, right} != {"dense"}
-    ],
+    "left,right", [("dense", "csc"), ("csc", "dense"), ("csc", "csc")]
 )
 def test_those_pairs_keep_torchs_gradient(left, right):
     """Both operands want a gradient. scorch.matmul's product and gradients are torch's,
@@ -403,6 +520,75 @@ def test_those_pairs_keep_torchs_gradient(left, right):
             torch.testing.assert_close(g, w, rtol=0, atol=0)
     else:
         assert got[1] is want[1]
+
+
+GRADIENT_BLOCK_PAIRS = [
+    (left, right)
+    for left in ("dense", "csr", "csc", "bsr", "bsc")
+    for right in ("dense", "csr", "csc", "bsr", "bsc")
+    if {left, right} & {"bsr", "bsc"}
+]
+
+
+@pytest.mark.parametrize("keywords", [{}, {"output_mode_order": [1, 0]}], ids=str)
+@pytest.mark.parametrize("upstream", ["strided", "result"])
+@pytest.mark.parametrize("dtype", [torch.float64, torch.complex128])
+@pytest.mark.parametrize("left,right", GRADIENT_BLOCK_PAIRS, ids=lambda p: str(p))
+def test_a_block_pairs_gradient_is_the_unmasked_one(
+    left, right, dtype, upstream, keywords
+):
+    """Both operands want a gradient. Each is torch's rule for torch.matmul's sparse
+    operands: the unmasked gradient, dense and strided for a CSC, BSR or BSC operand and
+    for every operand of a product with a dense one, in CSR for a CSR operand of a sparse
+    product. The upstream gradient is read at the result's stored positions; it is given
+    strided, or as a tensor of the result's own layout over its arrays."""
+    a_d = _dense_matrix(ROWS, INNER, torch.float64, 38).to(dtype)
+    b_d = _dense_matrix(INNER, COLS, torch.float64, 39).to(dtype)
+    if dtype.is_complex:
+        a_d, b_d = a_d * (1 - 0.5j), b_d * (0.25 + 1j)
+    a = _as_layout(a_d, left).requires_grad_()
+    b = _as_layout(b_d, right).requires_grad_()
+    out = scorch.matmul(a, b, **keywords)
+    g = torch.Generator().manual_seed(40)
+    up_dense = torch.randn(ROWS, COLS, generator=g, dtype=torch.float64).to(dtype)
+    if out.layout is torch.strided:
+        stored = torch.ones(ROWS, COLS, dtype=torch.bool)
+    else:
+        marked = out.detach().clone()
+        marked.values().fill_(1)
+        stored = marked.to_dense() != 0
+    if upstream == "result" and out.layout is not torch.strided:
+        up = out.detach().clone()
+        up.values().copy_(_stored_values(up_dense, up))
+    else:
+        up = up_dense
+    grad_a, grad_b = torch.autograd.grad(out, (a, b), up)
+    a_ref, b_ref = a_d.clone().requires_grad_(), b_d.clone().requires_grad_()
+    want_a, want_b = torch.autograd.grad(
+        a_ref @ b_ref, (a_ref, b_ref), up_dense * stored
+    )
+    sparse_product = left != "dense" and right != "dense"
+    for layout, got, want in ((left, grad_a, want_a), (right, grad_b, want_b)):
+        assert got.layout is (
+            torch.sparse_csr if layout == "csr" and sparse_product else torch.strided
+        )
+        torch.testing.assert_close(_to_dense(got), want, rtol=1e-12, atol=1e-12)
+
+
+def _stored_values(dense, like):
+    """``dense``'s entries at the positions the torch compressed tensor ``like`` stores, in
+    its storage order, shaped as its values."""
+    indicator = like.detach().clone()
+    indicator.values().fill_(1)
+    positions = indicator.to_dense() != 0
+    layout = like.layout
+    if layout is torch.sparse_bsr:
+        return (dense * positions).to_sparse_bsr(like.values().shape[1:3]).values()
+    if layout is torch.sparse_bsc:
+        return (dense * positions).to_sparse_bsc(like.values().shape[1:3]).values()
+    if layout is torch.sparse_csr:
+        return (dense * positions).to_sparse_csr().values()
+    raise AssertionError(layout)
 
 
 def test_dense_products_are_still_torchs(matmul_calls):
@@ -536,7 +722,9 @@ def test_einsum_gives_a_csc_operand_a_dense_gradient(result, csc_side):
     a, b, a64, b64 = _operands(left, right, torch.float64, 14)
     a.requires_grad_()
     b.requires_grad_()
-    out = scorch.einsum(result, a, b, format="d" * len(result.split("->")[1])).to_torch()
+    out = scorch.einsum(result, a, b, format="d" * len(result.split("->")[1])).to_torch(
+        layout=torch.strided
+    )
     upstream = torch.ones_like(out)
     out.backward(upstream)
     full = upstream
@@ -563,7 +751,9 @@ FORCED = scorch.Schedule(
 
 @pytest.mark.parametrize("keywords", [{}, {"format": "dd"}], ids=lambda k: str(k))
 @pytest.mark.parametrize(
-    "left,right", MIXED_PAIRS + [("csc", "dense"), ("dense", "csc")], ids=lambda p: str(p)
+    "left,right",
+    MIXED_PAIRS + [("csc", "dense"), ("dense", "csc")],
+    ids=lambda p: str(p),
 )
 def test_a_forced_schedule_treats_csc_as_csr(left, right, keywords):
     """Under schedule_force, a product with an adopted CSC operand is computed or refused

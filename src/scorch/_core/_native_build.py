@@ -33,7 +33,7 @@ from torch.utils.cpp_extension import BuildExtension, include_paths, library_pat
 # The extension modules Scorch compiles (scorch._core._native), each linked against torch
 # and its OpenMP runtime: scorch_ops, and scorch_torch_sparse (whose at::parallel_for is
 # OpenMP in torch's headers, so it needs -fopenmp and torch's runtime as well).
-_TORCH_EXTENSIONS = frozenset({"scorch_ops", "scorch_torch_sparse"})
+_TORCH_EXTENSIONS = frozenset({"scorch_ops", "scorch_torch_sparse", "scorch_blocked"})
 
 
 def _extend_unique(target: Any, attribute: str, values: Iterable[str]) -> None:

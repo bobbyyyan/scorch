@@ -94,13 +94,13 @@ def test_stensors_run_the_kernel_precompiled_on_their_specs(
     # ``to_torch`` densifies the operand's own storage unless asked not to, after which
     # the calls below would be all-dense and torch's (``_dense_einsum``), not the
     # precompiled kernel's.
-    want = torch.einsum(expression, *(t.to_torch(in_place=False) for t in tensors))
+    want = torch.einsum(expression, *(t.to_torch(layout=torch.strided) for t in tensors))
     assert [t.format for t in tensors] == [spec.format for spec in specs]
     for call in range(2):
         got = scorch.einsum(expression, *tensors, format=output_format)
         assert len(builds) == 1, f"call {call} built a kernel"
         assert len(ops._einsum_dispatch_cache) == 1
-        assert torch.allclose(got.to_torch(), want, rtol=1e-12, atol=0.0)
+        assert torch.allclose(got.to_torch(layout=torch.strided), want, rtol=1e-12, atol=0.0)
 
 
 @pytest.mark.parametrize("case", sorted(_CASES))
@@ -143,11 +143,11 @@ def test_a_new_shape_loads_the_kernel_the_first_shape_built(
     first: List[str] = []
     for rows, cols in ((6, 5), (40, 30), (1, 1), (3, 200)):
         tensors = make(rows, cols)
-        want = torch.einsum(expression, *(t.to_torch(in_place=False) for t in tensors))
+        want = torch.einsum(expression, *(t.to_torch(layout=torch.strided) for t in tensors))
         builds.clear()
         got = scorch.einsum(expression, *tensors, format=output_format)
         assert isinstance(got, STensor)
-        assert torch.allclose(got.to_torch(), want, rtol=1e-12, atol=0.0)
+        assert torch.allclose(got.to_torch(layout=torch.strided), want, rtol=1e-12, atol=0.0)
         # A new shape lowers again: one kernel loaded per call.
         assert len(builds) == 1, (rows, cols)
         if not first:
@@ -188,4 +188,4 @@ def test_precompile_kernels_builds_the_kernels_products_at_other_shapes_load(
             assert set(_names(builds)) <= precompiled, (rows, left, right, out)
             assert len(builds) == 1, (rows, left, right, out)
             assert isinstance(got, STensor)
-            assert torch.allclose(got.to_torch(), a @ b, rtol=1e-5, atol=1e-5)
+            assert torch.allclose(got.to_torch(layout=torch.strided), a @ b, rtol=1e-5, atol=1e-5)

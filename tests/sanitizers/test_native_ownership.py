@@ -100,7 +100,7 @@ def test_unknown_nnz_jit_outputs_cross_growth_boundaries() -> None:
         result = left + right
 
         assert result.values.numel() == nnz
-        assert torch.equal(result.to_torch(in_place=False), expected)
+        assert torch.equal(result.to_torch(layout=torch.strided), expected)
 
         retained = _owned_stensor_buffers(result)
         snapshots = [buffer.clone() for buffer in retained]
@@ -117,7 +117,7 @@ def test_empty_grouped_coordinate_jit_output() -> None:
     result = left + right
 
     assert result.values.numel() == 0
-    assert torch.equal(result.to_torch(in_place=False), torch.zeros(3, 5))
+    assert torch.equal(result.to_torch(layout=torch.strided), torch.zeros(3, 5))
 
     retained = _owned_stensor_buffers(result)
     snapshots = [buffer.clone() for buffer in retained]
@@ -138,7 +138,7 @@ def test_zero_column_compressed_workspace_jit_output() -> None:
 
     assert tuple(result.shape) == (3, 0)
     assert result.values.numel() == 0
-    assert torch.equal(result.to_torch(in_place=False), left_dense @ right_dense)
+    assert torch.equal(result.to_torch(layout=torch.strided), left_dense @ right_dense)
 
 
 def _csr_diagonal(nnz: int, extent: int):

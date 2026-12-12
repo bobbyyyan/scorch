@@ -105,6 +105,7 @@ from ..exceptions import (
     ScorchValueError,
     ShapeCapacitySpecError,
     TensorFormatError,
+    TensorLayoutError,
     TensorTypeError,
     _PicklableError,
     defect_code,
@@ -148,6 +149,7 @@ from .tiling import shape_is_candidate as _tiling_shape_is_candidate
 from .tiling import decided as _tiling_decided
 from .tiling import _current_level as _tiling_current_level
 from .storage import _WRAP_GRAIN as _STORAGE_WRAP_GRAIN
+from . import storage as _storage
 from .stensor import (
     STensor,
     _DirectCINKernel,
@@ -167,6 +169,8 @@ from .stensor import (
 # own line so the suppression covers this name only.
 from .stensor import _finalize_generated_mode_indices  # noqa: F401 - re-export
 from . import autograd as _autograd
+from . import blocked as _blocked
+from .level_map import LevelMap
 from . import broadcasting as _broadcasting
 from . import einsum_grad as _einsum_grad
 from .result_bound import EntryBound, entry_bound, level_totals_in_source
@@ -1375,7 +1379,11 @@ _TENSOR = torch.Tensor
 # narrow the operand's type where a tuple's `in` does not.
 _PARAMETER = torch.nn.Parameter
 _SPARSE_CSR = torch.sparse_csr
+_STRIDED = torch.strided
+_SPARSE_COO = torch.sparse_coo
 _SPARSE_CSC = torch.sparse_csc
+_SPARSE_BSR = torch.sparse_bsr
+_SPARSE_BSC = torch.sparse_bsc
 
 # start_time = time.time()
 # # Register custom classes
@@ -1443,7 +1451,7 @@ def spmv(
     >>> A = scorch.from_torch((torch.rand(128, 128) < 0.1).float(), "A").to_sparse("ss")
     >>> x = scorch.from_torch(torch.rand(128), "x")
     >>> y = scorch._core.ops.spmv(A, x)                       # DCSR x dense, generated kernel
-    >>> expected = A.to_torch() @ x.to_torch()
+    >>> expected = A.to_torch(layout=torch.strided) @ x.to_torch()
     >>> torch.allclose(y.to_torch(), expected, atol=1e-3, rtol=1e-3)
     True
     """
@@ -1452,6 +1460,22 @@ def spmv(
         _entry_keywords(kwargs, _SPMV_KEYWORDS, "spmv")
         if "format" in kwargs:
             output_format = _format_alias("spmv", kwargs.pop("format"), output_format)
+    if (
+        _blocked_stensor(a)
+        or _blocked_stensor(b)
+        or (output_format is not None and _blocked_request({"format": output_format}))
+    ):
+        keywords = dict(kwargs)
+        if output_format is not None:
+            keywords["format"] = output_format
+        return _blocked_entry(
+            spmv,
+            (a, b),
+            keywords,
+            lambda result: [[(0, 0)]] if len(result.shape) == 1 else None,
+            "contraction",
+            takes_mode_order=False,
+        )
     return _spmv_owned(a, b, output_format, kwargs, _DeferredOptions(kwargs))
 
 
@@ -1874,24 +1898,46 @@ _SPGEMM_SERVES: Dict[torch.dtype, bool] = (
 # PROVISIONAL: patch A's grid measures an int32 result (half the index bytes, written by the
 # same kernel) against it, and this changes only on that measurement.
 _SPGEMM_INT64_INDICES = True
+# The torch block layouts, which from_torch adopts as blocked STensors.
+_TORCH_BLOCK_OPERANDS = frozenset({torch.sparse_bsr, torch.sparse_bsc})
+
+
+def _adopted(x: torch.Tensor) -> Union[torch.Tensor, STensor]:
+    """A torch operand as matmul hands it to the blocked route: a sparse one as the
+    STensor from_torch makes of it, a strided one as it is."""
+    return x if x.layout is _STRIDED else STensor.from_torch(x)
+
+
+# The torch layouts whose matrices' product matmul returns in torch's type
+# (_torch_compressed_product).
+_TORCH_COMPRESSED_OPERANDS = frozenset(
+    {torch.sparse_csr, torch.sparse_csc, torch.sparse_bsr, torch.sparse_bsc}
+)
 
 
 def _torch_compressed_product(a: torch.Tensor, b: torch.Tensor) -> bool:
     """Whether ``matmul`` returns ``a @ b`` in torch's type: two 2-D torch compressed matrices
-    on the CPU, CSR or CSC, at any value dtype Scorch computes (``SUPPORTED_VALUE_DTYPES``),
-    whose inner extents match (else the ordinary path raises the shape error). The caller has
-    checked the dtypes match. Without keywords such a product is the torch sparse CSR tensor
-    torch returns for it; ``matmul`` reads its keywords against ``_TORCH_RESULT_KEYWORDS`` for
-    the type with them. The dtype chooses the kernel that computes the product (the prebuilt
-    CSR x CSR kernel at the dtypes ``_torch_csr_spgemm_serves`` names, the ordinary path at
-    the others), never the type it is returned in. Torch's product of CSC with CSR, either way round, is that same CSR
-    tensor (torch 2.14.1 with MKL), so a CSC operand, which from_torch adopts, gives the type
-    CSR in its place gives. Two CSC operands never come here: they are torch's own product
+    on the CPU, CSR, CSC, BSR or BSC, at any value dtype Scorch computes
+    (``SUPPORTED_VALUE_DTYPES``), whose inner extents match (else the ordinary path raises the
+    shape error). The caller has checked the dtypes match. Without keywords the product of two
+    CSR or CSC matrices is the torch sparse CSR tensor torch returns for it; ``matmul`` reads
+    its keywords against ``_TORCH_RESULT_KEYWORDS`` for the type with them. The dtype chooses
+    the kernel that computes the product (the prebuilt CSR x CSR kernel at the dtypes
+    ``_torch_csr_spgemm_serves`` names, the ordinary path at the others), never the type it is
+    returned in. Torch's product of CSC with CSR, either way round, is that same CSR tensor
+    (torch 2.14.1 with MKL), so a CSC operand, which from_torch adopts, gives the type CSR in
+    its place gives. Two CSC operands never come here: they are torch's own product
     (``matmul``'s tier 1).
+
+    A product with a BSR or BSC operand, which torch's CPU kernels refuse
+    (``zeros_sparse_compressed`` takes no block layout), is returned in the torch compressed
+    layout that holds the blocked result: BSR with blocks of the left operand's block rows by
+    the right operand's block columns, a CSR, CSC or BSC operand's being 1 there; CSR when
+    both are 1 (``_as_torch_compressed``).
     """
     return (
-        (a.layout is _SPARSE_CSR or a.layout is _SPARSE_CSC)
-        and (b.layout is _SPARSE_CSR or b.layout is _SPARSE_CSC)
+        a.layout in _TORCH_COMPRESSED_OPERANDS
+        and b.layout in _TORCH_COMPRESSED_OPERANDS
         and a.dim() == 2
         and b.dim() == 2
         and a.device.type == "cpu"
@@ -2060,7 +2106,9 @@ def _dense_layouts_product(a: STensor, b: STensor) -> torch.Tensor:
     """
 
     try:
-        return _torch_matmul(a.to_torch(in_place=False), b.to_torch(in_place=False))
+        return _torch_matmul(
+            a.to_torch(layout=torch.strided), b.to_torch(layout=torch.strided)
+        )
     except RuntimeError:
         _require_product_operands(a, b)
         raise
@@ -2661,7 +2709,7 @@ def _dense_result_as_tensor(
     """
 
     if isinstance(result, STensor) and result.format.is_dense():
-        return _not_a_view(result.to_torch())
+        return _not_a_view(result.to_torch(layout=torch.strided))
     return result
 
 
@@ -2697,6 +2745,14 @@ def _as_torch_compressed(result: STensor) -> torch.Tensor:
     """
 
     order = tuple(result.mode_order)
+    index_dtype = torch.int64 if _SPGEMM_INT64_INDICES else torch.int32
+    if result.format._level_map is not None:
+        storage = result._storage
+        if (
+            _blocked.torch_block_layout(storage._layout, storage._mode_indices)
+            is not None
+        ):
+            return _with_index_dtype(result.to_torch(), index_dtype)
     if result.format != _CSR_RESULT_FORMAT or order not in _TORCH_COMPRESSED_LAYOUTS:
         raise ScorchNotImplementedError(
             f"matmul(): the product of two torch compressed operands came back in format "
@@ -2704,14 +2760,27 @@ def _as_torch_compressed(result: STensor) -> torch.Tensor:
             "layout here",
             code="torch_result_layout_unsupported",
         )
-    positions, coordinates = result.storage._native_mode_indices()[1]
-    stored = int(positions[-1])
-    index = torch.int64 if _SPGEMM_INT64_INDICES else torch.int32
-    return _TORCH_COMPRESSED_LAYOUTS[order](
-        positions.to(index),
-        coordinates[:stored].to(index),
-        result.storage.value[:stored].to(result.dtype),
-        size=tuple(result.logical_shape),
+    return result._to_torch_compressed(index_dtype)
+
+
+def _with_index_dtype(t: torch.Tensor, index_dtype: torch.dtype) -> torch.Tensor:
+    """``t``, a torch BSR or BSC matrix, over index arrays of ``index_dtype``: itself when
+    they are already, else a tensor over its values and its index arrays converted."""
+    construct: Callable[..., torch.Tensor]
+    if t.layout is _SPARSE_BSR:
+        compressed, indices = t.crow_indices(), t.col_indices()
+        construct = torch.sparse_bsr_tensor
+    else:
+        compressed, indices = t.ccol_indices(), t.row_indices()
+        construct = torch.sparse_bsc_tensor
+    if compressed.dtype is index_dtype and indices.dtype is index_dtype:
+        return t
+    return construct(
+        compressed.to(index_dtype),
+        indices.to(index_dtype),
+        t.values(),
+        tuple(t.shape),
+        check_invariants=False,
     )
 
 
@@ -2800,7 +2869,7 @@ def _dense_torch(x: Any) -> Optional[torch.Tensor]:
     if isinstance(x, torch.Tensor) and x.layout is torch.strided:
         return x
     if type(x) is STensor and x.format.is_dense():
-        return x.to_torch(in_place=False)
+        return x.to_torch(layout=torch.strided)
     return None
 
 
@@ -3044,6 +3113,445 @@ def _matmul_options(
     return options
 
 
+# -- blocked operands and results --------------------------------------------------------
+#
+# A blocked format (a level map that splits dimensions into blocks, such as BSR) is
+# computed by this compiler through its unblocked counterpart: each blocked operand is
+# converted with its explicit zeros kept (``blocked.unblocked_format``), the call runs
+# as for any other operands, and a result whose format is blocked, asked for by
+# ``format=`` or inherited from the operands, is converted from the unblocked result.
+# Each entry tests for blocked operands where a call with none pays nothing measurable:
+# after the dense fast paths, and keywords only when there are some.
+
+
+def _blocked_stensor(x: Any) -> bool:
+    # A layout holds a level map only for a blocked format (a map that only permutes
+    # the modes is stored as letters and a mode order), so the field alone answers.
+    if type(x) is STensor:
+        return x._metadata.layout.format._level_map is not None
+    return isinstance(x, STensor) and x.format.is_blocked
+
+
+def _blocked_request(kwargs: Dict[str, Any]) -> bool:
+    """Whether the keywords ask for a result format with a level map: blocks, or the
+    order of the dimensions written in the map. Read on every call with keywords: a
+    letter string or a format without a level map answers at once."""
+    requested = kwargs.get("format")
+    if requested is None:
+        requested = kwargs.get("output_format")
+        if requested is None:
+            return False
+    if type(requested) is str and "->" not in requested:
+        return False
+    try:
+        if type(requested) is TensorFormat:
+            return requested._level_map is not None
+        return parse_format(requested).level_map is not None
+    except Exception:
+        # Refused where the entry reads it, with the entry's own code.
+        return False
+
+
+def _unblocked_operand(x: Any) -> Any:
+    if not _blocked_stensor(x):
+        return x
+    plain, order = _blocked.unblocked_format(x.format)
+    return x._converted_to(plain, order, keep_zeros=True)
+
+
+def _block_shape_of(x: Any) -> Tuple[int, ...]:
+    """The block size of each dimension of an operand: 1 where it is not blocked."""
+    if _blocked_stensor(x):
+        return tuple(x.format.level_map.block_shape())
+    return tuple(1 for _ in range(len(getattr(x, "shape", ()))))
+
+
+def _is_sparse_operand(x: Any) -> bool:
+    if isinstance(x, STensor):
+        return not x.format.is_dense()
+    return isinstance(x, torch.Tensor) and x.layout is not torch.strided
+
+
+def _stored_count(x: Any) -> int:
+    if isinstance(x, STensor):
+        return int(x._storage._value.numel())
+    if isinstance(x, torch.Tensor) and x.layout is not torch.strided:
+        return int(x._nnz())
+    return int(x.numel()) if isinstance(x, torch.Tensor) else 0
+
+
+def _aligned_sources(operands: Sequence[Any], rank: int) -> List[List[Tuple[int, int]]]:
+    """For each dimension of a broadcast result of ``rank``, the (operand, dimension)
+    pairs that carry it: dimensions aligned from the right, extent-1 dimensions left
+    out, as broadcasting reads them."""
+    sources: List[List[Tuple[int, int]]] = [[] for _ in range(rank)]
+    for k, x in enumerate(operands):
+        shape = tuple(getattr(x, "shape", ()))
+        lead = rank - len(shape)
+        for d, extent in enumerate(shape):
+            if d + lead >= 0 and int(extent) != 1:
+                sources[d + lead].append((k, d))
+    return sources
+
+
+def _matmul_sources(a: Any, b: Any, rank: int) -> List[List[Tuple[int, int]]]:
+    """For each dimension of ``a @ b`` (of ``rank``), the operand dimension it comes
+    from: the rows of ``a``, the columns of ``b``, and broadcast batch dimensions."""
+    ra, rb = len(a.shape), len(b.shape)
+    sources: List[List[Tuple[int, int]]] = [[] for _ in range(rank)]
+    tail: List[List[Tuple[int, int]]] = []
+    if ra >= 2:
+        tail.append([(0, ra - 2)])
+    if rb >= 2:
+        tail.append([(1, rb - 1)])
+    batch = rank - len(tail)
+    for k, (r, x) in enumerate(((ra, a), (rb, b))):
+        if r <= 2:
+            continue
+        lead = batch - (r - 2)
+        for d in range(r - 2):
+            if int(x.shape[d]) != 1 and d + lead >= 0:
+                sources[d + lead].append((k, d))
+    for offset, pairs in enumerate(tail):
+        sources[batch + offset] = pairs
+    return sources
+
+
+def _einsum_sources(
+    expression: Any, operands: Sequence[Any], rank: int
+) -> Optional[List[List[Tuple[int, int]]]]:
+    """For each result dimension of an einsum, the (operand, dimension) pairs whose
+    label it carries; ``None`` for a form whose labels are not read here (an ellipsis,
+    the sublist form)."""
+    if not isinstance(expression, str) or "..." in expression:
+        return None
+    text = expression.replace(" ", "")
+    if "->" in text:
+        inputs, output = text.split("->")
+    else:
+        inputs = text
+        letters = [c for c in inputs if c.isalpha()]
+        output = "".join(sorted(c for c in set(letters) if letters.count(c) == 1))
+    terms = inputs.split(",")
+    if len(terms) != len(operands) or len(output) != rank:
+        return None
+    sources: List[List[Tuple[int, int]]] = [[] for _ in range(rank)]
+    for d, label in enumerate(output):
+        for k, term in enumerate(terms):
+            for position, letter in enumerate(term):
+                if letter == label and int(operands[k].shape[position]) != 1:
+                    sources[d].append((k, position))
+    return sources
+
+
+def _inherited_block_format(
+    result: Any,
+    operands: Sequence[Any],
+    sources: Optional[List[List[Tuple[int, int]]]],
+    rule: str,
+) -> Optional[TensorFormat]:
+    """The blocked format a result takes from its operands when no format is named
+    (the rules of a contraction, a sum and a product), or ``None`` to keep it as it is.
+
+    - ``"contraction"``: a result dimension takes the block size of the blocked
+      operands it comes from, when they agree.
+    - ``"sum"``: a dimension is blocked when every sparse operand carrying it blocks it
+      the same way; when every sparse operand has the result's shape and one blocked
+      format, the result has that format.
+    - ``"product"``: the blocks of the sparse operand with the fewest stored entries.
+
+    A dense result stays dense, as BSR times a dense matrix is dense in PyTorch.
+    """
+    if sources is None:
+        return None
+    if isinstance(result, STensor):
+        if result.format.is_dense():
+            return None
+        plain_format, order = result.format, list(result.mode_order)
+    else:
+        return None
+    rank = len(result.shape)
+    shapes = [_block_shape_of(x) for x in operands]
+    sparse = [k for k, x in enumerate(operands) if _is_sparse_operand(x)]
+    if rule == "product" and sparse:
+        chosen = min(sparse, key=lambda k: _stored_count(operands[k]))
+        x = operands[chosen]
+        if (
+            _blocked_stensor(x)
+            and len(x.shape) == rank
+            and all(any(k == chosen for k, _ in pairs) for pairs in sources)
+        ):
+            return x.format
+        sizes = []
+        for pairs in sources:
+            found = [shapes[k][d] for k, d in pairs if k == chosen]
+            sizes.append(found[0] if found else 1)
+    elif rule == "sum":
+        formats = {operands[k].format for k in sparse if _blocked_stensor(operands[k])}
+        if (
+            sparse
+            and len(formats) == 1
+            and all(
+                _blocked_stensor(operands[k]) and len(operands[k].shape) == rank
+                for k in sparse
+            )
+        ):
+            return next(iter(formats))
+        sizes = []
+        for pairs in sources:
+            carried = [shapes[k][d] for k, d in pairs if k in sparse]
+            sizes.append(carried[0] if carried and len(set(carried)) == 1 else 1)
+    else:
+        sizes = []
+        for pairs in sources:
+            blocked_sizes = {shapes[k][d] for k, d in pairs if shapes[k][d] > 1}
+            sizes.append(blocked_sizes.pop() if len(blocked_sizes) == 1 else 1)
+    if all(size == 1 for size in sizes):
+        return None
+    letters = list(plain_format.get_level_formats())
+    digits = [(mode, sizes[mode], 0) for mode in order]
+    digits += [(d, 1, sizes[d]) for d in range(rank) if sizes[d] > 1]
+    letters += [LevelFormat(LevelType.DENSE)] * (len(digits) - rank)
+    return TensorFormat(letters, LevelMap(rank, digits))
+
+
+# What _torch_tensors_product returns for a pair it leaves to the routes after it.
+_NOT_TORCHS = object()
+
+
+def _torch_tensors_product(
+    a: torch.Tensor, b: torch.Tensor, kwargs: Dict[str, Any]
+) -> Any:
+    """matmul of two torch tensors that are not the plain call of two strided ones.
+
+    Two strided tensors with keywords, a forced schedule or a timing context, and a pair
+    whose sparse operands are all CSC, are torch's product, as they have been since May
+    2024: what torch computes of those is computed as before, and what it refuses is
+    refused by torch as before. Sending CSC pairs to scorch's own kernels waits for a
+    measurement against torch's. A BSR or BSC matrix times a strided vector or matrix in
+    the plain call is computed by scorch_blocked from the operands' arrays (bsr.h,
+    ``blocked.torch_block_product``); every other pair with a BSR or BSC operand on the CPU
+    at a value dtype Scorch computes, its other operand of any layout, by the blocked route
+    (``_torch_block_pair_product``); one a gradient is wanted through returns ``_NOT_TORCHS``
+    for autograd.serve to record. Torch's CPU kernels refuse every product of a block
+    layout with a sparse matrix, and without MKL its product with a strided one too. Any
+    other pair with a COO or CSR operand returns ``_NOT_TORCHS``: Scorch's routes after
+    this one take it, and from_torch adopts a CSC operand there
+    (stensor.TORCH_ADOPTED_LAYOUTS).
+    """
+    a_layout = a.layout
+    b_layout = b.layout
+    if a_layout is not _STRIDED or b_layout is not _STRIDED:
+        if (
+            a_layout is _SPARSE_BSR
+            or a_layout is _SPARSE_BSC
+            or b_layout is _SPARSE_BSR
+            or b_layout is _SPARSE_BSC
+        ):
+            # A product a gradient is wanted through is autograd.serve's, after this
+            # route: it records the product of the detached operands, which comes here.
+            if _autograd.wanted(a, b):
+                return _NOT_TORCHS
+            if not kwargs:
+                product = _blocked.torch_block_product(a, b)
+                if product is not None:
+                    return product
+            if (
+                a.device.type == "cpu"
+                and b.device.type == "cpu"
+                and a.dtype in SUPPORTED_VALUE_DTYPES
+            ):
+                return _torch_block_pair_product(a, b, kwargs)
+        if (
+            a_layout is _SPARSE_COO
+            or a_layout is _SPARSE_CSR
+            or b_layout is _SPARSE_COO
+            or b_layout is _SPARSE_CSR
+        ):
+            return _NOT_TORCHS
+    # Keywords are honoured as on every other route (_dense_product).  Without them the
+    # policy is the context's forced schedule alone.
+    if kwargs:
+        return _dense_tensors_product(a, b, kwargs)
+    if get_forced_schedule() is not None:
+        raise ScheduleWithoutSparseOperandError()
+    if _TIMING_OPEN[0]:
+        return _timed_torch_product("torch.matmul", torch.matmul, a, b)
+    return torch.matmul(a, b)
+
+
+def _torch_block_pair_product(
+    a: torch.Tensor, b: torch.Tensor, kwargs: Dict[str, Any]
+) -> Union[torch.Tensor, STensor]:
+    """``matmul(a, b, **kwargs)`` for two torch tensors on the CPU, one of them BSR or BSC
+    (``_torch_tensors_product``), by the blocked route: from_torch adopts each sparse
+    operand (a BSR or BSC one as a blocked STensor), and a strided operand is passed as it
+    is, as a caller's would be (as a dense STensor its product would take the format einsum
+    infers for two STensors, a sparse one). The product of two torch compressed operands
+    is returned in torch's type, as ``matmul`` returns it for CSR and CSC operands: unless a
+    keyword or a schedule asks for scorch's (``_TORCH_RESULT_KEYWORDS``), the torch BSR,
+    BSC or CSR tensor over its arrays (``_as_torch_compressed``)."""
+    schedule = _matmul_compile_policy(kwargs)[1] if kwargs else get_forced_schedule()
+    torch_result = (
+        schedule is None
+        and kwargs.keys() <= _TORCH_RESULT_KEYWORDS
+        and _torch_compressed_product(a, b)
+    )
+    product = cast(
+        Union[torch.Tensor, STensor], matmul(_adopted(a), _adopted(b), **kwargs)
+    )
+    # matmul's product, so a dense one is a torch tensor already.
+    return _matmul_result(product, torch_result)
+
+
+def _dense_operand(x: Any) -> Optional[torch.Tensor]:
+    """A strided torch tensor for a strided tensor or an unblocked dense STensor; None
+    for anything else."""
+    if type(x) is STensor:
+        if x._metadata.layout.format._level_map is not None or not x.format.is_dense():
+            return None
+        return x.to_torch(layout=torch.strided)
+    if isinstance(x, torch.Tensor) and x.layout is _STRIDED:
+        return x
+    return None
+
+
+def _kernel_reading(x: Any) -> Optional[_blocked.KernelArrays]:
+    """``blocked.kernel_arrays`` of a blocked STensor that scorch_blocked's kernels read;
+    None for anything else."""
+    if type(x) is not STensor:
+        return None
+    arrays = _blocked.kernel_arrays(x._storage)
+    if arrays is None or x.dtype is not arrays.blocks.dtype:
+        return None
+    return arrays
+
+
+def _kernel_block_arrays(
+    x: Any,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Tuple[int, int], bool]]:
+    """(compressed, indices, blocks, shape, by_columns) of a blocked STensor that
+    scorch_blocked's kernels read (``blocked.kernel_arrays``); None otherwise."""
+    arrays = _kernel_reading(x)
+    if arrays is None:
+        return None
+    return (
+        arrays.compressed,
+        arrays.indices,
+        arrays.blocks,
+        arrays.shape,
+        arrays.by_columns,
+    )
+
+
+def _blocked_kernel_product(
+    a: Any, b: Any, kwargs: Dict[str, Any]
+) -> Optional[torch.Tensor]:
+    """``a @ b`` by scorch_blocked's kernels for the plain call (no keywords) of a
+    blocked STensor stored in one of PyTorch's block layouts with no batch or dense
+    dimensions (``_kernel_block_arrays``) and a dense vector or matrix of its dtype (a
+    strided torch tensor, or an unblocked dense STensor), in either order; a strided
+    torch tensor, as the route through the unblocked counterpart returns. ``None`` for
+    every other call. The caller asks it only when no gradient or tangent is wanted
+    through the product (``autograd.blocked_product`` records the others)."""
+    if kwargs:
+        return None
+    blocked_left = _kernel_reading(a)
+    if blocked_left is not None:
+        dense = _dense_operand(b)
+        if dense is None or dense.dim() not in (1, 2) or dense.device.type != "cpu":
+            return None
+        compressed, indices, blocks, shape, by_columns = blocked_left[:5]
+        if dense.dtype is not blocks.dtype or dense.shape[0] != shape[1]:
+            return None
+        order = _blocked.gathered_order(
+            compressed,
+            indices,
+            shape,
+            (blocks.shape[1], blocks.shape[2]),
+            by_columns,
+            by_columns,
+            dense,
+            kept=blocked_left.kept_order,
+        )
+        return _blocked.block_product(
+            compressed, indices, blocks, shape, by_columns, dense, order=order
+        )
+    blocked_right = _kernel_reading(b)
+    if blocked_right is None:
+        return None
+    dense = _dense_operand(a)
+    if dense is None or dense.dim() not in (1, 2) or dense.device.type != "cpu":
+        return None
+    compressed, indices, blocks, shape, by_columns = blocked_right[:5]
+    if dense.dtype is not blocks.dtype or dense.shape[-1] != shape[0]:
+        return None
+    # dense @ A reads A^T: by columns when A is BSR.
+    order = _blocked.gathered_order(
+        compressed,
+        indices,
+        shape,
+        (blocks.shape[1], blocks.shape[2]),
+        by_columns,
+        not by_columns,
+        dense,
+        kept=blocked_right.kept_order,
+    )
+    return _blocked.dense_block_product(
+        dense, compressed, indices, blocks, shape, by_columns, order=order
+    )
+
+
+def _blocked_entry(
+    compute: Callable[..., Any],
+    operands: Tuple[Any, ...],
+    kwargs: Dict[str, Any],
+    sources: Callable[[Any], Optional[List[List[Tuple[int, int]]]]],
+    rule: str,
+    *,
+    takes_mode_order: bool = True,
+) -> Any:
+    """``compute(*operands, **kwargs)`` for blocked operands or a blocked result format,
+    through their unblocked counterparts (the note above)."""
+    requested = kwargs.get("format", kwargs.get("output_format"))
+    requested_format = None if requested is None else parse_format(requested)
+    call_kwargs = dict(kwargs)
+    target: Optional[TensorFormat] = None
+    level_map = None if requested_format is None else requested_format.level_map
+    if requested_format is not None and level_map is not None:
+        rank = requested_format.dimension_count
+        given_order = call_kwargs.pop("output_mode_order", None)
+        if given_order is not None and list(given_order) != list(range(rank)):
+            raise TensorLayoutError(
+                "a result format with a level map states the order of its levels in "
+                f"the map; output_mode_order must be the identity, got "
+                f"{list(given_order)}",
+                code="level_map_with_mode_order",
+            )
+        if level_map.is_blocked:
+            plain, order = _blocked.unblocked_format(requested_format)
+            target = requested_format
+        else:
+            # Only an order of the dimensions: the letters and that order as the mode
+            # order, which the entry computes in directly when it takes one.
+            plain = TensorFormat(requested_format.get_level_formats())
+            order = level_map.permutation
+            target = None if takes_mode_order else requested_format
+        call_kwargs.pop("output_format", None)
+        call_kwargs["format"] = plain
+        if takes_mode_order:
+            call_kwargs["output_mode_order"] = list(order)
+    plain_operands = tuple(_unblocked_operand(x) for x in operands)
+    result = compute(*plain_operands, **call_kwargs)
+    if target is None and requested_format is None:
+        target = _inherited_block_format(result, operands, sources(result), rule)
+    if target is None:
+        return result
+    if isinstance(result, torch.Tensor):
+        result = STensor.from_torch(result)
+    return result._converted_to(target, None, keep_zeros=True)
+
+
 def matmul(
     a: Union[torch.Tensor, STensor],
     b: Union[torch.Tensor, STensor],
@@ -3156,7 +3664,7 @@ def matmul(
 
     >>> B = scorch.from_torch(A_dense, "B").to_sparse("ds")
     >>> C = scorch.matmul(A, B, format="ds")                   # STensor, format d,s
-    >>> torch.allclose(C.to_torch(), A_dense @ A_dense, atol=1e-3, rtol=1e-3)
+    >>> torch.allclose(C.to_torch().to_dense(), A_dense @ A_dense, atol=1e-3, rtol=1e-3)
     True
 
     Two PyTorch CSR tensors give a PyTorch CSR tensor:
@@ -3203,40 +3711,76 @@ def matmul(
         probed = _c_probed(a, b, kwargs)
         if kwargs and (done := _matmul_keyword_call(a, b, kwargs)) is not _PLAIN_CALL:
             return done
+        # A blocked result format: asked after the keyword rule, which takes the formats
+        # that name a dense result (never a blocked one) and refuses a sparse one with
+        # ``out=``. A traced call is recorded with its keywords as they are.
+        if (
+            kwargs
+            and _blocked_request(kwargs)
+            and not (isinstance(a, Proxy) or isinstance(b, Proxy))
+        ):
+            return _blocked_entry(
+                matmul,
+                (a, b),
+                kwargs,
+                lambda result: _matmul_sources(a, b, len(result.shape)),
+                "contraction",
+            )
     plan_a, plan_b, plan_key = probed
-    # Tier 1 first: two dense torch tensors are torch's product. Testing for them before
-    # anything else keeps every test below off the path of a dense model's products, all
-    # of which `import scorch as torch` sends here.  torch sets `is_sparse` only for COO
-    # and `is_sparse_csr` only for CSR, so this also sends torch every pair of torch
-    # tensors whose sparse operands are all CSC, BSR or BSC, keywords included, as it has
-    # since May 2024: what torch computes of those is computed as before, and what it
-    # refuses is refused by torch as before.  CSC with a COO or CSR operand comes past
-    # here, and from_torch adopts the CSC (stensor.TORCH_ADOPTED_LAYOUTS); BSR and BSC
-    # there are refused by from_torch's code.  Sending CSC pairs to scorch's own kernels
-    # waits for a measurement against torch's.
-    if (
-        isinstance(a, torch.Tensor)
-        and isinstance(b, torch.Tensor)
-        and not (a.is_sparse or a.is_sparse_csr or b.is_sparse or b.is_sparse_csr)
-    ):
-        # Keywords are honoured as on every other route (_dense_product).  Without them
-        # the policy is the context's forced schedule alone, read here directly: every
-        # dense product a dense model makes comes this way.
-        if kwargs:
-            return _dense_tensors_product(a, b, kwargs)
-        if get_forced_schedule() is not None:
-            raise ScheduleWithoutSparseOperandError()
-        # Read inline, as the schedule above is: a timing context costs every dense
-        # product one list index, not a call (_torch_matmul).
-        if _TIMING_OPEN[0]:
-            return _timed_torch_product("torch.matmul", torch.matmul, a, b)
-        return torch.matmul(a, b)
+    # Tier 1 first: two torch tensors. The plain call of two strided ones is torch's
+    # product, tested before anything else so that every test below stays off the path
+    # of a dense model's products, all of which `import scorch as torch` sends here.
+    # Every other pair is _torch_tensors_product's.
+    if isinstance(a, torch.Tensor) and isinstance(b, torch.Tensor):
+        # The plain call of two strided tensors inline: every dense product a dense model
+        # makes comes this way. Read inline, as the schedule is: a timing context costs
+        # every dense product one list index, not a call.
+        if (
+            a.layout is _STRIDED
+            and b.layout is _STRIDED
+            and not kwargs
+            and not _TIMING_OPEN[0]
+            and get_forced_schedule() is None
+        ):
+            return torch.matmul(a, b)
+        routed = _torch_tensors_product(a, b, kwargs)
+        if routed is not _NOT_TORCHS:
+            return routed
     # ``scorch.fuse`` traces user functions with torch.fx.  Keep the leaf
     # behavior on the function itself so tracing never has to replace the
     # public ``scorch.matmul`` binding (or aliases in user globals).  A Proxy
     # carries its tracer, which can record this exact call without descending
     # into the eager dispatch below, autograd.py's included.
     proxy = a if isinstance(a, Proxy) else b if isinstance(b, Proxy) else None
+    # _blocked_stensor written out for the exact class: every STensor product reads it.
+    if proxy is None and (
+        (
+            a._metadata.layout.format._level_map is not None
+            if type(a) is STensor
+            else _blocked_stensor(a)
+        )
+        or (
+            b._metadata.layout.format._level_map is not None
+            if type(b) is STensor
+            else _blocked_stensor(b)
+        )
+    ):
+        # scorch_blocked's kernels: recorded for autograd when a gradient or a tangent is
+        # wanted through the product, else unrecorded. Every other call goes through
+        # the unblocked counterparts.
+        if not kwargs and _autograd.wanted(a, b):
+            recorded = _autograd.blocked_product(a, b)
+            if recorded is not None:
+                return recorded
+        elif (product := _blocked_kernel_product(a, b, kwargs)) is not None:
+            return product
+        return _blocked_entry(
+            matmul,
+            (a, b),
+            kwargs,
+            lambda result: _matmul_sources(a, b, len(result.shape)),
+            "contraction",
+        )
     if proxy is not None:
         return proxy.tracer.create_proxy(
             "call_function", matmul, (a, b), kwargs
@@ -3617,6 +4161,14 @@ if _install_planned_matmul is not None:
     _set_right = getattr(_scorch_ops, "set_planned_matmul_right", None)
     if _set_right is not None:
         _set_right(_autograd.planned_mm_t_backward, _PLAN_TRANSPOSED_ATTR)
+    # And a blocked STensor's product that autograd must record, made by scorch_blocked's
+    # product and recorded by the C entry itself (planned_matmul.h, BlockedMatmulGrad), with
+    # autograd.blocked_mm_backward as its backward.
+    _set_blocked_backward = getattr(
+        _scorch_ops, "set_planned_matmul_blocked_backward", None
+    )
+    if _set_blocked_backward is not None:
+        _autograd.install_blocked_mm_backward(_set_blocked_backward)
     # And a torch CSR operand's product no plan serves, where it is the call this function would
     # make: the drop-in SpMM, where the product resolves to it, and at float32 only for a shape the
     # tiling selector's gate declines (planned_matmul.h, planned_matmul_torch_ordinary).
@@ -3652,6 +4204,32 @@ if _install_planned_matmul is not None:
         _ON_FIRST_SCHEDULE_FORCE.append(_set_force_seen)
         if _SCHEDULE_FORCE_SEEN[0]:
             _set_force_seen()
+
+
+# A blocked STensor's arithmetic operators in C (csrc/blocked_operators.h): S + T, S - T,
+# S * T, S * D, D * S, S * c, c * S, S / c and -S. Through the Python methods these calls
+# spent their time around a kernel of a microsecond or less (13 us for S + T of two
+# 512 x 512 BSR STensors with 1% of their 4 x 4 blocks stored, on an Apple M5). Each method
+# below is replaced by a C method that makes the same kernel call and builds the same
+# result when the call is one it serves, and hands every other call, arguments untouched,
+# to the Python method, kept here for that and for the tests that compare the two.
+# Clearing _BLOCKED_OPERATORS_ENABLED[0] sends every call to the Python methods.
+_BLOCKED_OPERATORS_ENABLED = [True]
+_STENSOR_PYTHON_OPERATORS = {
+    name: STensor.__dict__[name]
+    for name in ("__add__", "__sub__", "__mul__", "__rmul__", "__truediv__", "__neg__")
+}
+_install_blocked_operators = getattr(_scorch_ops, "install_blocked_operators", None)
+if _install_blocked_operators is not None:
+    for _name, _method in _install_blocked_operators(
+        STensor,
+        _storage.SparseStorage,
+        _STENSOR_PYTHON_OPERATORS,
+        _BLOCKED_OPERATORS_ENABLED,
+        _storage._VALIDATE_KERNEL_RESULTS,
+        _storage._validate_index_storage,
+    ).items():
+        setattr(STensor, _name, _method)
 
 
 # Activation codes for the fused Linear kernel (must match spmm.h
@@ -4242,6 +4820,8 @@ def sparse_linear_fm(
         # A sparse torch weight is Scorch's product, which gives it the same dense
         # gradient (autograd.py) in every dtype, where torch's sparse product refuses
         # float16 and bfloat16.
+        # An STensor weight is densified into new memory (``layout=torch.strided``):
+        # the caller's weight stays sparse.
         x_dense = x_vals.reshape(in_dim, batch)
         if torch_weight is not None and torch_weight.layout is torch.strided:
             y = torch.nn.functional.linear(x_dense.t(), torch_weight).t()
@@ -4249,7 +4829,7 @@ def sparse_linear_fm(
             # A torch sparse matrix times a dense one: a dense torch.Tensor.
             y = cast(torch.Tensor, matmul(torch_weight, x_dense))
         else:
-            y = torch.matmul(weight.to_torch(), x_dense)
+            y = torch.matmul(weight.to_torch(layout=torch.strided), x_dense)
         if bias is not None:
             # In the product's dtype, so the result keeps the operands' dtype, as
             # F.linear's does.
@@ -5092,7 +5672,7 @@ def _einsum_owned(
     >>> A = scorch.from_torch((torch.rand(64, 32) < 0.2).float(), "A").to_sparse("ds")
     >>> B = torch.rand(32, 48)
     >>> C = scorch.einsum("ik,kj->ij", A, B, format="dd")   # STensor, format d,d
-    >>> torch.allclose(C.to_torch(), A.to_torch() @ B, atol=1e-3, rtol=1e-3)
+    >>> torch.allclose(C.to_torch(), A.to_torch(layout=torch.strided) @ B, atol=1e-3, rtol=1e-3)
     True
 
     SDDMM, ``A @ B.T`` sampled at the nonzeros of a COO matrix ``S``:
@@ -5104,7 +5684,7 @@ def _einsum_owned(
     >>> R = scorch.einsum("ij,ik,jk->ij", S, Ad, Bd)          # inferred format o,o
     >>> print(R.format)
     o,o
-    >>> torch.allclose(R.to_torch(), S_dense * (Ad @ Bd.T), atol=1e-3, rtol=1e-3)
+    >>> torch.allclose(R.to_torch().to_dense(), S_dense * (Ad @ Bd.T), atol=1e-3, rtol=1e-3)
     True
     """
     # e.g. expression might be e.g. "i,i->i" and "ij,ij->ij" for
@@ -5824,7 +6404,7 @@ def _torch_argument(argument: Any) -> Any:
     is.  A tuple comes back as a list, which ``torch.einsum`` reads the same way."""
 
     if type(argument) is STensor:
-        return argument.to_torch(in_place=False)
+        return argument.to_torch(layout=torch.strided)
     if isinstance(argument, (list, tuple)):
         return [_torch_argument(item) for item in argument]
     return argument
@@ -6047,6 +6627,8 @@ def einsum(
     # alone.
     if kwargs:
         _entry_keywords(kwargs, _EINSUM_KEYWORDS, "einsum")
+        if not compile_only and _blocked_request(kwargs):
+            return _blocked_einsum(expression, tensors, kwargs)
     # Operands and a result that are all dense are torch's computation:
     # ``_dense_einsum``.  Tested before anything else is built, so a dense model pays
     # one pass over its operands.  A sparse result format (``_requests_sparse_result``),
@@ -6077,6 +6659,22 @@ def einsum(
             return _dense_einsum(expression, tensors, kwargs, operands)
     # ``kwargs`` is this call's own dict, so the compiler path takes it as it is.
     return _einsum_compiled(expression, tensors, compile_only, kwargs, operands)
+
+
+def _blocked_einsum(
+    expression: Any, tensors: Tuple[Any, ...], kwargs: Dict[str, Any]
+) -> Any:
+    """``einsum`` with blocked operands or a blocked result format (``_blocked_entry``),
+    in any form ``torch.einsum`` takes: the operands as arguments, as one list, or with
+    sublists, each read as its string expression and operands."""
+    text, operands = _broadcasting.string_form(expression, tensors)
+    return _blocked_entry(
+        lambda *converted, **keywords: einsum(text, *converted, **keywords),
+        operands,
+        kwargs,
+        lambda result: _einsum_sources(text, operands, len(result.shape)),
+        "contraction",
+    )
 
 
 def _einsum_via_compiler(
@@ -6136,22 +6734,32 @@ def _einsum_compiled(
     (``_einsum_operands``) when the caller has read them, else ``None``.  ``einsum``
     calls it directly, with the operands it chose the route by."""
 
+    if not compile_only:
+        # The operands are the ones einsum handed on, else _einsum_operands', read in
+        # place: as arguments, as one list, or between sublists.
+        checked: Sequence[Any] = () if operands is None else operands
+        if operands is None:
+            if isinstance(expression, str):
+                checked = tensors
+                if len(tensors) == 1 and isinstance(tensors[0], (list, tuple)):
+                    checked = tensors[0]
+            else:
+                arguments = (expression,) + tensors
+                checked = arguments[0 : 2 * (len(arguments) // 2) : 2]
+        for x in checked:
+            # _blocked_stensor written out for the exact classes: every compiled einsum
+            # reads it for each operand.
+            if type(x) is STensor:
+                if x._metadata.layout.format._level_map is not None:
+                    return _blocked_einsum(expression, tensors, kwargs)
+            elif type(x) is not _TENSOR and _blocked_stensor(x):
+                return _blocked_einsum(expression, tensors, kwargs)
     if not compile_only and "_deferred_options" not in kwargs:
         # autograd.wanted_by_any written out, grad mode and the operands' flags first and
         # forward-mode AD after, so a call through which no gradient is wanted makes no
-        # call into autograd.py. The operands are the ones einsum handed on, else
-        # _einsum_operands', read in place.
+        # call into autograd.py.
         grad_wanted = False
         if torch.is_grad_enabled():
-            checked: Optional[Sequence[Any]] = operands
-            if checked is None:
-                if isinstance(expression, str):
-                    checked = tensors
-                    if len(tensors) == 1 and isinstance(tensors[0], (list, tuple)):
-                        checked = tensors[0]
-                else:
-                    arguments = (expression,) + tensors
-                    checked = arguments[0 : 2 * (len(arguments) // 2) : 2]
             for operand in checked:
                 if (isinstance(operand, torch.Tensor) and operand.requires_grad) or (
                     type(operand) is STensor and operand._metadata.requires_grad

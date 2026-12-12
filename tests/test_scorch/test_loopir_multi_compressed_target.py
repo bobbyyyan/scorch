@@ -256,7 +256,7 @@ def test_compiled_execution_matches_every_reference(regblock_enabled, fmt):
     # Validate the storage before to_torch(): densification converts the
     # STensor's layout in place.
     pieces, values = validated_storage_pieces(result, fmt, shape)
-    assert torch.allclose(result.to_torch(), dense_a * dense_b, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(result.to_torch(layout=torch.strided), dense_a * dense_b, atol=1e-3, rtol=1e-3)
 
     kernel = compile_cin_via_loopir(
         cin,
@@ -284,7 +284,7 @@ def test_rank4_execution_matches_reference():
         (sparse(dense_a, "A", "ssss"), sparse(dense_b, "B", "ssss")),
         False,
     )
-    assert torch.allclose(result.to_torch(), dense_a * dense_b, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(result.to_torch(layout=torch.strided), dense_a * dense_b, atol=1e-3, rtol=1e-3)
 
 
 def test_float64_execution_matches_reference():
@@ -295,7 +295,7 @@ def test_float64_execution_matches_reference():
         (sparse(dense_a, "A", "ss"), sparse(dense_b, "B", "ss")),
         False,
     )
-    assert torch.allclose(result.to_torch(), dense_a * dense_b, atol=1e-9, rtol=1e-9)
+    assert torch.allclose(result.to_torch(layout=torch.strided), dense_a * dense_b, atol=1e-9, rtol=1e-9)
 
 
 def test_empty_intermediate_parents_cascade():
@@ -437,7 +437,7 @@ def test_execution_matches_the_public_einsum_differential():
         "ij,ij->ij", sparse(dense_a, "A", "ss"), sparse(dense_b, "B", "ss")
     )
     public_dense = (
-        public.to_torch() if isinstance(public, STensor) else torch.as_tensor(public)
+        public.to_torch(layout=torch.strided) if isinstance(public, STensor) else torch.as_tensor(public)
     )
     for _ in range(3):
         result = executed(
@@ -446,7 +446,7 @@ def test_execution_matches_the_public_einsum_differential():
             (sparse(dense_a, "A", "ss"), sparse(dense_b, "B", "ss")),
             False,
         )
-        assert torch.allclose(result.to_torch(), public_dense, atol=1e-3, rtol=1e-3)
+        assert torch.allclose(result.to_torch(layout=torch.strided), public_dense, atol=1e-3, rtol=1e-3)
 
 
 # -- hand-built target programs ----------------------------------------------

@@ -564,7 +564,7 @@ def test_x_times_a_goes_to_the_python_function_where_the_c_entry_does_not_serve_
     torch.testing.assert_close(scorch.matmul(v, a).detach(), v.detach() @ d, **tol)
     m = rand(4, 7)
     out = scorch.matmul(m.as_subclass(_Marked), a)
-    out = out.to_torch() if isinstance(out, STensor) else out
+    out = out.to_torch(layout=torch.strided) if isinstance(out, STensor) else out
     torch.testing.assert_close(out, m @ d, **tol)
     x = rand(4, 7).requires_grad_()
     tangent = rand(4, 7, seed=3)

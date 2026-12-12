@@ -370,9 +370,9 @@ def test_the_gradient_reaches_the_callers_values_in_their_order(route):
     want = torch.zeros(shape, dtype=F64)
     want[tuple(indices)] = values
     if route == "mode_order":
-        got = STensor.from_torch(source, mode_order=[0, 2, 1]).to_torch(in_place=False)
+        got = STensor.from_torch(source, mode_order=[0, 2, 1]).to_torch(layout=torch.strided)
     else:
-        got = STensor.from_torch(source.permute(0, 2, 1)).to_torch(in_place=False)
+        got = STensor.from_torch(source.permute(0, 2, 1)).to_torch(layout=torch.strided)
         want = want.permute(0, 2, 1)
     upstream = torch.rand(
         want.shape, generator=torch.Generator().manual_seed(101), dtype=F64
@@ -427,7 +427,7 @@ def test_the_values_a_flagged_tensor_links_get_each_coordinates_gradient(given):
     linked = moved.next_functions[1][0]
     seen = []
     linked.register_prehook(lambda grads: seen.append(grads[0].detach().clone()))
-    got = built.to_torch(in_place=False)
+    got = built.to_torch(layout=torch.strided)
     (got * upstream).sum().backward()
     torch.testing.assert_close(got.detach(), want, rtol=0, atol=0)
     (at_linked,) = seen
@@ -462,7 +462,7 @@ PRODUCT_OTHER = {
 def _product(matmul, form, a, other):
     result = matmul(other, a) if form == "matrix_at_a" else matmul(a, other)
     # A dense STensor result (scorch's matrix-vector product) as torch's, history kept.
-    return result.to_torch(in_place=False) if isinstance(result, STensor) else result
+    return result.to_torch(layout=torch.strided) if isinstance(result, STensor) else result
 
 
 @pytest.mark.parametrize("wanted", ["other", "values", "both"])

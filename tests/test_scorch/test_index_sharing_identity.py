@@ -105,4 +105,4 @@ def test_the_storage_audit_sees_exactly_its_three_fields():
     assert set(vars(storage)) == {"_layout", "_mode_indices", "_value"}
     # And a storage handed back in through the public constructor is accepted.
     again = STensor(shape=st.shape, storage=storage)
-    assert torch.equal(again.to_torch(), st.to_torch())
+    assert torch.equal(again.to_torch(layout=torch.strided), st.to_torch(layout=torch.strided))

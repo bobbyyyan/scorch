@@ -303,7 +303,7 @@ def test_compiled_copy_matches_every_reference(regblock_enabled, fmt):
     cin = build_stream_cin(fmt, (fmt,))
     result = executed(cin, shape, (sparse(dense, "A", fmt),), regblock_enabled)
     pieces, values = validated_storage_pieces(result, fmt, shape)
-    assert torch.allclose(result.to_torch(), dense, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(result.to_torch(layout=torch.strided), dense, atol=1e-3, rtol=1e-3)
 
     kernel = compile_cin_via_loopir(
         cin,
@@ -341,7 +341,7 @@ def test_compiled_elementwise_matches_every_reference(regblock_enabled, operand_
     )
     result = executed(cin, shape, stensors, regblock_enabled)
     pieces, values = validated_storage_pieces(result, "ss", shape)
-    assert torch.allclose(result.to_torch(), dense_a * dense_b, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(result.to_torch(layout=torch.strided), dense_a * dense_b, atol=1e-3, rtol=1e-3)
 
     kernel = compile_cin_via_loopir(
         cin,
@@ -369,7 +369,7 @@ def test_rank4_copies_execute():
             False,
         )
         validated_storage_pieces(result, fmt, _SHAPES[fmt])
-        assert torch.allclose(result.to_torch(), dense, atol=1e-3, rtol=1e-3)
+        assert torch.allclose(result.to_torch(layout=torch.strided), dense, atol=1e-3, rtol=1e-3)
 
 
 def test_float64_execution_matches_reference():
@@ -380,7 +380,7 @@ def test_float64_execution_matches_reference():
         (sparse(dense, "A", "ss"),),
         False,
     )
-    assert torch.allclose(result.to_torch(), dense, atol=1e-9, rtol=1e-9)
+    assert torch.allclose(result.to_torch(layout=torch.strided), dense, atol=1e-9, rtol=1e-9)
 
 
 def test_copy_preserves_stored_structure_exactly():
@@ -589,7 +589,7 @@ def test_execution_matches_the_public_einsum_differential(
         )
     public = scorch.einsum(expression, *tensors)
     public_dense = (
-        public.to_torch() if isinstance(public, STensor) else torch.as_tensor(public)
+        public.to_torch(layout=torch.strided) if isinstance(public, STensor) else torch.as_tensor(public)
     )
     assert torch.allclose(public_dense, reference, atol=1e-3, rtol=1e-3)
     for _ in range(3):
@@ -599,7 +599,7 @@ def test_execution_matches_the_public_einsum_differential(
             stensors,
             False,
         )
-        assert torch.allclose(result.to_torch(), public_dense, atol=1e-3, rtol=1e-3)
+        assert torch.allclose(result.to_torch(layout=torch.strided), public_dense, atol=1e-3, rtol=1e-3)
 
 
 # -- target-owned checked output mutations -----------------------------------

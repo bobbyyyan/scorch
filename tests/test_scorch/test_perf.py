@@ -96,7 +96,7 @@ def test_spmm_dd_ds_dd_time():
     if isinstance(scorch_result, torch.Tensor):
         assert torch.allclose(scorch_result, torch_result)
     elif isinstance(scorch_result, STensor):
-        assert torch.allclose(scorch_result.to_torch(), torch_result)
+        assert torch.allclose(scorch_result.to_torch(layout=torch.strided), torch_result)
     else:
         raise ValueError(f"Unexpected result type: {type(scorch_result)}")
 
@@ -180,7 +180,7 @@ def test_sddmm_dd_ds_dd_dd_time():
         scorch_total_time = time.time() - start_time
     scorch_eval_time = kernels.seconds
 
-    assert torch.allclose(torch_result, scorch_result.to_torch())
+    assert torch.allclose(torch_result, scorch_result.to_torch(layout=torch.strided))
 
     print(f"torch time: {torch_time}")
     print(f"scorch total time: {scorch_total_time}")

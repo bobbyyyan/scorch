@@ -419,8 +419,8 @@ def test_conversion_sources_are_text_a_caller_can_save(tmp_path):
     assert ran.conversion_sources == kernel.conversion_sources
     assert ran.conversion_generated_sources == kernel.conversion_generated_sources
     assert all(type(source) is str for source in ran.conversion_sources)
-    reference = torch.einsum("ij,ji->ij", *(t.to_torch() for t in tensors))
-    assert torch.allclose(out.to_torch(), reference, rtol=1e-12, atol=1e-12)
+    reference = torch.einsum("ij,ji->ij", *(t.to_torch(layout=torch.strided) for t in tensors))
+    assert torch.allclose(out.to_torch(layout=torch.strided), reference, rtol=1e-12, atol=1e-12)
 
 
 def test_conversion_source_is_the_text_of_the_generated_source():

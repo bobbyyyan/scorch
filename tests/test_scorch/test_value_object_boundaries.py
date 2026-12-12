@@ -403,7 +403,7 @@ def test_dense_factory_tracks_logical_and_physical_shape_without_jit():
     assert tensor.physical_shape == (3, 2)
     assert tensor.logical_shape == (2, 3)
     assert tensor.mode_order == (1, 0)
-    assert torch.equal(tensor.to_torch(in_place=False), source)
+    assert torch.equal(tensor.to_torch(layout=torch.strided), source)
 
 
 def test_sparse_factories_preserve_callers_and_publish_valid_index_dtype():
@@ -651,4 +651,4 @@ def test_permuted_coo_sddmm_skips_canonical_native_shortcut():
 
     result = ops.einsum("ij,ik,jk->ij", mask, left, right)
     expected = mask_dense * (left @ right.T)
-    assert torch.allclose(result.to_torch(), expected)
+    assert torch.allclose(result.to_torch(layout=torch.strided), expected)

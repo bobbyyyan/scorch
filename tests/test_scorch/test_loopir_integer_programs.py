@@ -207,7 +207,7 @@ def _judge(result, reference: torch.Tensor, structure, result_fmt: str, dtype):
         assert torch.equal(coords, expected), "stored entries differ from the implied"
         assert torch.equal(values.to(dtype), reference[tuple(expected.t())])
         return
-    got = result.to_torch(in_place=False)
+    got = result.to_torch(layout=torch.strided)
     assert got.dtype is dtype
     assert torch.equal(got, reference), (
         f"{int((got != reference).sum())} of {reference.numel()} cells differ; "

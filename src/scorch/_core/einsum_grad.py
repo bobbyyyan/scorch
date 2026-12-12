@@ -13,18 +13,18 @@ iterates the intersection with ``X_k``'s structure; its result's values are matc
 ``X_k``'s storage order by coordinate (``stensor_grad._positions``).  When ``X_k`` is
 dense the gradient is wanted everywhere, and broadcast along a label no other term names.
 
-When ``X_k`` is a torch sparse tensor (COO, CSR or CSC) its gradient is torch's: the
+When ``X_k`` is a torch sparse tensor (COO, CSR, CSC, BSR or BSC) its gradient is torch's: the
 unmasked one, everywhere, as torch gives a sparse operand of torch.matmul (Bobby,
 2026-10-15, "match torch"; torch.einsum itself raises on a sparse operand, and where torch
 raises scorch gives the unmasked gradient). It is dense and strided when every other
 operand is dense, which is torch's layout for a sparse times a dense product, and is
 otherwise in ``X_k``'s own layout, computed as a sparse program: torch's layout for a
-product of two sparse operands of one layout, and the operand's where torch raises. A CSC
-operand's gradient is dense and strided in every product: torch's autograd engine accepts no
-CSC-layout gradient for a CSC leaf (torch 2.13 and 2.14: AccumulateGrad raises "Sparse CSC
-tensors do not have is_contiguous", and torch's own sparse product with a CSC operand raises
-in its backward), and dense is torch's layout for a CSC operand of a sparse times a dense
-product. The operand itself is the recorded input, so the gradient reaches it in that layout;
+product of two sparse operands of one layout, and the operand's where torch raises. A CSC,
+BSR or BSC operand's gradient is dense and strided in every product: torch's autograd engine
+accepts no gradient of those layouts for a leaf of them (torch 2.13 and 2.14: AccumulateGrad
+raises "Sparse CSC tensors do not have is_contiguous", or "unsupported memory format option
+Contiguous", and torch's own sparse product with a CSC operand raises in its backward), and
+dense is torch's layout for such an operand of a sparse times a dense product. The operand itself is the recorded input, so the gradient reaches it in that layout;
 ``torch.sparse.mm``, which scorch does not define, keeps torch's stored-entries gradient.
 
 ``G`` is an STensor over ``C``'s index arrays (a torch tensor when ``C`` is dense): the
@@ -52,8 +52,6 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union, 
 import torch
 import torch.autograd.forward_ad as _fwad
 
-import scorch_ops as _native  # type: ignore[import-not-found]
-
 from .compiler.scheduler import call_without_forced_schedule
 from ..exceptions import (
     EinsumDerivativeError,
@@ -62,7 +60,6 @@ from ..exceptions import (
     STensorForwardTangentError,
     TorchSparseForwardTangentError,
 )
-from .format import LevelType
 from .stensor import STensor
 from .stensor_grad import AUTOGRAD_VALUES, _gather, _positions, _Structure, attach
 
@@ -90,7 +87,7 @@ def _as_torch(operand: Any) -> torch.Tensor:
     """A dense operand as a torch tensor in its logical layout, with its history."""
 
     if type(operand) is STensor:
-        return cast(torch.Tensor, operand.to_torch(in_place=False))
+        return cast(torch.Tensor, operand.to_torch(layout=torch.strided))
     return cast(torch.Tensor, operand)
 
 
@@ -114,11 +111,16 @@ def _tangent_of(tensor: torch.Tensor) -> bool:
 # --------------------------------------------------------------------------- #
 
 
+# The torch sparse layouts whose operands get a dense, strided gradient in every product:
+# torch's AccumulateGrad takes no gradient of these layouts for a leaf of them.
+_DENSE_GRADIENT_LAYOUTS = (torch.sparse_csc, torch.sparse_bsr, torch.sparse_bsc)
+
+
 def _sparse_keywords(layout: torch.layout, term: str) -> Dict[str, Any]:
     """The keywords under which the compiler stores a gradient of ``term``'s rank the way
     ``layout`` stores it: a matrix as CSR (``"ds"`` in mode order ``[0, 1]``) or, for COO,
     CSR too -- its stored coordinates are COO's, row-major and each once -- and any other
-    rank as coordinates in their own order. A CSC operand never comes here: its gradient is
+    rank as coordinates in their own order. A CSC, BSR or BSC operand never comes here: its gradient is
     dense (see the module's note).
 
     The mode order is always given: without one, einsum stores the result in the order
@@ -134,41 +136,20 @@ def _sparse_keywords(layout: torch.layout, term: str) -> Dict[str, Any]:
 
 def _to_torch_layout(gradient: STensor, layout: torch.layout) -> torch.Tensor:
     """A gradient the compiler stored (:func:`_sparse_keywords`) as a torch tensor of
-    ``layout`` over the same index arrays and values -- the tensor autograd tracks for
-    them when the gradient was recorded, so a torch constructor's own backward carries it
-    on (it gives a values gradient)."""
+    ``layout`` over the same index arrays and values: ``STensor.to_torch``, which builds
+    it from the tensor autograd tracks for the values when the gradient was recorded, so
+    a torch constructor's own backward carries it on (it gives a values gradient).
 
-    values = gradient.__dict__.get(AUTOGRAD_VALUES, gradient._storage._value)
-    if values.dtype != gradient.dtype:
-        values = values.to(gradient.dtype)
-    shape = tuple(int(n) for n in gradient.logical_shape)
-    levels = gradient.format.level_types
-    order = list(gradient.storage.index.mode_order or range(gradient.dim()))
-    indices = gradient._native_mode_indices()
-    if levels == (LevelType.DENSE, LevelType.COMPRESSED):
-        positions, coordinates = indices[1]
-        if order == [0, 1]:
-            if layout is torch.sparse_csr:
-                return torch.sparse_csr_tensor(positions, coordinates, values, shape)
-            if layout is torch.sparse_coo:
-                # CSR's coordinates in its order are COO's, coalesced.
-                pairs = torch._convert_indices_from_csr_to_coo(
-                    positions.long(), coordinates.long()
-                )
-                return torch.sparse_coo_tensor(pairs, values, shape, is_coalesced=True)
-    elif layout is torch.sparse_coo and order == list(range(len(levels))):
-        if all(
-            level in (LevelType.COORDINATE, LevelType.SINGLETON) for level in levels
-        ):
-            per_mode = [level[0] for level in indices]
-            coalesced = not _native.abi_screen_lex_levels(per_mode, values.numel())
-            built = torch.sparse_coo_tensor(
-                torch.stack([c.long() for c in per_mode]),
-                values,
-                shape,
-                is_coalesced=coalesced,
-            )
-            return built if coalesced else built.coalesce()
+    COO lists the stored entries of any sparse format. CSR is built only from what
+    stores CSR's arrays; a gradient stored otherwise (``"ds"`` in mode order ``[1, 0]``,
+    for example) is refused by code rather than converted."""
+
+    natural = gradient._torch_layout()
+    if natural is not torch.strided and (
+        layout is natural or layout is torch.sparse_coo
+    ):
+        return gradient.to_torch(layout=layout)
+    order = list(gradient.mode_order)
     raise ScorchAssertionError(
         f"a {layout} gradient stored as {gradient.format} in mode order {order}",
         code="einsum_grad_torch_layout_unexpected",
@@ -177,7 +158,8 @@ def _to_torch_layout(gradient: STensor, layout: torch.layout) -> torch.Tensor:
 
 def _dense_to_layout(dense: torch.Tensor, layout: torch.layout) -> torch.Tensor:
     """A dense gradient in a torch sparse ``layout``, CSR or COO, by torch's own conversion.
-    A CSC operand never comes here: its gradient is dense (see the module's note)."""
+    A CSC, BSR or BSC operand never comes here: its gradient is dense (see the module's note).
+    """
 
     if layout is torch.sparse_csr:
         return dense.to_sparse_csr()
@@ -433,8 +415,8 @@ class _Program:
         """``dL/dX_k`` for a torch sparse ``X_k`` of ``layout``: unmasked, as torch gives a
         sparse operand its gradient (see the module's note).
 
-        Dense and strided when every other operand is dense, and for a CSC operand in every
-        product (see the module's note). Otherwise in ``layout``,
+        Dense and strided when every other operand is dense, and for a CSC, BSR or BSC
+        operand in every product (see the module's note). Otherwise in ``layout``,
         computed by the compiler as a sparse program over the factors -- ``G`` and the
         other operands -- so it stores the coordinates their structures imply, as torch's
         sparse product does, and never materializes the dense gradient. A gradient that is
@@ -442,7 +424,7 @@ class _Program:
         dense and then laid out, since it is nonzero at every coordinate along that label.
         """
 
-        if layout is torch.sparse_csc or all(_is_dense(x) for _, x in others):
+        if layout in _DENSE_GRADIENT_LAYOUTS or all(_is_dense(x) for _, x in others):
             return self._dense_gradient(k, term, grad_output, others, logical=True)
         named = set(self.output)
         for other, _ in others:
@@ -502,7 +484,9 @@ class _Program:
             if self.result_structure is None:
                 # A torch result: the tangent in its logical layout.
                 part_values = (
-                    part.to_torch(in_place=False) if type(part) is STensor else part
+                    part.to_torch(layout=torch.strided)
+                    if type(part) is STensor
+                    else part
                 )
             else:
                 if type(part) is not STensor:
@@ -578,15 +562,17 @@ def _over_torch_result(result: torch.Tensor) -> Optional[STensor]:
 
     ``scorch.matmul`` returns the product of two torch compressed operands in torch's type
     (ops._torch_csr_spgemm, ops._as_torch_compressed): a CSR tensor, or a CSC one when
-    ``output_mode_order=[1, 0]`` stores its columns outermost. Each row's (column's)
-    coordinates are sorted and distinct, so the STensor adopts the arrays as they are. A
+    ``output_mode_order=[1, 0]`` stores its columns outermost; BSR or BSC when an operand
+    is blocked, which from_torch adopts as a blocked STensor over the same arrays and
+    values. Each row's (column's) coordinates are sorted and distinct, so the STensor
+    adopts the arrays as they are. A
     result the construction puts in canonical order instead has its values reordered,
     and is None too: the tensor returned for it (``_torch_result_over``) holds the
     recorded values in the STensor's order over the result's own arrays."""
 
     if result.dim() != 2:
         return None
-    if result.layout is torch.sparse_csr:
+    if result.layout in _ADOPTED_RESULT_LAYOUTS:
         stored = STensor.from_torch(result)
     elif result.layout is torch.sparse_csc:
         # _from_parts takes the stored shape: the columns outermost.
@@ -610,6 +596,18 @@ def _over_torch_result(result: torch.Tensor) -> Optional[STensor]:
     return stored
 
 
+# The torch result layouts from_torch adopts with no copy of the values (_over_torch_result).
+_ADOPTED_RESULT_LAYOUTS = (torch.sparse_csr, torch.sparse_bsr, torch.sparse_bsc)
+
+
+def _compressed_arrays(t: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """A torch compressed matrix's (compressed, indices) arrays: those of its rows for CSR
+    and BSR, of its columns for CSC and BSC."""
+    if t.layout is torch.sparse_csr or t.layout is torch.sparse_bsr:
+        return t.crow_indices(), t.col_indices()
+    return t.ccol_indices(), t.row_indices()
+
+
 def _torch_result_over(result: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
     """A torch sparse matrix of ``result``'s layout over its index arrays whose values
     are ``values``, the tensor autograd tracks for them: torch's constructor is
@@ -621,33 +619,53 @@ def _torch_result_over(result: torch.Tensor, values: torch.Tensor) -> torch.Tens
     derivative."""
 
     shape = tuple(result.shape)
+    # A block layout's values are (blocks, block rows, block columns); the STensor's, flat.
+    value_shape = tuple(result.values().shape)
+    outer, inner = _compressed_arrays(result)
     if values.is_complex():
-        if result.layout is torch.sparse_csr:
-            outer, inner = result.crow_indices(), result.col_indices()
-        else:
-            outer, inner = result.ccol_indices(), result.row_indices()
         return cast(
             torch.Tensor,
-            _ComplexCompressedOver.apply(values, outer, inner, result.layout, shape),
+            _ComplexCompressedOver.apply(
+                values, outer, inner, result.layout, shape, value_shape
+            ),
         )
-    if result.layout is torch.sparse_csr:
-        return torch.sparse_csr_tensor(
-            result.crow_indices(), result.col_indices(), values, shape
-        )
-    return torch.sparse_csc_tensor(
-        result.ccol_indices(), result.row_indices(), values, shape
+    return _COMPRESSED_CONSTRUCTORS[result.layout](
+        outer, inner, values.reshape(value_shape), shape
     )
 
 
 _COMPRESSED_CONSTRUCTORS: Dict[torch.layout, Callable[..., torch.Tensor]] = {
     torch.sparse_csr: torch.sparse_csr_tensor,
     torch.sparse_csc: torch.sparse_csc_tensor,
+    torch.sparse_bsr: torch.sparse_bsr_tensor,
+    torch.sparse_bsc: torch.sparse_bsc_tensor,
 }
 
 
+def _stored_blocks(
+    dense: torch.Tensor,
+    layout: torch.layout,
+    outer: torch.Tensor,
+    inner: torch.Tensor,
+    block: Tuple[int, int],
+) -> torch.Tensor:
+    """The blocks a BSR (BSC) matrix over ``outer``, ``inner`` stores, read from the
+    strided matrix ``dense``: (blocks, block rows, block columns), in storage order."""
+    rows, cols = block
+    tiles = dense.reshape(dense.shape[0] // rows, rows, dense.shape[1] // cols, cols)
+    tiles = tiles.transpose(1, 2)
+    outer_of = torch.repeat_interleave(
+        torch.arange(outer.numel() - 1, device=outer.device), outer.diff()
+    )
+    if layout is torch.sparse_bsr:
+        return tiles[outer_of, inner]
+    return tiles[inner, outer_of]
+
+
 class _ComplexCompressedOver(torch.autograd.Function):
-    """A torch compressed matrix (CSR or CSC) over the index arrays ``outer``, ``inner``
-    whose values are the complex ``values``, recording their gradient.
+    """A torch compressed matrix (CSR, CSC, BSR or BSC) over the index arrays ``outer``,
+    ``inner`` whose values are the complex ``values`` (flat; ``value_shape`` is torch's
+    shape of them), recording their gradient.
 
     torch's ``sparse_csr_tensor`` and ``sparse_csc_tensor`` refuse to record a gradient
     of complex values ("does not support automatic differentiation for outputs with
@@ -667,31 +685,38 @@ class _ComplexCompressedOver(torch.autograd.Function):
         inner: torch.Tensor,
         layout: torch.layout,
         shape: Tuple[int, ...],
+        value_shape: Tuple[int, ...],
     ) -> torch.Tensor:
         ctx.save_for_backward(outer, inner)
-        ctx.layout, ctx.shape = layout, shape
-        return _COMPRESSED_CONSTRUCTORS[layout](outer, inner, values.detach(), shape)
+        ctx.layout, ctx.shape, ctx.value_shape = layout, shape, value_shape
+        return _COMPRESSED_CONSTRUCTORS[layout](
+            outer, inner, values.detach().reshape(value_shape), shape
+        )
 
     @staticmethod
     def backward(  # type: ignore[override]
         ctx: Any, grad: torch.Tensor
-    ) -> Tuple[Optional[torch.Tensor], None, None, None, None]:
+    ) -> Tuple[Optional[torch.Tensor], None, None, None, None, None]:
         outer, inner = ctx.saved_tensors
         layout = ctx.layout
         if grad.layout is layout:
-            outer_of, inner_of = (
-                (grad.crow_indices(), grad.col_indices())
-                if layout is torch.sparse_csr
-                else (grad.ccol_indices(), grad.row_indices())
-            )
-            if torch.equal(outer_of, outer) and torch.equal(inner_of, inner):
-                return grad.values(), None, None, None, None
+            outer_of, inner_of = _compressed_arrays(grad)
+            if (
+                torch.equal(outer_of, outer)
+                and torch.equal(inner_of, inner)
+                and tuple(grad.values().shape) == ctx.value_shape
+            ):
+                return grad.values().reshape(-1), None, None, None, None, None
+        if layout is torch.sparse_bsr or layout is torch.sparse_bsc:
+            dense = grad if grad.layout is torch.strided else grad.to_dense()
+            blocks = _stored_blocks(dense, layout, outer, inner, ctx.value_shape[1:3])
+            return blocks.reshape(-1), None, None, None, None, None
         if grad.layout is not torch.strided:
             grad = grad.to_sparse_coo().coalesce()
         mask = _COMPRESSED_CONSTRUCTORS[layout](
             outer, inner, torch.ones(inner.numel(), dtype=grad.dtype), ctx.shape
         )
-        return grad.sparse_mask(mask).values(), None, None, None, None
+        return grad.sparse_mask(mask).values(), None, None, None, None, None
 
 
 def recorded(

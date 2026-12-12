@@ -208,7 +208,7 @@ def test_dense_elementwise_affine_free_axis_tiles_are_generic_and_ragged():
         schedule=schedule,
     )
 
-    assert torch.allclose(result.to_torch(), left * right)
+    assert torch.allclose(result.to_torch(layout=torch.strided), left * right)
 
 
 def test_dense_elementwise_affine_tile_and_cache_support_float64():
@@ -237,7 +237,7 @@ def test_dense_elementwise_affine_tile_and_cache_support_float64():
 
     assert float_result.dtype == torch.float32
     assert result.dtype == torch.float64
-    assert torch.allclose(result.to_torch(), left * right)
+    assert torch.allclose(result.to_torch(layout=torch.strided), left * right)
 
 
 def test_llir_continue_has_a_general_cpp_lowering():
@@ -1166,7 +1166,7 @@ def test_ttm_row_and_free_axis_tiles_compose_with_ragged_tails():
     )
     reference = torch.einsum("abc,cd->abd", core, factor)
 
-    assert torch.allclose(result.to_torch(), reference, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(result.to_torch(layout=torch.strided), reference, atol=1e-3, rtol=1e-3)
 
 
 def test_ttm_heap_result_tile_is_generic_compact_accumulation():
@@ -1280,7 +1280,7 @@ def test_ttm_heap_result_tile_is_generic_compact_accumulation():
     )
     reference = torch.einsum("abc,cd->abd", core, factor)
 
-    assert torch.allclose(result.to_torch(), reference, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(result.to_torch(layout=torch.strided), reference, atol=1e-3, rtol=1e-3)
 
 
 @pytest.mark.parametrize(
@@ -1329,7 +1329,7 @@ def test_spmm_heap_result_tile_without_relayout_matches_torch(
     tolerance = 1e-3 if dtype is torch.float32 else 1e-9
 
     assert torch.allclose(
-        result.to_torch(),
+        result.to_torch(layout=torch.strided),
         reference,
         atol=tolerance,
         rtol=tolerance,
@@ -1492,7 +1492,7 @@ def test_sddmm_default_scalar_accumulator_and_simd_are_unchanged():
     )
     reference = mask * (query @ key.T)
 
-    assert torch.allclose(result.to_torch(), reference, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(result.to_torch(layout=torch.strided), reference, atol=1e-3, rtol=1e-3)
 
 
 def test_all_coo_sddmm_has_no_redundant_end_and_remains_correct():
@@ -1535,7 +1535,7 @@ def test_all_coo_sddmm_has_no_redundant_end_and_remains_correct():
     )
     reference = mask * (query @ key.T)
 
-    assert torch.allclose(result.to_torch(), reference, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(result.to_torch(layout=torch.strided), reference, atol=1e-3, rtol=1e-3)
 
 
 def test_sddmm_affine_reduction_tile_is_rejected_during_validation():
@@ -1600,7 +1600,7 @@ def test_spgemm_default_workspace_and_sparse_assembly_are_unchanged():
         format="ds",
     )
 
-    assert torch.allclose(result.to_torch(), left @ right, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(result.to_torch(layout=torch.strided), left @ right, atol=1e-3, rtol=1e-3)
 
 
 @pytest.mark.parametrize(
@@ -1688,7 +1688,7 @@ def test_outer_workspace_pair_reads_are_stable_and_remain_correct(
         schedule=schedule,
     )
 
-    assert torch.allclose(result.to_torch(), left @ right, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(result.to_torch(layout=torch.strided), left @ right, atol=1e-3, rtol=1e-3)
 
 
 def test_nested_rank_two_workspace_pair_reads_are_stable() -> None:
@@ -1799,7 +1799,7 @@ def test_spmv_and_dense_matmul_default_numerics_are_unchanged():
         format="d",
     )
     assert torch.allclose(
-        spmv_result.to_torch(), sparse_matrix @ vector, atol=1e-3, rtol=1e-3
+        spmv_result.to_torch(layout=torch.strided), sparse_matrix @ vector, atol=1e-3, rtol=1e-3
     )
 
     left = torch.randn(5, 3)
@@ -1810,12 +1810,12 @@ def test_spmv_and_dense_matmul_default_numerics_are_unchanged():
         STensor.from_torch(right, "DenseRight"),
         format="dd",
     )
-    assert torch.allclose(dense_result.to_torch(), left @ right, atol=1e-3, rtol=1e-3)
+    assert torch.allclose(dense_result.to_torch(layout=torch.strided), left @ right, atol=1e-3, rtol=1e-3)
     # STensor operands and a format give an STensor, whichever code computes it; its
     # values against the float64 product, at float32's precision (the operands' dtype).
     assert type(dense_result) is STensor
     torch.testing.assert_close(
-        dense_result.to_torch().double(),
+        dense_result.to_torch(layout=torch.strided).double(),
         left.double() @ right.double(),
         rtol=1e-6,
         atol=1e-6,

@@ -52,6 +52,7 @@
 // sighting will be recorded here, once it returns. Python keeps installation and decline
 // accounting.
 
+#include "blocked_abi.h"
 #include "plan.h"
 #include "torch_structures.h"
 
@@ -150,6 +151,38 @@ struct PlannedMatmul {
   bool spgemm_int64_indices = false;
   // Products made by planned_matmul_torch_spgemm, for tests, like ordinary_served.
   mutable int64_t spgemm_served = 0;
+  // Blocked operands (planned_matmul_blocked): scorch_blocked's product, which Python hands
+  // over when that module loads (blocked._kernels), and the interned names of the reading
+  // blocked.kernel_arrays keeps on a storage and of the storage's own fields. Unset, every
+  // blocked operand's product goes to the Python function. Last in the state, so no member
+  // above moves.
+  scorch_blocked_abi::Product blocked_product = nullptr;
+  PyObject* blocked_kept_attr = nullptr;
+  PyObject* block_orders_attr = nullptr;  // blocked.TORCH_BLOCK_ORDERS
+  PyObject* layout_attr = nullptr;
+  PyObject* mode_indices_attr = nullptr;
+  // Products made by planned_matmul_blocked, for tests, like ordinary_served.
+  mutable int64_t blocked_served = 0;
+  // For tests: a list each product made by planned_matmul_blocked appends the name of the
+  // Python function that would have made it to ("block_product", "dense_block_product"), so a
+  // test that records those functions' calls records these too, in order; none outside a test.
+  PyObject* blocked_record = nullptr;
+  // A blocked STensor's product that autograd records (planned_matmul_blocked_grad): its
+  // backward, autograd.blocked_mm_backward, and the interned name of the values autograd tracks
+  // for an STensor (stensor_grad.AUTOGRAD_VALUES). Unset, such products go to the Python function.
+  PyObject* blocked_mm_backward = nullptr;
+  PyObject* autograd_values_attr = nullptr;
+  // Products recorded by planned_matmul_blocked_grad, for tests.
+  mutable int64_t blocked_grad_served = 0;
+  // scorch_blocked's sampled products (blocked_abi.h), for those products' backward in C, and
+  // the backwards computed there, for tests (counted on autograd's threads).
+  scorch_blocked_abi::Sddmm blocked_sddmm = nullptr;
+  mutable std::atomic<int64_t> blocked_backward_served{0};
+  // scorch_blocked's elementwise kernels (blocked_abi.h), for a blocked STensor's arithmetic
+  // operators in C (blocked_operators.h).
+  scorch_blocked_abi::ValueMap blocked_value_map = nullptr;
+  scorch_blocked_abi::Combine blocked_combine = nullptr;
+  scorch_blocked_abi::Sample blocked_sample = nullptr;
 };
 
 // Whether a schedule is forced in the calling context: no, without a read, until
@@ -198,10 +231,11 @@ inline PlannedMatmul& planned_matmul_state() {
 // arrays and every view of them move it. Writes through `a`'s accessors move `a`'s counter, which
 // the witness registered here puts into the storages' epochs.
 //
-// A CSR operand gives (crow, col), a CSC operand (ccol, row) -- the same impl, its compressed and
-// plain indices -- and a COO operand (indices,). Anything else is a TypeError.
+// A CSR or BSR operand gives (crow, col), a CSC or BSC operand (ccol, row) -- the same impl, its
+// compressed and plain indices -- and a COO operand (indices,). Anything else is a TypeError.
 inline py::tuple torch_sparse_index_members(const at::Tensor& a) {
-  if (a.layout() == c10::kSparseCsr || a.layout() == c10::kSparseCsc) {
+  if (a.layout() == c10::kSparseCsr || a.layout() == c10::kSparseCsc ||
+      a.layout() == c10::kSparseBsr || a.layout() == c10::kSparseBsc) {
     auto* impl = at::sparse_csr::get_sparse_csr_impl(a);
     const at::Tensor& positions = impl->compressed_indices();
     const at::Tensor& coordinates = impl->plain_indices();
@@ -215,7 +249,8 @@ inline py::tuple torch_sparse_index_members(const at::Tensor& a) {
     abi_watch_register(indices, a);
     return py::make_tuple(indices.detach());
   }
-  throw py::type_error("torch_sparse_index_members expects a sparse CSR, CSC or COO tensor");
+  throw py::type_error(
+      "torch_sparse_index_members expects a sparse CSR, CSC, BSR, BSC or COO tensor");
 }
 
 // The key a plan for a dense operand of these sizes and dtype is stored under, (sizes, dtype,
@@ -1164,6 +1199,586 @@ inline PyObject* planned_matmul_torch_right(const PlannedMatmul& s, PyObject* x,
       PlannedMatmulGradT::apply(at_a, b, PlannedMatmulProduct{std::move(out)}, b_transposed));
 }
 
+
+// ---------------------------------------------------------------------------
+// Blocked operands
+//
+// A BSR or BSC matrix -- a blocked STensor the kernels read, or a torch BSR or BSC tensor --
+// times a strided torch tensor, in either order, is made here by scorch_blocked's product
+// (blocked_abi.h) when it is the call the Python function would make by the same function
+// (ops._blocked_kernel_product, blocked.torch_block_product): the same conditions, the same
+// arguments, so the same result, without the Python in front of the kernel. On an Apple M5 that
+// Python was 2.0 to 2.2 us of a 2.7 to 2.9 us product of a 256 x 256 matrix with 4 x 4 blocks,
+// 5% stored, and a vector. Every other call goes to the Python function unchanged.
+//
+// An STensor is read from what blocked.kernel_arrays keeps on its storage: the layout, level
+// arrays and values it was read from, which must still be the storage's own, and the form read
+// from them, None for a storage the kernels do not read. A storage without that reading goes to
+// the Python function, which makes it. A product that gathers a by-columns read (a BSC matrix
+// times a dense matrix, a dense matrix times a BSR one) takes its block-row order from the
+// reading's last item, a one-element list blocked.kernel_order fills; while it is empty the call
+// goes to the Python function, which fills it.
+//
+// A torch BSR or BSC tensor is read from its implementation. Its products that gather take the
+// order blocked.kernel_order keeps in its structure's entry (torch_structures.h), under
+// TORCH_BLOCK_ORDERS, while the entry's record of the arrays is current; otherwise, and for an
+// inference tensor, whose writes no counter sees, the call goes to the Python function.
+
+struct BlockedOperand {
+  at::Tensor compressed;
+  at::Tensor indices;
+  at::Tensor values;  // flat when br > 0, else (blocks, br, bc)
+  int64_t br = 0;
+  int64_t bc = 0;
+  bool column_inner = false;
+  int64_t rows = 0;
+  int64_t cols = 0;
+  bool by_columns = false;
+  PyObject* kept_order = nullptr;    // borrowed: the reading's one-element list; STensor only
+  PyObject* reading = nullptr;       // borrowed: the reading itself; STensor only
+  PyObject* storage = nullptr;       // borrowed: the storage that holds it; STensor only
+  PyObject* torch_object = nullptr;  // borrowed: the operand; torch BSR or BSC only
+};
+
+// An int from the reading's form, or -1.
+inline int64_t planned_matmul_form_int(PyObject* item) {
+  if (!PyLong_CheckExact(item)) return -1;
+  const int64_t value = PyLong_AsLongLong(item);
+  if (value == -1 && PyErr_Occurred()) {
+    PyErr_Clear();
+    return -1;
+  }
+  return value;
+}
+
+// The blocked STensor `x` as the kernels read it, from blocked.kernel_arrays' reading on its
+// storage; false when it has none that is current, or the kernels do not read it. Borrowed
+// references are read under the GIL and released before anything else runs; the tensors are
+// held by `op`.
+inline bool planned_matmul_blocked_stensor(const PlannedMatmul& s, PyObject* x,
+                                           BlockedOperand& op) {
+  PyObject* dict = PyObject_GenericGetDict(x, nullptr);
+  if (dict == nullptr) {
+    PyErr_Clear();
+    return false;
+  }
+  PyObject* storage = PyDict_GetItemWithError(dict, s.storage_attr);  // borrowed; x holds dict
+  Py_DECREF(dict);
+  if (storage == nullptr) {
+    PyErr_Clear();
+    return false;
+  }
+  PyObject* fields = PyObject_GenericGetDict(storage, nullptr);
+  if (fields == nullptr) {
+    PyErr_Clear();
+    return false;
+  }
+  PyObject* kept = PyDict_GetItemWithError(fields, s.blocked_kept_attr);
+  PyObject* layout = kept ? PyDict_GetItemWithError(fields, s.layout_attr) : nullptr;
+  PyObject* mode_indices = layout ? PyDict_GetItemWithError(fields, s.mode_indices_attr) : nullptr;
+  PyObject* values = mode_indices ? PyDict_GetItemWithError(fields, s.value_attr) : nullptr;
+  Py_DECREF(fields);  // the storage holds it
+  if (values == nullptr) {
+    PyErr_Clear();
+    return false;
+  }
+  if (!PyTuple_CheckExact(kept) || PyTuple_GET_SIZE(kept) != 5 ||
+      PyTuple_GET_ITEM(kept, 0) != layout || PyTuple_GET_ITEM(kept, 1) != mode_indices ||
+      PyTuple_GET_ITEM(kept, 2) != values || !THPVariable_Check(values))
+    return false;
+  PyObject* form = PyTuple_GET_ITEM(kept, 3);
+  PyObject* kept_order = PyTuple_GET_ITEM(kept, 4);
+  if (!PyTuple_CheckExact(form) || PyTuple_GET_SIZE(form) != 8 || !PyList_CheckExact(kept_order) ||
+      PyList_GET_SIZE(kept_order) != 1)
+    return false;
+  // (positions, coordinates, count, br, bc, column_inner, (rows, cols), by_columns)
+  PyObject* positions = PyTuple_GET_ITEM(form, 0);
+  PyObject* coordinates = PyTuple_GET_ITEM(form, 1);
+  PyObject* shape = PyTuple_GET_ITEM(form, 6);
+  if (!THPVariable_Check(positions) || !THPVariable_Check(coordinates) ||
+      !PyTuple_CheckExact(shape) || PyTuple_GET_SIZE(shape) != 2)
+    return false;
+  const int64_t br = planned_matmul_form_int(PyTuple_GET_ITEM(form, 3));
+  const int64_t bc = planned_matmul_form_int(PyTuple_GET_ITEM(form, 4));
+  const int64_t rows = planned_matmul_form_int(PyTuple_GET_ITEM(shape, 0));
+  const int64_t cols = planned_matmul_form_int(PyTuple_GET_ITEM(shape, 1));
+  PyObject* column_inner = PyTuple_GET_ITEM(form, 5);
+  PyObject* by_columns = PyTuple_GET_ITEM(form, 7);
+  if (br <= 0 || bc <= 0 || rows < 0 || cols < 0 || !PyBool_Check(column_inner) ||
+      !PyBool_Check(by_columns))
+    return false;
+  op.compressed = THPVariable_Unpack(positions);
+  op.indices = THPVariable_Unpack(coordinates);
+  op.values = THPVariable_Unpack(values);
+  op.br = br;
+  op.bc = bc;
+  op.column_inner = column_inner == Py_True;
+  op.rows = rows;
+  op.cols = cols;
+  op.by_columns = by_columns == Py_True;
+  op.kept_order = kept_order;
+  op.reading = kept;
+  op.storage = storage;
+  return true;
+}
+
+// The torch BSR or BSC tensor `x` as blocked.torch_block_product reads it: exactly
+// torch.Tensor, two-dimensional with no dense dimensions, on the CPU, of a dtype the kernels
+// compute in; false for anything else.
+inline bool planned_matmul_blocked_torch(const PlannedMatmul& s, PyObject* x,
+                                         BlockedOperand& op) {
+  if (reinterpret_cast<PyObject*>(Py_TYPE(x)) != s.tensor_type) return false;
+  const at::Tensor& t = THPVariable_Unpack(x);
+  const c10::Layout layout = t.layout();
+  if (layout != c10::kSparseBsr && layout != c10::kSparseBsc) return false;
+  if (t.dim() != 2 || t.dense_dim() != 0 || !t.device().is_cpu()) return false;
+  const at::ScalarType dtype = t.scalar_type();
+  if (dtype != at::kFloat && dtype != at::kDouble) return false;
+  auto* impl = at::sparse_csr::get_sparse_csr_impl(t);
+  op.compressed = impl->compressed_indices();
+  op.indices = impl->plain_indices();
+  op.values = impl->values();  // (blocks, br, bc): its strides give the block order
+  op.br = 0;
+  op.rows = t.size(0);
+  op.cols = t.size(1);
+  op.by_columns = layout == c10::kSparseBsc;
+  op.kept_order = nullptr;
+  op.torch_object = x;
+  return true;
+}
+
+// The block-row order (borrowed) blocked.kernel_order keeps for the torch BSR or BSC tensor `t`
+// in its structure's entry, for `other_blocks` blocks along the dimension its indices name;
+// nullptr with no error set when there is none, or the entry's record of the arrays is not
+// current (they have been written since: the Python function then clears it and sorts again),
+// or `t` is an inference tensor. Records `t` as a write witness of its arrays, as every reader of
+// the entry does.
+inline PyObject* planned_matmul_blocked_torch_order(const PlannedMatmul& s, const at::Tensor& t,
+                                                    int64_t other_blocks) {
+  if (s.block_orders_attr == nullptr) return nullptr;
+  if (!t.unsafeGetTensorImpl()->version_counter().enabled()) return nullptr;
+  TorchStructureFound found;
+  if (torch_structure_find(t, found) == nullptr) return nullptr;
+  TorchStructureEntry& entry = *found.entry;
+  if (!entry.state || !entry.record ||
+      !entry.record->current(*found.positions, *found.coordinates))
+    return nullptr;
+  torch_structure_witness(entry, t, *found.positions, *found.coordinates);
+  PyObject* orders = PyDict_GetItemWithError(entry.state.ptr(), s.block_orders_attr);
+  if (orders == nullptr || !PyDict_CheckExact(orders)) {
+    PyErr_Clear();
+    return nullptr;
+  }
+  PyObject* key = PyLong_FromLongLong(other_blocks);
+  if (key == nullptr) {
+    PyErr_Clear();
+    return nullptr;
+  }
+  PyObject* order = PyDict_GetItemWithError(orders, key);  // borrowed; the entry holds it
+  Py_DECREF(key);
+  if (order == nullptr) PyErr_Clear();
+  return order;
+}
+
+// Whether `d` is the dense operand the Python function would hand the kernel with `op`: exactly
+// torch.Tensor (ops._dense_operand also takes subclasses and dense STensors, which go to the
+// Python function), strided, a vector or a matrix, on the CPU, of the values' dtype.
+inline bool planned_matmul_blocked_dense(const PlannedMatmul& s, PyObject* d,
+                                         const BlockedOperand& op) {
+  if (reinterpret_cast<PyObject*>(Py_TYPE(d)) != s.tensor_type) return false;
+  const at::Tensor& t = THPVariable_Unpack(d);
+  return t.layout() == c10::kStrided && (t.dim() == 1 || t.dim() == 2) && t.device().is_cpu() &&
+         t.scalar_type() == op.values.scalar_type();
+}
+
+// op @ dense (dense_left false) or dense @ op (dense_left true), for operands the callers checked,
+// when the Python function would make it by the same kernel call; an undefined tensor when it
+// would not. A product that gathers needs the kept order, which an STensor's reading or a torch
+// tensor's structure entry holds. `name` is the Python function that would have made it, for
+// blocked_record.
+inline at::Tensor planned_matmul_blocked_product(const PlannedMatmul& s, BlockedOperand& op,
+                                                 const at::Tensor& dense, bool dense_left,
+                                                 const char* name) {
+  if (dense_left ? dense.size(-1) != op.rows : dense.size(0) != op.cols) return at::Tensor();
+  // blocked.block_product makes index arrays of two dtypes int64 first: the Python function's.
+  if (op.compressed.scalar_type() != op.indices.scalar_type()) return at::Tensor();
+  // A by-columns read (a BSC matrix, or a BSR one read as its transpose by dense @ A) of a
+  // matrix gathers by the kept order.
+  const bool gathers = (dense_left ? !op.by_columns : op.by_columns) && dense.dim() == 2;
+  at::Tensor order[3];
+  if (gathers) {
+    PyObject* kept = nullptr;  // borrowed
+    if (op.kept_order != nullptr) {
+      kept = PyList_GET_ITEM(op.kept_order, 0);
+    } else if (op.torch_object != nullptr) {
+      // kernel_order's count: blocks along the dimension the indices name.
+      const at::Tensor& values = op.values;  // (blocks, br, bc)
+      const int64_t other_blocks =
+          op.by_columns ? op.rows / values.size(1) : op.cols / values.size(2);
+      kept = planned_matmul_blocked_torch_order(s, THPVariable_Unpack(op.torch_object),
+                                                other_blocks);
+    }
+    if (kept == nullptr) return at::Tensor();
+    if (!PyTuple_CheckExact(kept) || PyTuple_GET_SIZE(kept) != 3) return at::Tensor();
+    for (int i = 0; i < 3; ++i) {
+      PyObject* item = PyTuple_GET_ITEM(kept, i);
+      if (!THPVariable_Check(item)) return at::Tensor();
+      order[i] = THPVariable_Unpack(item);
+    }
+  }
+  at::Tensor product = s.blocked_product(
+      dense_left, dense, op.compressed, op.indices, op.values, op.br, op.bc, op.column_inner,
+      op.rows, op.cols, op.by_columns, (int64_t)scorch_thread_ceiling(),
+      gathers ? order : nullptr);
+  ++s.blocked_served;
+  if (s.blocked_record != nullptr) {
+    PyObject* entry = PyUnicode_FromString(name);
+    if (entry == nullptr || PyList_Append(s.blocked_record, entry) < 0) PyErr_Clear();
+    Py_XDECREF(entry);
+  }
+  return product;
+}
+
+// The same product as a new reference, or nullptr with no error set when this does not make it.
+inline PyObject* planned_matmul_blocked(const PlannedMatmul& s, BlockedOperand& op, PyObject* d,
+                                        bool dense_left) {
+  at::Tensor product = planned_matmul_blocked_product(
+      s, op, THPVariable_Unpack(d), dense_left,
+      dense_left ? "dense_block_product" : "block_product");
+  if (!product.defined()) return nullptr;
+  return THPVariable_Wrap(std::move(product));
+}
+
+// ---------------------------------------------------------------------------
+// A blocked STensor's product that autograd records
+//
+// A product with a blocked STensor that autograd must record -- the STensor requires grad, or the
+// dense operand does -- went through autograd.py's Python Functions (_SparseMM for A @ b,
+// _SparseMMT for v @ A, _SparseXA for x @ A), whose machinery was most of the forward: on an
+// Apple M5, 7.1 us of a recorded A @ B (256 x 256, 4 x 4 blocks, 5% stored, B 256 x 16) against
+// 1.3 us unrecorded. So it is recorded here, as PlannedMatmulGrad records a torch CSR operand's
+// product: by a C++ autograd Function whose forward is the kernel call the unrecorded product
+// makes, which gives the Python Functions' forward bit for bit, and whose backward is
+// autograd.blocked_mm_backward, the Python Functions' own backward code.
+//
+// Its inputs are theirs: the values autograd tracks for the STensor when it requires grad (the
+// same memory as the storage's values, which the kernel reads; checked), else the storage's
+// values, and the dense operand -- b for A @ b and v @ A, x^T for x @ A. What a requested
+// gradient reads is saved as autograd._record saves it. The operand's structure reaches the
+// backward as the reading the forward read (blocked.kernel_arrays' kept tuple) with the STensor,
+// held by the node as a Python Function's context holds its _BlockOperand: the backward reads the
+// arrays the forward read, whatever happens to the STensor's storage in between.
+//
+// It serves only what the Python Functions compute the same way: a contiguous dense operand, no
+// forward-mode tangent on either input (a C++ Function has no forward derivative), no functorch
+// transform. Every other recorded product goes to the Python function.
+
+// The STensor and its reading, held by a node for its backward. The graph can be freed on one of
+// autograd's threads, which does not hold the GIL; after the interpreter has finalized, the
+// references are left as they are.
+struct BlockedGradOperand : torch::CustomClassHolder {
+  PyObject* owner;
+  PyObject* reading;
+  BlockedGradOperand(PyObject* owner_, PyObject* reading_) : owner(owner_), reading(reading_) {
+    Py_INCREF(owner);
+    Py_INCREF(reading);
+  }
+  ~BlockedGradOperand() override {
+    if (!Py_IsInitialized()) return;
+    pybind11::gil_scoped_acquire gil;
+    Py_DECREF(owner);
+    Py_DECREF(reading);
+  }
+};
+
+// The product, made before the Function records it (see PlannedMatmulProduct), the operand held
+// for the Python backward, and the operand's arrays and form for the backward in C.
+struct BlockedGradProduct {
+  at::Tensor out;
+  c10::intrusive_ptr<BlockedGradOperand> operand;
+  at::Tensor compressed;
+  at::Tensor indices;
+  int64_t count = 0;
+  int64_t br = 0;
+  int64_t bc = 0;
+  bool column_inner = false;
+  int64_t rows = 0;
+  int64_t cols = 0;
+  bool by_columns = false;
+};
+
+// What the product is: A @ b, v @ A (= A^T @ v) or x @ A (= (A^T @ x^T)^T).
+enum BlockedGradKind : int64_t { kBlockedAB = 0, kBlockedVA = 1, kBlockedXA = 2 };
+
+// The backward in C (BlockedMatmulGrad::backward, when no graph of the backward is built): the
+// gradients autograd.blocked_mm_backward computes, by the kernel calls it makes with the
+// arguments it passes, without the Python around them -- most of a small product's backward.
+// As _mm_backward (A @ b) and _mm_t_backward (v @ A and x @ A, for A^T @ b) compute them:
+//   A @ b:    values' gradient SDDMM(g, b), b's A^T @ g;
+//   A^T @ b:  values' gradient SDDMM(b, g), b's A @ g, laid out as b is (autograd._in_layout);
+// with g the gradient of A^T @ b (x @ A's, transposed) and A^T read from A's arrays with each
+// block transposed. A product with a matrix that reads A by columns gathers by the order the
+// operand's reading keeps; when it keeps none yet, false: the Python backward makes it.
+inline bool planned_matmul_blocked_backward(torch::autograd::AutogradContext* ctx,
+                                            const torch::autograd::variable_list& saved,
+                                            const at::Tensor& grad,
+                                            const BlockedGradOperand& operand, int64_t kind,
+                                            bool b_transposed, bool want_values, bool want_b,
+                                            torch::autograd::variable_list& out) {
+  const PlannedMatmul& s = planned_matmul_state();
+  if (s.blocked_sddmm == nullptr || s.blocked_product == nullptr) return false;
+  const at::Tensor compressed = ctx->saved_data["compressed"].toTensor();
+  const at::Tensor indices = ctx->saved_data["indices"].toTensor();
+  const std::vector<int64_t> form = ctx->saved_data["form"].toIntVector();
+  const int64_t count = form[0], br = form[1], bc = form[2], rows = form[4], cols = form[5];
+  const bool column_inner = form[3] != 0, by_columns = form[6] != 0;
+  const at::Tensor& values = saved[0];
+  const at::Tensor& b = saved[1];
+  const at::Tensor g = kind == kBlockedXA ? grad.t() : grad;
+  // b's gradient: A^T @ g reads A by columns when A is BSR, A @ g when it is BSC.
+  const bool read_by_columns = kind == kBlockedAB ? !by_columns : by_columns;
+  const bool gathers = want_b && read_by_columns && g.dim() == 2;
+  at::Tensor order[3];
+  if (gathers) {
+    pybind11::gil_scoped_acquire gil;
+    PyObject* kept_order = PyTuple_GET_ITEM(operand.reading, 4);  // checked by the forward
+    PyObject* kept = PyList_GET_ITEM(kept_order, 0);
+    if (!PyTuple_CheckExact(kept) || PyTuple_GET_SIZE(kept) != 3) return false;
+    for (int i = 0; i < 3; ++i) {
+      PyObject* item = PyTuple_GET_ITEM(kept, i);
+      if (!THPVariable_Check(item)) return false;
+      order[i] = THPVariable_Unpack(item);
+    }
+  }
+  const int64_t ceiling = scorch_thread_ceiling();
+  if (want_values) {
+    TORCH_CHECK(b.defined(), "scorch: a blocked product's saved dense operand is missing");
+    out[0] = kind == kBlockedAB
+                 ? s.blocked_sddmm(compressed, indices, count, br, bc, column_inner, by_columns,
+                                   g, b, ceiling)
+                 : s.blocked_sddmm(compressed, indices, count, br, bc, column_inner, by_columns,
+                                   b, g, ceiling);
+  }
+  if (want_b) {
+    TORCH_CHECK(values.defined(), "scorch: a blocked product's saved values are missing");
+    // _BlockOperand._blocks: the (count, br, bc) blocks the kernels read.
+    const at::Tensor blocks = column_inner ? values.reshape({count, bc, br}).transpose(1, 2)
+                                           : values.reshape({count, br, bc});
+    at::Tensor gb = kind == kBlockedAB
+                        ? s.blocked_product(false, g, compressed, indices, blocks.transpose(1, 2),
+                                            0, 0, false, cols, rows, !by_columns, ceiling,
+                                            gathers ? order : nullptr)
+                        : s.blocked_product(false, g, compressed, indices, blocks, 0, 0, false,
+                                            rows, cols, by_columns, ceiling,
+                                            gathers ? order : nullptr);
+    if (b_transposed) {
+      // autograd._in_layout: the transpose's own copy, restrided back; a transpose that made no
+      // copy (a matrix of one row or column) leaves the result as it is.
+      at::Tensor laid = planned_matmul_dense_transpose(s, gb);
+      if (!laid.is_view()) gb = laid.t_();
+    }
+    out[1] = std::move(gb);
+  }
+  s.blocked_backward_served.fetch_add(1, std::memory_order_relaxed);
+  return true;
+}
+
+struct BlockedMatmulGrad : public torch::autograd::Function<BlockedMatmulGrad> {
+  static at::Tensor forward(torch::autograd::AutogradContext* ctx, const at::Tensor& values,
+                            const at::Tensor& b, BlockedGradProduct product, int64_t kind,
+                            bool b_transposed) {
+    ctx->saved_data["operand"] = c10::IValue::make_capsule(std::move(product.operand));
+    ctx->saved_data["kind"] = kind;
+    ctx->saved_data["b_transposed"] = b_transposed;
+    // The arrays as the Python Functions' operand holds them: not version-checked.
+    ctx->saved_data["compressed"] = product.compressed;
+    ctx->saved_data["indices"] = product.indices;
+    ctx->saved_data["form"] = std::vector<int64_t>{product.count, product.br, product.bc,
+                                                   product.column_inner, product.rows,
+                                                   product.cols, product.by_columns};
+    // autograd._record: b's gradient reads the values, the values' reads b.
+    ctx->save_for_backward({b.requires_grad() ? values : at::Tensor(),
+                            values.requires_grad() ? b : at::Tensor()});
+    at::Tensor out = std::move(product.out);
+    // Never a view: see the note above autograd.py's _x_at_a. The kernel allocates the product.
+    return out.is_view() ? out.detach() : out;
+  }
+
+  static torch::autograd::variable_list backward(torch::autograd::AutogradContext* ctx,
+                                                 torch::autograd::variable_list grads) {
+    const bool want_values = ctx->needs_input_grad(0), want_b = ctx->needs_input_grad(1);
+    // values, b, the product, the kind and the layout flag
+    torch::autograd::variable_list out(5);
+    if (!grads[0].defined() || !(want_values || want_b)) return out;
+    torch::autograd::variable_list saved = ctx->get_saved_variables();  // checks versions
+    auto operand = c10::static_intrusive_pointer_cast<BlockedGradOperand>(
+        ctx->saved_data["operand"].toCapsule());
+    const int64_t kind = ctx->saved_data["kind"].toInt();
+    const bool b_transposed = ctx->saved_data["b_transposed"].toBool();
+    if (!at::GradMode::is_enabled() &&
+        planned_matmul_blocked_backward(ctx, saved, grads[0], *operand, kind, b_transposed,
+                                        want_values, want_b, out))
+      return out;
+    pybind11::gil_scoped_acquire gil;
+    PyObject* fn = planned_matmul_state().blocked_mm_backward;
+    TORCH_CHECK(fn != nullptr, "scorch: the blocked product's backward is no longer installed");
+    THPObjectPtr values(THPVariable_Wrap(saved[0]));
+    THPObjectPtr b(THPVariable_Wrap(saved[1]));
+    // x @ A's gradient, transposed, is that of A^T @ x^T, as _SparseXA.backward passes it.
+    THPObjectPtr g(THPVariable_Wrap(kind == kBlockedXA ? grads[0].t() : grads[0]));
+    THPObjectPtr result;
+    if (values && b && g)
+      result = PyObject_CallFunctionObjArgs(
+          fn, operand->owner, operand->reading, values.get(), b.get(), g.get(),
+          want_values ? Py_True : Py_False, want_b ? Py_True : Py_False,
+          kind == kBlockedAB ? Py_False : Py_True, b_transposed ? Py_True : Py_False, nullptr);
+    if (!result) {
+      // Raised again, as itself, by the Python call that ran the backward.
+      python_error err;
+      err.persist();
+      throw std::move(err);
+    }
+    TORCH_CHECK(PyTuple_Check(result.get()) && PyTuple_GET_SIZE(result.get()) == 2,
+                "scorch: blocked_mm_backward must return (the values' gradient, b's gradient)");
+    for (Py_ssize_t i = 0; i < 2; ++i) {
+      PyObject* item = PyTuple_GET_ITEM(result.get(), i);
+      if (item == Py_None) continue;
+      TORCH_CHECK(THPVariable_Check(item), "scorch: blocked_mm_backward returned a non-tensor");
+      out[i] = THPVariable_Unpack(item);
+    }
+    return out;
+  }
+};
+
+// Whether forward-mode AD has given `t` a tangent (see planned_matmul_wants_grad).
+inline bool planned_matmul_has_tangent(const at::Tensor& t) {
+  return t.unsafeGetTensorImpl()->autograd_meta() != nullptr &&
+         t._fw_grad(/*level=*/0).defined();
+}
+
+// The STensor `x`'s metadata requires_grad: 1 or 0, or -1 when it cannot be read.
+inline int planned_matmul_stensor_requires_grad(const PlannedMatmul& s, PyObject* x) {
+  PyObject* metadata = PyObject_GetAttr(x, s.metadata_attr);
+  if (metadata == nullptr) {
+    PyErr_Clear();
+    return -1;
+  }
+  PyObject* flag = PyObject_GetAttr(metadata, s.requires_grad_attr);
+  Py_DECREF(metadata);
+  if (flag == nullptr) {
+    PyErr_Clear();
+    return -1;
+  }
+  const int requires_grad = flag == Py_True ? 1 : (flag == Py_False ? 0 : -1);
+  Py_DECREF(flag);
+  return requires_grad;
+}
+
+// The blocked STensor `x`'s product with the strided `d` (op @ d, or d @ op when dense_left), which
+// autograd must record, made and recorded here (see above): the result as a new reference, or
+// nullptr with no error set when the Python function is to make it.
+inline PyObject* planned_matmul_blocked_grad(const PlannedMatmul& s, PyObject* x,
+                                             BlockedOperand& op, PyObject* d, bool dense_left) {
+  if (s.blocked_mm_backward == nullptr || s.autograd_values_attr == nullptr ||
+      op.reading == nullptr)
+    return nullptr;
+  const at::Tensor& dense = THPVariable_Unpack(d);
+  if (!dense.is_contiguous() || dense.is_neg() || dense.is_conj() ||
+      planned_matmul_has_tangent(dense) || at::functorch::functorchTLSAccessor())
+    return nullptr;
+  // Held before any Python runs below (attribute reads), which could otherwise drop the
+  // storage's reading, and with it the kept order the product reads, while they are borrowed.
+  auto operand = c10::make_intrusive<BlockedGradOperand>(x, op.reading);
+  // autograd._differentiable: the values autograd tracks when the STensor requires grad (and
+  // has them), else the storage's.
+  const int requires_grad = planned_matmul_stensor_requires_grad(s, x);
+  if (requires_grad < 0) return nullptr;
+  at::Tensor values = op.values;
+  if (requires_grad == 1) {
+    PyObject* dict = PyObject_GenericGetDict(x, nullptr);
+    if (dict == nullptr) {
+      PyErr_Clear();
+      return nullptr;
+    }
+    PyObject* tracked = PyDict_GetItemWithError(dict, s.autograd_values_attr);  // borrowed
+    Py_DECREF(dict);  // x holds it, and the tensor below is held by `values`
+    if (tracked == nullptr && PyErr_Occurred()) {
+      PyErr_Clear();
+      return nullptr;
+    }
+    if (tracked != nullptr) {
+      if (!THPVariable_Check(tracked)) return nullptr;
+      values = THPVariable_Unpack(tracked);
+      // The kernel reads the storage's values; the Python Functions read these. The same memory
+      // in the same layout, as autograd._Operand._owns holds, or the Python function computes.
+      if (values.data_ptr() != op.values.data_ptr() || values.sizes() != op.values.sizes() ||
+          values.strides() != op.values.strides() ||
+          values.scalar_type() != op.values.scalar_type())
+        return nullptr;
+    }
+  }
+  if (planned_matmul_has_tangent(values)) return nullptr;
+  // The Python Functions' dense input and its layout flag (autograd._transposed_layout): for
+  // x @ A, b = x^T, the transpose of a contiguous matrix unless x has one row or column.
+  const int64_t kind = !dense_left ? kBlockedAB : (dense.dim() == 1 ? kBlockedVA : kBlockedXA);
+  at::Tensor b = kind == kBlockedXA ? dense.t() : dense;
+  const bool b_transposed = kind == kBlockedXA && !b.is_contiguous();
+  at::Tensor out;
+  {
+    at::AutoGradMode no_grad(false);  // recorded below, once
+    // block_product: the function each Python Function's forward calls.
+    out = planned_matmul_blocked_product(s, op, dense, dense_left, "block_product");
+  }
+  if (!out.defined()) return nullptr;
+  ++s.blocked_grad_served;
+  return THPVariable_Wrap(BlockedMatmulGrad::apply(
+      values, b,
+      BlockedGradProduct{std::move(out), std::move(operand), op.compressed, op.indices,
+                         op.values.numel() / (op.br * op.bc), op.br, op.bc, op.column_inner,
+                         op.rows, op.cols, op.by_columns},
+      kind, b_transposed));
+}
+
+// A @ b for a blocked STensor or torch BSR or BSC tensor `a` and a strided `b`; b_grad is
+// planned_matmul_wants_grad of b. nullptr with no error set for a call this does not make.
+inline PyObject* planned_matmul_blocked_left(const PlannedMatmul& s, PyObject* a, PyObject* b,
+                                             bool b_grad) {
+  if (s.blocked_product == nullptr) return nullptr;
+  BlockedOperand op;
+  if (reinterpret_cast<PyObject*>(Py_TYPE(a)) == s.stensor_type) {
+    if (!planned_matmul_blocked_stensor(s, a, op)) return nullptr;
+    if (!planned_matmul_blocked_dense(s, b, op)) return nullptr;
+    if (b_grad || planned_matmul_stensor_wants_grad(s, a))
+      return planned_matmul_blocked_grad(s, a, op, b, /*dense_left=*/false);
+  } else {
+    if (b_grad || !planned_matmul_blocked_torch(s, a, op)) return nullptr;
+    if (!planned_matmul_blocked_dense(s, b, op)) return nullptr;
+    if (planned_matmul_wants_grad(THPVariable_Unpack(a))) return nullptr;
+  }
+  return planned_matmul_blocked(s, op, b, /*dense_left=*/false);
+}
+
+// x @ B for a strided `x` and a blocked STensor or torch BSR or BSC tensor `b`. nullptr with no
+// error set for a call this does not make.
+inline PyObject* planned_matmul_blocked_right(const PlannedMatmul& s, PyObject* x, PyObject* b) {
+  if (s.blocked_product == nullptr) return nullptr;
+  BlockedOperand op;
+  if (reinterpret_cast<PyObject*>(Py_TYPE(b)) == s.stensor_type) {
+    if (!planned_matmul_blocked_stensor(s, b, op)) return nullptr;
+  } else if (!planned_matmul_blocked_torch(s, b, op)) {
+    return nullptr;
+  }
+  if (!planned_matmul_blocked_dense(s, x, op)) return nullptr;
+  const bool x_grad = planned_matmul_wants_grad(THPVariable_Unpack(x));
+  if (reinterpret_cast<PyObject*>(Py_TYPE(b)) == s.stensor_type) {
+    if (x_grad || planned_matmul_stensor_wants_grad(s, b))
+      return planned_matmul_blocked_grad(s, b, op, x, /*dense_left=*/true);
+  } else if (x_grad || planned_matmul_wants_grad(THPVariable_Unpack(b))) {
+    return nullptr;
+  }
+  return planned_matmul_blocked(s, op, x, /*dense_left=*/true);
+}
+
 inline PyObject* planned_matmul_call(PyObject* /*module*/, PyObject* const* args,
                                      Py_ssize_t nargsf, PyObject* kwnames) {
   HANDLE_TH_ERRORS
@@ -1179,10 +1794,13 @@ inline PyObject* planned_matmul_call(PyObject* /*module*/, PyObject* const* args
     // `import scorch as torch`, a Parameter weight's included -- go to the Python function
     // without asking it of either.
     if (reinterpret_cast<PyObject*>(Py_TYPE(args[0])) == s.stensor_type) {
-      if (!planned_matmul_wants_grad(THPVariable_Unpack(args[1]))) {
+      const bool b_grad = planned_matmul_wants_grad(THPVariable_Unpack(args[1]));
+      if (!b_grad) {
         PyObject* served = planned_matmul_try(s, args[0], args[1]);
         if (served != nullptr || PyErr_Occurred()) return served;
       }
+      PyObject* served = planned_matmul_blocked_left(s, args[0], args[1], b_grad);
+      if (served != nullptr || PyErr_Occurred()) return served;
     } else if (planned_matmul_torch_csr(s, args[0])) {
       const bool b_grad = planned_matmul_wants_grad(THPVariable_Unpack(args[1]));
       const bool a_grad = planned_matmul_wants_grad(THPVariable_Unpack(args[0]));
@@ -1206,7 +1824,28 @@ inline PyObject* planned_matmul_call(PyObject* /*module*/, PyObject* const* args
                         planned_matmul_wants_grad(THPVariable_Unpack(args[0]));
       PyObject* served = planned_matmul_torch_right(s, args[0], args[1], grad);
       if (served != nullptr || PyErr_Occurred()) return served;
+    } else if (s.blocked_product != nullptr &&
+               reinterpret_cast<PyObject*>(Py_TYPE(args[0])) == s.tensor_type) {
+      // Two torch tensors, one of them BSR or BSC (the other's layout is checked inside).
+      const c10::Layout a_layout = THPVariable_Unpack(args[0]).layout();
+      const c10::Layout b_layout = THPVariable_Unpack(args[1]).layout();
+      PyObject* served = nullptr;
+      if (a_layout == c10::kSparseBsr || a_layout == c10::kSparseBsc)
+        served = planned_matmul_blocked_left(
+            s, args[0], args[1], planned_matmul_wants_grad(THPVariable_Unpack(args[1])));
+      else if (b_layout == c10::kSparseBsr || b_layout == c10::kSparseBsc)
+        served = planned_matmul_blocked_right(s, args[0], args[1]);
+      if (served != nullptr || PyErr_Occurred()) return served;
     }
+  } else if (PyVectorcall_NARGS(nargsf) == 2 && kwnames == nullptr &&
+             s.blocked_product != nullptr &&
+             reinterpret_cast<PyObject*>(Py_TYPE(args[1])) == s.stensor_type &&
+             reinterpret_cast<PyObject*>(Py_TYPE(args[0])) == s.tensor_type &&
+             PyList_CheckExact(s.enabled) && PyList_GET_SIZE(s.enabled) >= 1 &&
+             PyList_GET_ITEM(s.enabled, 0) == Py_True && !planned_matmul_schedule_forced(s)) {
+    // x @ A for a strided x and a blocked STensor A.
+    PyObject* served = planned_matmul_blocked_right(s, args[0], args[1]);
+    if (served != nullptr || PyErr_Occurred()) return served;
   }
   return PyObject_Vectorcall(s.ordinary, args, nargsf, kwnames);
   END_HANDLE_TH_ERRORS
@@ -1269,6 +1908,34 @@ inline py::object install_planned_matmul(py::object ordinary, py::object stensor
   Py_DECREF(name);
   if (fn == nullptr) throw py::error_already_set();
   return py::reinterpret_steal<py::object>(fn);
+}
+
+// Lets the C entry point make blocked operands' products (planned_matmul_blocked) by
+// scorch_blocked's function in `products` (a blocked_abi.h capsule), reading STensors from the
+// storage attribute `kept_attr` (blocked._KERNEL_ARRAYS) and torch tensors' block-row orders from
+// their structures' key `torch_orders_attr` (blocked.TORCH_BLOCK_ORDERS).
+inline void set_planned_matmul_blocked(py::object products, const std::string& kept_attr,
+                                       const std::string& torch_orders_attr) {
+  auto* table = static_cast<const scorch_blocked_abi::BlockedProducts*>(
+      PyCapsule_GetPointer(products.ptr(), scorch_blocked_abi::kCapsuleName));
+  if (table == nullptr) throw py::error_already_set();
+  if (table->version != scorch_blocked_abi::kVersion || table->product == nullptr)
+    throw py::value_error("scorch_blocked's products are not the version scorch_ops was built for");
+  PlannedMatmul& s = planned_matmul_state();
+  Py_XSETREF(s.blocked_kept_attr, PyUnicode_InternFromString(kept_attr.c_str()));
+  Py_XSETREF(s.block_orders_attr, PyUnicode_InternFromString(torch_orders_attr.c_str()));
+  if (s.layout_attr == nullptr) s.layout_attr = PyUnicode_InternFromString("_layout");
+  if (s.mode_indices_attr == nullptr)
+    s.mode_indices_attr = PyUnicode_InternFromString("_mode_indices");
+  if (s.blocked_kept_attr == nullptr || s.block_orders_attr == nullptr ||
+      s.layout_attr == nullptr ||
+      s.mode_indices_attr == nullptr || s.storage_attr == nullptr || s.value_attr == nullptr)
+    throw py::error_already_set();
+  s.blocked_product = table->product;
+  s.blocked_sddmm = table->sddmm;
+  s.blocked_value_map = table->value_map;
+  s.blocked_combine = table->combine;
+  s.blocked_sample = table->sample;
 }
 
 // Lets the C entry point make a torch CSR operand's unplanned product itself (see

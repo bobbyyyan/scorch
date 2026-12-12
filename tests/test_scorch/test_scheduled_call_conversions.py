@@ -99,7 +99,7 @@ def test_a_scheduled_einsum_matches_the_unscheduled_one(spec, operand_fmt, resul
     for result in (unscheduled, scheduled):
         assert str(result.format) == ",".join(result_fmt)
         torch.testing.assert_close(
-            result.to_torch(in_place=False).to(torch.float64),
+            result.to_torch(layout=torch.strided).to(torch.float64),
             expected,
             atol=ATOL,
             rtol=RTOL,

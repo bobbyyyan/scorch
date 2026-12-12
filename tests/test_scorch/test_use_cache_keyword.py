@@ -41,8 +41,8 @@ def _sddmm_operands():
 
 
 def _sddmm_reference(sampled, left, right):
-    mask = sampled.to_torch(in_place=False).to_dense()
-    return mask * (left.to_torch(in_place=False) @ right.to_torch(in_place=False).T)
+    mask = sampled.to_torch(layout=torch.strided).to_dense()
+    return mask * (left.to_torch(layout=torch.strided) @ right.to_torch(layout=torch.strided).T)
 
 
 @pytest.fixture
@@ -64,7 +64,7 @@ def test_einsum_use_cache_false_skips_the_prebuilt_sddmm(monkeypatch, prebuilt_s
     sampled, left, right = _sddmm_operands()
     result = scorch.einsum("ij,ik,jk->ij", sampled, left, right, use_cache=False)
     torch.testing.assert_close(
-        result.to_torch(in_place=False).to_dense(),
+        result.to_torch(layout=torch.strided).to_dense(),
         _sddmm_reference(sampled, left, right),
         atol=1e-3,
         rtol=1e-3,
@@ -87,7 +87,7 @@ def test_einsum_use_cache_true_takes_the_prebuilt_sddmm(
     result = scorch.einsum("ij,ik,jk->ij", sampled, left, right, **keywords)
     assert calls == [1]
     torch.testing.assert_close(
-        result.to_torch(in_place=False).to_dense(),
+        result.to_torch(layout=torch.strided).to_dense(),
         _sddmm_reference(sampled, left, right),
         atol=1e-3,
         rtol=1e-3,
@@ -104,7 +104,7 @@ def test_matmul_use_cache_false_skips_the_prebuilt_kernels(monkeypatch):
     b = _masked((20, 6), 1.0, 22)
     result = scorch.matmul(a, b, use_cache=False)
     if isinstance(result, STensor):
-        result = result.to_torch(in_place=False)
+        result = result.to_torch(layout=torch.strided)
     torch.testing.assert_close(result, dense @ b, atol=1e-3, rtol=1e-3)
     # The same call without the keyword reaches the prebuilt kernels, so the call
     # above skipped a route that exists for these operands.
@@ -122,5 +122,5 @@ def test_spmv_has_no_prebuilt_kernel_to_skip(monkeypatch, use_cache):
     x = STensor.from_torch(vector, "x")
     result = ops.spmv(a, x, use_cache=use_cache)
     torch.testing.assert_close(
-        result.to_torch(in_place=False), dense @ vector, atol=1e-3, rtol=1e-3
+        result.to_torch(layout=torch.strided), dense @ vector, atol=1e-3, rtol=1e-3
     )

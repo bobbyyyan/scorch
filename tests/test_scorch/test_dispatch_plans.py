@@ -62,7 +62,7 @@ def matmul_without_plans(a, b):
 
 
 def as_tensor(result):
-    return result if isinstance(result, torch.Tensor) else result.to_torch(False)
+    return result if isinstance(result, torch.Tensor) else result.to_torch(layout=torch.strided)
 
 
 @pytest.fixture(autouse=True)

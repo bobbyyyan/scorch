@@ -125,7 +125,7 @@ def test_dense_stensor_operands_are_computed_by_torch(no_build: None) -> None:
     got = scorch.einsum("ij,jk->ik", STensor.from_torch(a), STensor.from_torch(b))
     assert type(got) is STensor and got.format.is_dense()
     assert tuple(got.mode_order) == (0, 1)
-    assert torch.equal(got.to_torch(), torch.einsum("ij,jk->ik", a, b))
+    assert torch.equal(got.to_torch(layout=torch.strided), torch.einsum("ij,jk->ik", a, b))
 
 
 def test_parameter_operand_keeps_autograd(no_build: None) -> None:
@@ -147,7 +147,7 @@ def test_dense_format_returns_a_dense_stensor(no_build: None) -> None:
     with scorch.timing() as times:
         got = scorch.einsum("ij,jk->ik", a, b, format="dd")
     assert type(got) is STensor and got.format.is_dense()
-    assert torch.equal(got.to_torch(), torch.einsum("ij,jk->ik", a, b))
+    assert torch.equal(got.to_torch(layout=torch.strided), torch.einsum("ij,jk->ik", a, b))
     assert [(r.kind, r.name) for r in times.records] == [("torch", "torch.einsum")]
 
 
@@ -170,7 +170,7 @@ def test_a_dense_stensor_result_shares_torchs_memory(
     assert type(got) is STensor and tuple(got.mode_order) == tuple(by_stride)
     assert got.values.numel() == want.numel()
     assert torch.equal(got.values, want.permute(*by_stride).reshape(-1))
-    assert torch.equal(got.to_torch(), want)
+    assert torch.equal(got.to_torch(layout=torch.strided), want)
 
 
 def test_a_dense_stensor_result_keeps_autograd(no_build: None) -> None:
@@ -182,7 +182,7 @@ def test_a_dense_stensor_result_keeps_autograd(no_build: None) -> None:
     got = scorch.einsum("ij,jk->ik", a, weight, format="dd")
     want = torch.einsum("ij,jk->ik", a, reference)
     assert type(got) is STensor
-    dense = got.to_torch()
+    dense = got.to_torch(layout=torch.strided)
     assert dense.requires_grad
     upstream = torch.rand(want.shape, generator=torch.Generator().manual_seed(3))
     (dense * upstream.double()).sum().backward()
@@ -233,7 +233,7 @@ def test_sparse_result_is_the_compiler_entrys_result(
     assert got.format.get_level_types() == parse_format(requested).get_level_types()
     assert tuple(got.mode_order) == (0, 1)
     torch.testing.assert_close(
-        got.to_torch().double(),
+        got.to_torch(layout=torch.strided).double(),
         torch.einsum("ij,jk->ik", a.double(), b.double()),
         rtol=1e-12,
         atol=1e-12,
@@ -268,7 +268,7 @@ def test_a_product_that_cancels_to_exact_zeros(requested: str) -> None:
     for got in runs:
         assert isinstance(got, STensor)
         assert got.format.get_level_types() == parse_format(requested).get_level_types()
-        assert torch.equal(got.to_torch(), want)
+        assert torch.equal(got.to_torch(layout=torch.strided), want)
     assert len({_stored(got) for got in runs}) == 1
 
 
@@ -276,7 +276,7 @@ def test_format_and_output_format_together(no_build: None) -> None:
     a, b = _operands()
     want = torch.einsum("ij,jk->ik", a, b)
     got = scorch.einsum("ij,jk->ik", a, b, format="dd", output_format=["d", "d"])
-    assert type(got) is STensor and torch.equal(got.to_torch(), want)
+    assert type(got) is STensor and torch.equal(got.to_torch(layout=torch.strided), want)
     with pytest.raises(TypeError) as caught:
         scorch.einsum("ij,jk->ik", a, b, format="dd", output_format="ds")
     assert defect_code(caught.value) == "format_keywords_conflict"
@@ -307,7 +307,7 @@ def test_output_mode_order_returns_that_stensor(requested: Any, no_build: None) 
     got = scorch.einsum("ij,jk->ik", a, b, output_mode_order=[1, 0], **keywords)
     assert isinstance(got, STensor) and tuple(got.mode_order) == (1, 0)
     assert got.format.is_dense() and got.values.numel() == 15
-    assert torch.equal(got.to_torch(), torch.einsum("ij,jk->ik", a, b))
+    assert torch.equal(got.to_torch(layout=torch.strided), torch.einsum("ij,jk->ik", a, b))
 
 
 @pytest.mark.parametrize(
@@ -389,7 +389,7 @@ def test_schedule_request_keeps_the_compiler_path(
                 got = scorch.einsum("ij,jk->ik", a, b, **keywords)
     assert isinstance(got, STensor)
     torch.testing.assert_close(
-        got.to_torch(), torch.einsum("ij,jk->ik", a, b), rtol=1e-12, atol=1e-12
+        got.to_torch(layout=torch.strided), torch.einsum("ij,jk->ik", a, b), rtol=1e-12, atol=1e-12
     )
 
 
@@ -444,7 +444,7 @@ def test_compiler_entry_builds_what_einsum_builds(
         empty_kernel_caches(monkeypatch)
         del builds[:]
         result = entry("ij,ij->ij", sparse, other, format="ds")
-        runs.append((list(builds), set(ops._einsum_dispatch_cache), result.to_torch()))
+        runs.append((list(builds), set(ops._einsum_dispatch_cache), result.to_torch(layout=torch.strided)))
     (first_builds, first_keys, first), (second_builds, second_keys, second) = runs
     assert first_builds and first_builds == second_builds
     assert first_keys and first_keys == second_keys
@@ -456,7 +456,7 @@ def test_compiler_entry_compiles_an_all_dense_program(compiler_only: None) -> No
     got = ops._einsum_via_compiler("ij,jk->ik", a, b, format="dd")
     assert isinstance(got, STensor)
     torch.testing.assert_close(
-        got.to_torch(), torch.einsum("ij,jk->ik", a, b), rtol=1e-12, atol=1e-12
+        got.to_torch(layout=torch.strided), torch.einsum("ij,jk->ik", a, b), rtol=1e-12, atol=1e-12
     )
 
 

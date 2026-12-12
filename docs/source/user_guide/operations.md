@@ -160,7 +160,7 @@ assert torch.allclose(Y, A_dense @ x, atol=1e-3, rtol=1e-3)
 
 B = scorch.from_torch(A_dense, "B").to_sparse("ds")
 C = scorch.matmul(A, B)                                # STensor, format d,s
-assert torch.allclose(C.to_torch(), A_dense @ A_dense, atol=1e-3, rtol=1e-3)
+assert torch.allclose(C.to_torch().to_dense(), A_dense @ A_dense, atol=1e-3, rtol=1e-3)
 ```
 
 :::{note}
@@ -178,8 +178,8 @@ scorch.einsum(expression, *tensors, compile_only=False, **kwargs) -> STensor
 ```
 
 When an operand is sparse, `einsum` compiles a kernel for the expression and the
-operands' formats and returns an {class}`~scorch.STensor`; for a dense result format,
-call `.to_torch()` on it. When every operand is dense and the call names no sparse
+operands' formats and returns an {class}`~scorch.STensor`; `.to_torch()` returns it as
+a `torch.Tensor` in the format's layout, dense for a dense result format. When every operand is dense and the call names no sparse
 `format` and no `schedule`, `einsum` calls `torch.einsum`; without keyword
 arguments this route accepts every argument form `torch.einsum` accepts. It returns a
 `torch.Tensor` when every operand is a `torch.Tensor` and the call names no `format`
@@ -214,7 +214,8 @@ Keyword arguments
 A = scorch.from_torch((torch.rand(64, 32) < .2).float(), "A").to_sparse("ds")
 B = torch.rand(32, 48)
 C = scorch.einsum("ik,kj->ij", A, B)                  # STensor, format d,d
-assert torch.allclose(C.to_torch(), A.to_torch() @ B, atol=1e-3, rtol=1e-3)
+ref = A.to_torch(layout=torch.strided) @ B
+assert torch.allclose(C.to_torch(), ref, atol=1e-3, rtol=1e-3)
 ```
 
 These expressions were run with a CSR first operand:
@@ -246,7 +247,7 @@ A = scorch.from_torch((torch.rand(128, 128) < .1).float(), "A").to_sparse("ds")
 x = torch.rand(128)
 
 y = scorch.matmul(A, x)                                # dense vector [128]
-assert torch.allclose(y, A.to_torch() @ x, atol=1e-3, rtol=1e-3)
+assert torch.allclose(y, A.to_torch(layout=torch.strided) @ x, atol=1e-3, rtol=1e-3)
 ```
 
 :::{note}
@@ -305,7 +306,7 @@ B = torch.rand(2, 4)                                   # [r, N]
 
 out = scorch.einsum("ij,ik,kj->ij", S, A, B)           # STensor, format o,o
 ref = torch.mul(S, torch.matmul(A, B)).to_dense()
-assert torch.allclose(out.to_torch(), ref, atol=1e-3, rtol=1e-3)
+assert torch.allclose(out.to_torch().to_dense(), ref, atol=1e-3, rtol=1e-3)
 ```
 
 `S`'s values multiply in, so a mask of ones samples the product and other values
@@ -317,8 +318,8 @@ A = torch.rand(50, 16)
 B = torch.rand(50, 16)
 
 Sd  = scorch.einsum("ij,ik,jk->ij", S, A, B)           # hand-written SDDMM kernel
-ref = S.to_torch(in_place=False) * (A @ B.T)
-assert torch.allclose(Sd.to_torch(), ref, atol=1e-3, rtol=1e-3)
+ref = S.to_torch(layout=torch.strided) * (A @ B.T)
+assert torch.allclose(Sd.to_torch(layout=torch.strided), ref, atol=1e-3, rtol=1e-3)
 ```
 
 ## SpGEMM: sparse matrix × sparse matrix
@@ -339,7 +340,7 @@ A_T = A.transpose(0, 1)
 
 C = scorch.matmul(A, A_T)                              # STensor, format d,s
 ref = A.to_dense() @ A_T.to_dense()
-assert torch.allclose(C.to_torch(), ref, atol=1e-3, rtol=1e-3)
+assert torch.allclose(C.to_torch().to_dense(), ref, atol=1e-3, rtol=1e-3)
 
 C_t = scorch.matmul(A.to_sparse_csr(), A_T.to_sparse_csr())   # torch sparse CSR tensor
 assert torch.allclose(C_t.to_dense(), ref, atol=1e-3, rtol=1e-3)

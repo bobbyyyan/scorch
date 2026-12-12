@@ -105,7 +105,7 @@ def _check(tensor):
 def _dense_of(result):
     if type(result) is STensor:
         _check(result)
-        return result.to_torch(in_place=False)
+        return result.to_torch(layout=torch.strided)
     return result
 
 
@@ -437,7 +437,7 @@ def test_einsum_refuses_a_backward_after_its_index_arrays_were_written():
     out = scorch.einsum("ij,jk->ik", a, b, format="ds")
     a._native_mode_indices()[1][1].add_(0)  # moves the version counter, not the values
     with pytest.raises(ScorchError) as raised:
-        out.to_torch(in_place=False).sum().backward()
+        out.to_torch(layout=torch.strided).sum().backward()
     assert raised.value.code == "stensor_structure_written_before_backward"
 
 
@@ -847,7 +847,7 @@ WRITE_CASES = {
 def _output_of(result):
     """What the Function returned, and the dense result it makes, read after a write."""
     if type(result) is STensor:
-        return result.values, lambda: result.to_torch(in_place=False)
+        return result.values, lambda: result.to_torch(layout=torch.strided)
     return result, lambda: result
 
 
@@ -1024,7 +1024,7 @@ def test_hand_written_training_loop_matches_dense_torch():
         reference.grad = None
         _check(a)
         assert a.is_leaf
-        _close(a.to_torch(in_place=False).detach(), reference.detach() * mask)
+        _close(a.to_torch(layout=torch.strided).detach(), reference.detach() * mask)
 
 
 # -- attributes and setters ---------------------------------------------------------
@@ -1153,7 +1153,7 @@ def _transposed_step(w, g):
     ``sum(g * value**2)``, which depends on the values, so a stale copy or an old graph
     shows in both."""
     w.grad = None
-    value = scorch.from_torch(w.t()).to_torch()
+    value = scorch.from_torch(w.t()).to_torch(layout=torch.strided)
     (g * value**2).sum().backward()
     return value.detach().clone(), w.grad.clone()
 
@@ -1231,12 +1231,12 @@ def test_from_torch_of_a_leaf_differentiates_on_every_values_path(
     (contiguous), a copy the operand-copy memo remembers (transposed), a resolved copy
     (a neg view).  Each stores detached values; the history is attached afterwards by
     _dense_from_torch's link_dense_copy, from the caller's tensor.  Through
-    ``from_torch(...).to_torch()`` the value and the gradient are torch's, bit for bit.
+    ``from_torch(...).to_torch(layout=torch.strided)`` the value and the gradient are torch's, bit for bit.
     """
     _operand_copy_memo(monkeypatch, True)
     w = torch.rand(6, 5, generator=torch.Generator().manual_seed(85), dtype=dtype)
     w.requires_grad_()
-    value = scorch.from_torch(view(w)).to_torch()
+    value = scorch.from_torch(view(w)).to_torch(layout=torch.strided)
     g = torch.rand(
         value.shape, generator=torch.Generator().manual_seed(86), dtype=dtype
     )
@@ -1300,5 +1300,5 @@ def test_loopir_execution_on_tracked_operands_hands_native_code_their_storage():
         result, _ = execute_cin_via_loopir(cin, shape, a, operand)
         assert not result.requires_grad
         expected = (_logical(template, v) @ dense).detach()
-        _close(result.to_torch(in_place=False), expected)
+        _close(result.to_torch(layout=torch.strided), expected)
     _check(a)

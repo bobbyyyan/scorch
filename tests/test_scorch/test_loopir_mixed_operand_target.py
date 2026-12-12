@@ -281,7 +281,7 @@ def executed_dense(cin, result_shape, stensors, regblock_enabled):
         compile_options=auto_options(regblock_enabled, jit=True),
     )
     result = out[0] if isinstance(out, tuple) else out
-    dense = result.to_torch() if isinstance(result, STensor) else result
+    dense = result.to_torch(layout=torch.strided) if isinstance(result, STensor) else result
     return torch.as_tensor(dense).reshape(result_shape)
 
 

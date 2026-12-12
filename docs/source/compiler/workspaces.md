@@ -113,7 +113,7 @@ B = scorch.from_torch(B_dense, "B").to_sparse("ds")    # CSR
 
 C = scorch.matmul(A, B, format="ds", use_cache=False)   # generated kernel
 print(C.format)                                         # d,s
-assert torch.allclose(C.to_torch(), A_dense @ B_dense, atol=1e-3, rtol=1e-3)
+assert torch.allclose(C.to_torch().to_dense(), A_dense @ B_dense, atol=1e-3, rtol=1e-3)
 ```
 
 `use_cache=False` skips the hand-written CSR × CSR kernel. The scheduler gives this

@@ -433,7 +433,7 @@ def test_change_mode_order_is_bounded_by_the_sources_stored_entries(
     moved = small.copy()
     moved.change_mode_order([1, 0])
     # to_torch densifies its receiver in place, so each side converts a copy.
-    assert torch.equal(moved.copy().to_torch(), small.copy().to_torch())
+    assert torch.equal(moved.copy().to_torch(layout=torch.strided), small.copy().to_torch(layout=torch.strided))
     monkeypatch.setattr(
         stensor,
         "_generated_kernel",

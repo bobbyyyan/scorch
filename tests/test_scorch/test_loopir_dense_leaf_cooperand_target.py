@@ -295,7 +295,7 @@ def test_compiled_execution_matches_the_dense_reference(
     )
     validated_storage_pieces(result, result_fmt, shape)
     assert torch.allclose(
-        result.to_torch(), reference(denses, "mul"), atol=1e-6, rtol=1e-6
+        result.to_torch(layout=torch.strided), reference(denses, "mul"), atol=1e-6, rtol=1e-6
     )
 
 
@@ -310,7 +310,7 @@ def test_float64_execution_matches_the_dense_reference(name, result_fmt, operand
     result = executed(result_fmt, operand_fmts, "mul", torch.float64, stensors, False)
     validated_storage_pieces(result, result_fmt, shape)
     assert torch.allclose(
-        result.to_torch(), reference(denses, "mul"), atol=1e-12, rtol=1e-12
+        result.to_torch(layout=torch.strided), reference(denses, "mul"), atol=1e-12, rtol=1e-12
     )
 
 
@@ -424,7 +424,7 @@ def test_stored_explicit_zero_is_observed_and_retained(
         is not None
     )
     assert torch.allclose(
-        result.to_torch(), reference(denses, "mul"), atol=1e-6, rtol=1e-6
+        result.to_torch(layout=torch.strided), reference(denses, "mul"), atol=1e-6, rtol=1e-6
     )
 
 
@@ -680,7 +680,7 @@ def test_permuted_all_dense_cooperand_executes_and_matches_oracle(
         *(dense_indices.index(index) for index in result_indices)
     )
     validated_storage_pieces(result, result_fmt, result_shape)
-    assert torch.equal(result.to_torch(), expected), name
+    assert torch.equal(result.to_torch(layout=torch.strided), expected), name
 
     kernel = compile_cin_via_loopir(
         cin,

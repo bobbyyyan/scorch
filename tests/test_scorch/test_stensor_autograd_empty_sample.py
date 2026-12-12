@@ -144,7 +144,7 @@ def _logical(template, values):
 
 
 def _dense_of(result):
-    return result.to_torch(in_place=False) if type(result) is STensor else result
+    return result.to_torch(layout=torch.strided) if type(result) is STensor else result
 
 
 def _result_format(program, fmt, order):

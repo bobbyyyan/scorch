@@ -138,7 +138,7 @@ def test_float64_matrix_vector_product_accumulates_in_float64(monkeypatch, fmt):
     result = scorch.matmul(_stored(matrix, fmt, "A"), vector)
 
     assert reached_generic_route, "the call resolved to a prebuilt kernel"
-    result = result.to_torch() if isinstance(result, STensor) else result
+    result = result.to_torch(layout=torch.strided) if isinstance(result, STensor) else result
     assert result.dtype is torch.float64
     torch.testing.assert_close(result, matrix @ vector, rtol=1e-12, atol=0.0)
     assert workspaces == [torch.float64]
