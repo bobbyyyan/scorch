@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import functools
 import math
+from types import ModuleType
 from typing import (
     Any,
     Callable,
@@ -29,6 +30,7 @@ from typing import (
     cast,
 )
 
+import scorch_ops as _scorch_ops_import  # type: ignore[import-not-found,import-untyped]
 import torch
 from torch.utils.weak import WeakIdKeyDictionary
 
@@ -574,6 +576,10 @@ def to_torch_block(
 # The value dtypes scorch_blocked's kernels compute in.
 KERNEL_DTYPES = (torch.float32, torch.float64)
 
+# The compiled scorch_ops. A type checker sees only the Python file that loads it
+# (src/scorch_ops.py), so it is typed as a module, whose attributes read as Any.
+_scorch_ops: ModuleType = _scorch_ops_import
+
 # The scorch_blocked module and scorch_ops's thread_ceiling, once a kernel has loaded
 # them.
 _module: Optional[Any] = None
@@ -586,7 +592,7 @@ def _kernels() -> Tuple[Any, Callable[[], int]]:
         from . import _native
 
         module = _native.load_blocked()
-        scorch_ops = _native.load()
+        scorch_ops = _scorch_ops
         # scorch.matmul's C entry point (planned_matmul.h) makes the products this module
         # makes for blocked operands, by this module's own function, from what
         # kernel_arrays keeps on a storage. A module loaded from SCORCH_BLOCKED_LIBRARY
@@ -778,9 +784,7 @@ def kernel_order(
                 kept[0] = found[1]
             return cast(Tuple[torch.Tensor, ...], found[1])
     elif not owner.is_inference():
-        from . import _native
-
-        state = _native.load().torch_structure_state(owner, True)
+        state = _scorch_ops.torch_structure_state(owner, True)
         orders = None if state is None else state.get(TORCH_BLOCK_ORDERS)
         if orders is not None:
             known = orders.get(other_blocks)
