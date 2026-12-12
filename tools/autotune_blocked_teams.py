@@ -23,6 +23,10 @@ is the median, over passes in random order, of the mean time of its calls in a p
 a median, so a team that sometimes waits on a preempted thread pays for it. Teams go up to
 Scorch's thread ceiling (``--max-team`` to stop lower).
 
+Apple arm64 hosts ship no table and keep the thread rule: on an Apple M5, tables this tool fitted
+lost to the rule in the operators' A/B, because a team of 4 to 6 threads ran far faster in its
+long-running measuring process than in a process that had just started (scorch_policy.h).
+
 Advisory by default: it prints the fitted tables and how the shipped tables compare. With
 ``--adopt`` it writes the fitted tables to ``src/scorch/csrc/scorch_policy_tuned.h``
 (gitignored), keeping any other definitions there; the next ``import scorch`` compiles them in.
@@ -123,7 +127,8 @@ def regret(cells, table):
 
 def shipped_tables(text=None, apple_arm64=None):
     """The default tables written in scorch_policy.h for this host's branch (Apple arm64 or
-    the other), as {op: [teams]}."""
+    the other), as {op: [teams]}; None where the branch ships no table and the kernels keep
+    the thread rule (SCORCH_BLOCKED_TEAMS_BY_RULE)."""
     text = POLICY_H.read_text() if text is None else text
     if apple_arm64 is None:
         apple_arm64 = sys.platform == "darwin" and platform.machine() == "arm64"
@@ -132,6 +137,8 @@ def shipped_tables(text=None, apple_arm64=None):
     block = text[start:end]
     apple, other = block.split("#else", 1)
     branch = apple if apple_arm64 else other
+    if "SCORCH_BLOCKED_TEAMS_BY_RULE" in branch:
+        return None
     tables = {}
     for op in OPS:
         m = re.search(r"#\s*define " + MACRO[op] + r" ([0-9, ]+)", branch)
@@ -323,12 +330,15 @@ def report(measured, shipped):
         ]
         fitted[op] = fit_table(cells, sizes)
         f_gm, f_bad, f_worst = regret(cells, fitted[op])
-        s_gm, s_bad, s_worst = regret(cells, shipped[op])
-        print(
+        line = (
             f"  {op:8s} fitted: {f_gm:.3f} of the best team's time (geometric mean), "
             f"{f_bad} of {len(cells)} cells above 1.10, worst {f_worst:.2f}; shipped: "
-            f"{s_gm:.3f}, {s_bad} above 1.10, worst {s_worst:.2f}"
         )
+        if shipped is None:
+            print(line + "the thread rule (no table)")
+            continue
+        s_gm, s_bad, s_worst = regret(cells, shipped[op])
+        print(line + f"{s_gm:.3f}, {s_bad} above 1.10, worst {s_worst:.2f}")
     print("fitted tables (entry e: work in [2^(10 + e), 2^(11 + e)) float32 values):")
     for line in header_lines(fitted):
         print("  " + line)

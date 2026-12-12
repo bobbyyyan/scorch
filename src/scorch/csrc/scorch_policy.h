@@ -2156,13 +2156,22 @@ inline int scorch_nthreads(long work, long rows, long grain_default = SCORCH_GRA
 //
 // tools/autotune_blocked_teams.py times every team size on a grid of block matrices on this host
 // and, with --adopt, writes the five tables to scorch_policy_tuned.h. The shipped tables below
-// come from that measurement on an Apple M5 at block time 0 (every Apple arm64 host) and an
-// Intel Core i9-14900K with 32 logical CPUs, 88 grid cells, 3 rounds, 2026-12-10 (every other
-// host). It times a cell by the mean of its calls, so a team that sometimes waits for a
-// preempted thread pays for it: in earlier sweeps on the i9-14900K, teams of all 32 logical
-// CPUs took 4.3 to 4.5 ms instead of 5 to 40 us in a few cells. Its tables still choose 32
-// threads for the largest work: in their A/B (216 operator cells, 6 rounds) no cell was more
-// than 10% slower than with the thread rule they replace.
+// come from that measurement on an Intel Core i9-14900K with 32 logical CPUs, 88 grid cells,
+// 3 rounds, 2026-12-10, and serve every host but Apple arm64. It times a cell by the mean of its
+// calls, so a team that sometimes waits for a preempted thread pays for it: in earlier sweeps on
+// the i9-14900K, teams of all 32 logical CPUs took 4.3 to 4.5 ms instead of 5 to 40 us in a few
+// cells. Its tables still choose 32 threads for the largest work: in their A/B (216 operator
+// cells, 6 rounds) no cell was more than 10% slower than with the thread rule they replace.
+//
+// Apple arm64 hosts ship no table: they keep that thread rule (SCORCH_BLOCKED_TEAMS_BY_RULE),
+// scorch_nthreads with SCORCH_GRAIN_SPMM on the rule's own work and rows, which each kernel
+// passes beside its table work. On an Apple M5 (6 + 12 cores, libomp block time 0) tables fitted
+// by the tool lost to the rule twice (2026-12-12): 20 and 27 cells of 216 and 240 more than 10%
+// slower, up to 2.4 times, all where the tables took 3 to 8 threads and the rule 1 or 2. The
+// tool's measuring process ran for 15 minutes, and there teams of 4 and 6 threads took 0.40 to
+// 0.67 of the time the same calls took in a process 40 seconds old; teams of 1 and 2 took the
+// same time in both. Tables fitted in a long-running process therefore overrate those teams for
+// programs that have just started. A tuned header with tables still replaces the rule.
 #define SCORCH_BLOCKED_TEAM_LOG2_MIN 10
 #define SCORCH_BLOCKED_TEAM_ENTRIES 22
 enum ScorchBlockedOp : int {
@@ -2174,20 +2183,10 @@ enum ScorchBlockedOp : int {
 };
 // shipped blocked team tables (tools/autotune_blocked_teams.py reads this block)
 #if defined(__APPLE__) && defined(__aarch64__)
-#  ifndef SCORCH_BLOCKED_TEAMS_MAP
-#    define SCORCH_BLOCKED_TEAMS_MAP 1, 1, 1, 1, 1, 1, 1, 2, 2, 12, 12, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18
-#  endif
-#  ifndef SCORCH_BLOCKED_TEAMS_SAME
-#    define SCORCH_BLOCKED_TEAMS_SAME 1, 1, 1, 1, 1, 1, 1, 2, 2, 12, 12, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18
-#  endif
-#  ifndef SCORCH_BLOCKED_TEAMS_SUM
-#    define SCORCH_BLOCKED_TEAMS_SUM 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 6, 6, 12, 18, 18, 18, 18, 18, 18, 18, 18, 18
-#  endif
-#  ifndef SCORCH_BLOCKED_TEAMS_PRODUCT
-#    define SCORCH_BLOCKED_TEAMS_PRODUCT 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 4, 4, 6, 6, 18, 18, 18, 18, 18, 18, 18, 18
-#  endif
-#  ifndef SCORCH_BLOCKED_TEAMS_SAMPLE
-#    define SCORCH_BLOCKED_TEAMS_SAMPLE 1, 1, 1, 1, 1, 2, 2, 4, 4, 8, 8, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18, 18
+#  if !defined(SCORCH_BLOCKED_TEAMS_MAP) && !defined(SCORCH_BLOCKED_TEAMS_SAME) && \
+      !defined(SCORCH_BLOCKED_TEAMS_SUM) && !defined(SCORCH_BLOCKED_TEAMS_PRODUCT) && \
+      !defined(SCORCH_BLOCKED_TEAMS_SAMPLE)
+#    define SCORCH_BLOCKED_TEAMS_BY_RULE 1
 #  endif
 #else
 #  ifndef SCORCH_BLOCKED_TEAMS_MAP
@@ -2207,6 +2206,18 @@ enum ScorchBlockedOp : int {
 #  endif
 #endif
 // end of shipped blocked team tables
+#ifdef SCORCH_BLOCKED_TEAMS_BY_RULE
+// The rule reads no table; these only keep the arrays below well formed.
+#  define SCORCH_BLOCKED_TEAMS_MAP 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1
+#  define SCORCH_BLOCKED_TEAMS_SAME SCORCH_BLOCKED_TEAMS_MAP
+#  define SCORCH_BLOCKED_TEAMS_SUM SCORCH_BLOCKED_TEAMS_MAP
+#  define SCORCH_BLOCKED_TEAMS_PRODUCT SCORCH_BLOCKED_TEAMS_MAP
+#  define SCORCH_BLOCKED_TEAMS_SAMPLE SCORCH_BLOCKED_TEAMS_MAP
+#elif !defined(SCORCH_BLOCKED_TEAMS_MAP) || !defined(SCORCH_BLOCKED_TEAMS_SAME) || \
+    !defined(SCORCH_BLOCKED_TEAMS_SUM) || !defined(SCORCH_BLOCKED_TEAMS_PRODUCT) || \
+    !defined(SCORCH_BLOCKED_TEAMS_SAMPLE)
+#  error "a tuned header defines some SCORCH_BLOCKED_TEAMS_* tables: it must define all five"
+#endif
 
 #ifdef SCORCH_TUNE_HOOKS
 // The operation, work and team of this thread's last scorch_blocked_team call, for
@@ -2223,8 +2234,10 @@ inline ScorchBlockedTeamRecord& scorch_blocked_team_record() {
 #endif
 
 // The team for a block-sparse elementwise kernel (see above): op is a ScorchBlockedOp, work its
-// estimate, units the most threads the kernel can give work to.
-inline int scorch_blocked_team(int op, long work, long units) {
+// estimate, units the most threads the kernel can give work to; rule_work and rule_rows are what
+// the thread rule reads (SCORCH_BLOCKED_TEAMS_BY_RULE): the work as scorch_nthreads counts it for
+// this kernel, and the rows it may give one thread each.
+inline int scorch_blocked_team(int op, long work, long units, long rule_work, long rule_rows) {
   static constexpr short kMap[] = {SCORCH_BLOCKED_TEAMS_MAP};
   static constexpr short kSame[] = {SCORCH_BLOCKED_TEAMS_SAME};
   static constexpr short kSum[] = {SCORCH_BLOCKED_TEAMS_SUM};
@@ -2235,6 +2248,13 @@ inline int scorch_blocked_team(int op, long work, long units) {
                     sizeof(kProduct) == sizeof(kMap) && sizeof(kSample) == sizeof(kMap),
                 "each SCORCH_BLOCKED_TEAMS_* table has SCORCH_BLOCKED_TEAM_ENTRIES teams");
   static constexpr const short* kTables[] = {kMap, kSame, kSum, kProduct, kSample};
+#ifdef SCORCH_BLOCKED_TEAMS_BY_RULE
+  (void)kTables;
+  (void)units;
+  long n = scorch_nthreads(rule_work, rule_rows, SCORCH_GRAIN_SPMM, 1, SCORCH_SPMM_ROWS_PER_THREAD);
+#else
+  (void)rule_work;
+  (void)rule_rows;
   int e = 0;
   if (work > 0)
     e = 63 - __builtin_clzll((unsigned long long)work) - SCORCH_BLOCKED_TEAM_LOG2_MIN;
@@ -2243,6 +2263,7 @@ inline int scorch_blocked_team(int op, long work, long units) {
   long n = (op >= SCORCH_BLOCKED_MAP && op <= SCORCH_BLOCKED_SAMPLE) ? kTables[op][e] : 1;
   if (n > units) n = units;
   if (n < 1) n = 1;
+#endif
   const int hw = scorch_thread_ceiling();
   if (n > (long)hw) n = hw;
 #ifdef SCORCH_TUNE_HOOKS

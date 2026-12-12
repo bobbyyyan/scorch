@@ -58,14 +58,17 @@ class TestFit:
 
 
 class TestShippedTables:
-    @pytest.mark.parametrize("apple_arm64", [True, False])
-    def test_each_table_has_every_entry_and_never_decreases(self, apple_arm64):
-        tables = teams.shipped_tables(POLICY_TEXT, apple_arm64=apple_arm64)
+    def test_each_table_has_every_entry_and_never_decreases(self):
+        tables = teams.shipped_tables(POLICY_TEXT, apple_arm64=False)
         assert set(tables) == set(teams.OPS)
         for op, table in tables.items():
             assert len(table) == teams.ENTRIES, op
             assert table[0] >= 1, op
             assert all(a <= b for a, b in zip(table, table[1:])), op
+
+    def test_apple_arm64_keeps_the_thread_rule(self):
+        # No table fitted on an Apple M5 has passed the operators' A/B against the rule.
+        assert teams.shipped_tables(POLICY_TEXT, apple_arm64=True) is None
 
     def test_the_entry_count_and_first_power_match_the_header(self):
         entries = re.search(r"#define SCORCH_BLOCKED_TEAM_ENTRIES (\d+)", POLICY_TEXT)
@@ -82,20 +85,43 @@ def module():
     return module, ceiling_of()
 
 
+def tuned_tables():
+    tuned = REPO_ROOT / "src" / "scorch" / "csrc" / "scorch_policy_tuned.h"
+    return tuned.exists() and "SCORCH_BLOCKED_TEAMS_" in tuned.read_text()
+
+
+def thread_rule(work, rows, ceiling):
+    """scorch_nthreads with SCORCH_GRAIN_SPMM (150,000) and one row per thread."""
+    return max(1, min(rows, work // 150_000, ceiling))
+
+
 class TestKernelTeams:
     def test_reads_this_hosts_table(self, module):
         module, ceiling = module
         apple = sys.platform == "darwin" and platform.machine() == "arm64"
-        tuned = REPO_ROOT / "src" / "scorch" / "csrc" / "scorch_policy_tuned.h"
-        if tuned.exists() and "SCORCH_BLOCKED_TEAMS_" in tuned.read_text():
+        if tuned_tables():
             pytest.skip("this host's tuned header replaces the shipped tables")
         shipped = teams.shipped_tables(POLICY_TEXT, apple_arm64=apple)
+        assert module.teams_by_rule == (shipped is None)
+        if shipped is None:
+            pytest.skip("this host keeps the thread rule (test_keeps_the_thread_rule)")
         for i, op in enumerate(teams.OPS):
             for e in range(teams.ENTRIES):
                 work = 2 ** (teams.LOG2_MIN + e)
                 assert module.team(i, work, 1 << 40, ceiling) == min(
                     shipped[op][e], ceiling
                 )
+
+    def test_keeps_the_thread_rule(self, module):
+        module, ceiling = module
+        if not module.teams_by_rule:
+            pytest.skip("this host reads team tables")
+        for op in range(len(teams.OPS)):
+            for work in (0, 1, 149_999, 150_000, 449_999, 1_000_000, 10**7, 10**9):
+                for rows in (1, 3, 64, 1 << 20):
+                    # the table work and units differ from the rule's: the rule reads its own
+                    got = module.team(op, 7 * work + 1, 1, ceiling, work, rows)
+                    assert got == thread_rule(work, rows, ceiling), (op, work, rows)
 
     def test_never_decreases_with_work_and_respects_both_caps(self, module):
         module, ceiling = module
