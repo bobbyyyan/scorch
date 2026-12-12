@@ -33,7 +33,7 @@ SITES = {
     ("kernels.h", "#pragma omp parallel for schedule(static)"): (1, RUNTIME),
     ("kernels.h", "#pragma omp parallel num_threads(nthreads)"): (5, CEILING),
     ("native_abi.h", "const int bad = at::parallel_reduce("): (2, POOL),
-    ("native_abi.h", "const std::pair<int64_t, int64_t> range = at::parallel_reduce("): (1, POOL),
+    ("native_abi.h", "return at::parallel_reduce("): (1, POOL),
     ("native_abi.h", "return at::parallel_reduce(begin, end, split, ident, body, combine);"): (1, POOL),
     ("sparse_grad.h", "#pragma omp parallel num_threads(nthreads)"): (2, CEILING),
     ("sparse_grad.h", "scorch_kernels::parallel_for(0, (int64_t)nthreads, 1, [&](int64_t wbeg, int64_t wend) {"): (1, POOL),
