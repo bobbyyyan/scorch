@@ -40,7 +40,8 @@ import sys
 import sysconfig
 import tempfile
 import time
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, replace
 from types import ModuleType
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -54,14 +55,56 @@ EXTENSION_NAME = "scorch_ops"
 # The translation units of scorch_ops, in scorch/csrc.
 SOURCES: Tuple[str, ...] = (
     "ops.cpp",
-    "spmm_gathered.cpp",
-    "spmm_panelled.cpp",
-    "spmm_int64.cpp",
+    "kernel_library.cpp",
     "sealed_values.cpp",
     "schedule_key.cpp",
     "generated_kernel.cpp",
     "kernel_timing.cpp",
 )
+
+# scorch_kernels, the shared library of Scorch's hand-written kernels (csrc/
+# kernel_library_abi.h): its translation units, and every file of scorch/csrc they
+# include. It is compiled without PyTorch, pybind11 or Python headers, so a build serves
+# every PyTorch and Python whose OpenMP runtime it links; scorch_ops loads it
+# (``_attach_kernel_library``) and calls its kernels through a table of functions.
+# tests/test_scorch/test_kernel_library.py checks the header list against what the
+# compiler reads.
+KERNEL_LIBRARY_NAME = "scorch_kernels"
+KERNEL_LIBRARY_SOURCES: Tuple[str, ...] = (
+    "scorch_kernels.cpp",
+    "spmm_gathered.cpp",
+    "spmm_panelled.cpp",
+    "spmm_int64.cpp",
+)
+KERNEL_LIBRARY_HEADERS: Tuple[str, ...] = (
+    "kernel_library_abi.h",
+    "kernel_library_support.h",
+    "kernel_support.h",
+    "scorch_policy.h",
+    "spmm.h",
+)
+KERNEL_LIBRARY_FILE = "scorch_kernels.so"
+
+# The library's compile flags. The optimization flags are the ones its kernels had when
+# they were compiled into scorch_ops: EXTRA_COMPILE_ARGS, after Python's -DNDEBUG and
+# -fwrapv. -fvisibility=hidden keeps every symbol but the table's entry point inside it.
+KERNEL_LIBRARY_COMPILE_ARGS: Tuple[str, ...] = (
+    "-std=c++17",
+    "-fPIC",
+    "-fvisibility=hidden",
+    "-DNDEBUG",
+    "-fwrapv",
+    "-O3",
+    "-march=native",
+    "-ffast-math",
+    "-funroll-loops",
+)
+
+# The symbol the library exports, for the Linux link's version script.
+_KERNEL_LIBRARY_SYMBOL = "scorch_kernel_library"
+
+# A compiled scorch_kernels to load in place of the cache's; see ``load``.
+KERNEL_LIBRARY_VARIABLE = "SCORCH_KERNEL_LIBRARY"
 
 # Flags for every translation unit, after the ones setuptools and PyTorch add.
 EXTRA_COMPILE_ARGS: Tuple[str, ...] = (
@@ -799,6 +842,442 @@ def _compile_holding(
     )
 
 
+def kernel_library_digest(files: List[Tuple[str, bytes]]) -> str:
+    """The digest of scorch_kernels' sources among ``files``: what both libraries are
+    compiled with, as ``SCORCH_KERNEL_LIBRARY_SOURCE_DIGEST``, and what scorch_ops checks
+    when it loads the library. A C++ identifier, so it is passed without quotes."""
+
+    by_name = dict(files)
+    hasher = hashlib.sha256()
+    for name in sorted(KERNEL_LIBRARY_SOURCES + KERNEL_LIBRARY_HEADERS):
+        contents = by_name.get(name)
+        if contents is None:
+            raise ScorchImportError(
+                f"Scorch's native sources are incomplete: {name} not in "
+                f"{native_source_directory()}",
+                code="native_sources_missing",
+            )
+        hasher.update(name.encode() + b"\0" + hashlib.sha256(contents).digest())
+    return "scorch_" + hasher.hexdigest()[:32]
+
+
+def _digest_define(digest: str) -> str:
+    return f"-DSCORCH_KERNEL_LIBRARY_SOURCE_DIGEST={digest}"
+
+
+def _content_identity(path: Optional[str]) -> Optional[List[object]]:
+    """Real path and SHA-256 of ``path``'s contents; None if it is not a file. Unlike
+    ``_file_identity``, the same bytes reinstalled (a PyTorch upgrade that ships the same
+    OpenMP runtime) keep the same identity."""
+
+    if not path:
+        return None
+    real = os.path.realpath(path)
+    try:
+        with open(real, "rb") as handle:
+            digest = hashlib.sha256(handle.read()).hexdigest()
+    except OSError:
+        return None
+    return [real, digest]
+
+
+@dataclass(frozen=True)
+class KernelLibraryPlan:
+    """How scorch_kernels is built here: the commands' parts, run in the build's
+    directory."""
+
+    # The compiler driver, as words (``$CXX``, else ``c++``: the driver that compiled the
+    # kernels when they were part of scorch_ops).
+    compiler: Tuple[str, ...]
+    # Flags for each translation unit, before ``-c <source> -o <object>``.
+    compile_args: Tuple[str, ...]
+    # Flags for the link, after the objects.
+    link_args: Tuple[str, ...]
+    # The OpenMP header the build copies to ``include/omp.h`` (macOS), so the compile
+    # names a directory that holds nothing else.
+    openmp_header: Optional[str]
+    # The OpenMP runtime the library links by path: PyTorch's.
+    openmp_runtime: Optional[str]
+
+
+def _dylib_install_name(path: str) -> Optional[str]:
+    """The install name a Mach-O dylib records (``otool -D``)."""
+
+    try:
+        completed = subprocess.run(
+            ["otool", "-D", path],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
+    return lines[1] if completed.returncode == 0 and len(lines) >= 2 else None
+
+
+def kernel_library_plan(environment: Dict[str, str], digest: str) -> KernelLibraryPlan:
+    """The build of scorch_kernels for this machine and this PyTorch's OpenMP runtime."""
+
+    compiler = tuple((environment.get("CXX") or "c++").split())
+    compile_args = list(KERNEL_LIBRARY_COMPILE_ARGS) + [_digest_define(digest)]
+    # The optimization level on the link line too: given one, Apple's clang has the linker
+    # fold identical functions, which the kernels' translation units each instantiate (the
+    # NEON row strips of spmm.h); scorch_ops' link, which carries Python's -O flag, does.
+    link_args = ["-shared", "-O3"]
+    if environment.get("SCORCH_BUILD_TUNE_HOOKS"):
+        compile_args.append("-DSCORCH_TUNE_HOOKS")
+    for token in environment.get("SCORCH_BUILD_DEFINES", "").split():
+        if not token.startswith("-D"):
+            raise ScorchImportError(
+                f"SCORCH_BUILD_DEFINES takes -DNAME=VALUE tokens, got {token!r}",
+                code="native_build_failed",
+            )
+        compile_args.append(token)
+    torch_lib = os.path.join(os.path.dirname(os.path.abspath(torch.__file__)), "lib")
+    torch_include = os.path.join(os.path.dirname(torch_lib), "include")
+    header: Optional[str] = None
+    runtime: Optional[str] = None
+    if sys.platform == "darwin":
+        # Python may run under Rosetta: the library must be built for its architecture,
+        # which is not always the machine's.
+        arch = ["-arch", platform.machine()]
+        compile_args += arch + ["-Xpreprocessor", "-fopenmp", "-isystem", "include"]
+        # Room in the header for the OpenMP runtime's path, which the build writes in
+        # place of the install name the runtime records (see the build).
+        link_args += arch + ["-Wl,-headerpad_max_install_names"]
+        for prefix in _HOMEBREW_OPENMP:
+            if os.path.isfile(os.path.join(prefix, "include", "omp.h")):
+                header = os.path.join(prefix, "include", "omp.h")
+                break
+        else:
+            if os.path.isfile(os.path.join(torch_include, "omp.h")):
+                header = os.path.join(torch_include, "omp.h")
+        torch_omp = os.path.join(torch_lib, "libomp.dylib")
+        if os.path.isfile(torch_omp):
+            runtime = torch_omp
+            link_args += [torch_omp, f"-Wl,-rpath,{torch_lib}"]
+        else:
+            for prefix in _HOMEBREW_OPENMP:
+                if os.path.isdir(os.path.join(prefix, "lib")):
+                    link_args += [f"-L{prefix}/lib", "-lomp"]
+                    break
+            else:
+                link_args.append("-lomp")
+    else:
+        compile_args.append("-fopenmp")
+        gomp = (
+            sorted(
+                entry.path
+                for entry in os.scandir(torch_lib)
+                if entry.name.startswith("libgomp") and ".so" in entry.name
+            )
+            if os.path.isdir(torch_lib)
+            else []
+        )
+        if gomp:
+            runtime = gomp[0]
+            link_args += [runtime, f"-Wl,-rpath,{torch_lib}"]
+        else:
+            link_args.append("-fopenmp")
+        link_args.append("-Wl,--version-script=exports.map")
+    return KernelLibraryPlan(
+        compiler=compiler,
+        compile_args=tuple(compile_args),
+        link_args=tuple(link_args),
+        openmp_header=header,
+        openmp_runtime=runtime,
+    )
+
+
+def kernel_library_identity(
+    files: List[Tuple[str, bytes]], digest: str, plan: KernelLibraryPlan
+) -> Dict[str, Any]:
+    """Everything that changes what building scorch_kernels from ``files`` with ``plan``
+    produces, as JSON values. Not PyTorch's or Python's version: the library includes
+    neither's headers, and links only PyTorch's OpenMP runtime, by its contents."""
+
+    environment = dict(os.environ)
+    names = set(KERNEL_LIBRARY_SOURCES + KERNEL_LIBRARY_HEADERS)
+    search_path = environment.get("PATH", os.defpath)
+    return {
+        "identity_version": _IDENTITY_VERSION,
+        "library": KERNEL_LIBRARY_NAME,
+        "sources": list(KERNEL_LIBRARY_SOURCES),
+        "native_files": [
+            [name, hashlib.sha256(contents).hexdigest()]
+            for name, contents in files
+            if name in names
+        ],
+        "digest": digest,
+        "compiler": [
+            list(plan.compiler),
+            [
+                _file_identity(shutil.which(word, path=search_path))
+                for word in plan.compiler
+                if not word.startswith("-") and "=" not in word
+            ],
+            _xcode_identity(environment) if sys.platform == "darwin" else None,
+        ],
+        "compile_args": list(plan.compile_args),
+        "link_args": list(plan.link_args),
+        "openmp": [
+            _content_identity(plan.openmp_header),
+            _content_identity(plan.openmp_runtime),
+        ],
+        "environment": [[name, environment.get(name)] for name in BUILD_ENVIRONMENT],
+        "cpu": cpu_identity(),
+        "platform": [sys.platform, platform.machine()],
+    }
+
+
+def kernel_library_directory_name(identity: Dict[str, Any]) -> str:
+    """``scorch_kernels-<machine>-<digest>``."""
+
+    digest = hashlib.sha256(
+        json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()[:20]
+    readable = f"{KERNEL_LIBRARY_NAME}-{platform.machine()}"
+    return re.sub(r"[^A-Za-z0-9._+-]", "_", readable) + "-" + digest
+
+
+def compile_kernel_library(
+    directory: str,
+    files: List[Tuple[str, bytes]],
+    identity: Dict[str, Any],
+    plan: KernelLibraryPlan,
+) -> None:
+    """Build scorch_kernels into ``directory``, unless another process does it first or
+    did it already: the lock, staging directory and publishing of ``compile_extension``.
+    """
+
+    parent = os.path.dirname(directory)
+    try:
+        os.makedirs(parent, exist_ok=True)
+        descriptor, held = _lock(directory + ".lock")
+    except OSError as error:
+        raise ScorchImportError(
+            f"Scorch cannot write its cache directory {parent} ({error}). Set "
+            "SCORCH_CACHE_DIR to a directory it can write.",
+            code="native_cache_unwritable",
+        ) from error
+    try:
+        _compile_kernel_library_holding(directory, files, identity, plan, held)
+    except OSError as error:
+        raise ScorchImportError(
+            f"Scorch could not write its build of {KERNEL_LIBRARY_NAME} in {parent} "
+            f"({error}). Make room there, or set SCORCH_CACHE_DIR to another "
+            "directory, and import Scorch again.",
+            code="native_cache_unwritable",
+        ) from error
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)  # releases the lock
+
+
+def _run_logged(
+    command: List[str], cwd: str, environment: Dict[str, str], log: Any
+) -> "subprocess.Popen[bytes]":
+    log.write(("$ " + " ".join(command) + "\n").encode())
+    log.flush()
+    return subprocess.Popen(
+        command,
+        cwd=cwd,
+        env=environment,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+    )
+
+
+def _compile_kernel_library_holding(
+    directory: str,
+    files: List[Tuple[str, bytes]],
+    identity: Dict[str, Any],
+    plan: KernelLibraryPlan,
+    held: bool,
+) -> None:
+    library = os.path.join(directory, KERNEL_LIBRARY_FILE)
+    if os.path.isfile(library):
+        return  # built while this process waited for the lock
+    if os.path.lexists(directory):
+        if not held:  # see _compile_holding
+            raise ScorchImportError(
+                f"Scorch's build directory {directory} has no {KERNEL_LIBRARY_FILE}, "
+                "and this filesystem has no file locks, so Scorch cannot replace it "
+                "safely. Delete the directory and import Scorch again.",
+                code="native_cache_damaged",
+            )
+        shutil.rmtree(directory)
+    staging = _staging_directory(directory, held)
+    names = set(KERNEL_LIBRARY_SOURCES + KERNEL_LIBRARY_HEADERS)
+    os.mkdir(os.path.join(staging, "src"))
+    for name, contents in files:
+        if name in names:
+            with open(os.path.join(staging, "src", name), "wb") as handle:
+                handle.write(contents)
+    if sys.platform == "darwin":
+        os.mkdir(os.path.join(staging, "include"))
+        if plan.openmp_header is not None:
+            shutil.copyfile(
+                plan.openmp_header, os.path.join(staging, "include", "omp.h")
+            )
+    else:
+        with open(
+            os.path.join(staging, "exports.map"), "w", encoding="utf-8"
+        ) as handle:
+            handle.write(
+                "{\n  global:\n    "
+                + _KERNEL_LIBRARY_SYMBOL
+                + ";\n  local:\n    *;\n};\n"
+            )
+    log_path = os.path.join(staging, "build.log")
+    environment = build_environment()
+    _say(
+        f"compiling {KERNEL_LIBRARY_NAME}, Scorch's kernels, for this machine (log: "
+        f"{log_path})."
+    )
+    started = time.monotonic()
+    objects = [os.path.splitext(name)[0] + ".o" for name in KERNEL_LIBRARY_SOURCES]
+    failed = None
+    with open(log_path, "wb") as log:
+        # The translation units compile in parallel; their output is logged in turn.
+        running = [
+            (
+                _run_logged(
+                    list(plan.compiler)
+                    + list(plan.compile_args)
+                    + ["-c", os.path.join("src", source), "-o", obj],
+                    staging,
+                    environment,
+                    log,
+                ),
+                source,
+            )
+            for source, obj in zip(KERNEL_LIBRARY_SOURCES, objects)
+        ]
+        for process, source in running:
+            output, _ = process.communicate()
+            log.write(f"--- {source} (exit {process.returncode})\n".encode() + output)
+            if process.returncode != 0 and failed is None:
+                failed = process.returncode
+        if failed is None:
+            link = list(plan.compiler) + objects + ["-o", KERNEL_LIBRARY_FILE]
+            link += list(plan.link_args)
+            process = _run_logged(link, staging, environment, log)
+            output, _ = process.communicate()
+            log.write(f"--- link (exit {process.returncode})\n".encode() + output)
+            failed = process.returncode or None
+        install_name = (
+            _dylib_install_name(plan.openmp_runtime)
+            if failed is None and sys.platform == "darwin" and plan.openmp_runtime
+            else None
+        )
+        if install_name is not None and plan.openmp_runtime is not None:
+            # PyTorch's libomp records an install name from the machine it was built on
+            # (/opt/llvm-openmp/lib/libomp.dylib), which a Mach-O link copies into the
+            # library; the loader would look for it there. It is replaced with the file
+            # the library linked, as scorch_ops' build does. The runtime's contents are
+            # in the library's identity, and with them this name.
+            if install_name != plan.openmp_runtime:
+                change = [
+                    "install_name_tool",
+                    "-change",
+                    install_name,
+                    plan.openmp_runtime,
+                    KERNEL_LIBRARY_FILE,
+                ]
+                process = _run_logged(change, staging, environment, log)
+                output, _ = process.communicate()
+                log.write(output)
+                failed = process.returncode or None
+    if failed is not None or not os.path.isfile(
+        os.path.join(staging, KERNEL_LIBRARY_FILE)
+    ):
+        log_text = _read_log(log_path)
+        tail = "\n".join(log_text.splitlines()[-_LOG_TAIL_LINES:])
+        raise ScorchImportError(
+            f"Scorch could not compile {KERNEL_LIBRARY_NAME}, its kernel library (the "
+            f"build exited with status {failed}). The end of its log:\n\n"
+            f"{tail or '(the build wrote no log)'}\n\nThe whole log is {log_path}. "
+            + _failure_advice(log_text),
+            code="native_build_failed",
+        )
+    for obj in objects:
+        try:
+            os.remove(os.path.join(staging, obj))
+        except OSError:
+            pass
+    with open(os.path.join(staging, "build.json"), "w", encoding="utf-8") as handle:
+        json.dump(identity, handle, indent=1, sort_keys=True)
+    try:
+        os.rename(staging, directory)
+    except OSError:
+        if not os.path.isfile(library):  # see _compile_holding
+            raise
+        shutil.rmtree(staging, ignore_errors=True)
+    _say(
+        f"compiled {KERNEL_LIBRARY_NAME} in {time.monotonic() - started:.0f} s; it is "
+        f"kept in {directory}"
+    )
+
+
+def kernel_library_override() -> Optional[str]:
+    """``$SCORCH_KERNEL_LIBRARY``: a compiled scorch_kernels to load in place of the
+    cache's."""
+
+    value = os.environ.get(KERNEL_LIBRARY_VARIABLE)
+    return os.path.abspath(value) if value else None
+
+
+def kernel_library_file() -> Optional[str]:
+    """The scorch_kernels file scorch_ops loaded; None before ``load``."""
+
+    if _module is None:
+        return None
+    path = _module.kernel_library_path()
+    return None if path is None else str(path)
+
+
+def _kernel_library(files: List[Tuple[str, bytes]], digest: str) -> str:
+    """The path of the scorch_kernels compiled from ``files``, building it if needed."""
+
+    override = kernel_library_override()
+    if override is not None:
+        if not os.path.isfile(override):
+            raise ScorchImportError(
+                f"{KERNEL_LIBRARY_VARIABLE} names {override}, which is not a file",
+                code="native_kernel_library_load_failed",
+            )
+        return override
+    plan = kernel_library_plan(build_environment(), digest)
+    identity = kernel_library_identity(files, digest, plan)
+    directory = os.path.join(
+        cache_directory(), "native", kernel_library_directory_name(identity)
+    )
+    library = os.path.join(directory, KERNEL_LIBRARY_FILE)
+    if not os.path.isfile(library):
+        compile_kernel_library(directory, files, identity, plan)
+    return library
+
+
+def _attach(module: ModuleType, library: str) -> None:
+    """Load scorch_kernels from ``library`` into ``module``, or raise why it cannot be."""
+
+    refusal = module._attach_kernel_library(library)
+    if refusal is not None:
+        code, message = refusal
+        advice = (
+            f" Unset {KERNEL_LIBRARY_VARIABLE}, or point it at the library built with "
+            "this scorch_ops."
+            if kernel_library_override() is not None
+            else " Delete it and import Scorch again."
+        )
+        raise ScorchImportError(
+            f"scorch_ops cannot use the kernel library {message}.{advice}", code=code
+        )
+
+
 def load_extension_file(name: str, path: str) -> ModuleType:
     """Import the compiled module ``name`` from ``path`` (not through ``sys.path``)."""
 
@@ -834,23 +1313,41 @@ def library_path() -> str:
     override = library_override()
     if override is not None:
         return override
-    identity = build_identity(native_files())
-    directory = os.path.join(
-        cache_directory(), "native", build_directory_name(identity)
-    )
+    files = native_files()
+    _, _, directory = scorch_ops_build(files, kernel_library_digest(files))
     return os.path.join(directory, SCORCH_OPS.library_name())
 
 
+def scorch_ops_build(
+    files: List[Tuple[str, bytes]], digest: str
+) -> Tuple[NativeExtension, Dict[str, Any], str]:
+    """scorch_ops as it is built from ``files``: compiled with the digest of the kernel
+    library it loads; its identity; its directory in the cache."""
+
+    extension = replace(
+        SCORCH_OPS,
+        extra_compile_args=SCORCH_OPS.extra_compile_args + (_digest_define(digest),),
+    )
+    identity = build_identity(files, extension)
+    directory = os.path.join(
+        cache_directory(), "native", build_directory_name(identity)
+    )
+    return extension, identity, directory
+
+
 def load() -> ModuleType:
-    """The scorch_ops module for this installation, compiled first if it has to be.
+    """The scorch_ops module for this installation, compiled first if it has to be,
+    with scorch_kernels, the library of its kernels, attached.
 
     It is also put in ``sys.modules``, so that ``import scorch_ops`` binds it.
 
-    With ``$SCORCH_OPS_LIBRARY`` set, the module is loaded from that file instead and
-    nothing is compiled. Scorch cannot check that the file was compiled from these
-    sources for this PyTorch and this CPU; the test suite sets it so that the processes
-    a test starts load the build the test session loaded, whatever compiler settings
-    the test gives them.
+    With ``$SCORCH_OPS_LIBRARY`` set, the module is loaded from that file instead of the
+    cache's build, and with ``$SCORCH_KERNEL_LIBRARY`` set, the kernel library is; with
+    both, nothing is compiled. Scorch cannot check that a scorch_ops file was compiled
+    for this PyTorch and this CPU (scorch_ops checks that a kernel library was compiled
+    from its sources when it attaches it); the test suite sets both so that the
+    processes a test starts load the builds the test session loaded, whatever compiler
+    settings the test gives them.
     """
 
     global _module
@@ -859,8 +1356,45 @@ def load() -> ModuleType:
         # anew) puts the same module back.
         sys.modules[EXTENSION_NAME] = _module
         return _module
-    library = _compiled_library(SCORCH_OPS, LIBRARY_VARIABLE)
+    files = native_files()
+    digest = kernel_library_digest(files)
+    # scorch_kernels and scorch_ops are separate builds; when both have to be compiled,
+    # the kernel library compiles on another thread while scorch_ops compiles here.
+    kernels: Dict[str, Any] = {}
+
+    def find_kernel_library() -> None:
+        try:
+            kernels["path"] = _kernel_library(files, digest)
+        except BaseException as error:  # raised on the importing thread, below
+            kernels["error"] = error
+
+    worker: Optional[threading.Thread] = None
+    library = library_override()
+    if library is not None:
+        if not os.path.isfile(library):
+            raise ScorchImportError(
+                f"{LIBRARY_VARIABLE} names {library}, which is not a file",
+                code="native_extension_load_failed",
+            )
+        find_kernel_library()
+    else:
+        extension, identity, directory = scorch_ops_build(files, digest)
+        library = os.path.join(directory, SCORCH_OPS.library_name())
+        if os.path.isfile(library):
+            find_kernel_library()
+        else:
+            worker = threading.Thread(
+                target=find_kernel_library, name="scorch-kernels-build", daemon=True
+            )
+            worker.start()
+            try:
+                compile_extension(extension, directory, files, identity)
+            finally:
+                worker.join()  # no compiler is left running whatever happened here
+    if "error" in kernels:
+        raise kernels["error"]
     module = load_extension_file(EXTENSION_NAME, library)
+    _attach(module, kernels["path"])
     sys.modules[EXTENSION_NAME] = module
     _module = module
     return module

@@ -134,8 +134,9 @@ def _scorch_ops_sources() -> List[str]:
 def _scorch_ops_syntax_command(options: CompileOptions, source: Path) -> List[str]:
     """scorch_ops' compile of ``source`` as torch 2.6 to 2.11 run it (``-std=c++17``),
     checking syntax only: the torch and Python include paths, the defines torch's builder
-    and ``scorch._core._native.EXTRA_COMPILE_ARGS`` add, and the OpenMP flag
-    ``ScorchBuildExtension`` (``scorch/_core/_native_build.py``) adds."""
+    adds, the defines of scorch_ops' own build (``scorch._core._native.scorch_ops_build``:
+    ``EXTRA_COMPILE_ARGS`` and the digest of the kernel library it loads), and the
+    OpenMP flag ``ScorchBuildExtension`` (``scorch/_core/_native_build.py``) adds."""
 
     command = [options.build.cxx_compiler, "-std=c++17"]
     command += list(options.build.direct_extension_cflags)
@@ -144,8 +145,12 @@ def _scorch_ops_syntax_command(options: CompileOptions, source: Path) -> List[st
     command += [
         "-DTORCH_API_INCLUDE_EXTENSION_H",
         "-DTORCH_EXTENSION_NAME=scorch_ops",
-        "-DSCORCH_ABI_WATCH_OWNER=1",
     ]
+    files = _native.native_files()
+    extension, _, _ = _native.scorch_ops_build(
+        files, _native.kernel_library_digest(files)
+    )
+    command += [arg for arg in extension.extra_compile_args if arg.startswith("-D")]
     if options.build.target_os is not TargetOS.DARWIN:
         command.append("-fopenmp")
     elif "-fopenmp" not in command:

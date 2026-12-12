@@ -36,9 +36,9 @@ void spmm_csr_double_v2_panel_core(int C0_size, int C1_size, int A0_size,
                                                         A1_crd, A_val, B1_size, B_val, tile_size,
                                                         nthreads_override, atparallel, &call);
 #else
-  const torch::Tensor whole =
+  const scorch_kernels::array<double> whole =
       spmm_csr_double_v2_core(C0_size, C1_size, A0_size, A1_pos, A1_crd, A_val, B1_size, B_val,
                               tile_size, nthreads_override, atparallel, nullptr);
-  std::memcpy(out, whole.data_ptr<double>(), (size_t)C0_size * (size_t)C1_size * sizeof(double));
+  std::memcpy(out, whole.data(), (size_t)C0_size * (size_t)C1_size * sizeof(double));
 #endif
 }

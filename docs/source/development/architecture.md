@@ -156,7 +156,7 @@ equal PyTorch's bit for bit, and only when it is needed.
 |---|---|
 | `ops.cpp` | the pybind11 module definition and the hand-written kernel entry points |
 | `spmm.h` | CSR and COO SpMM kernels with their tiled variants, the fused layer, attention and softmax kernels, and the transpose |
-| `spmm_gathered.cpp`, `spmm_panelled.cpp` | two more instantiations of the SpMM kernel, each in its own translation unit |
+| `spmm_gathered.cpp`, `spmm_panelled.cpp`, `spmm_int64.cpp` | three more instantiations of the SpMM kernel (a gathered call, a panel of rows, int64 index arrays), each in its own translation unit |
 | `kernels.h` | CSR SpMV, CSR and COO SpGEMM, and COO SDDMM kernels |
 | `plan.h`, `planned_matmul.h`, `torch_structures.h` | call plans and the C entry point of `scorch.matmul` |
 | `sparse_grad.h` | kernels for the gradients of a sparse × dense product |

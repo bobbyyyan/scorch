@@ -37,6 +37,7 @@ CSRC = Path(_native.native_source_directory())
 # documented name, spelled out so a rename breaks these tests).
 LIBRARY_VARIABLE = "SCORCH_OPS_LIBRARY"
 TORCH_SPARSE_LIBRARY_VARIABLE = "SCORCH_TORCH_SPARSE_LIBRARY"
+KERNEL_LIBRARY_VARIABLE = "SCORCH_KERNEL_LIBRARY"
 # The directory holding both the scorch package and scorch_ops.py.
 PACKAGE_ROOT = Path(scorch.__file__).resolve().parents[1]
 
@@ -93,11 +94,13 @@ def _name() -> str:
 
 def _python_environment() -> Dict[str, str]:
     """This process's environment, with this scorch first on the import path, and
-    without the test suite's ``SCORCH_OPS_LIBRARY`` (``tests/conftest.py``): the
-    processes these tests start compile or find scorch_ops themselves."""
+    without the test suite's ``SCORCH_OPS_LIBRARY`` and ``SCORCH_KERNEL_LIBRARY``
+    (``tests/conftest.py``): the processes these tests start compile or find scorch_ops
+    and scorch_kernels themselves."""
 
     environment = dict(os.environ)
     environment.pop(LIBRARY_VARIABLE, None)
+    environment.pop(KERNEL_LIBRARY_VARIABLE, None)
     environment["PYTHONPATH"] = os.pathsep.join(
         [str(PACKAGE_ROOT)] + [p for p in [environment.get("PYTHONPATH")] if p]
     )
@@ -115,12 +118,12 @@ def test_scorch_ops_is_the_build_its_identity_names() -> None:
     assert sys.modules["scorch_ops"] is scorch_ops
     assert scorch_ops is _native.load()
     files = _native.native_files()
-    identity = _native.build_identity(files)
-    directory = (
-        Path(_native.cache_directory())
-        / "native"
-        / _native.build_directory_name(identity)
+    _, identity, built = _native.scorch_ops_build(
+        files, _native.kernel_library_digest(files)
     )
+    directory = Path(built)
+    assert directory.parent == Path(_native.cache_directory()) / "native"
+    assert directory.name == _native.build_directory_name(identity)
     assert Path(scorch_ops.__file__) == directory / _native.SCORCH_OPS.library_name()
     recorded = json.loads((directory / "build.json").read_text(encoding="utf-8"))
     assert recorded == json.loads(json.dumps(identity))
@@ -156,8 +159,11 @@ def test_scorch_torch_sparse_is_not_compiled_when_torch_keeps_its_kernels(
     """With ``SCORCH_TORCH_OPERATORS=0`` at import nothing needs the module, so a cache
     without it stays without it."""
 
+    kernels = _native.kernel_library_file()
+    assert kernels is not None
     environment = _python_environment()
     environment[LIBRARY_VARIABLE] = scorch_ops.__file__
+    environment[KERNEL_LIBRARY_VARIABLE] = kernels
     environment.pop(TORCH_SPARSE_LIBRARY_VARIABLE, None)
     environment["SCORCH_CACHE_DIR"] = str(tmp_path / "cache")
     environment["SCORCH_TORCH_OPERATORS"] = "0"
@@ -201,13 +207,17 @@ def test_every_source_and_header_is_part_of_the_identity() -> None:
         if path.is_file() and path.suffix in {".h", ".hpp", ".cpp", ".cc", ".inc"}
     }
     assert {name for name, _ in _native.native_files()} == on_disk
-    # Each translation unit in csrc is one of scorch_ops' or scorch_torch_sparse's but
-    # the legacy pybind.cpp, so a new one cannot be left out of an extension.
+    # Each translation unit in csrc is one of scorch_ops', scorch_torch_sparse's or
+    # scorch_kernels', but the legacy pybind.cpp, so a new one cannot be left out of a
+    # library, and none is in two.
     units = {name for name in on_disk if name.endswith((".cpp", ".cc"))}
-    assert units - {"pybind.cpp"} == set(_native.SOURCES) | set(
-        _native.TORCH_SPARSE.sources
-    )
-    assert not set(_native.SOURCES) & set(_native.TORCH_SPARSE.sources)
+    groups = [
+        set(_native.SOURCES),
+        set(_native.TORCH_SPARSE.sources),
+        set(_native.KERNEL_LIBRARY_SOURCES),
+    ]
+    assert units - {"pybind.cpp"} == set().union(*groups)
+    assert sum(len(group) for group in groups) == len(set().union(*groups))
 
 
 @pytest.mark.parametrize("first", ["scorch", "scorch_ops"])
@@ -300,21 +310,33 @@ def test_a_reloaded_loader_takes_over_its_own_build(tmp_path: Path) -> None:
     assert "compiling" not in completed.stderr
 
 
-def test_scorch_ops_library_is_loaded_without_compiling(tmp_path: Path) -> None:
+def test_libraries_named_by_their_variables_are_loaded_without_compiling(
+    tmp_path: Path,
+) -> None:
+    kernels = _native.kernel_library_file()
+    assert kernels is not None
     environment = _python_environment()
     environment[LIBRARY_VARIABLE] = scorch_ops.__file__
+    environment[KERNEL_LIBRARY_VARIABLE] = kernels
     environment["SCORCH_CACHE_DIR"] = str(tmp_path / "cache")
-    # Compiler settings the cache's build is keyed on, which would compile anew.
+    # Compiler settings both builds are keyed on, which would compile them anew.
     environment["CXXFLAGS"] = "-DSCORCH_A_SETTING_NO_BUILD_HAS=1"
+    environment["SCORCH_BUILD_DEFINES"] = "-DSCORCH_A_SETTING_NO_BUILD_HAS=1"
     completed = subprocess.run(
-        [sys.executable, "-c", "import scorch, scorch_ops; print(scorch_ops.__file__)"],
+        [
+            sys.executable,
+            "-c",
+            "import scorch, scorch_ops\n"
+            "print(scorch_ops.__file__)\n"
+            "print(scorch_ops.kernel_library_path())",
+        ],
         cwd=tmp_path,
         env=environment,
         capture_output=True,
         text=True,
         check=False,
     )
-    assert completed.stdout.strip() == scorch_ops.__file__, completed.stderr
+    assert completed.stdout.split() == [scorch_ops.__file__, kernels], completed.stderr
     assert "compiling" not in completed.stderr
     assert not (tmp_path / "cache").exists()
 

@@ -76,11 +76,14 @@
 #if defined(__linux__)
 #include <sched.h>    // scorch_phys_cores_avail reads the process's affinity mask
 #endif
-// Two builds hold this file: scorch_ops (SCORCH_ABI_WATCH_OWNER), which reads torch's thread
-// count, and a generated kernel (SCORCH_KERNEL_RUNTIME, kernel_runtime.h), which includes no
-// torch header and takes its ceiling from the call (scorch_thread_ceiling below).
-#if defined(SCORCH_ABI_WATCH_OWNER) == defined(SCORCH_KERNEL_RUNTIME)
-#error "scorch_policy.h is built either into scorch_ops (SCORCH_ABI_WATCH_OWNER) or into a generated kernel (SCORCH_KERNEL_RUNTIME)"
+// Three builds hold this file: scorch_ops (SCORCH_ABI_WATCH_OWNER), which reads torch's thread
+// count; a generated kernel (SCORCH_KERNEL_RUNTIME, kernel_runtime.h), which includes no torch
+// header and takes its ceiling from the call; and scorch_kernels (SCORCH_KERNEL_LIBRARY,
+// kernel_library_support.h), which includes no torch header and asks scorch_ops for the ceiling
+// (scorch_thread_ceiling below).
+#if (defined(SCORCH_ABI_WATCH_OWNER) + defined(SCORCH_KERNEL_RUNTIME) + \
+     defined(SCORCH_KERNEL_LIBRARY)) != 1
+#error "scorch_policy.h is built into scorch_ops (SCORCH_ABI_WATCH_OWNER), a generated kernel (SCORCH_KERNEL_RUNTIME) or scorch_kernels (SCORCH_KERNEL_LIBRARY)"
 #endif
 #if defined(SCORCH_ABI_WATCH_OWNER)
 #include <ATen/Parallel.h>  // scorch_thread_ceiling: torch's thread count
@@ -253,6 +256,17 @@ __attribute__((noinline)) static inline int scorch_thread_ceiling() {
   const int pool = at::get_num_threads();
   if (pool == scorch_thread_policy_uncapped_at()) return procs;
   return pool < procs ? pool : procs;
+}
+
+#elif defined(SCORCH_KERNEL_LIBRARY)
+
+// scorch_kernels' ceiling is scorch_ops' scorch_thread_ceiling() above, called through the
+// service on the thread that asks, so every thread reads what it read when the kernels were
+// compiled into scorch_ops. Two prebuilt calls can run at once (scorch_ops releases the GIL
+// around some), so there is no per-call value to hold here, as a generated kernel holds one.
+// noinline for the reason scorch_num_procs gives: each call site stays a plain call.
+__attribute__((noinline)) static inline int scorch_thread_ceiling() {
+  return scorch_kernels::services().thread_ceiling();
 }
 
 #else  // a generated kernel
@@ -3306,6 +3320,19 @@ inline int scorch_chunk(long rows, long work, long grain_default = SCORCH_GRAIN_
 // SCORCH_TUNE_CHUNK or any SCORCH_NARROWK_* name: those are inside the hooks guard, their reads
 // are already compiled out of what ships, and caching them would be dead code that also broke
 // the hooks harnesses that flip them between interleaved arms.
+//
+// The overrides live in one library, so that a setter and every reader see one value:
+// scorch_kernels, where the SpMM reads them. scorch_ops reads and sets them through the
+// library's table (kernel_library.cpp in scorch_ops).
+#if defined(SCORCH_ABI_WATCH_OWNER)
+namespace scorch_flags {
+int atparallel();
+int neon_regtile();
+// -1 clears the override; 0 and 1 set it.
+void set_atparallel(int value);
+void set_neon_regtile(int value);
+}  // namespace scorch_flags
+#else
 namespace scorch_flags {
 
 // -1 = nothing has asked for an override.
@@ -3336,6 +3363,7 @@ inline int neon_regtile()   { SCORCH_FLAG_BODY("SCORCH_NEON_REGTILE",     neon_r
 #undef SCORCH_FLAG_BODY
 
 }  // namespace scorch_flags
+#endif  // SCORCH_ABI_WATCH_OWNER
 
 // --- How a drop-in op launches its workers ---------------------------------------------------
 //

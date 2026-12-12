@@ -6,26 +6,34 @@ import pytest
 
 @pytest.fixture(scope="session", autouse=True)
 def _children_load_this_scorch_ops():
-    """Make the processes a test starts load the scorch_ops this session loaded.
+    """Make the processes a test starts load the scorch_ops and scorch_kernels this
+    session loaded.
 
-    Scorch compiles scorch_ops the first time it is imported, keyed on the compiler
-    settings among other things (CC, CXX, CFLAGS and the like). Many tests start a
-    process with a compiler wrapper or flags of their own, for the kernels it
-    generates; each would otherwise compile a whole scorch_ops for its settings, about
-    half a minute, and leave the build in the cache. tests/test_scorch/
-    test_native_build.py removes the variable from the processes it starts, which test
-    the first-import build itself.
+    Scorch compiles both the first time it is imported, keyed on the compiler settings
+    among other things (CC, CXX, CFLAGS and the like). Many tests start a process with a
+    compiler wrapper or flags of their own, for the kernels it generates; each would
+    otherwise compile a whole scorch_ops and scorch_kernels for its settings and leave
+    the builds in the cache. tests/test_scorch/test_native_build.py removes the
+    variables from the processes it starts, which test the first-import build itself.
     """
-    if os.environ.get("SCORCH_OPS_LIBRARY"):
-        yield
-        return
     import scorch_ops
 
-    os.environ["SCORCH_OPS_LIBRARY"] = scorch_ops.__file__
+    from scorch._core import _native
+
+    values = {
+        "SCORCH_OPS_LIBRARY": scorch_ops.__file__,
+        "SCORCH_KERNEL_LIBRARY": _native.kernel_library_file(),
+    }
+    added = [
+        name for name, value in values.items() if not os.environ.get(name) and value
+    ]
+    for name in added:
+        os.environ[name] = values[name]
     try:
         yield
     finally:
-        os.environ.pop("SCORCH_OPS_LIBRARY", None)
+        for name in added:
+            os.environ.pop(name, None)
 
 
 @pytest.fixture(scope="session", autouse=True)

@@ -22,10 +22,12 @@
 #include <immintrin.h>
 #endif
 
-#include "header.h"        // scorch_zero_dense (parallel span zero-fill)
-#include "prebuilt_types.h"
-#include "scorch_policy.h"  // shared scorch_nthreads / scorch_chunk (see header.h)
-#include <ATen/Parallel.h>  // at::parallel_for (pipeline-pool composition A/B)
+// The kernels of scorch_kernels (kernel_library_abi.h), which includes no torch header. What they
+// took from torch -- its allocator, at::parallel_for and its thread count -- comes from scorch_ops'
+// services through kernel_library_support.h, which also brings scorch_zero_dense. The tensor entry
+// points scorch_ops binds are in spmm_ops.h.
+#include "kernel_library_support.h"
+#include "scorch_policy.h"  // shared scorch_nthreads / scorch_chunk
 #include <cstdlib>          // std::getenv / std::atol (runtime A/B flag)
 #ifdef SCORCH_TUNE_HOOKS
 #include <chrono>           // the per-worker accounting below, hooks builds only
@@ -48,14 +50,7 @@
 // So each worker records the nonzeros it actually processed and the time it spent inside the claim
 // loop, and the region records its own wall time. Accumulated over calls and read from Python, the
 // three separate on the numbers. Two clock reads per worker per call and three adds per claim.
-struct ScorchSpmmWStat {
-  double ns_busy;
-  double ns_entry;    // nanoseconds between the region opening and this worker reaching the loop
-  long nnz;
-  long rows;
-  long claims;
-  long calls;
-};
+// ScorchSpmmWStat is in kernel_library_abi.h, for scorch_ops to read.
 inline ScorchSpmmWStat* scorch_spmm_wstat() {
   static ScorchSpmmWStat s[256] = {};
   return s;
@@ -89,27 +84,16 @@ inline double scorch_spmm_now_ns() {
 // ---------------------------------------------------------------------------
 
 template <typename scalar_t, bool apply_relu>
-Tensor spmm_csr_bias_act(std::vector<int> result_shape, std::vector<int> A_shape,
-                std::vector<std::vector<torch::Tensor>> A_mode_indices,
-                torch::Tensor A_values, std::vector<int> B_shape,
-                std::vector<std::vector<torch::Tensor>> B_mode_indices,
-                torch::Tensor B_values, torch::Tensor bias_values) {
-  int C0_size = result_shape[0];
-  int C1_size = result_shape[1];
-
-  int A0_size = A_shape[0];
-  int* SCORCH_RESTRICT A1_pos = A_mode_indices[1][0].data_ptr<int>();
-  int* SCORCH_RESTRICT A1_crd = A_mode_indices[1][1].data_ptr<int>();
-  scalar_t* SCORCH_RESTRICT A_val = A_values.data_ptr<scalar_t>();
-
-  int B1_size = B_shape[1];
-  scalar_t* SCORCH_RESTRICT B_val = B_values.data_ptr<scalar_t>();
-  scalar_t* SCORCH_RESTRICT bias_val = bias_values.data_ptr<scalar_t>();
-
-  torch::Tensor C_values_torch = torch::empty(
-      {(long long)C0_size, (long long)C1_size}, scorch_torch_dtype<scalar_t>());
+scorch_kernels::array<scalar_t> spmm_csr_bias_act_core(
+                int C0_size, int C1_size, int A0_size,
+                const int* SCORCH_RESTRICT A1_pos,
+                const int* SCORCH_RESTRICT A1_crd,
+                const scalar_t* SCORCH_RESTRICT A_val,
+                int B1_size, const scalar_t* SCORCH_RESTRICT B_val,
+                const scalar_t* SCORCH_RESTRICT bias_val) {
+  scorch_kernels::array<scalar_t> C_values_array({(long long)C0_size, (long long)C1_size});
   scalar_t* SCORCH_RESTRICT C_values =
-      C_values_torch.data_ptr<scalar_t>();
+      C_values_array.data();
 
   // Work-escalated thread cap, FLOORED at the platform default (omp_get_max_threads
   // = torch's per-platform thread count, i.e. the P-core count on a hybrid P+E CPU).
@@ -163,17 +147,14 @@ Tensor spmm_csr_bias_act(std::vector<int> result_shape, std::vector<int> A_shape
     }
   }
 
-  Tensor C;
-  C.storage.index.mode_indices = {{}, {}};
-  C.storage.value = C_values_torch;
-  return C;
+  return C_values_array;
 }
 
 // Pointer-based kernel; see the note on spmm_csr_float_v2_core for why the entry
 // is split in two. This one carries the float64 CSR x dense route, which resolves
 // to spmm_csr_double.
 template <typename scalar_t>
-torch::Tensor spmm_csr_typed_core(
+scorch_kernels::array<scalar_t> spmm_csr_typed_core(
                 int C0_size, int C1_size, int A0_size,
                 const int* SCORCH_RESTRICT A1_pos,
                 const int* SCORCH_RESTRICT A1_crd,
@@ -184,10 +165,9 @@ torch::Tensor spmm_csr_typed_core(
 
   // Initialize result value array
   int C_capacity = C0_size * C1_size;
-  torch::Tensor C_values_torch = torch::empty(
-      {(long long)C0_size, (long long)C1_size}, scorch_torch_dtype<scalar_t>());
+  scorch_kernels::array<scalar_t> C_values_array({(long long)C0_size, (long long)C1_size});
   scalar_t* SCORCH_RESTRICT C_values =
-      C_values_torch.data_ptr<scalar_t>();
+      C_values_array.data();
   memset(C_values, 0, sizeof(scalar_t) * C_capacity);
 
   // Row-parallel loop: i (rows) -> j (sparse) -> k (dense columns).
@@ -212,88 +192,19 @@ torch::Tensor spmm_csr_typed_core(
     }
   }
 
-  return C_values_torch;
+  return C_values_array;
 }
 
-template <typename scalar_t>
-Tensor spmm_csr_typed(std::vector<int> result_shape, std::vector<int> A_shape,
-                std::vector<std::vector<torch::Tensor>> A_mode_indices,
-                torch::Tensor A_values, std::vector<int> B_shape,
-                std::vector<std::vector<torch::Tensor>> B_mode_indices,
-                torch::Tensor B_values, int tile_size = 0) {
-  // Assemble final result
-  Tensor C;
-  C.storage.index.mode_indices = {{}, {}};
-  C.storage.value = spmm_csr_typed_core<scalar_t>(
-      result_shape[0], result_shape[1], A_shape[0],
-      A_mode_indices[1][0].data_ptr<int>(),
-      A_mode_indices[1][1].data_ptr<int>(),
-      A_values.data_ptr<scalar_t>(),
-      B_shape[1], B_values.data_ptr<scalar_t>(),
-      tile_size);
-  return C;
-}
-
-Tensor spmm_csr_float(std::vector<int> result_shape, std::vector<int> A_shape,
-                std::vector<std::vector<torch::Tensor>> A_mode_indices,
-                torch::Tensor A_values, std::vector<int> B_shape,
-                std::vector<std::vector<torch::Tensor>> B_mode_indices,
-                torch::Tensor B_values, int tile_size = 32) {
-  return spmm_csr_typed<float>(
-      result_shape,
-      A_shape,
-      A_mode_indices,
-      A_values,
-      B_shape,
-      B_mode_indices,
-      B_values,
-      tile_size);
-}
-
-Tensor spmm_csr_double(std::vector<int> result_shape, std::vector<int> A_shape,
-                std::vector<std::vector<torch::Tensor>> A_mode_indices,
-                torch::Tensor A_values, std::vector<int> B_shape,
-                std::vector<std::vector<torch::Tensor>> B_mode_indices,
-                torch::Tensor B_values, int tile_size = 32) {
-  return spmm_csr_typed<double>(
-      result_shape,
-      A_shape,
-      A_mode_indices,
-      A_values,
-      B_shape,
-      B_mode_indices,
-      B_values,
-      tile_size);
-}
-
-Tensor spmm_coo_float(std::vector<int> result_shape,
-                      std::vector<int> A_shape,
-                      std::vector<std::vector<torch::Tensor>> A_mode_indices,
-                      torch::Tensor A_values,
-                      std::vector<int> B_shape,
-                      std::vector<std::vector<torch::Tensor>> B_mode_indices,
-                      torch::Tensor B_values) {
-  // Init result tensor level sizes
-  int C0_size = result_shape[0];
-  int C1_size = result_shape[1];
-
-  // Get A's level & value arrays
-  torch::Tensor A0_crd_tensor = A_mode_indices[0][0];
-  int* A0_crd = A_mode_indices[0][0].data_ptr<int>();
-  torch::Tensor A1_crd_tensor = A_mode_indices[1][0];
-  int* A1_crd = A_mode_indices[1][0].data_ptr<int>();
-  float* A_val = A_values.data_ptr<float>();
-
-  // Get B's level & value arrays
-  int B0_size = B_shape[0];
-  int B1_size = B_shape[1];
-  float* B_val = B_values.data_ptr<float>();
+// A0_nnz is the length of A0_crd (and A1_crd), A's stored entries.
+scorch_kernels::array<float> spmm_coo_float_core(int C0_size, int C1_size,
+                                                 const int* A0_crd, const int* A1_crd,
+                                                 int64_t A0_nnz, const float* A_val,
+                                                 int B1_size, const float* B_val) {
 
   // Initialize result value array
   int C_capacity = C0_size * C1_size;
-  torch::Tensor C_values_torch =
-      torch::empty({(long long)C0_size, (long long)C1_size}, torch::kFloat32);
-  float* C_values = C_values_torch.data_ptr<float>();
+  scorch_kernels::array<float> C_values_array({(long long)C0_size, (long long)C1_size});
+  float* C_values = C_values_array.data();
   memset(C_values, 0, sizeof(float) * C_capacity);
 
   // Initialize tile sizes
@@ -303,7 +214,7 @@ Tensor spmm_coo_float(std::vector<int> result_shape,
 
   for (int k_out = 0; k_out < residual_k_start; k_out += kTile_k) {
     // Initialize iterators
-    int pA0_end = A0_crd_tensor.size(0);
+    int pA0_end = A0_nnz;
     int pA1_end = 0;
 
     for (int pA0 = 0; pA0 < pA0_end; pA0 = pA1_end) {
@@ -349,7 +260,7 @@ Tensor spmm_coo_float(std::vector<int> result_shape,
   if (residual_k_start < B1_size) {
     for (int k = residual_k_start; k < B1_size; k++) {
       // Initialize iterators
-      int pA0_end = A0_crd_tensor.size(0);
+      int pA0_end = A0_nnz;
       int pA1_end = 0;
 
       for (int pA0 = 0; pA0 < pA0_end; pA0 = pA1_end) {
@@ -384,10 +295,7 @@ Tensor spmm_coo_float(std::vector<int> result_shape,
     }
   }
   // Assemble final result
-  Tensor C;
-  C.storage.index.mode_indices = {{}, {}};
-  C.storage.value = C_values_torch;
-  return C;
+  return C_values_array;
 }
 
 #endif  // SCORCH_SPMM_KERNELS_ONLY
@@ -2650,7 +2558,7 @@ inline void scorch_spmm_gather(const ScorchGatherCall<T>* g, T* SCORCH_RESTRICT 
 // call runs exactly the code it ran before.
 template <typename scalar_t, bool REDIRECT = false, typename WideT = ScorchWideRows,
           typename Pos = int, typename Crd = int>
-torch::Tensor spmm_csr_v2_core(
+scorch_kernels::array<scalar_t> spmm_csr_v2_core(
                 int C0_size, int C1_size, int A0_size,
                 const Pos* SCORCH_RESTRICT A1_pos,
                 const Crd* SCORCH_RESTRICT A1_crd,
@@ -2737,12 +2645,11 @@ torch::Tensor spmm_csr_v2_core(
   // `resize_` or a `view` on every new operand, in Python or in plan.h, and a view of a
   // tensor made inside a custom autograd Function's forward refuses in-place writes in
   // grad mode. The memory and the writes are the same either way.
-  torch::Tensor C_values_torch =
-      INTO ? torch::Tensor()
-           : torch::empty({(long long)C0_size, (long long)C1_size},
-                          scorch_torch_dtype<scalar_t>());
+  scorch_kernels::array<scalar_t> C_values_array =
+      INTO ? scorch_kernels::array<scalar_t>()
+           : scorch_kernels::array<scalar_t>({(long long)C0_size, (long long)C1_size});
   scalar_t* SCORCH_RESTRICT C_values =
-      INTO ? scorch_panel_out<scalar_t>(wide_rows) : C_values_torch.data_ptr<scalar_t>();
+      INTO ? scorch_panel_out<scalar_t>(wide_rows) : C_values_array.data();
   bool zero_empty_only = true;
 #ifdef SCORCH_TUNE_HOOKS
   // A/B hook retained for the zeroing policy. Output storage is always owned by
@@ -4855,7 +4762,7 @@ torch::Tensor spmm_csr_v2_core(
     // and can NEVER fire on an all-physical-cores pool (x86: pool=24, nproc=32 w/
     // SMT, nthreads<=32 < 48) -- so the x86 pipeline-pool launch and the FEM panel
     // guardrail are byte-unchanged. Identical gate to spmm_csr_linear_fused_float.
-    const int atpool = at::get_num_threads();
+    const int atpool = scorch_kernels::get_num_threads();
     if (nthreads >= 2 * atpool) {
       #pragma omp parallel num_threads(nthreads)
       {
@@ -4864,7 +4771,7 @@ torch::Tensor spmm_csr_v2_core(
     } else {
       // Every id in [0, nthreads) is executed here, so nthreads IS the partition
       // the static zero above can rely on, whatever pool size torch runs it on.
-      at::parallel_for(0, (int64_t)nthreads, 1, [&](int64_t wbeg, int64_t wend) {
+      scorch_kernels::parallel_for(0, (int64_t)nthreads, 1, [&](int64_t wbeg, int64_t wend) {
         for (int64_t w = wbeg; w < wend; ++w)
           scorch_spmm_worker(static_cast<int>(w), nthreads);
       });
@@ -4890,7 +4797,7 @@ torch::Tensor spmm_csr_v2_core(
   }
 #endif
 
-  return C_values_torch;
+  return C_values_array;
 #undef SCORCH_SPMM_WORKER_CAPTURE
 #undef SCORCH_SPMM_NNZ_TOTAL
 #undef SCORCH_SPMM_ROW_UNITS
@@ -4926,7 +4833,7 @@ torch::Tensor spmm_csr_v2_core(
 //
 // Off by default: SCORCH_SPMM_SPLIT_MIN_IMBALANCE is 0 until the grid says what it should be.
 template <typename scalar_t, typename WideT = ScorchWideRows, typename Pos = int, typename Crd = int>
-torch::Tensor spmm_csr_v2_rowsplit(
+scorch_kernels::array<scalar_t> spmm_csr_v2_rowsplit(
                 int C0_size, int C1_size, int A0_size,
                 const Pos* SCORCH_RESTRICT A1_pos,
                 const Crd* SCORCH_RESTRICT A1_crd,
@@ -5067,10 +4974,11 @@ torch::Tensor spmm_csr_v2_rowsplit(
 
   // One team, one pass, and the output rows that were not split are written in place by the worker
   // that claimed them -- no copy, no second visit.
-  torch::Tensor C_values_torch = spmm_csr_v2_core<scalar_t, /*REDIRECT=*/true, ScorchWideRows>(
+  scorch_kernels::array<scalar_t> C_values_array =
+      spmm_csr_v2_core<scalar_t, /*REDIRECT=*/true, ScorchWideRows>(
       (int)buf_rows, C1_size, (int)nunits, A1_pos, A1_crd, A_val,
       B1_size, B_val, tile_size, nthreads_override, atparallel, nullptr, &plan);
-  scalar_t* SCORCH_RESTRICT C_values = C_values_torch.template data_ptr<scalar_t>();
+  scalar_t* SCORCH_RESTRICT C_values = C_values_array.data();
 
   // Rows past A's last one. The core skips these under a redirection, because there A0_size counts
   // units and the tail it would compute is the scratch region.
@@ -5094,8 +5002,8 @@ torch::Tensor spmm_csr_v2_rowsplit(
   const int64_t fold_work = (int64_t)extra * (int64_t)C1_size;
   const int64_t fold_grain = fold_work < 8192
       ? (int64_t)C1_size + 1                        // one task: not worth a launch
-      : std::max<int64_t>(1, (int64_t)C1_size / std::max(1, at::get_num_threads()));
-  at::parallel_for(0, (int64_t)C1_size, fold_grain, [&](int64_t j0, int64_t j1) {
+      : std::max<int64_t>(1, (int64_t)C1_size / std::max(1, scorch_kernels::get_num_threads()));
+  scorch_kernels::parallel_for(0, (int64_t)C1_size, fold_grain, [&](int64_t j0, int64_t j1) {
     for (long x = 0; x < extra; ++x) {
       scalar_t* SCORCH_RESTRICT dst = C_values + (size_t)x_owner[(size_t)x] * (size_t)C1_size;
       const scalar_t* SCORCH_RESTRICT add =
@@ -5106,39 +5014,39 @@ torch::Tensor spmm_csr_v2_rowsplit(
 
   // The scratch slots sit past the output, so the result is the leading rows. A view, not a copy:
   // the core allocated it contiguous and every caller either uses it flat or calls view().
-  return C_values_torch.narrow(0, 0, (long long)((size_t)C0_size * (size_t)C1_size));
+  return std::move(C_values_array).leading((long long)((size_t)C0_size * (size_t)C1_size));
 #endif
 }
 
 // The entry points plan.h dispatches to, declared here as well so plan.h compiles where they are
 // not defined (spmm_gathered.cpp).
 template <typename scalar_t>
-torch::Tensor spmm_csr_typed_core(int C0_size, int C1_size, int A0_size,
+scorch_kernels::array<scalar_t> spmm_csr_typed_core(int C0_size, int C1_size, int A0_size,
                                   const int* SCORCH_RESTRICT A1_pos,
                                   const int* SCORCH_RESTRICT A1_crd,
                                   const scalar_t* SCORCH_RESTRICT A_val, int B1_size,
                                   const scalar_t* SCORCH_RESTRICT B_val, int tile_size);
-torch::Tensor spmm_csr_float_v2_core(int C0_size, int C1_size, int A0_size,
+scorch_kernels::array<float> spmm_csr_float_v2_core(int C0_size, int C1_size, int A0_size,
                                      const int* SCORCH_RESTRICT A1_pos,
                                      const int* SCORCH_RESTRICT A1_crd,
                                      const float* SCORCH_RESTRICT A_val, int B1_size,
                                      const float* SCORCH_RESTRICT B_val, int tile_size,
                                      int nthreads_override, bool atparallel,
                                      const ScorchWideRows* wide_rows);
-torch::Tensor spmm_csr_double_v2_core(int C0_size, int C1_size, int A0_size,
+scorch_kernels::array<double> spmm_csr_double_v2_core(int C0_size, int C1_size, int A0_size,
                                       const int* SCORCH_RESTRICT A1_pos,
                                       const int* SCORCH_RESTRICT A1_crd,
                                       const double* SCORCH_RESTRICT A_val, int B1_size,
                                       const double* SCORCH_RESTRICT B_val, int tile_size,
                                       int nthreads_override, bool atparallel,
                                       const ScorchWideRows* wide_rows);
-torch::Tensor spmm_csr_float_tilej_core(int C0_size, int C1_size, int A0_size,
+scorch_kernels::array<float> spmm_csr_float_tilej_core(int C0_size, int C1_size, int A0_size,
                                         const int* SCORCH_RESTRICT A1_pos,
                                         const int* SCORCH_RESTRICT A1_crd,
                                         const float* SCORCH_RESTRICT A_val, int J, int N,
                                         const float* SCORCH_RESTRICT B_val, int Jc,
                                         int nthreads_override);
-torch::Tensor spmm_csr_float_tileijk_core(int C0_size, int N, int A0_size,
+scorch_kernels::array<float> spmm_csr_float_tileijk_core(int C0_size, int N, int A0_size,
                                           const int* SCORCH_RESTRICT A1_pos,
                                           const int* SCORCH_RESTRICT A1_crd,
                                           const float* SCORCH_RESTRICT A_val, int J,
@@ -5152,12 +5060,12 @@ torch::Tensor spmm_csr_float_tileijk_core(int C0_size, int N, int A0_size,
 // kernel the compiler inlined into the ordinary worker only because it had one caller would become
 // an out-of-line call there (17 narrow-k and 67 NEON row kernels did, on the M5). The same holds
 // one level up for SpmmCsrPlan::run and the helpers it shares with run_gathered.
-torch::Tensor spmm_csr_float_v2_gathered_core(
+scorch_kernels::array<float> spmm_csr_float_v2_gathered_core(
     int C0_size, int C1_size, int A0_size, const int* SCORCH_RESTRICT A1_pos,
     const int* SCORCH_RESTRICT A1_crd, float* SCORCH_RESTRICT A_val, int B1_size,
     const float* SCORCH_RESTRICT B_val, int tile_size, int nthreads_override, bool atparallel,
     const ScorchGatherCall<float>* g);
-torch::Tensor spmm_csr_double_v2_gathered_core(
+scorch_kernels::array<double> spmm_csr_double_v2_gathered_core(
     int C0_size, int C1_size, int A0_size, const int* SCORCH_RESTRICT A1_pos,
     const int* SCORCH_RESTRICT A1_crd, double* SCORCH_RESTRICT A_val, int B1_size,
     const double* SCORCH_RESTRICT B_val, int tile_size, int nthreads_override, bool atparallel,
@@ -5183,14 +5091,15 @@ void spmm_csr_double_v2_panel_core(int C0_size, int C1_size, int A0_size,
 // for an operand whose arrays have no int32 copies (abi_csr_reads_wide), so that no call spends a
 // pass and an allocation on a copy it reads once. Every value in the arrays is in [0, INT32_MAX]:
 // the extents and the nonzero count are checked to fit int32 first. Defined in spmm_int64.cpp, a
-// translation unit of its own, so the int32 instances ops.cpp compiles keep exactly their callers.
-torch::Tensor spmm_csr_float_v2_core_int64(int C0_size, int C1_size, int A0_size,
+// translation unit of its own, so the int32 instances scorch_kernels.cpp compiles keep exactly
+// their callers.
+scorch_kernels::array<float> spmm_csr_float_v2_core_int64(int C0_size, int C1_size, int A0_size,
                                            const int64_t* SCORCH_RESTRICT A1_pos,
                                            const int64_t* SCORCH_RESTRICT A1_crd,
                                            const float* SCORCH_RESTRICT A_val, int B1_size,
                                            const float* SCORCH_RESTRICT B_val, int tile_size,
                                            int nthreads_override, bool atparallel);
-torch::Tensor spmm_csr_double_v2_core_int64(int C0_size, int C1_size, int A0_size,
+scorch_kernels::array<double> spmm_csr_double_v2_core_int64(int C0_size, int C1_size, int A0_size,
                                             const int64_t* SCORCH_RESTRICT A1_pos,
                                             const int64_t* SCORCH_RESTRICT A1_crd,
                                             const double* SCORCH_RESTRICT A_val, int B1_size,
@@ -5201,7 +5110,7 @@ torch::Tensor spmm_csr_double_v2_core_int64(int C0_size, int C1_size, int A0_siz
 // The float32 entry every existing caller uses. A one-line forwarder, so plan.h and
 // spmm_csr_float_v2 are unchanged and the float32 instantiation is the same code the
 // hand-written kernel was.
-torch::Tensor spmm_csr_float_v2_core(
+scorch_kernels::array<float> spmm_csr_float_v2_core(
                 int C0_size, int C1_size, int A0_size,
                 const int* SCORCH_RESTRICT A1_pos,
                 const int* SCORCH_RESTRICT A1_crd,
@@ -5212,24 +5121,6 @@ torch::Tensor spmm_csr_float_v2_core(
   return spmm_csr_v2_rowsplit<float>(C0_size, C1_size, A0_size, A1_pos, A1_crd, A_val,
                                      B1_size, B_val, tile_size, nthreads_override,
                                      atparallel, wide_rows);
-}
-
-Tensor spmm_csr_float_v2(std::vector<int> result_shape, std::vector<int> A_shape,
-                std::vector<std::vector<torch::Tensor>> A_mode_indices,
-                torch::Tensor A_values, std::vector<int> B_shape,
-                std::vector<std::vector<torch::Tensor>> B_mode_indices,
-                torch::Tensor B_values, int tile_size = 256,
-                int nthreads_override = -1, bool atparallel = false) {
-  Tensor C;
-  C.storage.index.mode_indices = {{}, {}};
-  C.storage.value = spmm_csr_float_v2_core(
-      result_shape[0], result_shape[1], A_shape[0],
-      A_mode_indices[1][0].data_ptr<int>(),
-      A_mode_indices[1][1].data_ptr<int>(),
-      A_values.data_ptr<float>(),
-      B_shape[1], B_values.data_ptr<float>(),
-      tile_size, nthreads_override, atparallel, nullptr);
-  return C;
 }
 
 // float64 CSR x dense, on the SAME kernel as float32.
@@ -5285,7 +5176,7 @@ Tensor spmm_csr_float_v2(std::vector<int> result_shape, std::vector<int> A_shape
 // this function, so the policy is written once. A plan that decided it again would be
 // free to get it wrong in the one direction that matters, dropping a host to the
 // workspace loop that has a register kernel available.
-torch::Tensor spmm_csr_double_v2_core(
+scorch_kernels::array<double> spmm_csr_double_v2_core(
                 int C0_size, int C1_size, int A0_size,
                 const int* SCORCH_RESTRICT A1_pos,
                 const int* SCORCH_RESTRICT A1_crd,
@@ -5308,24 +5199,6 @@ torch::Tensor spmm_csr_double_v2_core(
   return spmm_csr_typed_core<double>(C0_size, C1_size, A0_size, A1_pos, A1_crd, A_val,
                                      B1_size, B_val, tile_size);
 #endif
-}
-
-Tensor spmm_csr_double_v2(std::vector<int> result_shape, std::vector<int> A_shape,
-                std::vector<std::vector<torch::Tensor>> A_mode_indices,
-                torch::Tensor A_values, std::vector<int> B_shape,
-                std::vector<std::vector<torch::Tensor>> B_mode_indices,
-                torch::Tensor B_values, int tile_size = 256,
-                int nthreads_override = -1, bool atparallel = false) {
-  Tensor C;
-  C.storage.index.mode_indices = {{}, {}};
-  C.storage.value = spmm_csr_double_v2_core(
-      result_shape[0], result_shape[1], A_shape[0],
-      A_mode_indices[1][0].data_ptr<int>(),
-      A_mode_indices[1][1].data_ptr<int>(),
-      A_values.data_ptr<double>(),
-      B_shape[1], B_values.data_ptr<double>(),
-      tile_size, nthreads_override, atparallel, nullptr);
-  return C;
 }
 
 // ---------------------------------------------------------------------------
@@ -5359,7 +5232,7 @@ Tensor spmm_csr_double_v2(std::vector<int> result_shape, std::vector<int> A_shap
 // ---------------------------------------------------------------------------
 // Pointer-based kernel; see the note on spmm_csr_float_v2_core for why the entry
 // is split in two.
-torch::Tensor spmm_csr_float_tilej_core(
+scorch_kernels::array<float> spmm_csr_float_tilej_core(
                 int C0_size, int C1_size, int A0_size,
                 const int* SCORCH_RESTRICT A1_pos,
                 const int* SCORCH_RESTRICT A1_crd,
@@ -5369,9 +5242,8 @@ torch::Tensor spmm_csr_float_tilej_core(
   // tile-j accumulates across panels, so C starts zeroed. torch::zeros gets a
   // clean buffer from the same allocator MKL uses (the O(rows) empty-only trick
   // v2 uses does not apply here — every row is +='d across panels).
-  torch::Tensor C_values_torch =
-      torch::zeros({(long long)C0_size, (long long)C1_size}, torch::kFloat32);
-  float* SCORCH_RESTRICT C_values = C_values_torch.data_ptr<float>();
+  auto C_values_array = scorch_kernels::array<float>::zeros({(long long)C0_size, (long long)C1_size});
+  float* SCORCH_RESTRICT C_values = C_values_array.data();
 
   // Panel width. Guard degenerate inputs -> single full-width panel.
   if (Jc <= 0 || Jc > J) Jc = J;
@@ -5425,24 +5297,7 @@ torch::Tensor spmm_csr_float_tilej_core(
     }
   }
 
-  return C_values_torch;
-}
-
-Tensor spmm_csr_float_tilej(std::vector<int> result_shape, std::vector<int> A_shape,
-                std::vector<std::vector<torch::Tensor>> A_mode_indices,
-                torch::Tensor A_values, std::vector<int> B_shape,
-                std::vector<std::vector<torch::Tensor>> B_mode_indices,
-                torch::Tensor B_values, int Jc = 0, int nthreads_override = -1) {
-  Tensor C;
-  C.storage.index.mode_indices = {{}, {}};
-  C.storage.value = spmm_csr_float_tilej_core(
-      result_shape[0], result_shape[1], A_shape[0],
-      A_mode_indices[1][0].data_ptr<int>(),
-      A_mode_indices[1][1].data_ptr<int>(),
-      A_values.data_ptr<float>(),
-      B_shape[0], B_shape[1], B_values.data_ptr<float>(),
-      Jc, nthreads_override);
-  return C;
+  return C_values_array;
 }
 
 // ---------------------------------------------------------------------------
@@ -5491,7 +5346,7 @@ Tensor spmm_csr_float_tilej(std::vector<int> result_shape, std::vector<int> A_sh
 // ---------------------------------------------------------------------------
 // Pointer-based kernel; see the note on spmm_csr_float_v2_core for why the entry
 // is split in two.
-torch::Tensor spmm_csr_float_tileijk_core(
+scorch_kernels::array<float> spmm_csr_float_tileijk_core(
                 int C0_size, int N, int A0_size,
                 const int* SCORCH_RESTRICT A1_pos,
                 const int* SCORCH_RESTRICT A1_crd,
@@ -5501,9 +5356,8 @@ torch::Tensor spmm_csr_float_tileijk_core(
   // Every C entry is written exactly once (Cp is zeroed per strip and copied to C
   // in full, so empty A-rows and any tail rows C0>A0 land as 0), so torch::empty
   // (the MKL-comparable allocator) suffices — no pre-zero of C needed.
-  torch::Tensor C_values_torch =
-      torch::empty({(long long)C0_size, (long long)N}, torch::kFloat32);
-  float* SCORCH_RESTRICT C_values = C_values_torch.data_ptr<float>();
+  scorch_kernels::array<float> C_values_array({(long long)C0_size, (long long)N});
+  float* SCORCH_RESTRICT C_values = C_values_array.data();
 
   // Panel/strip widths. Guard degenerate inputs.
   if (Nc <= 0 || Nc > N) Nc = N;
@@ -5535,10 +5389,10 @@ torch::Tensor spmm_csr_float_tileijk_core(
   // Reused per-strip scratch: the CONTIGUOUS relaid B strip [J x Nc] and the
   // cache-resident output panel Cp [C0 x Nc]. Allocated once (Nc-wide); each strip
   // fills only its w<=Nc columns. torch::empty => same allocator as v2/MKL.
-  torch::Tensor Brelaid_t = torch::empty({(long long)J * (long long)Nc}, torch::kFloat32);
-  float* SCORCH_RESTRICT Brelaid = Brelaid_t.data_ptr<float>();
-  torch::Tensor Cp_t = torch::empty({(long long)C0_size * (long long)Nc}, torch::kFloat32);
-  float* SCORCH_RESTRICT Cp = Cp_t.data_ptr<float>();
+  scorch_kernels::array<float> Brelaid_t({(long long)J * (long long)Nc});
+  float* SCORCH_RESTRICT Brelaid = Brelaid_t.data();
+  scorch_kernels::array<float> Cp_t({(long long)C0_size * (long long)Nc});
+  float* SCORCH_RESTRICT Cp = Cp_t.data();
 
   for (int s = 0; s < nstrip; ++s) {
     const int k0 = s * Nc;
@@ -5631,25 +5485,7 @@ torch::Tensor spmm_csr_float_tileijk_core(
     }
   }
 
-  return C_values_torch;
-}
-
-Tensor spmm_csr_float_tileijk(std::vector<int> result_shape, std::vector<int> A_shape,
-                std::vector<std::vector<torch::Tensor>> A_mode_indices,
-                torch::Tensor A_values, std::vector<int> B_shape,
-                std::vector<std::vector<torch::Tensor>> B_mode_indices,
-                torch::Tensor B_values, int Nc = 0, int Jc = 0,
-                int nthreads_override = -1) {
-  Tensor C;
-  C.storage.index.mode_indices = {{}, {}};
-  C.storage.value = spmm_csr_float_tileijk_core(
-      result_shape[0], result_shape[1], A_shape[0],
-      A_mode_indices[1][0].data_ptr<int>(),
-      A_mode_indices[1][1].data_ptr<int>(),
-      A_values.data_ptr<float>(),
-      B_shape[0], B_values.data_ptr<float>(),
-      Nc, Jc, nthreads_override);
-  return C;
+  return C_values_array;
 }
 
 // ---------------------------------------------------------------------------
@@ -5770,34 +5606,22 @@ static inline void scorch_spmm_row_neon_regtile_legacy(
 }
 #endif
 
-Tensor spmm_csr_linear_fused_float(std::vector<int> result_shape,
-                std::vector<int> A_shape,
-                std::vector<std::vector<torch::Tensor>> A_mode_indices,
-                torch::Tensor A_values, std::vector<int> B_shape,
-                std::vector<std::vector<torch::Tensor>> B_mode_indices,
-                torch::Tensor B_values, torch::Tensor bias_values, int act,
-                int tile_size = 256,
-                int nthreads_override = -1, bool atparallel = false) {
-  const int C0_size = result_shape[0];
-  const int C1_size = result_shape[1];
-
-  const int A0_size = A_shape[0];
-  const int* SCORCH_RESTRICT A1_pos = A_mode_indices[1][0].data_ptr<int>();
-  const int* SCORCH_RESTRICT A1_crd = A_mode_indices[1][1].data_ptr<int>();
-  const float* SCORCH_RESTRICT A_val = A_values.data_ptr<float>();
-
-  const int B1_size = B_shape[1];
-  const float* SCORCH_RESTRICT B_val = B_values.data_ptr<float>();
-  const float* SCORCH_RESTRICT bias_val = bias_values.data_ptr<float>();
+scorch_kernels::array<float> spmm_csr_linear_fused_float_core(
+                const int C0_size, const int C1_size, const int A0_size,
+                const int* SCORCH_RESTRICT A1_pos,
+                const int* SCORCH_RESTRICT A1_crd,
+                const float* SCORCH_RESTRICT A_val,
+                const int B1_size, const float* SCORCH_RESTRICT B_val,
+                const float* SCORCH_RESTRICT bias_val, int act,
+                int tile_size, int nthreads_override, bool atparallel) {
 
   // Output allocation. Every output row in [0, A0_size) is FULLY written by the
   // worker below (empty channels -> act(bias); non-empty -> regtile + epilogue),
   // so no pre-zeroing pass is needed. Allocate via torch::empty (same CPU
   // allocator MKL's output uses -> apples-to-apples). A tail C0_size>A0_size
   // (never happens for a Linear layer, where out==A0_size) is zeroed for safety.
-  torch::Tensor C_values_torch =
-      torch::empty({(long long)C0_size, (long long)C1_size}, torch::kFloat32);
-  float* SCORCH_RESTRICT C_values = C_values_torch.data_ptr<float>();
+  scorch_kernels::array<float> C_values_array({(long long)C0_size, (long long)C1_size});
+  float* SCORCH_RESTRICT C_values = C_values_array.data();
   if (C0_size > A0_size)
     memset(C_values + (size_t)A0_size * (size_t)C1_size, 0,
            sizeof(float) * (size_t)(C0_size - A0_size) * (size_t)C1_size);
@@ -6094,14 +5918,14 @@ Tensor spmm_csr_linear_fused_float(std::vector<int> result_shape,
     // pipeline-pool launch (its measured svhn edge) is byte-unchanged. Env
     // SCORCH_SPMM_ATPARALLEL still forces the choice for A/B (1 => this branch; 0 =>
     // the omp branch below).
-    const int atpool = at::get_num_threads();
+    const int atpool = scorch_kernels::get_num_threads();
     if (nthreads >= 2 * atpool) {
       #pragma omp parallel num_threads(nthreads)
       {
         worker(omp_get_thread_num(), omp_get_num_threads());
       }
     } else {
-      at::parallel_for(0, (int64_t)nthreads, 1, [&](int64_t wbeg, int64_t wend) {
+      scorch_kernels::parallel_for(0, (int64_t)nthreads, 1, [&](int64_t wbeg, int64_t wend) {
         for (int64_t w = wbeg; w < wend; ++w)
           worker(static_cast<int>(w), nthreads);
       });
@@ -6113,10 +5937,7 @@ Tensor spmm_csr_linear_fused_float(std::vector<int> result_shape,
     }
   }
 
-  Tensor C;
-  C.storage.index.mode_indices = {{}, {}};
-  C.storage.value = C_values_torch;
-  return C;
+  return C_values_array;
 }
 
 // ---------------------------------------------------------------------------
@@ -6234,16 +6055,9 @@ static inline void scorch_transpose_block(const float* SCORCH_RESTRICT S,
     for (int64_t r = rB0; r < rB1; ++r) D[c * R + r] = S[r * C + c];
 }
 
-torch::Tensor scorch_transpose_2d_float(torch::Tensor src,
-                                        int nthreads_override = -1) {
-  TORCH_CHECK(src.dim() == 2, "scorch_transpose_2d_float expects a 2D tensor");
-  src = src.contiguous();
-  const int64_t R = src.size(0);
-  const int64_t C = src.size(1);
-  torch::Tensor dst_t = torch::empty({C, R}, src.options());
-  const float* SCORCH_RESTRICT S = src.data_ptr<float>();
-  float* SCORCH_RESTRICT D = dst_t.data_ptr<float>();
-  if (R == 0 || C == 0) return dst_t;
+// D, R x C's transpose, is C x R; the caller allocated it and returns when R or C is 0.
+void scorch_transpose_2d_float_core(const float* SCORCH_RESTRICT S, float* SCORCH_RESTRICT D,
+                                    const int64_t R, const int64_t C, int nthreads_override) {
 
   // Cache-block edge: a BSxBS float tile (64x64 = 16KB) plus its transpose stays
   // resident in L1/L2 so the scattered writes to D hit warm lines.
@@ -6306,7 +6120,7 @@ torch::Tensor scorch_transpose_2d_float(torch::Tensor src,
   // on the x86. Suiting both would mean calibrating that cost once per process. Until then
   // the rest is left on the table rather than bought with a regression.
   const int64_t SCORCH_TRANSPOSE_PARALLEL_ELEMS =
-      std::max<int64_t>(32768, 4096 * (int64_t)at::get_num_threads());
+      std::max<int64_t>(32768, 4096 * (int64_t)scorch_kernels::get_num_threads());
   const int64_t grain_blocks = std::max<int64_t>(
       1, SCORCH_TRANSPOSE_PARALLEL_ELEMS / std::max<int64_t>(1, R * BS));
   // Column blocks are the only unit of work above, so a matrix with fewer of them than the pool
@@ -6325,7 +6139,7 @@ torch::Tensor scorch_transpose_2d_float(torch::Tensor src,
   // from there up a full-width split beat serial on all of them (geomean 0.72 M5, 0.54 MKT), and
   // below it some shape lost on the M5 at every lower threshold tried (32768 x 4, 1.83x at
   // 131072). The general threshold still applies where it is larger (pools above 96 threads).
-  const int64_t pool = at::get_num_threads();
+  const int64_t pool = scorch_kernels::get_num_threads();
   const int64_t elems = R * C;
   const int64_t nrblk = (R + BS - 1) / BS;
   const bool banded = nthreads_override > 0 && pool > 1 && ncblk < pool && nrblk > 1 &&
@@ -6335,7 +6149,7 @@ torch::Tensor scorch_transpose_2d_float(torch::Tensor src,
     const int64_t bands = std::min(nrblk, (pool + ncblk - 1) / ncblk);
     const int64_t band_rows = (nrblk + bands - 1) / bands * BS;
     const int64_t nbands = (R + band_rows - 1) / band_rows;
-    at::parallel_for(0, ncblk * nbands, 1, [&](int64_t t0, int64_t t1) {
+    scorch_kernels::parallel_for(0, ncblk * nbands, 1, [&](int64_t t0, int64_t t1) {
       for (int64_t t = t0; t < t1; ++t) {
         const int64_t cB0 = t / nbands * BS, cB1 = std::min(cB0 + BS, C);
         const int64_t r0 = t % nbands * band_rows, r1 = std::min(r0 + band_rows, R);
@@ -6344,12 +6158,11 @@ torch::Tensor scorch_transpose_2d_float(torch::Tensor src,
       }
     });
   } else if (nthreads_override > 0) {
-    at::parallel_for(0, ncblk, grain_blocks,
+    scorch_kernels::parallel_for(0, ncblk, grain_blocks,
                      [&](int64_t b0, int64_t b1) { do_cblks(b0, b1); });
   } else {
     do_cblks(0, ncblk);
   }
-  return dst_t;
 }
 
 // scorch_sparse_softmax_csr_float — row-wise softmax over the nonzeros of a CSR
@@ -6371,21 +6184,12 @@ torch::Tensor scorch_transpose_2d_float(torch::Tensor src,
 // the row max for stability, exponentiate, divide by the row sum. The row-max is
 // seeded from the first element (NOT -INFINITY) so the code is safe under the
 // build's -ffast-math (no reliance on inf semantics). Empty rows are left zero.
-torch::Tensor scorch_sparse_softmax_csr_float(torch::Tensor crow_indices,
-                                              torch::Tensor values,
-                                              double scale = 1.0,
-                                              int nthreads_override = -1) {
-  TORCH_CHECK(crow_indices.dim() == 1, "crow_indices must be 1-D");
-  TORCH_CHECK(values.dim() == 1, "values must be 1-D");
-  auto crow = crow_indices.to(torch::kInt64).contiguous();
-  values = values.contiguous();
-  const int64_t nrows = crow.size(0) - 1;
-  torch::Tensor out = torch::empty_like(values);
-  if (nrows <= 0) return out;
-
-  const int64_t* SCORCH_RESTRICT rp = crow.data_ptr<int64_t>();
-  const float* SCORCH_RESTRICT v = values.data_ptr<float>();
-  float* SCORCH_RESTRICT o = out.data_ptr<float>();
+// o, the softmax of v's rows, has v's length; the caller allocated it and returns when there is no
+// row.
+void scorch_sparse_softmax_csr_float_core(const int64_t* SCORCH_RESTRICT rp,
+                                          const float* SCORCH_RESTRICT v,
+                                          float* SCORCH_RESTRICT o, const int64_t nrows,
+                                          double scale, int nthreads_override) {
   const float sc = (float)scale;
 
   auto do_rows = [&](int64_t r0, int64_t r1) {
@@ -6411,12 +6215,11 @@ torch::Tensor scorch_sparse_softmax_csr_float(torch::Tensor crow_indices,
   // Parallel over rows only when the caller opts in (host thread count) and there
   // is more than one row; grain of 128 rows keeps per-task overhead negligible.
   if (nthreads_override > 0 && nrows > 1) {
-    at::parallel_for(0, nrows, 128,
+    scorch_kernels::parallel_for(0, nrows, 128,
                      [&](int64_t r0, int64_t r1) { do_rows(r0, r1); });
   } else {
     do_rows(0, nrows);
   }
-  return out;
 }
 
 // body(r0, r1, worker) for one range of rows, compiled once for each body. The
@@ -6442,14 +6245,15 @@ SCORCH_ONE_COPY void scorch_run_rows(const F& body, int64_t r0, int64_t r1,
 #undef SCORCH_ONE_COPY
 
 // body(r0, r1, worker) over the rows [0, nrows): on torch's intra-op pool, in
-// ranges of at least `grain` rows with worker = at::get_thread_num(), when
-// `parallel` and there are two rows or more; otherwise as one range with worker 0.
+// ranges of at least `grain` rows with the worker id at::get_thread_num() reports
+// (scorch_kernels::parallel_for), when `parallel` and there are two rows or more;
+// otherwise as one range with worker 0.
 template <typename F>
 void scorch_for_row_ranges(int64_t nrows, int64_t grain, bool parallel,
                            const F& body) {
   if (parallel && nrows > 1) {
-    at::parallel_for(0, nrows, grain, [&](int64_t r0, int64_t r1) {
-      scorch_run_rows(body, r0, r1, at::get_thread_num());
+    scorch_kernels::parallel_for(0, nrows, grain, [&](int64_t r0, int64_t r1, int32_t worker) {
+      scorch_run_rows(body, r0, r1, worker);
     });
   } else {
     scorch_run_rows(body, int64_t{0}, nrows, 0);
@@ -6465,16 +6269,13 @@ void scorch_for_row_ranges(int64_t nrows, int64_t grain, bool parallel,
 // the forward kernel's output. The binding has validated the spans (they cover
 // [0, nnz)), so every entry of the result is written. Parallel over rows, with the
 // forward kernel's grain, when the caller passes the host thread count.
-torch::Tensor scorch_sparse_softmax_csr_float_backward(
-    const torch::Tensor& positions, const torch::Tensor& out,
-    const torch::Tensor& grad_out, double scale, int nthreads_override) {
-  torch::Tensor grad = torch::empty_like(out);
-  const int64_t nrows = positions.numel() - 1;
-  if (nrows <= 0 || out.numel() == 0) return grad;
-  const int32_t* SCORCH_RESTRICT rp = positions.data_ptr<int32_t>();
-  const float* SCORCH_RESTRICT y = out.data_ptr<float>();
-  const float* SCORCH_RESTRICT g = grad_out.data_ptr<float>();
-  float* SCORCH_RESTRICT dv = grad.data_ptr<float>();
+// rp holds nrows + 1 positions; y, g and dv hold rp[nrows] entries. The caller allocated dv and
+// returns when there are no rows or no entries.
+void scorch_sparse_softmax_csr_float_backward_core(const int32_t* SCORCH_RESTRICT rp,
+                                                   const float* SCORCH_RESTRICT y,
+                                                   const float* SCORCH_RESTRICT g,
+                                                   float* SCORCH_RESTRICT dv, int64_t nrows,
+                                                   double scale, int nthreads_override) {
   const float sc = static_cast<float>(scale);
   scorch_for_row_ranges(
       nrows, 128, nthreads_override > 0, [&](int64_t r0, int64_t r1, int) {
@@ -6485,7 +6286,6 @@ torch::Tensor scorch_sparse_softmax_csr_float_backward(
           for (int64_t j = s; j < e; ++j) dv[j] = sc * y[j] * (g[j] - dot);
         }
       });
-  return grad;
 }
 
 // scorch_sparse_attention_csr_float — sparse (masked) multi-head attention over a
@@ -6515,41 +6315,16 @@ torch::Tensor scorch_sparse_softmax_csr_float_backward(
 // on torch's intra-op pool when the caller passes the host thread count.
 // scorch_sparse_attention_forward_impl and scorch_sparse_attention_backward_impl
 // below serve float64 and the calls that need gradients.
-torch::Tensor scorch_sparse_attention_csr_float(torch::Tensor crow_indices,
-                                                torch::Tensor col_indices,
-                                                torch::Tensor Q, torch::Tensor K,
-                                                torch::Tensor V,
-                                                double scale = 1.0,
-                                                int nthreads_override = -1) {
-  TORCH_CHECK(crow_indices.dim() == 1, "crow_indices must be 1-D");
-  TORCH_CHECK(col_indices.dim() == 1, "col_indices must be 1-D");
-  TORCH_CHECK(Q.dim() == 3 && K.dim() == 3 && V.dim() == 3,
-              "Q/K/V must be [S, H, D]");
-
-  auto crow = crow_indices.to(torch::kInt64).contiguous();
-  auto col = col_indices.to(torch::kInt64).contiguous();
-  Q = Q.contiguous();
-  K = K.contiguous();
-  V = V.contiguous();
-
-  const int64_t S = Q.size(0);
-  const int64_t H = Q.size(1);
-  const int64_t D = Q.size(2);
-  TORCH_CHECK(crow.size(0) == S + 1, "crow length must be S+1");
-  TORCH_CHECK(K.size(0) == S && V.size(0) == S, "K/V must have S rows");
-  TORCH_CHECK(K.size(1) == H && K.size(2) == D && V.size(1) == H &&
-                  V.size(2) == D,
-              "K/V head/dim must match Q");
-
-  torch::Tensor out = torch::empty({S, H, D}, Q.options());
-  if (S == 0) return out;
-
-  const int64_t* SCORCH_RESTRICT rp = crow.data_ptr<int64_t>();
-  const int64_t* SCORCH_RESTRICT cp = col.data_ptr<int64_t>();
-  const float* SCORCH_RESTRICT Qp = Q.data_ptr<float>();
-  const float* SCORCH_RESTRICT Kp = K.data_ptr<float>();
-  const float* SCORCH_RESTRICT Vp = V.data_ptr<float>();
-  float* SCORCH_RESTRICT Op = out.data_ptr<float>();
+// Op is [S, H, D], as Qp, Kp and Vp are; the caller checked the shapes, allocated Op and returns
+// when S is 0.
+void scorch_sparse_attention_csr_float_core(const int64_t* SCORCH_RESTRICT rp,
+                                            const int64_t* SCORCH_RESTRICT cp,
+                                            const float* SCORCH_RESTRICT Qp,
+                                            const float* SCORCH_RESTRICT Kp,
+                                            const float* SCORCH_RESTRICT Vp,
+                                            float* SCORCH_RESTRICT Op, const int64_t S,
+                                            const int64_t H, const int64_t D, double scale,
+                                            int nthreads_override) {
   const float sc = (float)scale;
   const int64_t HD = H * D;
 
@@ -6561,11 +6336,11 @@ torch::Tensor scorch_sparse_attention_csr_float(torch::Tensor crow_indices,
     if (len > max_len) max_len = len;
   }
 
-  TORCH_CHECK(D <= std::numeric_limits<int64_t>::max() - max_len,
-              "sparse-attention scratch size overflow");
+  if (D > std::numeric_limits<int64_t>::max() - max_len)
+    scorch_kernels::refuse("sparse-attention scratch size overflow");
   const size_t scratch_elements = static_cast<size_t>(max_len + D);
   const size_t scratch_stride = (scratch_elements + 15) & ~size_t{15};
-  const int scratch_workers = std::max(1, at::get_num_threads());
+  const int scratch_workers = std::max(1, scorch_kernels::get_num_threads());
   auto scratch_by_worker = scorch_make_aligned_buffer_pool<float>(
       static_cast<size_t>(scratch_workers), scratch_stride);
 
@@ -6632,13 +6407,12 @@ torch::Tensor scorch_sparse_attention_csr_float(torch::Tensor crow_indices,
   // is heavy (H * len * D), so a few rows per task already amortizes task overhead
   // and keeps the lone heavy global row from stalling the join barrier.
   if (nthreads_override > 0 && S > 1) {
-    at::parallel_for(0, S, 8, [&](int64_t r0, int64_t r1) {
-      do_rows(r0, r1, at::get_thread_num());
+    scorch_kernels::parallel_for(0, S, 8, [&](int64_t r0, int64_t r1, int32_t worker) {
+      do_rows(r0, r1, worker);
     });
   } else {
     do_rows(0, S, 0);
   }
-  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -6685,11 +6459,11 @@ void scorch_sparse_attention_forward_impl(const int32_t* SCORCH_RESTRICT rp,
   for (int64_t i = 0; i < S; ++i) {
     max_len = std::max<int64_t>(max_len, rp[i + 1] - rp[i]);
   }
-  TORCH_CHECK(D <= std::numeric_limits<int64_t>::max() - max_len,
-              "sparse-attention scratch size overflow");
+  if (D > std::numeric_limits<int64_t>::max() - max_len)
+    scorch_kernels::refuse("sparse-attention scratch size overflow");
   const size_t scratch_elements = static_cast<size_t>(max_len + D);
   const size_t scratch_stride = (scratch_elements + 15) & ~size_t{15};
-  const int scratch_workers = std::max(1, at::get_num_threads());
+  const int scratch_workers = std::max(1, scorch_kernels::get_num_threads());
   auto scratch_by_worker = scorch_make_aligned_buffer_pool<T>(
       static_cast<size_t>(scratch_workers), scratch_stride);
 
@@ -6770,7 +6544,7 @@ inline void scorch_csr_transpose_pattern(const int32_t* SCORCH_RESTRICT rp,
   // One chunk per pool worker, at least 64K entries each, and at most 64M counters.
   int64_t chunks = 1;
   if (nthreads_override > 0 && nrows > 1) {
-    chunks = std::min<int64_t>(at::get_num_threads(), nnz / 65536);
+    chunks = std::min<int64_t>(scorch_kernels::get_num_threads(), nnz / 65536);
     chunks = std::min<int64_t>(chunks, nrows);
     if (ncols > 0) {
       chunks = std::min<int64_t>(chunks, (int64_t{1} << 26) / ncols);
@@ -6795,7 +6569,7 @@ inline void scorch_csr_transpose_pattern(const int32_t* SCORCH_RESTRICT rp,
   };
   auto for_chunks = [&](auto&& body) {
     if (chunks > 1) {
-      at::parallel_for(0, chunks, 1, [&](int64_t c0, int64_t c1) {
+      scorch_kernels::parallel_for(0, chunks, 1, [&](int64_t c0, int64_t c1) {
         for (int64_t c = c0; c < c1; ++c) body(c);
       });
     } else {
@@ -6814,7 +6588,7 @@ inline void scorch_csr_transpose_pattern(const int32_t* SCORCH_RESTRICT rp,
     }
   }
   tp[ncols] = static_cast<int32_t>(offset);
-  TORCH_CHECK(offset == nnz, "sparse-attention mask transpose lost entries");
+  if (offset != nnz) scorch_kernels::refuse("sparse-attention mask transpose lost entries");
   for_chunks(fill_chunk);
 }
 
@@ -6832,7 +6606,7 @@ void scorch_sparse_attention_backward_impl(
     scorch_for_row_ranges(S, 8, nthreads_override > 0, body);
   };
   const size_t scratch_stride = (static_cast<size_t>(2 * D) + 15) & ~size_t{15};
-  const int scratch_workers = std::max(1, at::get_num_threads());
+  const int scratch_workers = std::max(1, scorch_kernels::get_num_threads());
   auto scratch_by_worker = scorch_make_aligned_buffer_pool<T>(
       static_cast<size_t>(scratch_workers), scratch_stride);
 

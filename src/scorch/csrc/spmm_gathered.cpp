@@ -5,7 +5,7 @@
 #define SCORCH_SPMM_KERNELS_ONLY
 #include "spmm.h"
 
-torch::Tensor spmm_csr_float_v2_gathered_core(
+scorch_kernels::array<float> spmm_csr_float_v2_gathered_core(
     int C0_size, int C1_size, int A0_size, const int* SCORCH_RESTRICT A1_pos,
     const int* SCORCH_RESTRICT A1_crd, float* SCORCH_RESTRICT A_val, int B1_size,
     const float* SCORCH_RESTRICT B_val, int tile_size, int nthreads_override, bool atparallel,
@@ -17,7 +17,7 @@ torch::Tensor spmm_csr_float_v2_gathered_core(
 
 // The same choice of kernel per host as spmm_csr_double_v2_core. Where that is the reference
 // kernel, there are no workers of the product's to fill on, and the fill is serial.
-torch::Tensor spmm_csr_double_v2_gathered_core(
+scorch_kernels::array<double> spmm_csr_double_v2_gathered_core(
     int C0_size, int C1_size, int A0_size, const int* SCORCH_RESTRICT A1_pos,
     const int* SCORCH_RESTRICT A1_crd, double* SCORCH_RESTRICT A_val, int B1_size,
     const double* SCORCH_RESTRICT B_val, int tile_size, int nthreads_override, bool atparallel,

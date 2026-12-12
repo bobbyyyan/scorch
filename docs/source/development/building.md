@@ -56,8 +56,8 @@ compiler. It installs the `scorch` package and `src/scorch_ops.py`, which makes
 ## How `scorch_ops` is compiled
 
 `src/scorch/_core/_native.py` names the extension's translation units (`SOURCES`:
-`ops.cpp`, `spmm_gathered.cpp`, `spmm_panelled.cpp`, `sealed_values.cpp`,
-`schedule_key.cpp`, `generated_kernel.cpp`) and its flags (`EXTRA_COMPILE_ARGS`:
+`ops.cpp`, `kernel_library.cpp`, `sealed_values.cpp`, `schedule_key.cpp`,
+`generated_kernel.cpp`, `kernel_timing.cpp`) and its flags (`EXTRA_COMPILE_ARGS`:
 `-DSCORCH_ABI_WATCH_OWNER=1 -O3 -march=native -ffast-math -funroll-loops`).
 
 When `scorch` is imported, it computes a digest of everything that changes what
@@ -95,10 +95,46 @@ Each of these environment variables gives a build of its own:
 Each build directory holds `build.log`, `build.json` (what the digest covered) and
 the sources it compiled.
 
+## How `scorch_kernels` is compiled
+
+The hand-written kernels (`spmm.h` and the translation units that instantiate it)
+are a second shared library, `scorch_kernels`, which `scorch_ops` loads right after
+it is imported. The library includes no PyTorch, pybind11 or Python header: its
+sources are `KERNEL_LIBRARY_SOURCES` and `KERNEL_LIBRARY_HEADERS` in
+`src/scorch/_core/_native.py`, it is compiled with `KERNEL_LIBRARY_COMPILE_ARGS`
+(`-std=c++17 -fvisibility=hidden -O3 -march=native -ffast-math -funroll-loops` and
+OpenMP), and it exports one symbol, `scorch_kernel_library`, which returns the table
+of entry points declared in `csrc/kernel_library_abi.h`. `scorch_ops` checks the
+operands, calls a kernel through the table, and turns the arrays it returns into
+tensors. The kernels reach PyTorch only through functions `scorch_ops` gives the
+library when it loads it: PyTorch's allocator, `at::parallel_for` (each chunk gets
+its range and `at::get_thread_num()`), and the thread count.
+
+Its build has its own identity and directory,
+`~/.cache/scorch/native/scorch_kernels-<machine>-<digest>/`: a digest of its own
+sources and headers, its flags, the compiler, the CPU, the build-relevant
+environment variables, and the OpenMP header and runtime it uses, by their contents.
+PyTorch's and Python's versions are not part of it, so a PyTorch upgrade that ships
+the same OpenMP runtime keeps the library, and only `scorch_ops` is compiled again.
+An edit to a file outside the library's sources leaves the library as it is. When
+both builds are missing, they compile in parallel.
+
+Both libraries are compiled with `SCORCH_KERNEL_LIBRARY_SOURCE_DIGEST`, the digest of
+the library's sources. Before using a library, `scorch_ops` checks that digest, the
+table's version, the `SCORCH_TUNE_HOOKS` setting, and that both resolve
+`omp_get_thread_num` to one OpenMP runtime, and the import fails with
+`native_kernel_library_mismatch` or `native_kernel_library_openmp` if any differs, or
+`native_kernel_library_load_failed` if the file cannot be loaded.
+
+## Loading a build you made
+
 `SCORCH_OPS_LIBRARY=/path/to/scorch_ops....so` loads that compiled module instead
-of the cache's and compiles nothing. Scorch cannot check that the file was
-compiled from the current sources for the installed PyTorch and this CPU, so use
-it only for a build you made. The test suite sets it; see {doc}`testing`.
+of the cache's, and `SCORCH_KERNEL_LIBRARY=/path/to/scorch_kernels.so` does the same
+for the kernel library. Each replaces one build: with only `SCORCH_OPS_LIBRARY` set,
+Scorch finds or compiles `scorch_kernels` in its cache as usual, and with both set it
+compiles nothing. Scorch cannot check that a `scorch_ops` was compiled for the
+installed PyTorch and this CPU, so use these only for builds you made. The test suite
+sets both (see {doc}`testing`).
 
 `CMakeLists.txt` and `src/scorch/csrc/pybind.cpp` are not part of the build.
 

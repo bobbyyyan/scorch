@@ -5,7 +5,7 @@
 #include <string>
 
 #include "native_abi.h"
-#include "spmm.h"
+#include "spmm_ops.h"
 #include "kernels.h"
 #include "plan.h"
 #include "planned_matmul.h"
@@ -992,6 +992,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.attr("spmm_tune_hooks") = false;
 #endif
 
+    bind_kernel_library(m);
     bind_prebuilt_kernel_family(m);
     bind_generated_kernels(m);
     bind_kernel_timing(m);
@@ -1113,13 +1114,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     // per-worker times even add up to the wall. See the struct's comment in spmm.h.
     m.def("scorch_spmm_wstat", []() {
       std::vector<std::vector<double>> out;
-      const ScorchSpmmWStat* st = scorch_spmm_wstat();
+      const ScorchSpmmWStat* st = scorch_kernel_library::table().spmm_wstat();
       for (int i = 0; i < 256; ++i) {
         if (st[i].calls == 0) continue;
         out.push_back({(double)i, (double)st[i].calls, (double)st[i].nnz, (double)st[i].rows,
                        (double)st[i].claims, st[i].ns_busy, st[i].ns_entry});
       }
-      const double* w = scorch_spmm_wstat_wall();
+      const double* w = scorch_kernel_library::table().spmm_wstat_wall();
       out.push_back({-1.0, w[1], 0.0, 0.0, 0.0, w[0], 0.0});
       out.push_back({-2.0, w[2], 0.0, 0.0, 0.0, 0.0, 0.0});
       return out;
@@ -1129,7 +1130,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
        "without SCORCH_TUNE_HOOKS.");
 
     m.def("scorch_spmm_wstat_reset", []() {
-      scorch_spmm_wstat_reset();
+      scorch_kernel_library::table().spmm_wstat_reset();
     }, "Zero the per-worker accounting above.");
 
 #endif  // SCORCH_TUNE_HOOKS
@@ -1247,13 +1248,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     //
     // -1 restores "take it from the environment", which is what an unset flag means.
     m.def("scorch_set_spmm_atparallel",
-          [](int v) { scorch_flags::atparallel_slot() = (v < 0 ? -1 : (v != 0 ? 1 : 0)); },
+          [](int v) { scorch_flags::set_atparallel(v < 0 ? -1 : (v != 0 ? 1 : 0)); },
           "Force the drop-in SpMM's at::parallel_for launch on (1) or off (0) for this process; "
           "-1 returns to SCORCH_SPMM_ATPARALLEL. Release-build A/B only -- a hooks build reads "
           "the environment per call and ignores this.",
           py::arg("v"));
     m.def("scorch_set_neon_regtile",
-          [](int v) { scorch_flags::neon_regtile_slot() = (v < 0 ? -1 : (v != 0 ? 1 : 0)); },
+          [](int v) { scorch_flags::set_neon_regtile(v < 0 ? -1 : (v != 0 ? 1 : 0)); },
           "Force the NEON register-tiled row kernel on (1) or off (0) for this process; -1 "
           "returns to SCORCH_NEON_REGTILE. ARM only; inert on x86.",
           py::arg("v"));

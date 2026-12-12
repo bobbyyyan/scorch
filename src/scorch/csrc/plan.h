@@ -49,7 +49,7 @@
 
 #include "header.h"
 #include "native_abi.h"
-#include "spmm.h"
+#include "spmm_ops.h"
 
 namespace scorch_native {
 
