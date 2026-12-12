@@ -191,7 +191,7 @@ SpMV
 :::{glossary}
 autotune level
 : The setting that controls how CSR × dense {term}`SpMM` selects a tiling: `off`
-  (no tiling), `analytic` (the default: a cost model picks a tiling, which one timed
+  (the default: no tiling), `analytic` (a cost model picks a tiling, which one timed
   comparison with the untiled kernel confirms), `balanced` (times the untiled kernel
   and several tilings on the first call and keeps the fastest), `max` (as `balanced`,
   with the results saved on disk per machine) or `learned` (a trained cost model;

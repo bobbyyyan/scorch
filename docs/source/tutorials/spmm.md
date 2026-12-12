@@ -94,7 +94,7 @@ operations.
 ## Making it faster
 
 - **Autotuning.** {func}`~scorch.set_autotune` sets how `matmul`'s CSR × dense
-  path chooses a tiling: `off`, `analytic` (the default), `balanced`, `max` or
+  path chooses a tiling: `off` (the default), `analytic`, `balanced`, `max` or
   `learned`. It changes no other operation. On shapes that autotuning does not
   target, such as those whose dense operand fits in the last-level cache,
   every level runs the default kernel. See {doc}`/user_guide/autotuning`.

@@ -201,12 +201,15 @@ run the default kernel `spmm_csr_float_v2` at every level, and so, except under
 `learned` with a model, do products whose matrix has few nonzeros per column or
 a banded structure. For the others, Scorch can choose a kernel that tiles the
 product so that the part of the dense operand in use stays in cache. The default
-level is `analytic`.
+level is `off`: no kernel is timed at run time, and every product runs the default
+kernel. The other levels pay for their choice on the first call for each product
+(with `analytic`, by running the default kernel six times and the tiled kernel four
+times), so set one where the same large product runs many times in a process.
 
 | Level | When to use it |
 |-------|----------------|
-| `off` | Always the default kernel: for debugging, or to measure what tiling changes. |
-| `analytic` | **Default.** A cost model picks one tiled kernel, which is timed once against the default kernel on the first call. |
+| `off` | **Default.** Always the default kernel; no kernel is timed at run time. |
+| `analytic` | A cost model picks one tiled kernel, which is timed once against the default kernel on the first call. |
 | `balanced` | Every candidate kernel and width is timed on the first call for each product, and the fastest is kept for the process. |
 | `max` | As `balanced`, and the result is saved to disk, so later processes on the same machine do not time again. |
 | `learned` | Experimental. A model trained on the machine predicts the fastest kernel; without a model file it behaves as `analytic`. |

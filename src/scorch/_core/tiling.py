@@ -39,8 +39,9 @@ Autotune levels (the user-facing knob):
   A compiler-style -O ladder over this selector, trading dispatch overhead for
   execution speed. The GATE (below) is preserved and byte-neutral at EVERY level;
   only the decision made for an already-eligible shape changes.
-    off       no tiling — is_candidate short-circuits to False (pure v2).
-    analytic  (DEFAULT) cost-model pick (tile-j@base / tile-ijk@wide-N), then ONE
+    off       (DEFAULT) no tiling — is_candidate short-circuits to False (pure v2).
+              No kernel is timed at run time unless the user asks for a level.
+    analytic  cost-model pick (tile-j@base / tile-ijk@wide-N), then ONE
               v2-confirm before the pick is memoized: 6 kernel invocations against
               balanced's 18. It used to commit unmeasured, which shipped six
               tiled-route regressions over a 236-cell grid (worst 0.373x of untiled);
@@ -112,7 +113,8 @@ def _validate_level(level) -> str:
 def _default_level_from_env() -> str:
     """Initial global level. New SCORCH_AUTOTUNE wins; else the legacy
     SCORCH_TILING/SCORCH_TILING_PROBE vars map onto levels; else the built-in
-    default 'analytic' (see 00-design.md §5)."""
+    default 'off': by default no call times kernels to choose one, so a call's cost
+    does not depend on whether it is the first on its shape in the process."""
     v = os.environ.get("SCORCH_AUTOTUNE")
     if v is not None and v.strip():
         try:
@@ -126,7 +128,7 @@ def _default_level_from_env() -> str:
         return "analytic"
     if probe == "1":
         return "balanced"
-    return "analytic"
+    return "off"
 
 
 _global_level = _default_level_from_env()
@@ -174,8 +176,8 @@ def set_autotune(level: str) -> None:
 
     Levels:
 
-    - ``"off"``: always the untiled kernel.
-    - ``"analytic"`` (default): a cost model picks a kernel; a tiled pick is timed
+    - ``"off"`` (default): always the untiled kernel. No kernel is timed at run time.
+    - ``"analytic"``: a cost model picks a kernel; a tiled pick is timed
       once against the untiled kernel and kept only if it is faster.
     - ``"balanced"``: on the first call for a shape, the candidate kernels, the
       untiled one included, are timed and the fastest is kept for the process.
@@ -218,7 +220,7 @@ def set_autotune(level: str) -> None:
     >>> scorch.set_autotune("max")
     >>> scorch.get_autotune()
     'max'
-    >>> scorch.set_autotune("analytic")
+    >>> scorch.set_autotune("off")
     """
     global _global_level
     _global_level = _validate_level(level)
@@ -232,7 +234,7 @@ def get_autotune() -> str:
 
     A level set by an active :class:`autotune` block or decorator in this thread
     takes precedence; otherwise the level set by :func:`set_autotune` is returned,
-    or the one from the ``SCORCH_AUTOTUNE`` environment variable, or ``"analytic"``.
+    or the one from the ``SCORCH_AUTOTUNE`` environment variable, or ``"off"``.
 
     Returns
     -------
@@ -1226,7 +1228,7 @@ _LEARNED_MARGIN = float(os.environ.get("SCORCH_AUTOTUNE_MARGIN", "0.03"))
 # the confirm's one-time cost is measured against.
 _CONFIRM_TILED = os.environ.get("SCORCH_AUTOTUNE_CONFIRM", "1") != "0"
 # Retained so existing callers and tests that force confirming on keep working; it no
-# longer changes behaviour, because confirming is the default.
+# longer changes behaviour, because analytic and learned always confirm.
 _LEARNED_CONFIRM = os.environ.get("SCORCH_AUTOTUNE_CONFIRM", "0") == "1"
 _CV_NSAMP = int(os.environ.get("SCORCH_TILING_CV_NSAMP", "4096"))
 # Gate policy for learned. DEFAULT = WIDEN (operand>C only, relax degree+locality).
@@ -1982,7 +1984,7 @@ def maybe_dispatch(
         # span proxy 0.823 both loses (crankseg_1) and wins (mouse_gene), and degree
         # ~200 likewise (crankseg_1 loses, scatter200 wins).
         #
-        # So the default level now measures, once per shape, and only two candidates:
+        # So analytic now measures, once per shape, and only two candidates:
         # six kernel invocations against the eighteen a full ladder probe costs. That
         # makes every non-off level no-regression-vs-v2 by construction rather than by
         # the gate happening to be right. What still separates analytic from balanced

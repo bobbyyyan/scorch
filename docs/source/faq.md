@@ -117,7 +117,7 @@ Without `format=`, Scorch chooses the output format. See the
    computes a row-wise softmax over the nonzeros of a CSR matrix. See the
    {doc}`neural-network ops guide </user_guide/neural_network_ops>`.
 3. **Choose an autotune level** with {func}`~scorch.set_autotune` or the
-   {class}`~scorch.autotune` context manager: `off`, `analytic` (the default),
+   {class}`~scorch.autotune` context manager: `off` (the default), `analytic`,
    `balanced`, `max` or `learned`. It sets how CSR × dense SpMM selects a tiling.
    See the {doc}`autotuning guide </user_guide/autotuning>`.
 4. **Set the thread count** with {func}`~scorch.set_num_threads`, which applies to

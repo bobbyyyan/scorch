@@ -10,6 +10,14 @@ Scorch is at version **0.1.0**. The API can change between releases.
 
 ## Unreleased
 
+- **The default autotune level is `off`.** No kernel is timed at run time unless a
+  level is set: every float32 CSR × dense product runs `spmm_csr_float_v2`, and the
+  first call on a shape costs the same as the later ones. Under the previous default,
+  `analytic`, the first call on a product that could be tiled ran
+  `spmm_csr_float_v2` six times and the tiled kernel four times (1.8 s for a
+  65536 × 65536 matrix with 128 nonzeros per row times a 1024-column operand, on an
+  Apple M5). To keep choosing tiled kernels, call `scorch.set_autotune("analytic")`
+  or set `SCORCH_AUTOTUNE=analytic`.
 - **float16, bfloat16, complex64 and complex128 values.** Every operation takes them:
   products, sums, reductions, element-wise arithmetic, conversions and gradients.
   float16 and bfloat16 are computed and accumulated in float32 and each result value

@@ -4,9 +4,17 @@ The autotune level controls one decision: which hand-written kernel computes a
 float32 CSR × dense product (SpMM). The default kernel streams each sparse row
 against the whole dense operand. When the dense operand does not fit in the
 last-level cache, two tiled kernels can be faster, and the level sets how Scorch
-chooses among them: not at all (`off`), from a cost model checked by one timing
-(`analytic`, the default), by timing every candidate (`balanced`), by timing and
+chooses among them: not at all (`off`, the default), from a cost model checked by
+one timing (`analytic`), by timing every candidate (`balanced`), by timing and
 saving the result on disk (`max`), or from a trained model (`learned`).
+
+By default no kernel is timed at run time: every float32 CSR × dense product runs
+`spmm_csr_float_v2`, and the first call on a shape costs the same as the later
+ones. Every other level can choose a tiled kernel, and pays for the choice on the
+first call for each new product in a process (`max`: on the first call on the
+machine). For a product that meets the three conditions below, that first call
+runs the candidate kernels several times: with `analytic`, `spmm_csr_float_v2`
+six times and the tiled kernel four times.
 
 ## Scope
 
@@ -76,8 +84,8 @@ $2^{31}-1$ nonzeros always run `spmm_csr_float_v2`.
 
 | Level | Behavior for a product that meets the three conditions |
 |-------|---------------------------------------------|
-| `off` | No tiling: always `spmm_csr_float_v2`. |
-| `analytic` | **Default.** A model of DRAM traffic picks `spmm_csr_float_tilej` at width `Jc`, or `spmm_csr_float_tileijk` when the model predicts it moves fewer bytes. The pick is then timed once against `spmm_csr_float_v2` and kept only if it is faster (see below). |
+| `off` | **Default.** No tiling: always `spmm_csr_float_v2`. |
+| `analytic` | A model of DRAM traffic picks `spmm_csr_float_tilej` at width `Jc`, or `spmm_csr_float_tileijk` when the model predicts it moves fewer bytes. The pick is then timed once against `spmm_csr_float_v2` and kept only if it is faster (see below). |
 | `balanced` | Times `spmm_csr_float_v2`, `spmm_csr_float_tilej` at widths `Jc`, `Jc/2`, `Jc/4` and `Jc/8`, and `spmm_csr_float_tileijk` when it is a candidate, and keeps the fastest. |
 | `max` | As `balanced`, and the choice is also written to a file, so later processes on the same machine reuse it without timing. |
 | `learned` | Experimental. A gradient-boosted tree model predicts each candidate's run time, and the predicted fastest is timed against `spmm_csr_float_v2` as in `analytic`. Without a model file for the machine, it behaves as `analytic`. |
@@ -145,7 +153,7 @@ All four names are in the top-level `scorch` namespace.
 import torch
 import scorch
 
-print(scorch.get_autotune())          # analytic
+print(scorch.get_autotune())          # off
 
 # Process-wide level
 scorch.set_autotune("off")            # always spmm_csr_float_v2

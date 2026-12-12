@@ -264,7 +264,7 @@ stage in detail.
 | `scorch.sparse_attention(crow, col, Q, K, V, scale)` | Multi-head attention masked by a CSR pattern | Fused; the mask is shared by all heads. |
 | `scorch.sparse_softmax_csr(crow, values, scale)` | Row-wise softmax over the nonzeros of a CSR matrix | |
 | `@scorch.fuse` | Traces a function with `torch.fx` | Fuses a contraction with the elementwise operations after it. |
-| `scorch.set_autotune(level)`, `scorch.autotune(level)` | Tiling selection for CSR × dense SpMM | Levels `off`, `analytic` (default), `balanced`, `max`, `learned`. |
+| `scorch.set_autotune(level)`, `scorch.autotune(level)` | Tiling selection for CSR × dense SpMM | Levels `off` (default), `analytic`, `balanced`, `max`, `learned`. |
 | `scorch.set_num_threads(n)` | Thread count | Applies to PyTorch and to every Scorch kernel. |
 
 The [API reference](docs/source/api/index.md) lists every public name.

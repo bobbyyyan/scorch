@@ -14,6 +14,7 @@ import json
 import os
 import platform
 import subprocess
+import sys
 import threading
 from types import SimpleNamespace
 
@@ -66,9 +67,23 @@ def _make_eligible(M=800, J=800, deg=70, N=64, seed=0):
 # --------------------------------------------------------------------------- #
 # Public API surface + validation
 # --------------------------------------------------------------------------- #
-def test_default_level_is_analytic():
-    # A fresh process default; the fixture restores whatever was set before.
-    assert scorch.get_autotune() in T._LEVELS
+def test_default_level_is_off(monkeypatch):
+    # With no environment variable set, a fresh process times no kernel: the level is
+    # "off". The fixture restores whatever level was set before.
+    for name in ("SCORCH_AUTOTUNE", "SCORCH_TILING", "SCORCH_TILING_PROBE"):
+        monkeypatch.delenv(name, raising=False)
+    assert T._default_level_from_env() == "off"
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("SCORCH_AUTOTUNE", "SCORCH_TILING", "SCORCH_TILING_PROBE")
+    }
+    out = subprocess.check_output(
+        [sys.executable, "-c", "import scorch; print(scorch.get_autotune())"],
+        env=env,
+        text=True,
+    )
+    assert out.strip().splitlines()[-1] == "off"
 
 
 def test_set_get_roundtrip():
@@ -446,7 +461,11 @@ def test_env_mapping(monkeypatch):
     monkeypatch.setenv("SCORCH_AUTOTUNE", "nonsense")
     monkeypatch.delenv("SCORCH_TILING", raising=False)
     monkeypatch.delenv("SCORCH_TILING_PROBE", raising=False)
-    assert T._default_level_from_env() == "analytic"
+    assert T._default_level_from_env() == "off"
+
+    # With no variable set, the built-in default.
+    monkeypatch.delenv("SCORCH_AUTOTUNE", raising=False)
+    assert T._default_level_from_env() == "off"
 
 
 # --------------------------------------------------------------------------- #

@@ -156,8 +156,8 @@ everything else.
 
 :::{admonition} Autotuning
 :class: tip
-For CSR × dense SpMM, the autotune level sets how a tiling is selected: `off`,
-`analytic` (the default), `balanced`, `max` or `learned`. A tiled kernel is
+For CSR × dense SpMM, the autotune level sets how a tiling is selected: `off`
+(the default), `analytic`, `balanced`, `max` or `learned`. A tiled kernel is
 considered only when the dense operand is larger than the last-level cache and the
 sparse operand has enough nonzeros per column on average. See
 {doc}`/user_guide/autotuning`.
