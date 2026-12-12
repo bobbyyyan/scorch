@@ -988,10 +988,12 @@ def write_tuned_header(tuned, meta):
     ]
     for key, val in changed:
         lines.append(f"#define {key} {val}L")
-    # The block-sparse team tables are tools/autotune_blocked_teams.py's: keep them.
+    # The block-sparse team tables and block weights are tools/autotune_blocked_teams.py's:
+    # keep them.
     if TUNED_H.exists():
         lines += [line for line in TUNED_H.read_text().splitlines()
                   if line.startswith("#define SCORCH_BLOCKED_TEAMS_")
+                  or line.startswith("#define SCORCH_BLOCKED_BLOCK_WORK ")
                   or line.startswith("// blocked teams:")]
     TUNED_H.write_text("\n".join(lines) + "\n")
 

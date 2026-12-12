@@ -1,5 +1,6 @@
-"""Teams of the block-sparse elementwise kernels: the per-host tables in scorch_policy.h that
-scorch_blocked_team reads, and tools/autotune_blocked_teams.py, which fits and writes them.
+"""Teams of the block-sparse elementwise kernels: the per-host tables and block weights in
+scorch_policy.h that scorch_blocked_team reads, and tools/autotune_blocked_teams.py, which fits
+and writes them.
 """
 
 import math
@@ -57,18 +58,80 @@ class TestFit:
         assert teams.regret(cells, [1] * teams.ENTRIES)[0] > 1.5
 
 
+class TestBlockWeight:
+    @staticmethod
+    def rows(per_value, per_block, cells):
+        """One-thread times 1 us + per_value * work + per_block * blocks (seconds per unit)."""
+        return [
+            {
+                "work": w,
+                "blocks": b,
+                "times": {"1": 1e-6 + per_value * w + per_block * b},
+            }
+            for w, b in cells
+        ]
+
+    CELLS = [(w, b) for w in (2_000, 30_000, 400_000) for b in (10, 300, 5_000)]
+
+    @pytest.mark.parametrize("weight", [0, 9, 33, 120])
+    def test_recovers_the_cost_of_a_block_in_values(self, weight):
+        rows = self.rows(1e-10, weight * 1e-10, self.CELLS)
+        assert teams.block_weight(rows) == weight
+
+    def test_needs_three_cells_and_a_positive_cost_per_value(self):
+        assert teams.block_weight(self.rows(1e-10, 3e-9, self.CELLS[:2])) == 0
+        flat = [{"work": w, "blocks": 0, "times": {"1": 1e-6}} for w in (1, 2, 3)]
+        assert teams.block_weight(flat) == 0
+
+    def test_only_the_block_kernels_get_a_weight(self):
+        rows = [
+            dict(r, times={"1": r["times"]["1"], "2": r["times"]["1"] / 2})
+            for r in self.rows(1e-10, 3e-9, self.CELLS)
+        ]
+        for op in teams.OPS:
+            weight, table = teams.fit_operation(op, rows, [1, 2])
+            assert weight == (30 if op in teams.BLOCK_OPS else 0), op
+            assert len(table) == teams.ENTRIES
+
+    def test_the_table_is_fitted_on_the_weighted_work(self):
+        rows = [
+            {"work": 1_000, "blocks": 1_000, "times": {"1": 9.0, "4": 1.0}},
+            {"work": 1_000, "blocks": 0, "times": {"1": 1.0, "4": 9.0}},
+        ]
+        assert teams.weighted_cells(rows, 64)[0][0] == 65_000
+        table = teams.fit_table(teams.weighted_cells(rows, 64), [1, 4])
+        assert teams.team_of(table, 1_000) == 1
+        assert teams.team_of(table, 65_000) == 4
+
+    def test_measurements_without_block_counts_are_refused(self):
+        measured = {
+            "meta": {"host": "h", "machine": "m", "ceiling": 4, "sizes": [1, 2]},
+            "cells": [{"op": "sum", "work": 1, "times": {"1": 1.0, "2": 1.0}}],
+        }
+        with pytest.raises(SystemExit, match="no block counts"):
+            teams.report(measured, None)
+
+
 class TestShippedTables:
     def test_each_table_has_every_entry_and_never_decreases(self):
-        tables = teams.shipped_tables(POLICY_TEXT, apple_arm64=False)
+        tables, weights = teams.shipped(POLICY_TEXT, apple_arm64=False)
         assert set(tables) == set(teams.OPS)
         for op, table in tables.items():
             assert len(table) == teams.ENTRIES, op
             assert table[0] >= 1, op
             assert all(a <= b for a, b in zip(table, table[1:])), op
 
+    def test_only_the_block_kernels_weigh_blocks(self):
+        _, weights = teams.shipped(POLICY_TEXT, apple_arm64=False)
+        assert set(weights) == set(teams.OPS)
+        for op, weight in weights.items():
+            assert weight >= 0, op
+            if op not in teams.BLOCK_OPS:
+                assert weight == 0, op
+
     def test_apple_arm64_keeps_the_thread_rule(self):
         # No table fitted on an Apple M5 has passed the operators' A/B against the rule.
-        assert teams.shipped_tables(POLICY_TEXT, apple_arm64=True) is None
+        assert teams.shipped(POLICY_TEXT, apple_arm64=True) is None
 
     def test_the_entry_count_and_first_power_match_the_header(self):
         entries = re.search(r"#define SCORCH_BLOCKED_TEAM_ENTRIES (\d+)", POLICY_TEXT)
@@ -87,7 +150,7 @@ def module():
 
 def tuned_tables():
     tuned = REPO_ROOT / "src" / "scorch" / "csrc" / "scorch_policy_tuned.h"
-    return tuned.exists() and "SCORCH_BLOCKED_TEAMS_" in tuned.read_text()
+    return tuned.exists() and "SCORCH_BLOCKED_BLOCK_WORK" in tuned.read_text()
 
 
 def thread_rule(work, rows, ceiling):
@@ -101,16 +164,23 @@ class TestKernelTeams:
         apple = sys.platform == "darwin" and platform.machine() == "arm64"
         if tuned_tables():
             pytest.skip("this host's tuned header replaces the shipped tables")
-        shipped = teams.shipped_tables(POLICY_TEXT, apple_arm64=apple)
+        shipped = teams.shipped(POLICY_TEXT, apple_arm64=apple)
         assert module.teams_by_rule == (shipped is None)
         if shipped is None:
             pytest.skip("this host keeps the thread rule (test_keeps_the_thread_rule)")
+        tables, weights = shipped
+        assert module.block_work == tuple(weights[op] for op in teams.OPS)
         for i, op in enumerate(teams.OPS):
             for e in range(teams.ENTRIES):
                 work = 2 ** (teams.LOG2_MIN + e)
-                assert module.team(i, work, 1 << 40, ceiling) == min(
-                    shipped[op][e], ceiling
-                )
+                want = min(tables[op][e], ceiling)
+                assert module.team(i, work, 1 << 40, ceiling) == want
+                # blocks count weights[op] values each: the same entry, reached through blocks
+                blocks = 7
+                values = work - weights[op] * blocks
+                if values >= 0:
+                    got = module.team(i, values, 1 << 40, ceiling, blocks=blocks)
+                    assert got == want, (op, e)
 
     def test_keeps_the_thread_rule(self, module):
         module, ceiling = module
@@ -119,8 +189,11 @@ class TestKernelTeams:
         for op in range(len(teams.OPS)):
             for work in (0, 1, 149_999, 150_000, 449_999, 1_000_000, 10**7, 10**9):
                 for rows in (1, 3, 64, 1 << 20):
-                    # the table work and units differ from the rule's: the rule reads its own
-                    got = module.team(op, 7 * work + 1, 1, ceiling, work, rows)
+                    # the table work, blocks and units differ from the rule's: the rule
+                    # reads its own
+                    got = module.team(
+                        op, 7 * work + 1, 1, ceiling, work, rows, blocks=99
+                    )
                     assert got == thread_rule(work, rows, ceiling), (op, work, rows)
 
     def test_never_decreases_with_work_and_respects_both_caps(self, module):
@@ -135,14 +208,17 @@ class TestKernelTeams:
             assert module.team(op, 1 << 40, 1 << 40, 2) <= 2
             assert module.team(op, 0, 1 << 40, ceiling) == got[0]
 
-    def test_refuses_an_unknown_operation(self, module):
+    def test_refuses_an_unknown_operation_and_negative_blocks(self, module):
         module, ceiling = module
         with pytest.raises(RuntimeError, match="op must be"):
             module.team(5, 1 << 20, 1 << 20, ceiling)
+        with pytest.raises(RuntimeError, match="blocks must not be negative"):
+            module.team(2, 1 << 20, 1 << 20, ceiling, blocks=-1)
 
 
 class TestTunedHeader:
     TABLES = {op: [1] * 10 + [8] * (teams.ENTRIES - 10) for op in teams.OPS}
+    WEIGHTS = {op: (24 if op in teams.BLOCK_OPS else 0) for op in teams.OPS}
 
     def test_merge_keeps_other_definitions_and_replaces_the_tables(self):
         existing = "\n".join(
@@ -151,24 +227,31 @@ class TestTunedHeader:
                 "#pragma once",
                 "#define SCORCH_CHUNK_MIN 8L",
                 "// blocked teams: an earlier run",
+                "#define SCORCH_BLOCKED_BLOCK_WORK 0, 0, 1, 1, 1",
                 "#define SCORCH_BLOCKED_TEAMS_MAP " + ", ".join(["2"] * teams.ENTRIES),
             ]
         )
-        merged = teams.merge_tuned_header(existing, self.TABLES, "this run")
+        merged = teams.merge_tuned_header(
+            existing, self.TABLES, self.WEIGHTS, "this run"
+        )
         assert "#define SCORCH_CHUNK_MIN 8L" in merged
         assert "an earlier run" not in merged
         assert merged.count("#define SCORCH_BLOCKED_TEAMS_MAP ") == 1
+        assert merged.count("#define SCORCH_BLOCKED_BLOCK_WORK ") == 1
+        assert "#define SCORCH_BLOCKED_BLOCK_WORK 0, 0, 24, 24, 24" in merged
         assert "// blocked teams: this run" in merged
-        for line in teams.header_lines(self.TABLES):
+        for line in teams.header_lines(self.TABLES, self.WEIGHTS):
             assert line in merged
 
     def test_a_new_header_is_guarded(self):
-        merged = teams.merge_tuned_header("", self.TABLES, "first run")
+        merged = teams.merge_tuned_header("", self.TABLES, self.WEIGHTS, "first run")
         assert "#pragma once" in merged
 
     def test_the_policy_tool_keeps_the_tables(self, tmp_path, monkeypatch):
         tuned = tmp_path / "scorch_policy_tuned.h"
-        tuned.write_text(teams.merge_tuned_header("", self.TABLES, "first run"))
+        tuned.write_text(
+            teams.merge_tuned_header("", self.TABLES, self.WEIGHTS, "first run")
+        )
         monkeypatch.setattr(autotune_policy, "TUNED_H", tuned)
         knobs = dict(autotune_policy.DEFAULTS)
         knobs["SCORCH_CHUNK_MIN"] = knobs["SCORCH_CHUNK_MIN"] + 1
@@ -182,7 +265,7 @@ class TestTunedHeader:
         autotune_policy.write_tuned_header(knobs, meta)
         text = tuned.read_text()
         assert f"#define SCORCH_CHUNK_MIN {knobs['SCORCH_CHUNK_MIN']}L" in text
-        for line in teams.header_lines(self.TABLES):
+        for line in teams.header_lines(self.TABLES, self.WEIGHTS):
             assert line in text
 
 

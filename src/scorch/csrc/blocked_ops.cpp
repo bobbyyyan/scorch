@@ -454,29 +454,32 @@ int paired(const char* name, torch::Tensor& compressed_a, torch::Tensor& indices
 // The team of a sum or elementwise product of two block matrices (scorch_blocked_team, with the
 // work counted as scorch_policy.h describes; scale is 2 for float64 values, else 1). One
 // pattern: one flat loop over both operands' values. Two patterns: one parallel region counts
-// and fills (scorch_blocked::pair_in_one_region), so one team does both. A product's blocks are
-// not known until counted; its work is sized for the number two independent patterns share,
-// blocks_a * blocks_b / (segments * extent).
+// and fills (scorch_blocked::pair_in_one_region), so one team does both, visiting each block of
+// either operand. A product's blocks are not known until counted; its values are sized for the
+// number two independent patterns share, blocks_a * blocks_b / (segments * extent). The thread
+// rule (rule_work) counts 16 values per block of either operand.
 struct PairTeams {
   long nseg, bv, blocks_a, blocks_b, extent, scale;
-  long index_work() const { return (blocks_a + blocks_b) * 16; }
+  long rule_index_work() const { return (blocks_a + blocks_b) * 16; }
   int one_pattern() const {
     const long values = blocks_a * bv;
-    return scorch_blocked_team(SCORCH_BLOCKED_SAME, values * scale,
+    return scorch_blocked_team(SCORCH_BLOCKED_SAME, values * scale, 0,
                                (values + scorch_blocked::kRangeSegment - 1) /
                                    scorch_blocked::kRangeSegment,
                                2 * values, nseg);
   }
   int sum() const {
-    return scorch_blocked_team(SCORCH_BLOCKED_SUM, (blocks_a + blocks_b) * bv * scale + index_work(),
-                               nseg, (blocks_a + blocks_b) * bv + index_work(), nseg);
+    return scorch_blocked_team(SCORCH_BLOCKED_SUM, (blocks_a + blocks_b) * bv * scale,
+                               blocks_a + blocks_b, nseg,
+                               (blocks_a + blocks_b) * bv + rule_index_work(), nseg);
   }
   int product() const {
     const double positions = (double)nseg * (double)std::max<long>(extent, 1);
     const long shared = (long)std::min<double>((double)std::min(blocks_a, blocks_b),
                                                (double)blocks_a * (double)blocks_b / positions);
-    return scorch_blocked_team(SCORCH_BLOCKED_PRODUCT, 2 * shared * bv * scale + index_work(),
-                               nseg, 2 * shared * bv + index_work(), nseg);
+    return scorch_blocked_team(SCORCH_BLOCKED_PRODUCT, 2 * shared * bv * scale,
+                               blocks_a + blocks_b, nseg, 2 * shared * bv + rule_index_work(),
+                               nseg);
   }
 };
 
@@ -600,8 +603,8 @@ torch::Tensor block_sample(torch::Tensor compressed, torch::Tensor indices, torc
   const ceiling_scope scope((int)thread_ceiling);
   const long nseg = (long)compressed.numel() - 1;
   const int nthreads =
-      scorch_blocked_team(SCORCH_BLOCKED_SAMPLE, count * br * bc * value_scale(values), nseg,
-                          count * br * bc, nseg);
+      scorch_blocked_team(SCORCH_BLOCKED_SAMPLE, count * br * bc * value_scale(values), count,
+                          nseg, count * br * bc, nseg);
   dispatch(values, compressed, [&](auto t, auto i) {
     using T = decltype(t);
     using I = decltype(i);
@@ -627,7 +630,7 @@ torch::Tensor scaled_values(torch::Tensor values, double c, int64_t op, int64_t 
   if (n == 0) return out;
   const ceiling_scope scope((int)thread_ceiling);
   const int nthreads = scorch_blocked_team(
-      SCORCH_BLOCKED_MAP, n * value_scale(values),
+      SCORCH_BLOCKED_MAP, n * value_scale(values), 0,
       (n + scorch_blocked::kRangeSegment - 1) / scorch_blocked::kRangeSegment, n, n);
   AT_DISPATCH_FLOATING_TYPES(values.scalar_type(), "scaled_values", [&] {
     const scalar_t* x = values.data_ptr<scalar_t>();
@@ -899,20 +902,26 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def(
       "team",
       [](int64_t op, int64_t work, int64_t units, int64_t thread_ceiling, int64_t rule_work,
-         int64_t rule_rows) {
+         int64_t rule_rows, int64_t blocks) {
         TORCH_CHECK(thread_ceiling > 0, "team: thread_ceiling must be positive");
         TORCH_CHECK(op >= SCORCH_BLOCKED_MAP && op <= SCORCH_BLOCKED_SAMPLE,
                     "team: op must be 0 (map), 1 (same), 2 (sum), 3 (product) or 4 (sample)");
+        TORCH_CHECK(blocks >= 0, "team: blocks must not be negative");
         const ceiling_scope scope((int)thread_ceiling);
-        return scorch_blocked_team((int)op, (long)work, (long)units,
+        return scorch_blocked_team((int)op, (long)work, (long)blocks, (long)units,
                                    (long)(rule_work < 0 ? work : rule_work),
                                    (long)(rule_rows < 0 ? units : rule_rows));
       },
       py::arg("op"), py::arg("work"), py::arg("units"), py::arg("thread_ceiling"),
-      py::arg("rule_work") = -1, py::arg("rule_rows") = -1,
-      "The team an elementwise kernel takes for op's work on at most units threads, or, on a host "
-      "that keeps the thread rule, for rule_work on rule_rows (default: work and units) "
-      "(scorch_blocked_team, scorch_policy.h)");
+      py::arg("rule_work") = -1, py::arg("rule_rows") = -1, py::arg("blocks") = 0,
+      "The team an elementwise kernel takes for op's work in values and blocks on at most units "
+      "threads, or, on a host that keeps the thread rule, for rule_work on rule_rows (default: "
+      "work and units) (scorch_blocked_team, scorch_policy.h)");
+  m.attr("block_work") = py::make_tuple(
+      scorch_blocked_block_work(SCORCH_BLOCKED_MAP), scorch_blocked_block_work(SCORCH_BLOCKED_SAME),
+      scorch_blocked_block_work(SCORCH_BLOCKED_SUM),
+      scorch_blocked_block_work(SCORCH_BLOCKED_PRODUCT),
+      scorch_blocked_block_work(SCORCH_BLOCKED_SAMPLE));
   m.attr("teams_by_rule") =
 #ifdef SCORCH_BLOCKED_TEAMS_BY_RULE
       true;
@@ -924,9 +933,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       "last_team",
       []() {
         const ScorchBlockedTeamRecord& r = scorch_blocked_team_record();
-        return py::make_tuple(r.op, r.work, r.team);
+        return py::make_tuple(r.op, r.work, r.blocks, r.team);
       },
-      "This thread's last team decision: (op, work, team) (instrumented builds only)");
+      "This thread's last team decision: (op, work, blocks, team) (instrumented builds only)");
 #endif
   // The products for scorch_ops's C entry point (blocked_abi.h), which blocked._kernels
   // hands to scorch_ops.

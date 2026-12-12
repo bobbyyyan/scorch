@@ -3,7 +3,9 @@
 
 Each of these kernels estimates its work and reads its team (the number of OpenMP threads it
 starts) from a table for its operation, indexed by the power of two of that work
-(``scorch_blocked_team`` in ``src/scorch/csrc/scorch_policy.h``). Where the best team lies
+(``scorch_blocked_team`` in ``src/scorch/csrc/scorch_policy.h``). The work is the values the
+kernel reads, plus, for the kernels that visit blocks one at a time (sum, product, sample), a
+weight per block: at one value count, many small blocks take longer than a few large ones. Where the best team lies
 depends on the host: on what starting a thread costs (about 0.1 us under libgomp, whose idle
 workers spin; 3 to 4 us under libomp with a block time of 0, whose idle workers sleep), on
 cores of two speeds, and on memory bandwidth. This tool measures it.
@@ -18,7 +20,11 @@ It times every team size, on this host, for the five operations the tables cover
 
 on a grid of block matrices (sizes, block sizes, fractions of blocks stored, float32 and
 float64), and fits for each operation the non-decreasing table that minimizes the summed log
-ratio of the chosen team's time to the best team's time over the grid. A cell's time at a team
+ratio of the chosen team's time to the best team's time over the grid. For sum, product and
+sample the table is fitted on the work that the operation's block weight counts, and the weight
+is what a block costs in values on one thread: the ratio of the block and value coefficients of
+a least-squares fit, by relative error, of the one-thread times to a constant plus values plus
+blocks. A cell's time at a team
 is the median, over passes in random order, of the mean time of its calls in a pass: a mean, not
 a median, so a team that sometimes waits on a preempted thread pays for it. Teams go up to
 Scorch's thread ceiling (``--max-team`` to stop lower).
@@ -27,15 +33,16 @@ Apple arm64 hosts ship no table and keep the thread rule: on an Apple M5, tables
 lost to the rule in the operators' A/B, because a team of 4 to 6 threads ran far faster in its
 long-running measuring process than in a process that had just started (scorch_policy.h).
 
-Advisory by default: it prints the fitted tables and how the shipped tables compare. With
-``--adopt`` it writes the fitted tables to ``src/scorch/csrc/scorch_policy_tuned.h``
-(gitignored), keeping any other definitions there; the next ``import scorch`` compiles them in.
-Delete those lines (or the file) to go back to the shipped tables.
+Advisory by default: it prints the fitted tables and weights and how the shipped ones compare.
+With ``--adopt`` it writes them to ``src/scorch/csrc/scorch_policy_tuned.h`` (gitignored),
+keeping any other definitions there; the next ``import scorch`` compiles them in. Delete those
+lines (or the file) to go back to the shipped tables; a header with only some of them does not
+compile.
 
 The measurement runs in a child process that loads the instrumented build
 (``SCORCH_BUILD_TUNE_HOOKS=1``), in which ``SCORCH_TUNE_THREADS`` forces the team and each call
-records the work it estimated (``last_team``), so the tables are fitted on the kernels' own
-work estimates.
+records the values and blocks it counted (``last_team``), so the tables are fitted on the
+kernels' own work estimates.
 
 Usage:
     python tools/autotune_blocked_teams.py [--adopt] [--quick] [--keep-json PATH]
@@ -61,6 +68,9 @@ POLICY_H = NATIVE_DIR / "scorch_policy.h"
 
 OPS = ("map", "same", "sum", "product", "sample")
 MACRO = {op: f"SCORCH_BLOCKED_TEAMS_{op.upper()}" for op in OPS}
+WEIGHT_MACRO = "SCORCH_BLOCKED_BLOCK_WORK"
+# The operations whose kernels visit blocks one at a time.
+BLOCK_OPS = ("sum", "product", "sample")
 LOG2_MIN = 10
 ENTRIES = 22
 
@@ -106,6 +116,58 @@ def fit_table(cells, teams):
     return table
 
 
+def weighted_cells(rows, weight):
+    """[(work + weight * blocks, {team: seconds})] of measured rows of one operation."""
+    return [
+        (r["work"] + weight * r["blocks"], {int(k): v for k, v in r["times"].items()})
+        for r in rows
+    ]
+
+
+def block_weight(rows):
+    """What a block costs in values on one thread: c / a of the least-squares fit, by relative
+    error, of the one-thread times to t0 + a * work + c * blocks; 0 when the rows cannot
+    determine it (fewer than three, a singular fit, or a cost per value that is not positive).
+    """
+    data = [
+        (float(r["work"]), float(r["blocks"]), float(r["times"]["1"]))
+        for r in rows
+        if "1" in r["times"] and r["times"]["1"] > 0
+    ]
+    if len(data) < 3:
+        return 0
+    # normal equations of sum(((t0 + a w + c b) - y) / y)^2: rows (1, w, b) / y against 1
+    m = [[0.0] * 4 for _ in range(3)]
+    for w, b, y in data:
+        x = (1.0 / y, w / y, b / y)
+        for i in range(3):
+            for j in range(3):
+                m[i][j] += x[i] * x[j]
+            m[i][3] += x[i]
+    for col in range(3):
+        pivot = max(range(col, 3), key=lambda i: abs(m[i][col]))
+        if abs(m[pivot][col]) < 1e-300:
+            return 0
+        m[col], m[pivot] = m[pivot], m[col]
+        for i in range(3):
+            if i != col:
+                f = m[i][col] / m[col][col]
+                m[i] = [a - f * b for a, b in zip(m[i], m[col])]
+    per_value = m[1][3] / m[1][1]
+    per_block = m[2][3] / m[2][2]
+    if per_value <= 0:
+        return 0
+    return max(0, round(per_block / per_value))
+
+
+def fit_operation(op, rows, teams):
+    """(weight, table) for one operation's measured rows: the block weight (block_weight for
+    sum, product and sample; 0 for map and same) and the table fitted on the work it counts.
+    """
+    weight = block_weight(rows) if op in BLOCK_OPS else 0
+    return weight, fit_table(weighted_cells(rows, weight), teams)
+
+
 def team_of(table, work):
     e = min(max(int(math.log2(max(work, 1))) - LOG2_MIN, 0), ENTRIES - 1)
     return table[e]
@@ -125,10 +187,10 @@ def regret(cells, table):
     return gm, sum(r > 1.10 for r in ratios), max(ratios)
 
 
-def shipped_tables(text=None, apple_arm64=None):
-    """The default tables written in scorch_policy.h for this host's branch (Apple arm64 or
-    the other), as {op: [teams]}; None where the branch ships no table and the kernels keep
-    the thread rule (SCORCH_BLOCKED_TEAMS_BY_RULE)."""
+def shipped(text=None, apple_arm64=None):
+    """The default tables and block weights written in scorch_policy.h for this host's branch
+    (Apple arm64 or the other), as ({op: [teams]}, {op: weight}); None where the branch ships
+    no table and the kernels keep the thread rule (SCORCH_BLOCKED_TEAMS_BY_RULE)."""
     text = POLICY_H.read_text() if text is None else text
     if apple_arm64 is None:
         apple_arm64 = sys.platform == "darwin" and platform.machine() == "arm64"
@@ -143,21 +205,25 @@ def shipped_tables(text=None, apple_arm64=None):
     for op in OPS:
         m = re.search(r"#\s*define " + MACRO[op] + r" ([0-9, ]+)", branch)
         tables[op] = [int(x) for x in m.group(1).split(",")]
-    return tables
+    m = re.search(r"#\s*define " + WEIGHT_MACRO + r" ([0-9, ]+)", branch)
+    weights = dict(zip(OPS, (int(x) for x in m.group(1).split(","))))
+    return tables, weights
 
 
-def header_lines(tables):
-    return [
+def header_lines(tables, weights):
+    return [f"#define {WEIGHT_MACRO} " + ", ".join(str(weights[op]) for op in OPS)] + [
         f"#define {MACRO[op]} " + ", ".join(str(k) for k in tables[op]) for op in OPS
     ]
 
 
-def merge_tuned_header(existing, tables, note):
-    """The tuned header's text with the blocked team tables replaced: every other line kept."""
+def merge_tuned_header(existing, tables, weights, note):
+    """The tuned header's text with the blocked team tables and block weights replaced: every
+    other line kept."""
     keep = [
         line
         for line in (existing.splitlines() if existing else [])
         if not line.startswith("#define SCORCH_BLOCKED_TEAMS_")
+        and not line.startswith(f"#define {WEIGHT_MACRO} ")
         and not line.startswith("// blocked teams:")
     ]
     if not keep:
@@ -166,7 +232,8 @@ def merge_tuned_header(existing, tables, note):
             "// Delete this file to go back to the defaults in scorch_policy.h.",
             "#pragma once",
         ]
-    return "\n".join(keep + [f"// blocked teams: {note}"] + header_lines(tables)) + "\n"
+    lines = keep + [f"// blocked teams: {note}"] + header_lines(tables, weights)
+    return "\n".join(lines) + "\n"
 
 
 # --------------------------------------------------------------------- measurement
@@ -262,7 +329,7 @@ def sweep_worker(out_path, quick, seconds_per_cell, rounds, max_team):
         for op, fn in calls.items():
             os.environ.pop("SCORCH_TUNE_THREADS", None)
             fn()
-            recorded_op, work, _ = module.last_team()
+            recorded_op, work, blocks, _ = module.last_team()
             if recorded_op != OPS.index(op):
                 raise SystemExit(f"{op}: the kernel recorded operation {recorded_op}")
             times = {}
@@ -281,11 +348,13 @@ def sweep_worker(out_path, quick, seconds_per_cell, rounds, max_team):
                     "density": d,
                     "dtype": dtype,
                     "work": int(work),
+                    "blocks": int(blocks),
                     "times": {str(k): sorted(v)[len(v) // 2] for k, v in times.items()},
                 }
             )
             print(
-                f"  {op:8s} n={n:5d} b={b:2d} d={d:4.2f} {dtype}: work {work}",
+                f"  {op:8s} n={n:5d} b={b:2d} d={d:4.2f} {dtype}: work {work}, "
+                f"blocks {blocks}",
                 flush=True,
             )
     meta = {
@@ -312,10 +381,17 @@ def worker_environment():
 
 
 # ---------------------------------------------------------------------------- main
-def report(measured, shipped):
+def report(measured, shipped_now):
+    """Prints the fitted tables and weights beside the shipped ones (``shipped_now``, as
+    ``shipped`` returns them) and returns (tables, weights)."""
     meta, rows = measured["meta"], measured["cells"]
+    if any("blocks" not in r for r in rows):
+        raise SystemExit(
+            "these measurements have no block counts (an earlier version of this tool): "
+            "measure again"
+        )
     sizes = meta["sizes"]
-    fitted = {}
+    tables, weights = {}, {}
     print(
         f"host {meta['host']} ({meta['machine']}), thread ceiling {meta['ceiling']}, "
         f"team sizes {sizes}"
@@ -323,26 +399,33 @@ def report(measured, shipped):
     for n, b, d, dtype in meta.get("skipped", []):
         print(f"  skipped n={n} b={b} d={d} {dtype}: an operand stores no block")
     for op in OPS:
-        cells = [
-            (r["work"], {int(k): v for k, v in r["times"].items()})
-            for r in rows
-            if r["op"] == op
-        ]
-        fitted[op] = fit_table(cells, sizes)
-        f_gm, f_bad, f_worst = regret(cells, fitted[op])
+        op_rows = [r for r in rows if r["op"] == op]
+        weights[op], tables[op] = fit_operation(op, op_rows, sizes)
+        cells = weighted_cells(op_rows, weights[op])
+        f_gm, f_bad, f_worst = regret(cells, tables[op])
         line = (
-            f"  {op:8s} fitted: {f_gm:.3f} of the best team's time (geometric mean), "
-            f"{f_bad} of {len(cells)} cells above 1.10, worst {f_worst:.2f}; shipped: "
+            f"  {op:8s} fitted (block weight {weights[op]}): {f_gm:.3f} of the best team's "
+            f"time (geometric mean), {f_bad} of {len(cells)} cells above 1.10, worst "
+            f"{f_worst:.2f}; shipped: "
         )
-        if shipped is None:
+        if shipped_now is None:
             print(line + "the thread rule (no table)")
             continue
-        s_gm, s_bad, s_worst = regret(cells, shipped[op])
-        print(line + f"{s_gm:.3f}, {s_bad} above 1.10, worst {s_worst:.2f}")
-    print("fitted tables (entry e: work in [2^(10 + e), 2^(11 + e)) float32 values):")
-    for line in header_lines(fitted):
+        s_tables, s_weights = shipped_now
+        s_gm, s_bad, s_worst = regret(
+            weighted_cells(op_rows, s_weights[op]), s_tables[op]
+        )
+        print(
+            line + f"{s_gm:.3f} (block weight {s_weights[op]}), {s_bad} above 1.10, "
+            f"worst {s_worst:.2f}"
+        )
+    print(
+        "fitted weights (map, same, sum, product, sample) and tables (entry e: work in "
+        "[2^(10 + e), 2^(11 + e)) float32 values):"
+    )
+    for line in header_lines(tables, weights):
         print("  " + line)
-    return fitted
+    return tables, weights
 
 
 def main():
@@ -350,7 +433,7 @@ def main():
     ap.add_argument(
         "--adopt",
         action="store_true",
-        help=f"write the fitted tables to {TUNED_H.relative_to(REPO)}",
+        help=f"write the fitted tables and weights to {TUNED_H.relative_to(REPO)}",
     )
     ap.add_argument("--quick", action="store_true", help="a small grid (float32 only)")
     ap.add_argument(
@@ -417,7 +500,7 @@ def main():
         measured = json.loads(out.read_text())
         if scratch is not None:
             scratch.cleanup()
-    fitted = report(measured, shipped_tables())
+    tables, weights = report(measured, shipped())
     if not args.adopt:
         print(
             f"Advisory only: nothing written. Re-run with --adopt to write "
@@ -429,7 +512,7 @@ def main():
         f"tools/autotune_blocked_teams.py"
     )
     existing = TUNED_H.read_text() if TUNED_H.exists() else ""
-    TUNED_H.write_text(merge_tuned_header(existing, fitted, note))
+    TUNED_H.write_text(merge_tuned_header(existing, tables, weights, note))
     print(
         f"wrote {TUNED_H.relative_to(REPO)}; the next import of scorch compiles it in."
     )
