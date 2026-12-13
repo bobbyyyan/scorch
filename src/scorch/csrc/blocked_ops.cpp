@@ -22,9 +22,31 @@
 #define SCORCH_KERNEL_RUNTIME 1
 #include "scorch_policy.h"
 #include "bsr.h"
+#include "kept_buffer.h"
 #include "transpose.h"
 
 namespace {
+
+// This thread's buffers for X @ A's temporaries (kept_buffer.h): X^T, and the product
+// before its transpose when A is read in its stored order.
+scorch_native::KeptBuffer& kept_operand() {
+  thread_local scorch_native::KeptBuffer buffer;
+  return buffer;
+}
+
+scorch_native::KeptBuffer& kept_product() {
+  thread_local scorch_native::KeptBuffer buffer;
+  return buffer;
+}
+
+// A rows x cols row-major tensor of options' dtype over `buffer`'s memory, valid until the
+// buffer's next use, or a new tensor when the buffer cannot hold it.
+torch::Tensor kept_or_new(scorch_native::KeptBuffer& buffer, int64_t rows, int64_t cols,
+                          const torch::TensorOptions& options) {
+  void* memory = buffer.get((size_t)rows * (size_t)cols * options.dtype().itemsize());
+  if (memory == nullptr) return torch::empty({rows, cols}, options);
+  return torch::from_blob(memory, {rows, cols}, options);
+}
 
 // dst = src^T for a matrix src with unit column stride, into dst with unit column stride, by
 // transpose.h's blocked transpose (torch's strided copy of a transpose moves one element at a
@@ -110,7 +132,7 @@ void run(const torch::Tensor& compressed, const torch::Tensor& indices,
     // the rows of C each block adds to are its block rows. An element of a block, along
     // C's rows (r) and B's rows (c), is v[r * bc + c] for row-major blocks.
     if (transposed_c) {
-      torch::Tensor Ct = torch::empty({block_rows * br, k}, B.options());
+      torch::Tensor Ct = kept_or_new(kept_product(), block_rows * br, k, B.options());
       scorch_blocked::scatter_matmul<T, I>(comp, idx, vals, block_cols, block_rows * br,
                                            (int)br, (int)bc, !column_inner, B.data_ptr<T>(),
                                            (long)B.stride(0), k, Ct.data_ptr<T>(),
@@ -324,13 +346,15 @@ torch::Tensor dense_product(const torch::Tensor& X_given, const torch::Tensor& c
   torch::Tensor Y = torch::empty({m, cols}, X.options());
   if (m == 0 || cols == 0) return Y;
   // X^T, rows x m, row-major: X's own memory when X is the transpose of a row-major matrix,
-  // else a copy (transpose_into when X's columns are unit-strided, torch's copy otherwise).
+  // else a copy (transpose_into when X's columns are unit-strided, torch's copy otherwise)
+  // into the buffer this thread keeps for it.
   torch::Tensor Xt = X.t();
   const bool packed = !Xt.is_contiguous() && X.stride(1) == 1;
-  if (packed)
-    Xt = torch::empty({rows, m}, X.options());
-  else
-    Xt = Xt.contiguous();
+  if (!Xt.is_contiguous()) {
+    torch::Tensor copy = kept_or_new(kept_operand(), rows, m, X.options());
+    if (!packed) copy.copy_(Xt);
+    Xt = copy;
+  }
   dispatch(values, compressed, [&](auto t, auto i) {
     if (packed) transpose_into<decltype(t)>(X, Xt);
     run<decltype(t), decltype(i)>(compressed, indices, values, blocks, transposed_by_columns,
@@ -926,6 +950,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       "The team an elementwise kernel takes for op's work in values and blocks on at most units "
       "threads, or, on a host that keeps the thread rule, for rule_work on rule_rows (default: "
       "work and units) (scorch_blocked_team, scorch_policy.h)");
+  m.def(
+      "kept_bytes",
+      []() { return (int64_t)(kept_operand().capacity() + kept_product().capacity()); },
+      "The bytes this thread keeps across calls for X @ A's temporaries (kept_buffer.h)");
   m.attr("block_work") = py::make_tuple(
       scorch_blocked_block_work(SCORCH_BLOCKED_MAP), scorch_blocked_block_work(SCORCH_BLOCKED_SAME),
       scorch_blocked_block_work(SCORCH_BLOCKED_SUM),
