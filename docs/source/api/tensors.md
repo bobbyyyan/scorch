@@ -9,7 +9,8 @@ each level, and the stored values. The {doc}`sparse tensors guide
 
 ```{eval-rst}
 .. autoclass:: scorch.STensor
-   :members: to_torch, to_dense, to_sparse, change_mode_order, copy, insert,
+   :members: to_torch, to_dense, to_sparse, to_sparse_bsr, to_sparse_bsc,
+             change_mode_order, copy, insert,
              validate, dim, shape, dtype, format, values, index, storage, name,
              has_index
    :show-inheritance:

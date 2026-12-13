@@ -65,9 +65,9 @@ two letters are synonyms) and `o` (coordinate).
 A CSR matrix stored by columns (`A.change_mode_order([1, 0])`) is CSC. The
 `singleton` level type is parsed but reserved: generated kernels support dense,
 compressed and coordinate levels, and `einsum` refuses a singleton output level
-with code `singleton_level_unsupported`. There is no block level type, and
-`from_torch` refuses PyTorch's BSR and BSC layouts with code
-`torch_layout_unsupported`. See the
+with code `singleton_level_unsupported`. Block formats such as BSR and BSC are
+written with `scorch.bsr`, `scorch.bsc` or `TensorFormat.blocked`, and `from_torch`
+adopts PyTorch's BSR and BSC tensors. See the
 {doc}`format system </user_guide/format_system>`.
 
 ## Why does `scorch.spmv` raise `AttributeError`?

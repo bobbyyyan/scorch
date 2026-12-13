@@ -9,7 +9,15 @@ formats.
 
 ```{eval-rst}
 .. autoclass:: scorch.TensorFormat
-   :members: get_level_formats, get_level_types, get_order, is_dense
+   :members: blocked, get_level_formats, get_level_types, get_order, is_dense
+```
+
+## Block formats
+
+```{eval-rst}
+.. autofunction:: scorch.bsr
+
+.. autofunction:: scorch.bsc
 ```
 
 ## Level types

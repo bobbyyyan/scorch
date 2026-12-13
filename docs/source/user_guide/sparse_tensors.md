@@ -50,7 +50,7 @@ subclass of `scorch.ScorchError` on a malformed one.
 
 | Function | Accepts | Format of the result |
 |---|---|---|
-| {func}`~scorch.from_torch` | a dense, COO, CSR or CSC `torch.Tensor` | follows the input's layout |
+| {func}`~scorch.from_torch` | a dense, COO, CSR, CSC, BSR or BSC `torch.Tensor` | follows the input's layout |
 | {func}`~scorch.from_coo` | a COO `torch.Tensor`, or `indices`, `values` and `shape` | all coordinate (`"oo"` for a matrix) |
 | `scorch.from_csr` | a 2-D CSR `torch.Tensor` | `"ds"` |
 | `scorch.from_components` | a shape, a format, the index arrays of each level, and the values | the format given |
@@ -60,8 +60,11 @@ subclass of `scorch.ScorchError` on a malformed one.
 `from_torch(tensor, name=None, mode_order=None)` reads the format from the
 tensor's layout: every mode dense for a dense tensor, every mode coordinate for a
 COO tensor, `"ds"` for a CSR tensor, and `"ds"` in mode order `[1, 0]` for a CSC
-tensor. A COO tensor is coalesced first. Block layouts (BSR, BSC) raise
-`TensorStorageError` (code `torch_layout_unsupported`).
+tensor. A COO tensor is coalesced first. A BSR or BSC tensor gives
+`scorch.bsr(blocksize)` or `scorch.bsc(blocksize)`, with its batch and dense dimensions,
+and `to_torch()` returns it in the same layout. `to_sparse_bsr(blocksize)` and
+`to_sparse_bsc(blocksize)` convert an `STensor` to those formats
+({doc}`/user_guide/format_system` describes block formats).
 
 ```python
 import torch, scorch

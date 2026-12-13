@@ -143,6 +143,42 @@ print(arrays(B), B.values.tolist())
 `shape` is the shape in storage order and `logical_shape` the shape in the original
 mode order. `to_torch()` returns the tensor in its logical order.
 
+**Block formats** split each dimension into blocks, store the coordinates of the blocks
+with the level types above, and store each block in full. A block format prints as a
+map from the tensor's dimensions to its levels: each level after the arrow is an
+expression of the dimensions and a level type, so `d0 // 2 : d` is a dense level of
+block rows and `d0 % 2 : d` a dense level of the rows inside a block. `TensorFormat`
+parses that text back. Two calls write one:
+
+- `TensorFormat.blocked(level_types, block_shape)` takes one level type per dimension
+  for the coordinates of the blocks: `"ds"` gives BSR, `"ss"` doubly compressed blocks
+  and `"oo"` a COO list of blocks. `inner="column"` stores each block column-major.
+- `scorch.bsr(blocksize)` and `scorch.bsc(blocksize)` are PyTorch's BSR and BSC
+  layouts, with `batch_dim` leading dense dimensions, `dense_dim` trailing ones and
+  `inner="column"` for column-major blocks.
+
+```python
+from scorch import TensorFormat
+
+A = torch.tensor([[1., 2., 0., 0., 0., 0.],
+                  [3., 4., 0., 0., 0., 0.],
+                  [0., 0., 0., 0., 5., 6.],
+                  [0., 0., 0., 0., 7., 8.]])
+S = scorch.from_torch(A.to_sparse_bsr((2, 2)))
+print(S.format)
+# (d0, d1) -> (d0 // 2 : d, d1 // 2 : s, d0 % 2 : d, d1 % 2 : d)
+assert S.format == scorch.bsr((2, 2)) == TensorFormat.blocked("ds", (2, 2))
+assert S.to_torch().layout == torch.sparse_bsr
+```
+
+A dimension need not be a multiple of its block size. Matrices in PyTorch's block
+layouts (BSR or BSC, row- or column-major blocks, float32 or float64 values, a shape
+that is a multiple of the block size) run Scorch's block kernels for `A @ X`, `X @ A`
+and their gradients, `A + B`, `A - B` and `A * B` of two such matrices, `A * D` for a
+dense `D`, `to_dense()` and `to_torch()`; `A * c`, `A / c` and `-A` run on the stored
+values in every block format. Any other block operand is converted to the format
+without blocks, its stored zeros kept, and computed there.
+
 ## Declaring formats
 
 ```python
@@ -174,12 +210,12 @@ number of modes, and `is_dense()` is `True` when every level is dense.
 | `scorch.from_torch` on a COO tensor, `scorch.from_coo` | all coordinate: `"oo"` for a matrix |
 | `scorch.from_torch` on a CSR tensor, `scorch.from_csr` | `"ds"` |
 | `scorch.from_torch` on a 2-D CSC tensor | `"ds"` in mode order `[1, 0]` |
+| `scorch.from_torch` on a BSR or BSC tensor | `scorch.bsr(blocksize)` or `scorch.bsc(blocksize)`, with its batch and dense dimensions |
 | `scorch.from_components` | the format passed in |
 | `A.to_sparse(fmt)` | `fmt`; all compressed when `fmt` is omitted |
+| `A.to_sparse_bsr(blocksize)`, `A.to_sparse_bsc(blocksize)` | `scorch.bsr(blocksize)`, `scorch.bsc(blocksize)` |
 | `A.to_dense()` | all dense |
 
-`from_torch` refuses PyTorch's block layouts (BSR and BSC) with
-`TensorStorageError` (code `torch_layout_unsupported`).
 {doc}`/user_guide/sparse_tensors` covers each constructor and conversion.
 
 ## Output formats
@@ -236,8 +272,9 @@ lowering in full.
   and `einsum` refuses a singleton output level (`CompileSpecError`).
 - **Coordinate levels are not mixed with other level types.** `to_sparse` refuses a
   format such as `"so"` (code `unsupported_mixed_coordinate_hierarchy`).
-- **No block level type.** Block formats such as BSR cannot be written as a
-  sequence of level types.
+- **A coordinate level leads a block format.** Storage refuses a block format with
+  a coordinate level after another level (`TensorLayoutError`, code
+  `blocked_coordinate_level_not_leading`).
 - **The fill value is 0.** Unstored entries are zero; `TensorFormat` has no other
   fill value.
 
