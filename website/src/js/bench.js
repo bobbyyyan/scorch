@@ -11,8 +11,10 @@
   "use strict";
   const DATA = window.SCORCH_BENCH;
   if (!DATA) return;
+  // a run per workload and machine; a figure names both (data-bench-workload, -machine)
   const RUNS = {};
-  for (const r of DATA) RUNS[r.workload] = r;
+  const key = (workload, cpu) => `${workload}\n${cpu}`;
+  for (const r of DATA) RUNS[key(r.workload, r.env.cpu)] = r;
   const NS = "http://www.w3.org/2000/svg";
 
   const fx = (v) => (v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)) + "×";
@@ -313,7 +315,7 @@
 
   const DRAW = { A: drawA, B: drawB, S: drawS };
   function draw(fig) {
-    const run = RUNS[fig.dataset.benchWorkload], chart = fig.querySelector(".bx-chart");
+    const run = RUNS[key(fig.dataset.benchWorkload, fig.dataset.benchMachine)], chart = fig.querySelector(".bx-chart");
     if (!run || !chart || !DRAW[fig.dataset.benchDesign]) return;
     const w = chart.clientWidth;
     if (!w || w === +chart.dataset.w) return;

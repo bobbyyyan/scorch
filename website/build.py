@@ -766,8 +766,21 @@ class Renderer:
             if unknown:
                 raise SystemExit(f"{self.page}: {{bench-results}}: unsupported option(s) {sorted(unknown)}")
             self.has_bench = True
-            workloads = opts.get("workloads", "").split() or [r["workload"] for r in bench_runs()]
-            return "".join(bench_figure(w, opts.get("design", "A"), self.page) for w in workloads)
+            workloads = opts.get("workloads", "").split() or list(dict.fromkeys(r["workload"] for r in bench_runs()))
+            design = opts.get("design", "A")
+            for w in workloads:   # a workload no machine has stops the build
+                bench_figure(w, design, self.page)
+            self.bench_sets = getattr(self, "bench_sets", 0) + 1
+            title = {r["workload"]: r["title"] for r in bench_runs()}
+
+            def panel(m):
+                have = {r["workload"] for r in bench_runs() if bench_machine(r) == m}
+                out = [bench_figure(w, design, self.page, machine=m) for w in workloads if w in have]
+                missing = [title[w] for w in workloads if w not in have]
+                if missing:
+                    out.append(f'<p class="bx-note">Not measured on this machine: {esc("; ".join(missing))}.</p>\n')
+                return "".join(out)
+            return bench_set(f"d{self.bench_sets}", panel)
         if name == "glossary":
             return self.glossary(body)
         if name == "contents":
@@ -1426,6 +1439,42 @@ def bench_runs() -> list:
     return _BENCH
 
 
+def bench_machine(run: dict) -> str:
+    """The processor a run was measured on, as the site names it."""
+    return re.sub(r"\s+", " ", re.sub(r"\((R|TM)\)", "", run["env"]["cpu"])).strip()
+
+
+def bench_machines() -> list:
+    """Every machine in bench-data.js, in the order of its first run there."""
+    out: list = []
+    for r in bench_runs():
+        if bench_machine(r) not in out:
+            out.append(bench_machine(r))
+    return out
+
+
+def bench_set(key: str, panel) -> str:
+    """``panel(machine)``'s HTML for every machine. With more than one, a tab per
+    machine selects which panel shows (site.js's [data-tabs] handler); the first is
+    shown until another is chosen. ``key`` makes the ids unique on the page."""
+    machines = bench_machines()
+    if len(machines) == 1:
+        return panel(machines[0])
+    threads = {}
+    for r in bench_runs():
+        threads.setdefault(bench_machine(r), r["env"]["threads"])
+    tabs, panels = [], []
+    for k, m in enumerate(machines):
+        tid, pid, on = f"bxt-{key}-{k}", f"bxp-{key}-{k}", k == 0
+        state = 'aria-selected="true"' if on else 'aria-selected="false" tabindex="-1"'
+        tabs.append(f'<button class="bx-tab" role="tab" id="{tid}" aria-controls="{pid}" {state}>'
+                    f'{esc(m)}<small>{threads[m]} threads</small></button>')
+        panels.append(f'<div class="bx-machine" role="tabpanel" id="{pid}" aria-labelledby="{tid}"'
+                      f'{"" if on else " hidden"}>{panel(m)}</div>')
+    return (f'<div class="bx-set"><div class="bx-tabs" role="tablist" data-tabs aria-label="Machine">'
+            f'{"".join(tabs)}</div>{"".join(panels)}</div>\n')
+
+
 def _bfx(v: float) -> str:   # bench.js's fx
     return (f"{v:.0f}" if v >= 100 else f"{v:.1f}" if v >= 10 else f"{v:.2f}") + "×"
 
@@ -1439,17 +1488,21 @@ def _bft(s: float) -> str:   # bench.js's ft
     return f"{s:.2f} s"
 
 
-def bench_figure(workload: str, design: str, page: str | None, compact: bool = False, table: bool = True) -> str:
+def bench_figure(workload: str, design: str, page: str | None, compact: bool = False, table: bool = True,
+                 machine: str | None = None) -> str:
     """One workload's figure: heading, what it shows, the counts (form B), the chart's
     container, the machine and the method, and every number as a table. ``design`` is
     A (every implementation in every cell) or B (Scorch against the fastest other).
     A run whose form is ``scatter`` (one implementation against PyTorch on many inputs)
     has one figure for both: a panel per group, each input a dot, with the counts.
     ``compact`` leaves out the chart, and ``table=False`` the table; either links to
-    the docs page that has them."""
-    run = next((r for r in bench_runs() if r["workload"] == workload), None)
+    the docs page that has them. ``machine`` picks the run measured on that machine;
+    None, the first run of the workload."""
+    run = next((r for r in bench_runs() if r["workload"] == workload
+                and machine in (None, bench_machine(r))), None)
     if run is None:
-        raise SystemExit(f"{page}: no benchmark results for {workload!r} in src/js/bench-data.js")
+        on = f" on {machine}" if machine else ""
+        raise SystemExit(f"{page}: no benchmark results for {workload!r}{on} in src/js/bench-data.js")
     if design not in ("A", "B"):
         raise SystemExit(f"{page}: benchmark figure design {design!r} is not A or B")
     pct = f"±{100 * run['noise']:.1f}%"
@@ -1466,7 +1519,8 @@ def bench_figure(workload: str, design: str, page: str | None, compact: bool = F
         what = (f"Scorch, drop-in, against the fastest other implementation in each of {bench_cells(run)} cases, "
                 f"{run['baseline']} included.")
     form = "S" if scatter else design
-    attrs = "" if compact else f' data-bench-design="{form}" data-bench-workload="{esc(workload)}"'
+    attrs = "" if compact else (f' data-bench-design="{form}" data-bench-workload="{esc(workload)}"'
+                                f' data-bench-machine="{esc(run["env"]["cpu"])}"')
     cls = "bx" + (" bx-compact" if compact else "") + (" bx-wide" if scatter and not compact else "")
     out = [f'<figure class="{cls}"{attrs}>',
            f'<h3 class="bx-title">{esc(run["title"])}</h3>', f'<p class="bx-sub">{esc(run["sub"])} {esc(what)}</p>']
@@ -1504,6 +1558,8 @@ def bench_figure(workload: str, design: str, page: str | None, compact: bool = F
                f'Scorch at {esc(e["commit"])}, measured {esc(e["date"])}. Each speedup is the geometric mean of two passes\' '
                f'median ratios. An A/A test, one Scorch implementation timed as two, puts 95% of cells within {pct}; '
                f'a difference inside that band is not distinguishable from none.</p>')
+    for k in run.get("not_run", []):
+        out.append(f'<p class="bx-note">{esc(k["arm"])} did not run on this machine: {esc(k["reason"])}.</p>')
     if run.get("skipped"):
         out.append('<p class="bx-note">Not timed:</p><ul class="bx-skips">' + "".join(
             f'<li>{esc(k["group"])}: {k["n"]} {"case" if k["n"] == 1 else "cases"}; {esc(k["reason"])}</li>'
@@ -1571,11 +1627,13 @@ def build_landing():
     # <!--BENCH:B--> (or :A): the benchmark figures of every workload, side by side
     # A workload with more cells than BENCH_MANY gets its counts, not a row per cell, and
     # its table stays on the docs page; a scatter figure's size does not grow with its cells.
+    # With runs from more than one machine, a tab per machine selects the figures shown.
     def landing_figure(r, design):
         many = bench_cells(r) > BENCH_MANY
-        return bench_figure(r["workload"], design, None, compact=many and r.get("form") != "scatter", table=not many)
-    src = re.sub(r"<!--BENCH:([AB])-->", lambda m: '<div class="bx-pair">' + "".join(
-        landing_figure(r, m.group(1)) for r in bench_runs()) + "</div>", src)
+        return bench_figure(r["workload"], design, None, compact=many and r.get("form") != "scatter", table=not many,
+                            machine=bench_machine(r))
+    src = re.sub(r"<!--BENCH:([AB])-->", lambda mt: bench_set("home", lambda m: '<div class="bx-pair">' + "".join(
+        landing_figure(r, mt.group(1)) for r in bench_runs() if bench_machine(r) == m) + "</div>"), src)
 
     def repl(m):
         lang = m.group(1)

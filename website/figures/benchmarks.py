@@ -91,6 +91,13 @@ DISPLAY = {
         },
         "configs": {"longformer lra-text": "Longformer, width 256", "longformer base": "Longformer, width 768",
                     "bigbird lra-text": "BigBird, width 256", "bigbird base": "BigBird, width 768"},
+        # why an implementation ran in no case on a machine, as the benchmark records it,
+        # and as the site says it
+        "not_run": [
+            (r"compiled flex_attention: .*torch\.compile on current platform is not supported for CPU\.",
+             "torch.compile, which it needs, stops with “torch.compile on current platform is not "
+             "supported for CPU”"),
+        ],
     },
     "kernels": {
         "title": "Sparse kernels",
@@ -145,12 +152,13 @@ def _sig(v: float) -> float:
     return float(f"{v:.4g}")
 
 
-def _skip_reason(disp: dict, detail: str) -> str:
-    """The site's words for why a cell was not timed; a reason not listed stops the script."""
-    for pattern, text in disp.get("skips", []):
+def _skip_reason(disp: dict, detail: str, key: str = "skips", what: str = "the skipped cells'") -> str:
+    """The site's words for why a cell was not timed (``disp[key]``); a reason not
+    listed stops the script."""
+    for pattern, text in disp.get(key, []):
         if re.fullmatch(pattern, detail):
             return text
-    raise SystemExit(f"benchmarks.py: no wording for the skipped cells' reason {detail!r}; add it to DISPLAY")
+    raise SystemExit(f"benchmarks.py: no wording for {what} reason {detail!r}; add it to DISPLAY")
 
 
 def run_summary(path: Path, report) -> dict:
@@ -243,6 +251,20 @@ def run_summary(path: Path, report) -> dict:
         cells.append(c)
     cells.sort(key=lambda c: c.pop("_sort"))
 
+    # an implementation other than the baseline and Scorch's that ran in no cell on this
+    # machine leaves the legend and the table, and the figure says why; its marker
+    # shape was assigned above, so the others keep the shapes they have on every machine
+    timed = {a for c in cells for a, v in c["arms"].items() if "median_s" in v}
+    not_run = []
+    for a in [a for a in arms if a["kind"] == "other" and a["id"] not in timed]:
+        details = dict.fromkeys(c["arms"][a["id"]].get("detail") or c["arms"][a["id"]].get("status") or "not run"
+                                for c in cells if a["id"] in c["arms"])
+        reasons = dict.fromkeys(_skip_reason(disp, d, "not_run", f"{a['id']} not running") for d in details)
+        not_run.append({"arm": a["name"], "reason": "; ".join(reasons)})
+        for c in cells:
+            c["arms"].pop(a["id"], None)
+    arms = [a for a in arms if a["kind"] != "other" or a["id"] in timed]
+
     groups = []
     for c in cells:
         if not groups or groups[-1]["title"] != c["group"]:
@@ -275,6 +297,7 @@ def run_summary(path: Path, report) -> dict:
         "noise": noise, "aa_cells": len(res["aa"]), "arms": arms, "tallies": tallies, "groups": groups,
         "form": disp.get("form", "rows"),
         "skipped": [{"group": g, "reason": r, "n": n} for (g, r), n in skipped.items()],
+        "not_run": not_run,
     }
 
 

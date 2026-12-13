@@ -151,6 +151,50 @@ def test_a_reason_without_wording_stops_the_script(bench, report, tmp_path):
         bench.run_summary(_kernel_run(tmp_path, "out of disk"), report)
 
 
+FLEX_ERROR = ("compiled flex_attention: InductorError: LoweringException: NotImplementedError: "
+              "torch.compile on current platform is not supported for CPU.")
+
+
+def _attention_run(tmp_path: Path, flex_detail: str) -> Path:
+    """Two attention cells in which FlexAttention could not run and every other arm could."""
+    run = tmp_path / "attention"
+    run.mkdir()
+    (run / "environment.json").write_text(json.dumps({"cpu": "Example CPU", "torch_threads": 8, "torch": "2.13.0"}))
+    times = {"pytorch": 1e-2, "scorch_dropin": 2e-2, "scorch_dropin_aa": 2e-2, "scorch_fused": 5e-3}
+    with open(run / "results.csv", "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=_fields())
+        w.writeheader()
+        for seq in (1024, 4096):
+            for arm in list(times) + ["flex"]:
+                for p in range(2):
+                    row = {k: "" for k in _fields()} | {
+                        "workload": "sparse_attention", "phase": "inference", "config": "longformer lra-text",
+                        "batch": "1", "seq_len": str(seq), "arm": arm, "label": arm,
+                        "baseline": "1" if arm == "pytorch" else "0", "pass": str(p)}
+                    if arm == "flex":
+                        w.writerow(row | {"status": "unsupported", "detail": flex_detail})
+                    else:
+                        w.writerow(row | {"median_s": repr(times[arm]), "status": "ok"})
+    return run
+
+
+def test_an_implementation_that_ran_nowhere_leaves_the_figure_with_its_reason(bench, report, tmp_path):
+    out = bench.run_summary(_attention_run(tmp_path, FLEX_ERROR), report)
+    assert [a["id"] for a in out["arms"]] == ["pytorch", "scorch_dropin", "scorch_fused"]
+    assert out["not_run"] == [{"arm": "PyTorch, FlexAttention (compiled)",
+                               "reason": bench.DISPLAY["sparse_attention"]["not_run"][0][1]}]
+    cells = [c for g in out["groups"] for c in g["cells"]]
+    assert len(cells) == 2 and all("flex" not in c["arms"] for c in cells)
+    # the comparison is with the fastest arm that ran: SDPA, which Scorch's drop-in trails 2x
+    assert all(c["best"] == "pytorch" and c["verdict"] == "loss" for c in cells)
+    assert out["skipped"] == []
+
+
+def test_an_implementation_that_ran_nowhere_for_an_unworded_reason_stops_the_script(bench, report, tmp_path):
+    with pytest.raises(SystemExit, match="no wording for flex not running reason 'segfault'"):
+        bench.run_summary(_attention_run(tmp_path, "segfault"), report)
+
+
 # ---- the committed data and its HTML ----
 
 @pytest.fixture(scope="module")
@@ -177,26 +221,50 @@ def test_committed_data_has_every_cell_and_no_path(build):
 @pytest.mark.parametrize("design", ["A", "B"])
 def test_figure_lists_every_cell_and_time(build, design):
     for r in build.bench_runs():
-        html = build.bench_figure(r["workload"], design, "performance/benchmarks")
+        html = build.bench_figure(r["workload"], design, "performance/benchmarks", machine=build.bench_machine(r))
         cells = sum(len(g["cells"]) for g in r["groups"])
         assert html.count('<th scope="row">') == cells
         assert html.count("<td data-label=") == cells * len(r["arms"])
         scatter = r.get("form") == "scatter"
         assert f'data-bench-design="{"S" if scatter else design}"' in html
         assert ('<ul class="bx-tally">' in html) == (design == "B" or scatter)
+        for k in r.get("not_run", []):
+            assert f'{k["arm"]} did not run on this machine: ' in html
 
 
 def test_the_landing_page_keeps_long_tables_on_the_docs_page(build):
     for r in build.bench_runs():
         many = build.bench_cells(r) > build.BENCH_MANY
         scatter = r.get("form") == "scatter"
-        html = build.bench_figure(r["workload"], "B", None, compact=many and not scatter, table=not many)
+        html = build.bench_figure(r["workload"], "B", None, compact=many and not scatter, table=not many,
+                                  machine=build.bench_machine(r))
         assert ("<table>" in html) == (not many)
         assert ('class="bx-chart"' in html) == (not many or scatter)
         assert ('class="bx-more"' in html) == many
         if many:
             # the landing page is at the site root: the link goes into docs/
             assert '<a href="docs/performance/benchmarks#results-with-the-current-version">' in html
+
+
+def test_a_tab_per_machine_and_a_panel_with_its_runs(build, monkeypatch):
+    runs = build.bench_runs()
+    x86 = dict(runs[0], env=dict(runs[0]["env"], cpu="Intel(R) Core(TM) i9-14900K", threads=24))
+    m5 = dict(runs[0], env=dict(runs[0]["env"], cpu="Apple M5 Max", threads=6))
+    monkeypatch.setattr(build, "_BENCH", [x86, m5])
+    html = build.bench_set("t", lambda m: "".join(
+        build.bench_figure(r["workload"], "B", "page", machine=m) for r in build.bench_runs()
+        if build.bench_machine(r) == m))
+    assert html.count('role="tab"') == 2 and html.count('role="tabpanel"') == 2
+    # the first machine is shown, the second hidden until its tab is chosen
+    assert 'id="bxt-t-0" aria-controls="bxp-t-0" aria-selected="true"' in html
+    assert 'id="bxt-t-1" aria-controls="bxp-t-1" aria-selected="false" tabindex="-1"' in html
+    assert 'id="bxp-t-1" aria-labelledby="bxt-t-1" hidden>' in html
+    assert "Apple M5 Max<small>6 threads</small>" in html
+    second = html[html.index('id="bxp-t-1"'):]
+    assert second.count('data-bench-machine="Apple M5 Max"') == 1 and "data-bench-machine=\"Intel" not in second
+    # one machine: no tabs
+    monkeypatch.setattr(build, "_BENCH", [x86])
+    assert 'role="tab"' not in build.bench_set("t", lambda m: "x")
 
 
 def test_unknown_workload_or_design_stops_the_build(build):

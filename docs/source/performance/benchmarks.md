@@ -11,44 +11,69 @@ numbers for your machine, run the benchmarks below on it.
 ## Results with the current version
 
 The figures show runs of the model and kernel benchmarks described below, with Scorch
-used as a drop-in replacement (`import scorch as torch`); the note under each figure
-names the machine and the commit, and the table under it lists every time. Hover over
-a row or a dot, or move to it with the keyboard, for every implementation's time in
-that cell.
+used as a drop-in replacement (`import scorch as torch`), on two machines: an Intel
+Core i9-14900K with 24 threads and an Apple M5 Max with 6 threads, PyTorch's default
+thread count on each. A tab above the figures selects the machine. The note under each
+figure names the commit, and the table under it lists every time. Hover over a row or
+a dot, or move to it with the keyboard, for every implementation's time in that cell.
 
-Scorch is the fastest implementation on every graph, in inference and in a training
-step. In the sparse autoencoder's decode, PyTorch's `F.embedding_bag` is faster than
-Scorch: 2.3× to 2.9× at 64 and 1,024 tokens, 1.15× at 8,192, and within the noise at
-32,768. Against the dense decode, Scorch is 24× to 150× faster and `F.embedding_bag`
-41× to 358×. In the whole autoencoder the decode is at most 3.3% of the time, and every
-sparse implementation takes the same time within the noise.
+Scorch is the fastest implementation on every graph on both machines, in inference and
+in a training step: on the Intel machine by 1.1× to 2.7× in inference and 1.4× to
+10.5× in training, and on the M5 by 1.05× to 4.1× and 1.2× to 22×.
 
-In the pruned autoencoder, Scorch is faster than every other implementation in 46 of
-the 54 cases, by up to 3.2×, and within the noise in 4, all at 50% zeros. It is slower
-than the dense `F.linear` in 4: at 50% zeros with batches of 1,024 on SVHN and STL-10
-(1.8× and 2.1×), at 70% zeros with batches of 1,024 on STL-10 (1.35×), and at 99%
-zeros on MNIST one image at a time (1.07×). The fused `sparse_linear_fm` is as fast as
-the drop-in or faster with batches of 64 and 1,024 on MNIST and SVHN, but takes about
-twice as long on MNIST one image at a time from 70% zeros, and two to three times as
-long with batches of 1,024 on STL-10 below 99% zeros.
+In the sparse autoencoder's decode on the Intel machine, PyTorch's `F.embedding_bag` is
+faster than Scorch: 2.3× to 2.9× at 64 and 1,024 tokens, 1.15× at 8,192, and within
+the noise at 32,768. Against the dense decode, Scorch is 24× to 150× faster and
+`F.embedding_bag` 41× to 358×. On the M5, Scorch is faster than `F.embedding_bag` in 7
+of the 8 decode cases, by 1.08× to 1.9×, and slower in 1, by 1.08×, at 64 tokens with
+32,768 latents; against the dense decode, Scorch is 38× to 259× faster and
+`F.embedding_bag` 34× to 141×. In the whole autoencoder the decode is at most 3.3% of
+the time on the Intel machine, and on both machines every sparse implementation takes
+the same time within the noise.
 
-In sparse attention, the drop-in arm, attention written with Scorch's `einsum`,
-`sparse_softmax_csr` and `matmul` one head at a time, is slower than the fastest other
-implementation in all 40 cases, by 1.75× to 4.1×. The fastest other is SDPA with a
-boolean mask at 1,024 tokens, FlexAttention at 8,192 and 16,384, and either one at
-2,048 and 4,096. `scorch.sparse_attention`, with the sequences packed into one
-block-diagonal pattern, is faster than the fastest other in 12 cases, 9 of them with the Longformer pattern at
-width 256, by up to 1.44×; within the noise in 3; and slower in 25, by up to 1.72×,
-including every case of BigBird at width 768.
+In the pruned autoencoder on the Intel machine, Scorch is faster than every other
+implementation in 46 of the 54 cases, by up to 3.2×, and within the noise in 4, all at
+50% zeros. It is slower than the dense `F.linear` in 4: at 50% zeros with batches of
+1,024 on SVHN and STL-10 (1.8× and 2.1×), at 70% zeros with batches of 1,024 on
+STL-10 (1.35×), and at 99% zeros on MNIST one image at a time (1.07×). The fused
+`sparse_linear_fm` is as fast as the drop-in or faster with batches of 64 and 1,024 on
+MNIST and SVHN, but takes about twice as long on MNIST one image at a time from 70%
+zeros, and two to three times as long with batches of 1,024 on STL-10 below 99% zeros.
+On the M5, Scorch is faster in 36 of the 54 cases, by up to 10×, and within the noise
+in 1. It is slower in 17, by up to 4.0×: with batches of 1,024 at 50% and 70% zeros,
+and at 80% on SVHN and STL-10; with batches of 64 at 50% zeros; on MNIST one image at
+a time below 99% zeros; and on SVHN one image at a time at 99% zeros. The fastest other
+implementation is the dense `F.linear` in all of these but the last, where it is PyG's
+`SparseTensor`.
 
-On the SuiteSparse matrices, Scorch's SpMM is faster than PyTorch's on every timed
-matrix with k = 16 and 64, and on all but one with k = 256, where it is within the
-noise; the median speedup is 2.7× to 3.3×. SpMV is slower than PyTorch's on all 48
-matrices with fewer than a million nonzeros, by up to 5.8×; of the 46 with more, Scorch
-is faster on 39, by up to 6.4×, slower on 5 and within the noise on 2. SDDMM is slower
-on 83 of the 92 timed matrices, by up to 21×; the median speedup is 0.35×. SpGEMM is
-faster on 43 of the 57 timed matrices and slower on 13, by up to 2.6×; the median
-speedup is 1.6×.
+In sparse attention on the Intel machine, the drop-in arm, attention written with
+Scorch's `einsum`, `sparse_softmax_csr` and `matmul` one head at a time, is slower than
+the fastest other implementation in all 40 cases, by 1.75× to 4.1×. The fastest other
+is SDPA with a boolean mask at 1,024 tokens, FlexAttention at 8,192 and 16,384, and
+either one at 2,048 and 4,096. `scorch.sparse_attention`, with the sequences packed
+into one block-diagonal pattern, is faster than the fastest other in 12 cases, 9 of
+them with the Longformer pattern at width 256, by up to 1.44×; within the noise in 3;
+and slower in 25, by up to 1.72×, including every case of BigBird at width 768.
+
+FlexAttention does not run on the M5: `torch.compile`, which it needs, stops with
+"torch.compile on current platform is not supported for CPU". The fastest other
+implementation there is SDPA with a boolean mask in every case. The drop-in arm is
+slower in every case up to 4,096 tokens, by 1.33× to 4.1×, and faster in 14 of the 16
+cases at 8,192 and 16,384 tokens, by up to 2.3×; of the other 2, both BigBird in
+batches of 8 at 8,192 tokens, one is within the noise and one 1.14× slower.
+`scorch.sparse_attention` is faster than SDPA in 17 cases, all from 4,096 tokens, by
+up to 4.3×; within the noise in 2; and slower in 21, by up to 2.6×, including every
+case at 1,024 and 2,048 tokens.
+
+On the SuiteSparse matrices on the Intel machine, Scorch's SpMM is faster than
+PyTorch's on every timed matrix with k = 16 and 64, and on all but one with k = 256,
+where it is within the noise; the median speedup is 2.7× to 3.3×. SpMV is slower than
+PyTorch's on all 48 matrices with fewer than a million nonzeros, by up to 5.8×; of the
+46 with more, Scorch is faster on 39, by up to 6.4×, slower on 5 and within the noise
+on 2. SDDMM is slower on 83 of the 92 timed matrices, by up to 21×; the median speedup
+is 0.35×. SpGEMM is faster on 43 of the 57 timed matrices and slower on 13, by up to
+2.6×; the median speedup is 1.6×. The kernel benchmark has not been run on the M5
+yet.
 
 ```{bench-results}
 :design: A

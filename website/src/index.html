@@ -269,7 +269,7 @@ loss.backward()                           # X.grad = 2 Aᵀ(A X), computed with 
     <div class="sec-head">
       <h2 class="display" id="bench-title">Measured with the current version</h2>
       <div>
-        <p>Scorch, used through <code>import scorch as torch</code>, against the fastest other implementation of each model and kernel: PyTorch’s own, <code>F.embedding_bag</code>, FlexAttention or PyG. Scorch is faster on every graph, in most pruned-autoencoder cases, and in SpMM on every matrix but one, where it is within the noise. It is slower in the sparse autoencoder’s decode, in sparse attention, in SDDMM, and in SpMV on matrices with fewer than a million nonzeros.</p>
+        <p>Scorch, used through <code>import scorch as torch</code>, against the fastest other implementation of each model and kernel: PyTorch’s own, <code>F.embedding_bag</code>, FlexAttention or PyG, on an Intel Core i9-14900K and an Apple M5 Max. On both, Scorch is faster on every graph and in most pruned-autoencoder cases. On the Intel machine it is faster in SpMM on every matrix but one, where it is within the noise, and slower in the sparse autoencoder’s decode, in sparse attention, in SDDMM, and in SpMV on matrices with fewer than a million nonzeros. On the M5 it is faster in 7 of the 8 decode cases and in 14 of the 16 sparse-attention cases from 8,192 tokens, and slower in every sparse-attention case up to 4,096 tokens. FlexAttention does not run on the M5, and the kernels have not been measured there yet.</p>
         <p><a href="docs/performance/benchmarks.html#results-with-the-current-version">Every implementation in every case</a>, and how the benchmarks measure.</p>
       </div>
     </div>
