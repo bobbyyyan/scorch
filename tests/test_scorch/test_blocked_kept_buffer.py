@@ -74,21 +74,44 @@ def test_a_call_allocates_only_its_result(dtype, layout, method):
     )
 
 
+def on_a_new_thread(body):
+    """Runs ``body()`` on a thread of its own, whose buffers start empty: the buffers are per
+    thread, and the tests before this one may have grown the main thread's."""
+    errors = []
+
+    def run():
+        try:
+            body()
+        except Exception as error:  # re-raised on the calling thread
+            errors.append(error)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    thread.join()
+    if errors:
+        raise errors[0]
+
+
 def test_the_buffer_is_kept_and_grows_to_the_largest_temporary():
     dense, bsr = blocked_operand(512, 16, 0.05, torch.float64)
     module, _ = blocked._kernels()
-    small = torch.randn(64, 512, dtype=torch.float64)
-    x_at_a(small, bsr)
-    kept = module.kept_bytes()
-    assert kept >= 64 * 512 * 8
-    x_at_a(small, bsr)
-    assert module.kept_bytes() == kept
-    large = torch.randn(256, 512, dtype=torch.float64)
-    torch.testing.assert_close(x_at_a(large, bsr), large @ dense)
-    grown = module.kept_bytes()
-    assert grown >= 256 * 512 * 8 and grown > kept
-    torch.testing.assert_close(x_at_a(small, bsr), small @ dense)
-    assert module.kept_bytes() == grown
+
+    def body():
+        assert module.kept_bytes() == 0
+        small = torch.randn(64, 512, dtype=torch.float64)
+        x_at_a(small, bsr)
+        kept = module.kept_bytes()
+        assert kept >= 64 * 512 * 8
+        x_at_a(small, bsr)
+        assert module.kept_bytes() == kept
+        large = torch.randn(256, 512, dtype=torch.float64)
+        torch.testing.assert_close(x_at_a(large, bsr), large @ dense)
+        grown = module.kept_bytes()
+        assert grown >= 256 * 512 * 8 and grown > kept
+        torch.testing.assert_close(x_at_a(small, bsr), small @ dense)
+        assert module.kept_bytes() == grown
+
+    on_a_new_thread(body)
 
 
 def test_a_temporary_over_32_mib_is_not_kept():
