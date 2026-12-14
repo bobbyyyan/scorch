@@ -503,6 +503,8 @@ void bind_typed_prebuilt_kernels(py::module_& m) {
                      "Typed prebuilt SpMV kernel (CSR x dense vector)",
                      scorch_native::BinaryContract::CsrDenseMatvecAnyOrder,
                      scorch_torch_dtype<scalar_t>());
+  scorch_native::register_csr_dense_kernel<scalar_t, 1>(spmv_name);
+  scorch_native::register_csr_dense_kernel<scalar_t, 2>(spmm_name);
 }
 
 void bind_prebuilt_kernel_family(py::module_& m) {
@@ -1612,6 +1614,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           "out[q] = values[perm[q]]: the values of a CSR transpose, with csr_transpose's perm",
           py::call_guard<py::gil_scoped_release>(), py::arg("values"), py::arg("perm"),
           py::arg("out"), py::arg("nthreads") = -1);
+    // Let the installer use the exact symbols registered by this build.
+    py::list typed_products;
+    for (const auto& entry : scorch_native::csr_dense_kernels())
+      typed_products.append(entry.first);
+    m.attr("_typed_csr_dense_kernels") = py::tuple(typed_products);
     m.def("make_spmm_csr_plan", &scorch_native::make_spmm_csr_plan,
           "Build a CSR x dense plan, or None when one cannot serve this shape",
           py::arg("kind"), py::arg("A_shape"), py::arg("A_mode_indices"),

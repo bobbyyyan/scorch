@@ -97,6 +97,29 @@ compiles everything else. `ops.lower_and_exec_cin` runs a hand-built statement
 in concrete index notation through the rest of the pipeline; tests use it to
 reach the compiler directly.
 
+### Reusing a kernel
+
+A native call plan keeps the kernel and the properties of the inputs that
+led dispatch to select it. Each call reads the current values. If a required
+property changes, Scorch falls back to ordinary dispatch.
+
+For a compressed sparse row (CSR) matrix times a dense PyTorch vector or
+matrix, the second matching call can install a plan on the sparse structure.
+Later calls check the index arrays, dense shape, dtype and scheduling policy
+before running the kernel. A vector of length `k` and a matrix of shape
+`(k, 1)` have separate plans because their result ranks differ. When PyTorch
+creates the index arrays in inference mode, they have no version counters.
+The plan then compares their contents with the checked indices on each call.
+
+For generated `einsum` kernels, the dispatch cache can keep a plan when the
+schedule needs no layout conversions. The expression, operand layouts,
+shapes, dtypes and compilation options identify the cache entry. Two sparse
+operands with the same layout can store different coordinates, so these plans
+validate the current arrays before invoking the generated code. The cache
+holds no input tensors.
+
+Set `SCORCH_DISPATCH_PLAN=0` before importing Scorch to disable these plans.
+
 ### The compiler package
 
 `compiler/cin.py`

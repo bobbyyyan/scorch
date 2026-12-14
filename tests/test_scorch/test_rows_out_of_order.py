@@ -514,11 +514,14 @@ def test_an_stensors_plan_serves_its_rows_as_given(plans_on, monkeypatch, dtype)
     assert_matches(scorch.matmul(a, b), want)
 
 
-def test_a_plan_over_rows_as_given_declines_once_they_are_sorted(plans_on):
+@pytest.mark.parametrize("vector", [False, True])
+def test_a_plan_over_rows_as_given_declines_once_they_are_sorted(plans_on, vector):
     crow, col, values = topk_rows(96, 3000, 12)
-    b = torch.rand(3000, 8)
+    b = torch.rand(3000, 1 if vector else 8)
     a = _stensor(crow, col, values, 96, 3000)
     want = reference(crow, col, values, 96, 3000, b)
+    if vector:
+        b, want = b.squeeze(1), want.squeeze(1)
     for _ in range(3):
         scorch.matmul(a, b)
     plan = next(iter(plan_mod.plans_of(a).values()))
@@ -577,27 +580,32 @@ def test_the_selector_keeps_rows_out_of_order_apart_and_charges_their_sort():
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.int32, torch.int64])
-def test_a_matrix_vector_product_reads_rows_as_given(monkeypatch, dtype):
+def test_a_matrix_vector_product_reads_rows_as_given(plans_on, monkeypatch, dtype):
     made = _spy_canonical(monkeypatch)
     crow, col, values = topk_rows(80, 2000, 9)
     values = (values * 50).to(dtype)
     x = (torch.rand(2000, generator=torch.Generator().manual_seed(5)) * 50).to(dtype)
     a = _stensor(crow, col, values, 80, 2000)
-    got = scorch.matmul(a, x)
     want = reference(crow, col, values, 80, 2000, x.unsqueeze(1)).squeeze(1)
-    assert_matches(got, want)
+    for _ in range(4):
+        assert_matches(scorch.matmul(a, x), want)
+    (plan,) = plan_mod.plans_of(a).values()
+    assert plan.served == 2
     assert made == [] and a.storage.unordered_levels == (1,)
 
 
 @pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
-def test_an_integer_product_reads_rows_as_given(monkeypatch, dtype):
+def test_an_integer_product_reads_rows_as_given(plans_on, monkeypatch, dtype):
     made = _spy_canonical(monkeypatch)
     crow, col, values = topk_rows(80, 2000, 9)
     values = (values * 50).to(dtype)
     b = (torch.rand(2000, 6, generator=torch.Generator().manual_seed(6)) * 50).to(dtype)
     a = _stensor(crow, col, values, 80, 2000)
-    got = scorch.matmul(a, b)
-    assert torch.equal(got.long(), reference(crow, col, values, 80, 2000, b).round().long())
+    want = reference(crow, col, values, 80, 2000, b).round().long()
+    for _ in range(4):
+        assert torch.equal(scorch.matmul(a, b).long(), want)
+    (plan,) = plan_mod.plans_of(a).values()
+    assert plan.served == 2
     assert made == [] and a.storage.unordered_levels == (1,)
 
 

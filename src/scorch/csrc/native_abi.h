@@ -1088,6 +1088,7 @@ struct AbiArrayId {
   int64_t nbytes = 0;
   int64_t numel = 0;
   uint32_t version = 0;
+  bool versioned = false;
   uint64_t epoch = 0;  // the storage's write-witness epoch (see Write witnesses)
 
   AbiArrayId() : alive(c10::intrusive_ptr<c10::StorageImpl>()) {}  // null weak ref
@@ -1105,12 +1106,16 @@ inline AbiArrayId abi_identify(const torch::Tensor& t) {
   id.nbytes = (int64_t)t.storage().nbytes();
   id.numel = t.numel();
   id.version = abi_version_of(t);
+  id.versioned = !t.is_inference();
   id.epoch = abi_epoch_of(t);
   return id;
 }
 
 inline bool abi_same_array(const AbiArrayId& a, const AbiArrayId& b) {
-  return a.storage == b.storage && a.data == b.data && a.nbytes == b.nbytes &&
+  // Inference tensors can be written in place without changing their version.
+  // A zero version alone cannot certify either a scan or a narrowed copy.
+  return a.versioned && b.versioned &&
+         a.storage == b.storage && a.data == b.data && a.nbytes == b.nbytes &&
          a.numel == b.numel && a.version == b.version && a.epoch == b.epoch;
 }
 
@@ -1367,7 +1372,7 @@ inline bool abi_narrow_lookup(const AbiArrayId& want, torch::Tensor& out) {
 }
 
 inline void abi_narrow_store(AbiArrayId source, torch::Tensor narrowed) {
-  if (!abi_memo_enabled()) return;
+  if (!abi_memo_enabled() || !source.versioned) return;
   std::lock_guard<std::mutex> guard(abi_memo_mutex());
   auto& map = abi_narrow_map();
   abi_memo_release_recent(map, abi_narrow_recent());
@@ -1399,6 +1404,8 @@ inline bool abi_struct_hit(const AbiStructEntry& want) {
 
 inline void abi_struct_store(AbiStructEntry entry) {
   if (!abi_memo_enabled() || entry.arrays.empty()) return;
+  for (const auto& array : entry.arrays)
+    if (!array.versioned) return;
   std::lock_guard<std::mutex> guard(abi_memo_mutex());
   auto& map = abi_struct_map();
   abi_memo_release_recent(map, abi_struct_recent());
@@ -1548,7 +1555,7 @@ inline torch::Tensor abi_panel_positions(const torch::Tensor& slice, int64_t bas
       return it->second.rebased;
   }
   torch::Tensor rebased = slice - base;  // same dtype; the validator range-checks it
-  if (!abi_memo_enabled()) return rebased;
+  if (!abi_memo_enabled() || !want.versioned) return rebased;
   std::lock_guard<std::mutex> guard(abi_memo_mutex());
   auto& map = abi_panel_positions_map();
   abi_memo_release_recent(map, abi_panel_positions_recent());
@@ -2015,6 +2022,8 @@ inline void abi_narrow_csr_first_sight(const torch::Tensor& positions,
            t.scalar_type() == torch::kInt64;
   };
   if (!plain(positions) || !plain(coordinates) || !values.defined()) return;
+  // This routine only primes the memo. The checked path can narrow directly.
+  if (positions.is_inference() || coordinates.is_inference()) return;
   const int64_t nnz = values.numel();
   constexpr int64_t kMax = std::numeric_limits<int32_t>::max();
   if (rows < 0 || cols < 0 || cols > kMax || nnz > kMax) return;

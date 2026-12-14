@@ -133,6 +133,7 @@ from .plan import MAX_PLANS_PER_OPERAND as _PLAN_MAX_PER_OPERAND
 from .plan import SEEN_ATTR as _PLAN_SEEN_ATTR
 from .plan import TRANSPOSED_PLANS_ATTR as _PLAN_TRANSPOSED_ATTR
 from .plan import install as _plan_install
+from .plan import prepare_generated as _prepare_einsum_plan
 from .plan import torch_operand_state as _plan_torch_operand_state
 from .prebuilt_kernels import (
     ANY_ORDER_KERNELS,
@@ -3636,14 +3637,14 @@ def matmul(
     - COO x dense matrix gives a dense matrix: float32.
     - COO x COO gives COO: float32.
 
-    For a float32 CSR x dense product the tiling selector may run a tiled variant of
-    the kernel (:func:`set_autotune`). When the same CSR operand is multiplied again,
-    without keywords, by a dense ``torch.Tensor`` of the same shape and dtype, the
-    call reuses the decisions of the first call (the kernel, the tiling and the
-    checked index arrays).
+    For a float32 CSR x dense matrix product the tiling selector may run a tiled
+    variant of the kernel (:func:`set_autotune`). Repeated products of a CSR
+    operand with a dense PyTorch vector or matrix can reuse a native plan for the
+    selected kernel, checked index arrays and any tiling. The plan checks the
+    shape and dtype on each call and reads the current operand values.
 
-    By default the CSR x dense kernel is given ``torch.get_num_threads()`` as its
-    thread count and runs on PyTorch's thread pool; a product with too few rows or
+    By default the floating-point CSR x dense matrix kernel runs on PyTorch's
+    thread pool with ``torch.get_num_threads()`` threads. A product with few rows or
     too little work uses fewer threads. The environment variable
     ``SCORCH_MATCH_HOST_THREADS=0`` makes the kernel choose its thread count from the
     work alone, and ``SCORCH_ATPARALLEL_PIPELINE=0`` runs it on an OpenMP team of
@@ -3975,7 +3976,8 @@ def matmul(
         dict(kwargs) if forced_format is None else dict(kwargs, format=forced_format)
     )
 
-    if a.dim() == 2 and b.dim() == 1:
+    is_matvec = a.dim() == 2 and b.dim() == 1
+    if is_matvec:
         if effective_schedule is not None:
             raise ScheduleNotThreadedThroughSpMVError()
         # A matrix times a vector is a vector: a format of any other rank is refused
@@ -3992,45 +3994,10 @@ def matmul(
             a.change_mode_order(
                 default_mode_order, **_conversion_kwargs(options, compilation_context)
             )
-
-        if use_cache:
-            resolved = resolve_prebuilt_matmul(
-                a, b, output_format=requested_output_format
-            )
-            if resolved is not None:
-                result_cpp, result_shape = execute_prebuilt_binary_kernel(
-                    resolved.fn,
-                    a,
-                    b,
-                    any_order=resolved.symbol_name in ANY_ORDER_KERNELS,
-                )
-                result: Union[torch.Tensor, STensor] = _wrap_generated_result(
-                    shape=result_shape,
-                    tensor_format=resolved.output_format,
-                    result_cpp=result_cpp,
-                )
-                return _dense_result_as_tensor(result)
-
-        spmv_kwargs = dict(kwargs)
-        spmv_output_format = spmv_kwargs.pop("format", None)
-        # Under the call's holder, so the SpMV makes a snapshot only when its kernel is
-        # not kept.  ``spmv_kwargs`` carries any context the caller handed in.
-        # ``spmv`` itself still returns the STensor it built; ``matmul`` hands a dense
-        # result back as a torch.Tensor, as its prebuilt branch above does.
-        return _dense_result_as_tensor(
-            _spmv_owned(
-                a,
-                b,
-                spmv_output_format,
-                spmv_kwargs,
-                _matmul_options(options, kwargs, compilation_context),
-            )
-        )
-
     # Normalize sparse 2D operands to canonical mode order before dispatch.
     # This keeps fast kernels correct and avoids known non-default mode-order
     # issues in the generic path.
-    if a.dim() == 2 and b.dim() == 2:
+    elif a.dim() == 2 and b.dim() == 2:
         default_mode_order = [0, 1]
         has_non_default_mode_order = (
             list(a.storage.layout.permutation) != default_mode_order
@@ -4053,65 +4020,58 @@ def matmul(
                     **_conversion_kwargs(options, compilation_context),
                 )
 
-    if use_cache:
-        resolved = resolve_prebuilt_matmul(a, b, output_format=requested_output_format)
-        if resolved is not None:
-            nthreads, atparallel = _composition_hints(resolved)
-            result_cpp, result_shape, _plan_kind, _plan_param = _dispatch_tiled(
-                a, b, resolved, nthreads, atparallel
+    resolved = (
+        resolve_prebuilt_matmul(a, b, output_format=requested_output_format)
+        if use_cache
+        else None
+    )
+    if resolved is not None:
+        nthreads, atparallel = _composition_hints(resolved)
+        result_cpp, result_shape, _plan_kind, _plan_param = _dispatch_tiled(
+            a, b, resolved, nthreads, atparallel
+        )
+        if result_cpp is None:
+            result_cpp, result_shape = execute_prebuilt_binary_kernel(
+                resolved.fn,
+                a,
+                b,
+                nthreads=nthreads,
+                atparallel=atparallel,
+                any_order=resolved.symbol_name in ANY_ORDER_KERNELS,
             )
-            if result_cpp is None:
-                result_cpp, result_shape = execute_prebuilt_binary_kernel(
-                    resolved.fn,
-                    a,
-                    b,
-                    nthreads=nthreads,
-                    atparallel=atparallel,
-                    any_order=resolved.symbol_name in ANY_ORDER_KERNELS,
+        # Prebuilt dense kernels allocate the result in its final shape,
+        # [rows] for a vector and [rows, k] for a matrix.
+        if resolved.output_format.is_dense():
+            out = result_cpp.storage.value
+            # A plan must describe the original operand. A relayout into a
+            # temporary copy breaks that identity for either kind of caller.
+            if plan_b is not None and (a is plan_a or a is plan_via):
+                _plan_install(
+                    plan_a,
+                    plan_b,
+                    plan_key,
+                    resolved.symbol_name,
+                    _plan_kind,
+                    _plan_param,
                 )
-            # Fast path: a dense output kernel already produced the contiguous
-            # row-major [rows, k] product, allocated in that shape (spmm.h), so it
-            # is returned as it is: no reshape, and not a view. This skips the
-            # STensor/TensorIndex construction and the to_dense()/to_torch()
-            # round-trip — all pure per-call Python overhead here, since the
-            # result is default mode order with matching dtype (exactly what
-            # to_torch() would have reconstructed).
-            if resolved.output_format.is_dense():
-                out = result_cpp.storage.value
-                # Everything above is a function of the operands' structure and
-                # the free dimension, so a second call with the same pair need not
-                # repeat it: hand the resolution and the kernel that actually ran to
-                # a plan the next call can invoke directly (plan.py). `plan_b` is
-                # None unless plans are on and the caller passed a sparse STensor or
-                # torch sparse CSR tensor and a dense torch tensor (a torch.Tensor or an
-                # nn.Parameter, plan.PLAIN_TENSOR_TYPES) with no keywords;
-                # `a is plan_a` (or, for a torch operand, `a is plan_via`) fails when
-                # the operand was relaid out into a copy above, and a plan must
-                # describe the operand the caller holds, not one this function made.
-                # The installer builds a torch operand's plan from its own arrays.
-                if plan_b is not None and (a is plan_a or a is plan_via):
-                    _plan_install(
-                        plan_a,
-                        plan_b,
-                        plan_key,
-                        resolved.symbol_name,
-                        _plan_kind,
-                        _plan_param,
-                    )
-                return out
-            result = _wrap_generated_result(
-                shape=result_shape,
-                tensor_format=resolved.output_format,
-                result_cpp=result_cpp,
-            )
-        else:
-            # A snapshot made here would be made on every call, kernel cached or not.
-            # ``einsum`` makes one only where it needs one, under the holder a relayout
-            # above made, or under its own from the same keyword arguments and context,
-            # which resolves the same schedule.  So the call has at most one snapshot.
-            result = _generated_matmul(a, b, einsum_kwargs, options)
+            return out
+        result: Union[torch.Tensor, STensor] = _wrap_generated_result(
+            shape=result_shape,
+            tensor_format=resolved.output_format,
+            result_cpp=result_cpp,
+        )
+    elif is_matvec:
+        spmv_kwargs = dict(kwargs)
+        spmv_output_format = spmv_kwargs.pop("format", None)
+        result = _spmv_owned(
+            a,
+            b,
+            spmv_output_format,
+            spmv_kwargs,
+            _matmul_options(options, kwargs, compilation_context),
+        )
     else:
-        # As above: ``einsum`` makes the snapshot where it needs one.
+        # einsum makes an options snapshot only where it needs one.
         result = _generated_matmul(a, b, einsum_kwargs, options)
 
     return _matmul_result(result, torch_result)
@@ -5462,10 +5422,8 @@ def _evaluate_native(kernel: Callable[..., Any], *args: Any) -> Any:
     coordinate, an index past the 32-bit position bound) is raised as its structured
     error (``raise_if_native_coded``), anything else unchanged.
 
-    A separate function so that ``_einsum_owned``, whose three native calls need the
-    mapping, does not grow past its complexity (the project bound is 43, .flake8).  Its
-    dispatch-cache hit, the path of every warm call, maps inline instead, so that path
-    makes no Python call for the mapping.
+    A generated kernel reports the same errors on its first execution and on
+    subsequent calls through a plan or an ordinary dispatch cache entry.
     """
 
     try:
@@ -5587,6 +5545,96 @@ def _validated_einsum_request(
         output_mode_order,
         logical_index_sizes,
     )
+
+
+def _evaluate_unplanned_einsum(
+    module: Any,
+    operands: Sequence[Any],
+    physical_shape: Tuple[int, ...],
+    extras: Optional[Sequence[Any]] = None,
+    logical_shape: Sequence[int] = (),
+    storage_order: Sequence[int] = (),
+) -> Any:
+    """Pack the kernel arguments on a first call or when a plan declines."""
+    args: List[Any] = [physical_shape]
+    for operand in operands:
+        args.append(operand.shape)
+        args.append(operand._native_mode_indices())
+        args.append(operand._raw_values)
+    if extras:
+        for tensor in extras:
+            args.append(
+                _post_op_tensor_in_storage_order(tensor, logical_shape, storage_order)
+            )
+    return _evaluate_native(module.evaluate, *args)
+
+
+def _run_cached_einsum(
+    entry: tuple,
+    tensors: tuple,
+    input_terms: List[str],
+    logical_sizes: dict,
+    options: _DeferredOptions,
+    compilation: _DeferredCompilation,
+) -> STensor:
+    """Execute a cached schedule after validating the current call."""
+    (
+        module,
+        output_format,
+        kernel_order,
+        final_order,
+        input_orders,
+        kernel_terms,
+        result_term,
+        move_kwargs,
+        result_bound,
+        plan,
+    ) = entry
+    compilation.cancel_frontend()
+    # A layout can match while the number and position of stored entries change.
+    # Check the bound on the original operands, before any layout conversion.
+    if result_bound is not None:
+        result_bound.refuse_past_limit(_stored_counts(tensors), tensors)
+
+    result_cpp = None
+    if _PLAN_ENABLED[0] and plan is not None and plan.module is module:
+        result_cpp = _evaluate_native(plan.native.run, tensors)
+        physical_shape = plan.result_shape
+
+    if result_cpp is None:
+        # Replay the moves the scheduler selected on the first call.
+        operands = list(tensors)
+        moved = False
+        for i, (operand, order) in enumerate(zip(tensors, input_orders)):
+            if list(operand.mode_order) != order:
+                operands[i] = _with_compiler_mode_order(
+                    operand,
+                    order,
+                    options,
+                    compilation.nested_context(),
+                    **move_kwargs[i],
+                )
+                moved = True
+
+        if moved or kernel_terms != input_terms:
+            logical_sizes = _logical_index_sizes(kernel_terms, operands)
+        shape = tuple(logical_sizes[s] for s in result_term)
+        physical_shape = (
+            tuple(shape[i] for i in kernel_order) if kernel_order else shape
+        )
+        result_cpp = _evaluate_unplanned_einsum(module, operands, physical_shape)
+
+    result = _wrap_generated_result(
+        shape=physical_shape,
+        tensor_format=output_format,
+        result_cpp=result_cpp,
+        mode_order=kernel_order or final_order,
+    )
+    if kernel_order and kernel_order != final_order:
+        result.change_mode_order(
+            final_order, **_conversion_kwargs(options, compilation.nested_context())
+        )
+    return result
 
 
 def _einsum_owned(
@@ -5777,7 +5825,11 @@ def _einsum_owned(
     # On a cache hit, skip the entire scheduling pipeline (select_loop_order
     # + auto_schedule) which dominates wall-clock time for cached kernels.
     _dispatch_key = None
-    if not compile_only and "_post_ops" not in kwargs:
+    if (
+        not compile_only
+        and "_post_ops" not in kwargs
+        and "_post_ops_tensors" not in kwargs
+    ):
         _dispatch_key = _einsum_cache_key(
             expression,
             tensors,
@@ -5789,100 +5841,14 @@ def _einsum_owned(
         )
         _cached = _einsum_dispatch_cache.get(_dispatch_key)
         if _cached is not None:
-            # ``cancel_frontend`` without its call: only a call handed a context began
-            # a frontend stage to retire, and a warm call is handed none.
-            if compilation._frontend is None:
-                compilation._cancelled = True
-            else:
-                compilation.cancel_frontend()
-            # The result bound: None unless the result's shape can pass the 32-bit
-            # position bound at a level assembled one entry at a time, so a call whose
-            # shape cannot pays this test and no call.  Before any move.  The operands'
-            # coordinates are read only where the counts pass the bound, and once per
-            # index structure (result_bound._cached_join).
-            if _cached[8] is not None:
-                _cached[8].refuse_past_limit(_stored_counts(tensors), tensors)
-            _module = _cached[0]
-            _output_fmt = _cached[1]
-            _temp_mo = _cached[2]
-            _final_mo = _cached[3]
-            _input_mos = _cached[4]
-            _input_idx_strs = _cached[5]
-            _result_idx_strs = _cached[6]
-            _move_kwargs = _cached[7]
-
-            # Set correct mode orders on input tensors.  One move each, to the order
-            # the kernel reads, as _einsum_operand_relayout decided for this entry:
-            # its letters, and whether every stored entry is copied.  The key holds
-            # each operand's layout, so the decision is this call's.  The move is
-            # handed the call's options holder, not a snapshot, so a move whose kernel
-            # is kept makes none either (``_conversion_kwargs``).
-            cached_tensors = list(tensors)
-            _relayouted = False
-            for _index, (_t, _mo) in enumerate(zip(cached_tensors, _input_mos)):
-                if list(_t.mode_order) != _mo:
-                    cached_tensors[_index] = _with_compiler_mode_order(
-                        _t,
-                        _mo,
-                        options,
-                        compilation.nested_context(),
-                        **_move_kwargs[_index],
-                    )
-                    _relayouted = True
-            tensors = tuple(cached_tensors)
-
-            # Compute result shape from expression + current tensor shapes. Unless an
-            # operand was just relayouted this is the map the validating call above
-            # already built -- the same expression over the same tensors -- so reuse it
-            # rather than walking the operands again. A relayout permutes an operand's
-            # physical shape and its mode order together, so it cannot change a logical
-            # index's size either (test_logical_index_sizes_survive_relayout), but there
-            # is no reason to lean on that: recompute when one happened.
-            _idx_to_size = (
-                logical_index_sizes
-                if not _relayouted and _input_idx_strs == input_index_strs
-                else _logical_index_sizes(_input_idx_strs, tensors)
+            return _run_cached_einsum(
+                _cached,
+                tensors,
+                input_index_strs,
+                logical_index_sizes,
+                options,
+                compilation,
             )
-            _logical_result_shape = tuple(_idx_to_size[_s] for _s in _result_idx_strs)
-            _result_mode_order = _temp_mo or list(range(len(_logical_result_shape)))
-            _physical_result_shape = tuple(
-                _logical_result_shape[logical_mode]
-                for logical_mode in _result_mode_order
-            )
-
-            # Build args and evaluate
-            _args: List[Any] = [_physical_result_shape]
-            for _t in tensors:
-                _args.append(_t.shape)
-                _args.append(_t._native_mode_indices())
-                _args.append(cast(STensor, _t)._raw_values)
-
-            # ``_evaluate_native`` without its call.  A try block costs nothing until
-            # it raises (CPython 3.11 and later).
-            try:
-                _result_cpp = _module.evaluate(*_args)
-            except RuntimeError as error:
-                raise_if_native_coded(error)
-                raise
-
-            _result = _wrap_generated_result(
-                shape=_physical_result_shape,
-                tensor_format=_output_fmt,
-                result_cpp=_result_cpp,
-                mode_order=_temp_mo if _temp_mo else _final_mo,
-            )
-
-            # Both orders are constants of this cache entry, so compare them here rather
-            # than calling a method that has to re-derive the same answer: it validates
-            # the permutation, takes a defensive copy of the result's own mode order and
-            # sorts it, all to discover there is nothing to do. 1.0 us of a 15 us call.
-            if _temp_mo and _temp_mo != _final_mo:
-                _result.change_mode_order(
-                    _final_mo,
-                    **_conversion_kwargs(options, compilation.nested_context()),
-                )
-
-            return _result
     # ── End fast dispatch ────────────────────────────────────────────────
     compile_options = options.options()
     # This call compiles: its frontend stage, timed from where `einsum` began the call.
@@ -6314,6 +6280,14 @@ def _einsum_owned(
             result_index_strs,
             [relayout.move_kwargs() for relayout in operand_relayouts],
             result_bound,
+            _prepare_einsum_plan(
+                module,
+                _dispatch_key[1],
+                tensors,
+                physical_result_shape,
+                temp_mode_order,
+                final_mode_order,
+            ),
         )
 
     if compile_only:
@@ -6327,23 +6301,14 @@ def _einsum_owned(
             name="einsum_result",
         )
 
-    # Call module.evaluate with the output shape,and the mode indices and values of each tensor
-    args: Sequence[Any] = [physical_result_shape]
-    for tensor in tensors:
-        args.append(tensor.shape)  # type: ignore
-        args.append(tensor._native_mode_indices())  # type: ignore
-        args.append(tensor._raw_values)  # type: ignore
-
-    # Append extra tensors for PostOps (bias, scale, etc.)
-    if _post_ops_tensors:
-        for extra_t in _post_ops_tensors:
-            # The kernel reads it at the result's storage position.
-            ordered = _post_op_tensor_in_storage_order(
-                extra_t, logical_result_shape, result_mode_order
-            )
-            args.append(ordered)  # type: ignore
-
-    result_cpp = _evaluate_native(module.evaluate, *args)
+    result_cpp = _evaluate_unplanned_einsum(
+        module,
+        tensors,
+        physical_result_shape,
+        _post_ops_tensors,
+        logical_result_shape,
+        result_mode_order,
+    )
 
     result = _wrap_generated_result(
         shape=physical_result_shape,

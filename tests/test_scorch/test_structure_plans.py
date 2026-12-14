@@ -201,9 +201,13 @@ def test_a_borrowing_plan_serves_only_through_run_csr():
 
 
 @pytest.mark.parametrize("index_dtype", INDEX_DTYPES)
-def test_the_entry_dies_with_the_arrays_not_before(index_dtype):
+@pytest.mark.parametrize("vector", [False, True])
+def test_the_entry_dies_with_the_arrays_not_before(index_dtype, vector):
     crow, col = _structure(index_dtype=index_dtype)
-    b = torch.rand(30, 4, dtype=torch.float64)
+    b = torch.rand((30,) if vector else (30, 4), dtype=torch.float64)
+    # Collect before each count so a cycle left by an earlier test cannot
+    # disappear between the baseline and the check of these arrays.
+    gc.collect()
     before = scorch_ops.torch_structure_count()
     for step in range(3):
         a = _csr(crow, col, _values(col.numel(), torch.float64, step), (40, 30))

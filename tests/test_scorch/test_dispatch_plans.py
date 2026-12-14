@@ -214,11 +214,11 @@ def test_products_that_never_get_a_plan():
     """Only CSR x dense-tensor products are planned; the rest are untouched."""
     a, dense = random_csr(32, 32, 0.1)
     sparse_rhs, _ = random_csr(32, 32, 0.1)
-    vector = torch.rand(32)
+    vector = STensor.from_torch(torch.rand(32))
     dense_lhs = STensor.from_torch(torch.rand(8, 32))
     for _ in range(3):
         scorch.matmul(a, sparse_rhs, format="ds")  # SpGEMM
-        scorch.matmul(a, vector)  # SpMV
+        scorch.matmul(a, vector)  # Only plain torch right operands are planned.
         scorch.matmul(dense_lhs, torch.rand(32, 4))
     assert plans_of(a) == {}
     assert plans_of(sparse_rhs) == {}
@@ -295,35 +295,85 @@ def test_float64_uses_the_drop_in_kernel():
 
 
 def test_every_resolvable_csr_dense_symbol_has_a_plan_kind():
-    """A new drop-in symbol must not silently take a dtype off the plan path.
-
-    ``plan._SYMBOL_KINDS`` and ``prebuilt_kernels``' symbol table are two lists of
-    the same kernels kept in two files. Adding ``spmm_csr_double_v2`` to the second
-    and not the first stopped float64 getting a plan at all: resolution moved to a
-    symbol the first table did not know, ``.get`` returned ``None``, and float64 went
-    back to paying the per-call dispatch cost a plan exists to remove. Nothing
-    failed, because an absent entry is indistinguishable from "this kernel
-    deliberately has no plan".
-
-    This states the distinction the table cannot. Only the float dtypes are required
-    to be plannable; int32/int64 resolve reference SpMMs that have no plan by design.
-    """
+    """Every CSR product with a dense vector or matrix can reuse its kernel."""
     from scorch._core import prebuilt_kernels as pk
 
-    (spec,) = [
-        candidate
-        for candidate in pk._MATMUL_PREBUILT_SPECS
-        if candidate.lhs_format == "d,s"
-        and candidate.rhs_format == "d,d"
-        and candidate.output_format == "dd"
+    specs = [
+        spec
+        for spec in pk._MATMUL_PREBUILT_SPECS
+        if spec.lhs_format == "d,s" and spec.rhs_format in ("d", "d,d")
     ]
-    for dtype in (torch.float32, torch.float64):
-        _, symbol = pk._resolve_symbol(spec.symbol_by_dtype[dtype])
-        assert symbol is not None, f"{dtype} resolves no CSR x dense symbol at all"
-        assert symbol in plan_mod._SYMBOL_KINDS, (
-            f"{dtype} resolves {symbol!r}, which plan._SYMBOL_KINDS does not know, "
-            f"so every {dtype} CSR x dense call silently runs without a plan"
-        )
+    assert {spec.rhs_rank for spec in specs} == {1, 2}
+    for spec in specs:
+        for dtype, symbols in spec.symbol_by_dtype.items():
+            _, symbol = pk._resolve_symbol(symbols)
+            assert symbol in plan_mod._SYMBOL_KINDS, (spec.rhs_rank, dtype, symbol)
+
+
+@pytest.mark.parametrize("wrap", [False, True], ids=["torch", "stensor"])
+@pytest.mark.parametrize("index", [torch.int32, torch.int64])
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.float64, torch.int32, torch.int64]
+)
+def test_vector_and_one_column_matrix_reuse_distinct_plans(wrap, index, dtype):
+    dense = torch.tensor([[2, 0, 4], [0, 0, 0], [0, -3, 0], [0, 0, 5]], dtype=dtype)
+    a = torch.sparse_csr_tensor(
+        torch.tensor([0, 2, 2, 3, 4], dtype=index),
+        torch.tensor([0, 2, 1, 2], dtype=index),
+        torch.tensor([2, 4, -3, 5], dtype=dtype),
+        size=dense.shape,
+        check_invariants=True,
+    )
+    if wrap:
+        a = STensor.from_torch(a)
+    x = torch.tensor([3, -1, 2], dtype=dtype)
+    operands = (x, x[:, None])
+    expected = [matmul_without_plans(a, b) for b in operands]
+    outputs = []
+    with scorch.timing() as timing:
+        for _ in range(4):
+            for b, reference in zip(operands, expected):
+                y = scorch.matmul(a, b)
+                torch.testing.assert_close(y, reference, atol=0, rtol=0)
+                torch.testing.assert_close(y, dense @ b, atol=0, rtol=0)
+                outputs.append(y)
+    plans = plans_of(a)
+    assert len(plans) == 2
+    assert all(plan.served == 2 for plan in plans.values())
+    assert len({out.data_ptr() for out in outputs}) == len(outputs)
+    names = [record.name for record in timing.records]
+    assert names[0].startswith("prebuilt_spmv_csr_")
+    assert names[0] != names[1]
+    assert names == names[:2] * 4
+
+    values = a.values if wrap else a.values()
+    values.mul_(2)
+    x.add_(1)
+    for b in operands:
+        torch.testing.assert_close(scorch.matmul(a, b), (dense * 2) @ b, atol=0, rtol=0)
+
+
+def test_vector_plan_guards_rank_and_storage():
+    dense = torch.eye(4)
+    a = csr_stensor(dense)
+    x = torch.arange(4, dtype=dense.dtype)
+    for _ in range(3):
+        scorch.matmul(a, x)
+    (plan,) = plans_of(a).values()
+    for other in (x[:, None], x.double(), x[:-1], x.repeat(2)[::2]):
+        assert plan.run(a._raw_values, other, -1, False) is None
+    sliced = torch.arange(8, dtype=dense.dtype)[::2]
+    torch.testing.assert_close(scorch.matmul(a, sliced), dense @ sliced)
+    assert plan.served == 1
+
+
+@pytest.mark.parametrize("shape", [(0, 3), (3, 0), (3, 2)])
+def test_empty_vector_product(shape):
+    dense = torch.zeros(shape)
+    a = dense.to_sparse_csr()
+    x = torch.ones(shape[1])
+    for _ in range(4):
+        torch.testing.assert_close(scorch.matmul(a, x), dense @ x)
 
 
 def test_each_result_is_a_fresh_buffer():
@@ -842,6 +892,10 @@ def test_factory_refuses_what_it_cannot_serve():
     assert make("v2_double", args[1], args[2], args[3], 4) is None
     assert make("tileijk", args[1], args[2], args[3], 0) is None
     assert make("v2", [32], args[2], args[3], 4) is None
+    assert make("prebuilt_spmv_csr_f32", args[1], args[2], args[3], 2) is None
+    assert make("prebuilt_spmv_csr_i32", args[1], args[2], args[3], 1) is None
+    # The extents fit int32 individually but a dense buffer offset would overflow.
+    assert make("prebuilt_spmm_csr_f32", args[1], args[2], args[3], 2**30) is None
 
 
 def test_plan_narrows_int64_indices_once_and_stays_bitwise_exact():
@@ -1318,13 +1372,16 @@ def test_torch_operand_values_written_between_calls_are_picked_up():
     torch.testing.assert_close(scorch.matmul(a, b), (3.0 * dense) @ b, atol=1e-4, rtol=1e-4)
 
 
-def test_torch_operand_index_written_in_place_is_not_served():
+@pytest.mark.parametrize("vector", [False, True])
+def test_torch_operand_index_written_in_place_is_not_served(vector):
     """A write through an alias of the index arrays moves the version counter they
     share with the plan's sources, so the plan must decline."""
     dense = torch.zeros(4, 4)
     dense[0, 0] = dense[1, 1] = dense[2, 2] = dense[3, 3] = 1.0
     a = dense.to_sparse_csr()
     b = dense_rhs(4, 3)
+    if vector:
+        b = b[:, 0].contiguous()
     for _ in range(3):
         scorch.matmul(a, b)
     (plan,) = plans_of(a).values()
@@ -1372,6 +1429,33 @@ def test_run_csr_declines_index_arrays_it_was_not_built_from():
     served = plan.run_csr(crow, col, values, b)
     assert served is not None
     torch.testing.assert_close(served, torch.eye(4) @ b, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize("index", [torch.int32, torch.int64])
+@pytest.mark.parametrize("vector", [True, False])
+def test_inference_index_writes_invalidate_checked_arrays(enabled, index, vector):
+    """Inference tensors lack a version counter even after an in-place write."""
+    plan_mod.set_enabled(enabled)
+    with torch.inference_mode():
+        a = torch.sparse_csr_tensor(
+            torch.arange(5, dtype=index),
+            torch.arange(4, dtype=index),
+            torch.ones(4),
+            size=(4, 4),
+            check_invariants=True,
+        )
+        b = torch.arange(4.0) if vector else torch.arange(12.0).reshape(4, 3)
+        for _ in range(4):
+            torch.testing.assert_close(scorch.matmul(a, b), b)
+        if enabled:
+            (plan,) = plans_of(a).values()
+            assert plan.served == 2
+        a.col_indices().copy_(torch.arange(3, -1, -1, dtype=index))
+        for _ in range(3):
+            torch.testing.assert_close(scorch.matmul(a, b), b.flip(0))
+        if enabled:
+            assert plan.served == 2
 
 
 def test_torch_operand_inside_inference_mode():

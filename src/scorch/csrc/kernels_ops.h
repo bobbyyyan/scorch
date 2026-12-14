@@ -87,6 +87,17 @@ inline ScorchKernelLibraryArray unset_array() { return ScorchKernelLibraryArray{
 
 // --- CSR SpMV ---------------------------------------------------------------------------------
 
+// The binding and a resolved plan both return the kernel's own dense vector.
+template <typename T>
+torch::Tensor spmv_csr_values(int rows, const int* pos, const int* crd,
+                              const T* values, const T* x) {
+  torch::Tensor y = torch::empty({rows}, scorch_torch_dtype<T>());
+  scorch_kernel_library::call(
+      scorch_kernel_library::spmv_csr_entry<T>(scorch_kernel_library::table()),
+      rows, pos, crd, values, x, y.data_ptr<T>());
+  return y;
+}
+
 template <typename scalar_t>
 Tensor spmv_csr(
   std::vector<int> result_shape,
@@ -105,16 +116,9 @@ Tensor spmv_csr(
   const scalar_t* A_val = A_values.data_ptr<scalar_t>();
   const scalar_t* B_val = B_values.data_ptr<scalar_t>();
 
-  int C0_size = result_shape[0];
-  torch::Tensor C_values_torch =
-      torch::empty({C0_size}, scorch_torch_dtype<scalar_t>());
-  scorch_kernel_library::call(
-      scorch_kernel_library::spmv_csr_entry<scalar_t>(scorch_kernel_library::table()), C0_size,
-      A1_pos, A1_crd, A_val, B_val, C_values_torch.data_ptr<scalar_t>());
-
   Tensor C;
   C.storage.index.mode_indices = {{}};
-  C.storage.value = C_values_torch;
+  C.storage.value = spmv_csr_values(result_shape[0], A1_pos, A1_crd, A_val, B_val);
   return C;
 }
 

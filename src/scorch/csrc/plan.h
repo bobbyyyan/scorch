@@ -14,9 +14,9 @@
 // was removed: a 64x64 SpMM whose kernel runs in 2.4 us was spending ~9.6 us
 // getting there.
 //
-// A plan holds those constants. `run` does O(1) screens and calls the kernel
-// core directly, with no shape vectors, no nested tensor vectors, no format
-// resolution, no selector consultation and no O(nnz) revalidation.
+// A plan holds those constants. For versioned indices, `run` does O(1) checks
+// and calls the kernel core directly. Inference tensors have no version counter,
+// so their indices are compared against the checked arrays before reuse.
 //
 // Two properties matter for correctness:
 //
@@ -38,6 +38,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <map>
 #include <string>
 
 #include "kernel_profiling.h"
@@ -48,6 +49,7 @@
 #include <torch/extension.h>
 
 #include "header.h"
+#include "kernels_ops.h"
 #include "native_abi.h"
 #include "spmm_ops.h"
 
@@ -126,17 +128,48 @@ struct BorrowedArray {
   }
 };
 
-// The kernels the adaptive tiling selector can choose between, plus the two float64
-// routes. The first three mirror tiling.py's decision vocabulary ("v2" / "tilej" /
-// "tileijk") so a plan is built straight from the memoized decision without a
-// translation table; the float64 names have no selector to mirror, because float64
-// never enters the selector (the tiled kernels have no float64 instantiation).
+// Registered alongside the typed prebuilt bindings. The resolver selects the
+// symbol once. Its descriptor fixes the input contract and the function that
+// consumes checked CSR arrays. Rank is significant even when the width is one.
+struct CsrDenseKernel {
+  using Run = torch::Tensor (*)(int, int, const int*, const int*, const torch::Tensor&,
+                               const torch::Tensor&, int);
+  std::string symbol;
+  torch::ScalarType dtype;
+  int rank;
+  Run run;
+};
+
+// Only module initialization inserts entries. Plans keep their stable addresses.
+inline std::map<std::string, CsrDenseKernel>& csr_dense_kernels() {
+  static std::map<std::string, CsrDenseKernel> kernels;
+  return kernels;
+}
+
+template <typename T, int Rank>
+inline void register_csr_dense_kernel(const std::string& symbol) {
+  static_assert(Rank == 1 || Rank == 2);
+  auto run = [](int rows, int width, const int* pos, const int* crd,
+                const torch::Tensor& values, const torch::Tensor& rhs, int tile) {
+    const T* a = values.data_ptr<T>();
+    const T* b = rhs.data_ptr<T>();
+    if constexpr (Rank == 1)
+      return spmv_csr_values(rows, pos, crd, a, b);
+    else
+      return spmm_csr_typed_core(rows, width, rows, pos, crd, a, width, b, tile);
+  };
+  csr_dense_kernels().emplace(symbol, CsrDenseKernel{symbol, scorch_torch_dtype<T>(), Rank, run});
+}
+
+// The first three mirror the tiling selector. Typed products use the binding's
+// descriptor directly, including the name recorded by kernel timing.
 enum class SpmmPlanKind : int {
   V2 = 0,         // spmm_csr_float_v2, the drop-in kernel at float32
   TileJ = 1,      // spmm_csr_float_tilej, column panels
   TileIJK = 2,    // spmm_csr_float_tileijk, free-dim strips + B relayout
   Reference = 3,  // spmm_csr_typed<double>, the kernel float64 used to resolve
-  V2Double = 4    // spmm_csr_double_v2, the drop-in kernel at float64
+  V2Double = 4,   // spmm_csr_double_v2, the drop-in kernel at float64
+  Typed
 };
 
 inline bool spmm_plan_kind_from_name(const std::string& name,
@@ -163,8 +196,9 @@ class SpmmCsrPlan {
               torch::Tensor source_positions, torch::Tensor source_coordinates,
               torch::Tensor positions, torch::Tensor coordinates,
               int64_t tile_size, int64_t panel_free, int64_t panel_contraction,
-              bool borrow = false, torch::Tensor pinned_values = torch::Tensor())
+              bool borrow, torch::Tensor pinned_values, const CsrDenseKernel* kernel)
       : kind_(kind),
+        kernel_(kernel),
         dtype_(dtype),
         rows_(rows),
         cols_(cols),
@@ -172,8 +206,8 @@ class SpmmCsrPlan {
         free_dim_(free_dim),
         source_positions_(std::move(source_positions)),
         source_coordinates_(std::move(source_coordinates)),
-        positions_(std::move(positions)),
-        coordinates_(std::move(coordinates)),
+        positions_(checked_copy(source_positions_, std::move(positions))),
+        coordinates_(checked_copy(source_coordinates_, std::move(coordinates))),
         tile_size_(tile_size),
         panel_free_(panel_free),
         panel_contraction_(panel_contraction),
@@ -233,6 +267,7 @@ class SpmmCsrPlan {
       case SpmmPlanKind::TileIJK: return "spmm_csr_float_tileijk";
       case SpmmPlanKind::Reference: return "spmm_csr_double";
       case SpmmPlanKind::V2Double: return "spmm_csr_double_v2";
+      case SpmmPlanKind::Typed: return kernel_->symbol.c_str();
     }
     return "unknown";
   }
@@ -243,6 +278,7 @@ class SpmmCsrPlan {
       case SpmmPlanKind::TileIJK: return "tileijk";
       case SpmmPlanKind::Reference: return "reference";
       case SpmmPlanKind::V2Double: return "v2_double";
+      case SpmmPlanKind::Typed: return kernel_->symbol;
     }
     return "unknown";
   }
@@ -266,9 +302,7 @@ class SpmmCsrPlan {
     if (pinned_values_data_ != nullptr && a_values.data_ptr() != pinned_values_data_) {
       return c10::nullopt;
     }
-    if (b.dim() != 2 || b.size(0) != cols_ || b.size(1) != free_dim_) {
-      return c10::nullopt;
-    }
+    if (!matches_rhs(b)) return c10::nullopt;
     if (!a_values.is_contiguous() || !b.is_contiguous()) return c10::nullopt;
     // Lazy views the legacy boundary materializes before reading raw memory.
     if (a_values.is_conj() || a_values.is_neg() || b.is_conj() || b.is_neg()) {
@@ -287,9 +321,7 @@ class SpmmCsrPlan {
         abi_version_of(source_coordinates_) != source_coordinates_version_) {
       return c10::nullopt;
     }
-    if (!source_positions_watch_.current() || !source_coordinates_watch_.current()) {
-      return c10::nullopt;
-    }
+    if (!indices_current(source_positions_, source_coordinates_)) return c10::nullopt;
 
     return compute(pos_, crd_, a_values, b, nthreads, atparallel);
   }
@@ -352,6 +384,8 @@ class SpmmCsrPlan {
   c10::optional<torch::Tensor> run_gathered(const torch::Tensor& values, const torch::Tensor& src,
                                             const torch::Tensor& perm, const torch::Tensor& b,
                                             int64_t nthreads, bool atparallel) {
+    // The transpose carrier gathers floating-point values for a matrix product.
+    if (kind_ == SpmmPlanKind::Typed) return c10::nullopt;
     if (!accepts(values, b, nthreads)) return c10::nullopt;
     if (!src.defined() || !perm.defined()) return c10::nullopt;
     if (src.scalar_type() != dtype_ || perm.scalar_type() != torch::kInt64) return c10::nullopt;
@@ -409,6 +443,35 @@ class SpmmCsrPlan {
   }
 
  private:
+  // An int64 source already has a private int32 copy. Only an unversioned
+  // int32 source needs a separate snapshot to detect writes through aliases.
+  static torch::Tensor checked_copy(const torch::Tensor& source, torch::Tensor checked) {
+    if (source.is_inference() && source.scalar_type() == torch::kInt32)
+      return checked.clone();
+    return checked;
+  }
+
+  static bool matches_indices(const torch::Tensor& source, const int32_t* checked,
+                              int64_t size) {
+    if (!source.is_inference()) return true;
+    if (source.numel() != size || !source.is_contiguous()) return false;
+    if (size == 0) return true;
+    if (source.scalar_type() == torch::kInt64)
+      return std::equal(checked, checked + size, source.data_ptr<int64_t>());
+    return std::equal(checked, checked + size, source.data_ptr<int32_t>());
+  }
+
+  bool indices_current(const torch::Tensor& positions, const torch::Tensor& coordinates) const {
+    return source_positions_watch_.current() && source_coordinates_watch_.current() &&
+           matches_indices(positions, pos_, rows_ + 1) &&
+           matches_indices(coordinates, crd_, nnz_);
+  }
+
+  bool matches_rhs(const torch::Tensor& b) const {
+    if (kernel_ && kernel_->rank == 1) return b.dim() == 1 && b.size(0) == cols_;
+    return b.dim() == 2 && b.size(0) == cols_ && b.size(1) == free_dim_;
+  }
+
   // The kernel call `run` and run_csr make once every check has passed, over index arrays `pos`
   // and `crd`: the plan's own, or a borrowing plan's presented ones.
   //
@@ -429,6 +492,9 @@ class SpmmCsrPlan {
     scorch_timing::KernelScope timed(scorch_timing::Kind::Prebuilt, kernel_symbol());
     torch::Tensor values;
     switch (kind_) {
+      case SpmmPlanKind::Typed:
+        values = kernel_->run(rows, free_dim, pos, crd, a_values, b, static_cast<int>(tile_size_));
+        break;
       case SpmmPlanKind::V2:
         values = spmm_csr_float_v2_core(
             rows, free_dim, rows, pos, crd, a_values.data_ptr<float>(),
@@ -467,9 +533,7 @@ class SpmmCsrPlan {
         return c10::nullopt;
     }
     ++served_;
-    // The kernels allocate the [rows, free_dim] product itself (spmm.h, the note on the v2
-    // core's output), so the caller returns what `run` hands back with no further work, and
-    // it is not a view.
+    // Each kernel allocates the result in its final shape, including a rank-one vector.
     return values;
   }
 
@@ -489,7 +553,7 @@ class SpmmCsrPlan {
         abi_version_of(source_coordinates_) != source_coordinates_version_) {
       return false;
     }
-    return source_positions_watch_.current() && source_coordinates_watch_.current();
+    return indices_current(source_positions_, source_coordinates_);
   }
 
   // `run`'s checks on the operands of one call: the values, the dense operand and the thread
@@ -508,9 +572,7 @@ class SpmmCsrPlan {
     if (pinned_values_data_ != nullptr && a_values.data_ptr() != pinned_values_data_) {
       return false;
     }
-    if (b.dim() != 2 || b.size(0) != cols_ || b.size(1) != free_dim_) {
-      return false;
-    }
+    if (!matches_rhs(b)) return false;
     if (!a_values.is_contiguous() || !b.is_contiguous()) return false;
     // Lazy views the legacy boundary materializes before reading raw memory.
     if (a_values.is_conj() || a_values.is_neg() || b.is_conj() || b.is_neg()) {
@@ -536,7 +598,7 @@ class SpmmCsrPlan {
         (presented_coordinates_ && !coordinates.is_contiguous())) {
       return false;
     }
-    return source_positions_watch_.current() && source_coordinates_watch_.current();
+    return indices_current(positions, coordinates);
   }
 
   // Makes this plan borrow its index arrays instead of holding them: for a torch sparse CSR
@@ -570,6 +632,7 @@ class SpmmCsrPlan {
   }
 
   SpmmPlanKind kind_;
+  const CsrDenseKernel* kernel_;
   torch::ScalarType dtype_;
   int64_t rows_;
   int64_t cols_;
@@ -636,11 +699,18 @@ inline c10::optional<SpmmCsrPlan> make_spmm_csr_plan(
     const torch::Tensor& a_values, int64_t free_dim, int64_t panel_free,
     int64_t panel_contraction, bool borrow = false, bool pin_values = false) {
   SpmmPlanKind kind;
-  if (!spmm_plan_kind_from_name(kind_name, kind)) return c10::nullopt;
   if (!a_values.defined()) return c10::nullopt;
 
   const torch::ScalarType dtype = a_values.scalar_type();
-  if (kind == SpmmPlanKind::Reference || kind == SpmmPlanKind::V2Double) {
+  const CsrDenseKernel* kernel = nullptr;
+  if (!spmm_plan_kind_from_name(kind_name, kind)) {
+    const auto& kernels = csr_dense_kernels();
+    const auto it = kernels.find(kind_name);
+    if (it == kernels.end() || it->second.dtype != dtype) return c10::nullopt;
+    kernel = &it->second;
+    kind = SpmmPlanKind::Typed;
+    if (kernel->rank == 1 && free_dim != 1) return c10::nullopt;
+  } else if (kind == SpmmPlanKind::Reference || kind == SpmmPlanKind::V2Double) {
     if (dtype != torch::kFloat64) return c10::nullopt;
   } else if (dtype != torch::kFloat32) {
     return c10::nullopt;
@@ -650,6 +720,9 @@ inline c10::optional<SpmmCsrPlan> make_spmm_csr_plan(
       !spmm_plan_fits_int32(free_dim)) {
     return c10::nullopt;
   }
+  // The typed bindings require both dense buffers to fit int32 element offsets.
+  if (kernel && (!spmm_plan_fits_int32(a_shape[0] * free_dim) ||
+                 !spmm_plan_fits_int32(a_shape[1] * free_dim))) return c10::nullopt;
   if (a_mode_indices.size() != 2 || a_mode_indices[1].size() != 2) {
     return c10::nullopt;
   }
@@ -672,10 +745,10 @@ inline c10::optional<SpmmCsrPlan> make_spmm_csr_plan(
 
   const torch::Tensor source_positions = a_mode_indices[1][0];
   const torch::Tensor source_coordinates = a_mode_indices[1][1];
-  // The v2 kernels sum a row's entries wherever they sit, so they take a row in any order that
-  // holds each column once; the tiled kernels find a panel's part of a row by binary search, and
-  // the reference kernel is held to the order its boundary checks.
-  const bool any_order = kind == SpmmPlanKind::V2 || kind == SpmmPlanKind::V2Double;
+  // The v2 and typed kernels take unique entries in any order. The tiled kernels
+  // find a panel's part of a row by binary search. The legacy reference kernel
+  // follows the strict order its boundary checks.
+  const bool any_order = kernel || kind == SpmmPlanKind::V2 || kind == SpmmPlanKind::V2Double;
   const CsrInputView view =
       checked_csr_view(a_shape, a_mode_indices, a_values, dtype, "matmul", "A",
                        any_order ? AbiSpanUnique : AbiSpanStrict);
@@ -687,14 +760,14 @@ inline c10::optional<SpmmCsrPlan> make_spmm_csr_plan(
   // differ by symbol: 256 for v2, 32 for the typed reference kernel (which ignores
   // the value, but matching it costs nothing and removes a trap). The tiled kernels
   // clamp their panel widths internally and take them as given here.
-  const int64_t tile_default = kind == SpmmPlanKind::Reference ? 32 : 256;
+  const int64_t tile_default = kernel || kind == SpmmPlanKind::Reference ? 32 : 256;
   const int64_t tile_size =
       std::min<int64_t>(tile_default, std::max<int64_t>(free_dim, 1));
   return SpmmCsrPlan(kind, dtype, a_shape[0], a_shape[1], view.nnz, free_dim,
                      source_positions, source_coordinates, view.positions,
                      view.coordinates, tile_size, panel_free,
                      panel_contraction, borrow,
-                     pin_values ? a_values : torch::Tensor());
+                     pin_values ? a_values : torch::Tensor(), kernel);
 }
 
 }  // namespace scorch_native

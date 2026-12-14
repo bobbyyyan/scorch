@@ -141,6 +141,9 @@ std::string python_list(const std::vector<std::string>& names) {
   return text + "]";
 }
 
+using Shape = std::vector<int64_t>;
+using ModeIndices = std::vector<std::vector<at::Tensor>>;
+
 class GeneratedKernel {
  public:
   // `functions`, when given, are the function names the caller accepts; a library whose
@@ -185,6 +188,11 @@ class GeneratedKernel {
   }
 
   py::object evaluate(const py::args& args) const;
+
+  py::object evaluate_parts(const Shape& result_shape, const std::vector<Shape>& shapes,
+                            std::vector<ModeIndices>& mode_indices,
+                            std::vector<at::Tensor>& values,
+                            const std::vector<at::Tensor>& extras) const;
 
   const std::string& path() const { return path_; }
   const std::string& function_name() const { return op_; }
@@ -395,6 +403,17 @@ py::object GeneratedKernel::evaluate(const py::args& args) const {
   for (size_t e = 0; e < extra_names_.size(); ++e) {
     extras[e] = argument<at::Tensor>(args, position++, op, extra_names_[e]);
   }
+  return evaluate_parts(result_shape, shapes, mode_indices, values, extras);
+}
+
+py::object GeneratedKernel::evaluate_parts(const Shape& result_shape,
+                                           const std::vector<Shape>& shapes,
+                                           std::vector<ModeIndices>& mode_indices,
+                                           std::vector<at::Tensor>& values,
+                                           const std::vector<at::Tensor>& extras) const {
+  const char* op = op_.c_str();
+  if (shapes.size() != inputs_.size() || extras.size() != extra_names_.size())
+    throw py::type_error(op_ + "(): wrong number of kernel inputs");
 
   // The entry validation, in the order the kernel ran it. A validator may replace an index
   // array with its narrowed int32 copy (mode_indices is passed by reference), and the
@@ -500,6 +519,47 @@ py::object GeneratedKernel::evaluate(const py::args& args) const {
   return py::cast(std::move(result));
 }
 
+// An einsum dispatch key fixes all physical shapes when no operand or result
+// moves. A different set of entries, even with the same layout, needs the same
+// validation as evaluate(). Keep only the shapes and the kernel across calls.
+struct GeneratedCallPlan {
+  std::shared_ptr<GeneratedKernel> kernel;
+  Shape result_shape;
+  std::vector<Shape> shapes;
+  py::type tensor_type;
+  int64_t served = 0;
+
+  py::object run(const py::tuple& tensors) {
+    if (!kernel || tensors.size() != shapes.size()) return py::none();
+    std::vector<ModeIndices> indices(tensors.size());
+    std::vector<at::Tensor> values(tensors.size());
+    for (size_t i = 0; i < tensors.size(); ++i) {
+      py::handle tensor = tensors[i];
+      if (!py::type::of(tensor).is(tensor_type)) return py::none();
+      // Also guard direct calls to run(). A reshaped dense operand may have
+      // the same number of values, so buffer validation alone cannot tell.
+      py::tuple shape = tensor.attr("shape");
+      if (shape.size() != shapes[i].size()) return py::none();
+      for (size_t j = 0; j < shape.size(); ++j) {
+        if (shape[j].cast<int64_t>() != shapes[i][j]) return py::none();
+      }
+      // Equivalent to STensor._native_mode_indices() and _raw_values on the
+      // exact class. Reading the indices first canonicalizes unordered rows.
+      py::object storage = tensor.attr("_storage");
+      try {
+        indices[i] = storage.attr("_mode_indices").cast<ModeIndices>();
+        values[i] = storage.attr("_value").cast<at::Tensor>();
+      } catch (const py::cast_error&) {
+        // Let evaluate() identify the offending argument on malformed storage.
+        return py::none();
+      }
+    }
+    auto result = kernel->evaluate_parts(result_shape, shapes, indices, values, {});
+    ++served;
+    return result;
+  }
+};
+
 }  // namespace
 
 namespace scorch {
@@ -515,6 +575,13 @@ void bind_generated_kernels(py::module_& m) {
            "then each post-op tensor's values")
       .def_property_readonly("path", &GeneratedKernel::path)
       .def_property_readonly("function_name", &GeneratedKernel::function_name);
+  py::class_<GeneratedCallPlan>(m, "_GeneratedCallPlan")
+      .def(py::init<std::shared_ptr<GeneratedKernel>, Shape, std::vector<Shape>, py::type>())
+      .def("run", torch::wrap_pybind_function(
+                      [](GeneratedCallPlan& plan, const py::tuple& tensors) {
+                        return plan.run(tensors);
+                      }))
+      .def_readonly("served", &GeneratedCallPlan::served);
   m.def("load_generated_kernel",
         [](const std::string& path,
            const std::optional<std::vector<std::string>>& functions) {

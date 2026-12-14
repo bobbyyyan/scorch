@@ -1,4 +1,9 @@
-"""Cached call plans for the repeated CSR x dense product.
+"""Cached native call plans for prebuilt and generated kernels.
+
+Generated kernels keep a plan with the einsum dispatch entry when all physical
+shapes are fixed and the schedule requires no layout conversion. That entry
+can serve different sparsity patterns, so each call validates its input arrays.
+Prebuilt CSR products can also reuse checked indices for a single structure.
 
 ``ops.matmul`` re-derives the same facts on every call: which prebuilt symbol
 serves this format and dtype, whether the adaptive tiling selector wants a tiled
@@ -6,14 +11,15 @@ kernel and with which panel widths, that the index arrays are structurally sound
 the argument list the legacy kernel ABI expects, and the shape of the result. For
 an operand used more than once -- a graph adjacency in a training loop, an
 attention mask, a weight matrix -- every one of those is a constant of the
-operand and the free dimension.
+operand and the dense operand's shape. A vector and a one-column matrix have
+different keys because their kernels and output ranks differ.
 
 A plan is that constant, held in the native extension (``csrc/plan.h``). With one
 in hand a warm ``matmul`` is a dict lookup and a single Python->C++ hop; without
 one, nothing changes. Concretely, on a 64x64 SpMM whose kernel runs in 2.4 us,
 the ordinary path spent ~9.6 us in Python getting to it.
 
-Three rules keep this honest:
+Three rules govern the CSR plans.
 
 * **A plan is installed only for an operand that has been seen before.** The
   first call with a given ``(operand, B shape, B dtype)`` records the key and
@@ -35,7 +41,7 @@ from __future__ import annotations
 
 import os
 import weakref
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, NamedTuple, Optional, Sequence, Tuple
 
 import torch
 
@@ -182,21 +188,15 @@ MAX_PLANS_PER_OPERAND = 8
 # `b.is_contiguous()` on every matmul, which spends the common case to buy the rare one.
 MAX_FRUITLESS_DECLINES = 8
 
-# Prebuilt symbols a plan can serve, mapped to the kernel kind plan.h knows.
-# Anything absent here -- SpGEMM, SpMV, COO, the int32/int64 reference SpMMs --
-# simply never gets a plan.
-#
-# Every CSR x dense symbol the prebuilt registry can resolve must appear here, and
-# `test_every_resolvable_csr_dense_symbol_has_a_plan_kind` fails if one does not.
-# That test exists because adding `spmm_csr_double_v2` ahead of the two float64
-# entries below silently took float64 off the plan path entirely: resolution moved to
-# a symbol this table did not know, `.get` returned None, and float64 went back to
-# paying the per-call dispatch cost the plan exists to remove. Nothing failed.
+# Typed kernels register their plan descriptors with their bindings. Pass the
+# exact symbol the resolver selected. The tiled and legacy SpMM plans have
+# separate names that the tiling selector and older builds use.
+_TYPED_PRODUCTS = getattr(_native, "_typed_csr_dense_kernels", ())
 _SYMBOL_KINDS: Dict[str, str] = {
     "spmm_csr_float_v2": "v2",
     "spmm_csr_double_v2": "v2_double",
-    "prebuilt_spmm_csr_f64": "reference",
     "spmm_csr_double": "reference",
+    **{name: name for name in _TYPED_PRODUCTS},
 }
 
 _ENABLED = os.environ.get("SCORCH_DISPATCH_PLAN", "1") not in ("0", "false", "False")
@@ -227,7 +227,7 @@ ENABLED_CELL = [_ENABLED and _HAS_NATIVE_PLAN]
 
 
 def invalidate_all() -> None:
-    """Retire every plan in the process (any autotune policy change calls this)."""
+    """Retire all matrix product plans when the autotune policy changes."""
     GENERATION[0] += 1
 
 
@@ -244,6 +244,50 @@ def set_enabled(value: bool) -> None:
     global _ENABLED
     _ENABLED = bool(value)
     ENABLED_CELL[0] = _ENABLED and _HAS_NATIVE_PLAN
+
+
+class GeneratedPlan(NamedTuple):
+    """The generated kernel and physical shapes selected by the compiler."""
+
+    module: Any
+    result_shape: Tuple[int, ...]
+    native: Any
+
+
+def prepare_generated(
+    module: Any,
+    layouts: tuple,
+    tensors: Sequence[Any],
+    result_shape: Tuple[int, ...],
+    temporary_order: Sequence[int],
+    final_order: Sequence[int],
+) -> Optional[GeneratedPlan]:
+    """Keep the physical shapes only when the dispatch key fixes them directly.
+
+    The key describes the original operands, while the kernel sees the operands
+    after scheduling and any layout conversions. Leave those conversions on the
+    ordinary cache path. The plan reads fresh index and value arrays on every call.
+    """
+    from .layout import TensorLayout
+    from .stensor import STensor
+
+    factory = getattr(_native, "_GeneratedCallPlan", None)
+    if (
+        not ENABLED_CELL[0]
+        or factory is None
+        or type(module) is not getattr(_native, "GeneratedKernel", None)
+        or temporary_order != final_order
+        or len(tensors) != len(layouts)
+        or any(
+            type(t) is not STensor
+            or type(layout) is not TensorLayout
+            or t._metadata.layout != layout
+            for t, layout in zip(tensors, layouts)
+        )
+    ):
+        return None
+    plan = factory(module, result_shape, [t.shape for t in tensors], STensor)
+    return GeneratedPlan(module, result_shape, plan)
 
 
 def forget(tensor: Any) -> None:
@@ -386,9 +430,7 @@ def install(
 
     plan_kind = _SYMBOL_KINDS.get(symbol_name)
     if plan_kind is None:
-        # No plan kind serves this kernel (an SpMV, say), now or on any later call: refuse
-        # the product, as a withdrawal does, so later calls settle it with one dict probe
-        # -- and for a torch operand, in C without reaching this function at all.
+        # Remember unsupported kernels so later calls skip the installer.
         _refuse(state, plans, key)
         return None
     if kind in ("tilej", "tileijk"):
@@ -412,26 +454,19 @@ def install(
         mode_indices = [[], list(_native.torch_sparse_index_members(a))]
         values = a.values()
         pin_values = False
-    elif plan_kind in ("v2", "v2_double") and a.storage.unordered_levels:
-        # Rows held as the caller gave them, unique and not in ascending order: the v2
-        # kernels read a row in any order, so the plan is built over them, with no sorted
-        # copy. It serves only these values (`pin_values`): once something reads the
-        # canonical form, the storage hands over the sorted copy's values, which the plan
-        # declines (plan.h, SpmmCsrPlan::pinned_values_).
-        modes, values = a.storage._any_order()
-        mode_indices = [list(arrays) for arrays in modes]
-        pin_values = True
     else:
-        mode_indices = a._native_mode_indices()
-        values = a._raw_values
-        pin_values = False
+        # Rows held in the caller's order must stay paired with those same
+        # values. A later read of the canonical form can reorder both arrays.
+        any_order = plan_kind in ("v2", "v2_double") or plan_kind in _TYPED_PRODUCTS
+        pin_values = any_order and bool(a.storage.unordered_levels)
+        mode_indices, values = a._native_operand(any_order)
     try:
         plan = _native.make_spmm_csr_plan(
             plan_kind,
             tuple(a.shape),
             mode_indices,
             values,
-            int(b.shape[1]),
+            1 if b.dim() == 1 else int(b.shape[1]),
             panel_free,
             panel_contraction,
             borrow,
