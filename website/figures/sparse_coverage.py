@@ -305,8 +305,12 @@ OP_DTYPES = ["float32", "float64", "float16", "bfloat16", "complex64", "int64", 
 OP_FORMATS = ["coo", "csr", "csc", "dcsr", "dcsc", "bsr", "bsc"]
 OP_FORMATS_3D = ["coo3", "csf", "dss"]
 TORCH_LAYOUT = {"coo": "coo", "csr": "csr", "csc": "csc", "bsr": "bsr", "bsc": "bsc", "coo3": "coo"}
+# Scorch's format for each column: the level formats and whether the mode order is
+# transposed, or for BSR and BSC the STensor method that converts to PyTorch's block
+# layout, called with blocks of 2 x 2 as PyTorch's tensors are.
 SCORCH_FORMAT = {"coo": ("oo", False), "csr": ("ds", False), "csc": ("ds", True), "dcsr": ("ss", False),
-                 "dcsc": ("ss", True), "coo3": ("ooo", False), "csf": ("sss", False), "dss": ("dss", False)}
+                 "dcsc": ("ss", True), "bsr": ("to_sparse_bsr", False), "bsc": ("to_sparse_bsc", False),
+                 "coo3": ("ooo", False), "csf": ("sss", False), "dss": ("dss", False)}
 E = "einsum"
 
 # (key, label, roles, PyTorch spellings [(spelling, call(torch, *operands))], Scorch call, reference)
@@ -426,7 +430,10 @@ def probe_ops(torch, run):
                         if run == "torch":
                             return to_layout(t, TORCH_LAYOUT[f])
                         level, transposed = SCORCH_FORMAT[f]
-                        st = scorch.from_torch(t, "T").to_sparse(level)
+                        st = scorch.from_torch(t, "T")
+                        if level.startswith("to_sparse_"):
+                            return getattr(st, level)((2, 2))
+                        st = st.to_sparse(level)
                         return st.change_mode_order([1, 0]) if transposed else st
 
                     def outcome(call):
@@ -434,9 +441,9 @@ def probe_ops(torch, run):
                             args = [operand(b, k) for b, (_, _, k) in zip(base, roles)]
                             out = call(args)
                             if scorch is not None and isinstance(out, scorch.STensor):
-                                got = out.to_torch()
-                            else:
-                                got = out.to_dense() if out.layout != torch.strided else out
+                                # in the layout of the result's format, sparse for a sparse one
+                                out = out.to_torch()
+                            got = out.to_dense() if out.layout != torch.strided else out
                             got = got.to(torch.complex128 if dtype == "complex64" else torch.float64)
                             if got.shape != ref.shape:
                                 return "wrong", f"result shape {tuple(got.shape)}"

@@ -109,7 +109,7 @@ loss.backward()                           # X.grad = 2 Aᵀ(A X), computed with 
         <h3>Where each call runs under <code>import scorch as torch</code></h3>
         <dl>
           <div class="route"><dt>torch.matmul(A, X)</dt><dd class="to-scorch">Scorch</dd>
-            <dd class="why">A sparse operand. CSR × dense, CSR × vector and CSR × CSR run hand-written kernels, as do COO × dense and COO × COO in float32; other combinations run a compiled kernel.</dd></div>
+            <dd class="why">A sparse operand. CSR × dense, CSR × vector and CSR × CSR run hand-written kernels, as do COO × dense and COO × COO in float32, and a BSR or BSC matrix times a dense matrix or vector, in either order. Other combinations run a compiled kernel; a BSR or BSC operand goes to it as CSR or CSC, with its blocks’ zeros kept.</dd></div>
           <div class="route"><dt>torch.einsum("ij,jk-&gt;ik", A, X)</dt><dd class="to-scorch">Scorch</dd>
             <dd class="why">Any supported combination of formats. Needs an explicit output (<code>-&gt;</code>) and returns an <code>STensor</code>.</dd></div>
           <div class="route"><dt>a + b, a - b, torch.add, torch.sub</dt><dd class="to-scorch">Scorch</dd>
@@ -131,8 +131,8 @@ loss.backward()                           # X.grad = 2 Aᵀ(A X), computed with 
     <div class="sec-head">
       <h2 class="display" id="cov-title">What PyTorch and Scorch compute on sparse tensors</h2>
       <div>
-        <p>We ran 14 sparse operations in every storage format each library offers and in nine dtypes, through PyTorch’s own functions and through Scorch, and checked each result against the same operation on dense float64 tensors. Of the <span data-cmp="torch-nomkl-total">522</span> combinations PyTorch has a format for, it computes <span data-cmp="torch-nomkl-ok">144</span> when built without MKL (its macOS ARM64 wheel) and <span data-cmp="torch-mkl-ok">168</span> when built with MKL (its Linux x86-64 wheel). Scorch computes <span data-cmp="scorch-ok">576</span> of <span data-cmp="scorch-total">576</span> on both machines: every operation in every format and dtype.</p>
-        <p>Scorch has no blocked formats (BSR, BSC), and PyTorch has no DCSR or DCSC. Scorch computes float16 and bfloat16 in float32 and rounds each result value once.</p>
+        <p>We ran 14 sparse operations in every storage format each library offers and in nine dtypes, through PyTorch’s own functions and through Scorch, and checked each result against the same operation on dense float64 tensors. Of the <span data-cmp="torch-nomkl-total">522</span> combinations PyTorch has a format for, it computes <span data-cmp="torch-nomkl-ok">144</span> when built without MKL (its macOS ARM64 wheel) and <span data-cmp="torch-mkl-ok">168</span> when built with MKL (its Linux x86-64 wheel). Scorch computes <span data-cmp="scorch-ok">774</span> of <span data-cmp="scorch-total">774</span> on both machines: every operation in every format and dtype.</p>
+        <p>Scorch has every format PyTorch has, blocked BSR and BSC included; PyTorch has no DCSR or DCSC. Scorch computes float16 and bfloat16 in float32 and rounds each result value once.</p>
       </div>
     </div>
     <figure class="cmp" id="cmp">
@@ -142,7 +142,7 @@ loss.backward()                           # X.grad = 2 Aᵀ(A X), computed with 
         <div class="cmp-panel" data-cmp-panel="tensors"><h3>Three-dimensional tensors</h3></div>
       </div>
       <p class="cmp-readout" aria-live="polite">Point at a square to see the call and, where it fails, the error.</p>
-      <figcaption>A filled square is a dtype in which the operation returns the right result, in the order float32, float64, float16, bfloat16, complex64, int64, int32, int8, uint8. PyTorch counts as computing an operation when any of its spellings (operators, <code>torch</code> and <code>torch.sparse</code> functions, <code>torch.einsum</code>) does; Scorch is called through <code>scorch.einsum</code>, and through <code>+</code> for the sum. <code>dss</code> is a dense outer level over two compressed levels. Measured with PyTorch 2.15’s CPU wheels for macOS (ARM64, without MKL) and Linux (x86-64, with MKL), using <code>website/figures/sparse_coverage.py</code>, which runs each call once on small operands.</figcaption>
+      <figcaption>A filled square is a dtype in which the operation returns the right result, in the order float32, float64, float16, bfloat16, complex64, int64, int32, int8, uint8. PyTorch counts as computing an operation when any of its spellings (operators, <code>torch</code> and <code>torch.sparse</code> functions, <code>torch.einsum</code>) does; Scorch is called through <code>scorch.einsum</code>, and through <code>+</code> for the sum. <code>dss</code> is a dense outer level over two compressed levels. BSR and BSC tensors have 2 × 2 blocks in both libraries. Measured with PyTorch 2.15’s CPU wheels for macOS (ARM64, without MKL) and Linux (x86-64, with MKL), using <code>website/figures/sparse_coverage.py</code>, which runs each call once on small operands.</figcaption>
     </figure>
     <details class="cov-more">
       <summary>Every PyTorch spelling of a product we called</summary>
@@ -166,6 +166,7 @@ loss.backward()                           # X.grad = 2 Aᵀ(A X), computed with 
       <h2 class="display" id="formats-title">Storage formats are part of the program</h2>
       <div>
         <p>A format gives one level type per tensor mode, outermost first. A dense level stores nothing but its size. A compressed level stores, for each position of the level above it, the range of its children (<code>pos</code>) and their coordinates (<code>crd</code>). A coordinate level stores one coordinate per stored entry.</p>
+        <p>A blocked format splits each coordinate into a block coordinate and a coordinate inside the block, with a level for each. <code>scorch.bsr((2, 2))</code>, PyTorch’s BSR layout with 2 × 2 blocks, is <code>(d0, d1) -&gt; (d0 // 2 : d, d1 // 2 : s, d0 % 2 : d, d1 % 2 : d)</code>: dense block rows, compressed block columns, and each block dense.</p>
         <p>Scorch compiles a kernel for the combination of formats it is given, so operands of one call can have different formats.</p>
       </div>
     </div>
@@ -176,6 +177,7 @@ loss.backward()                           # X.grad = 2 Aᵀ(A X), computed with 
           <button class="fx-tab" role="tab" data-fmt="ds" aria-selected="true">CSR <code>"ds"</code></button>
           <button class="fx-tab" role="tab" data-fmt="ss" aria-selected="false">DCSR <code>"ss"</code></button>
           <button class="fx-tab" role="tab" data-fmt="oo" aria-selected="false">COO <code>"oo"</code></button>
+          <button class="fx-tab" role="tab" data-fmt="bsr" aria-selected="false">BSR <code>scorch.bsr((2, 2))</code></button>
           <button class="fx-tab" role="tab" data-fmt="dd" aria-selected="false">Dense <code>"dd"</code></button>
         </div>
         <div class="fx-matrix" aria-label="Matrix A, 4 rows by 6 columns"></div>
@@ -228,6 +230,7 @@ loss.backward()                           # X.grad = 2 Aᵀ(A X), computed with 
         </div>
         <p class="kx-status" aria-live="polite"></p>
         <p class="kx-dense" hidden>Select CSR, DCSR or COO above to step through the loop nest Scorch generates for that format.</p>
+        <p class="kx-blocked" hidden><code>einsum</code> converts a BSR operand to CSR, keeping the zeros inside its blocks, and runs the CSR loop nest; select CSR above to step through it. <code>matmul</code> multiplies a BSR matrix and a dense one with a hand-written kernel that reads the blocks.</p>
       </div>
       <div class="kx-side">
         <div class="kx-vectors">
@@ -253,6 +256,7 @@ loss.backward()                           # X.grad = 2 Aᵀ(A X), computed with 
       <tbody>
         <tr><td><code>scorch.matmul(a, b)</code></td><td>SpMV, SpMM, SpGEMM, batched products</td><td><code>torch.matmul</code> under the drop-in import. Returns a <code>torch.Tensor</code> for a dense result.</td></tr>
         <tr><td><code>scorch.einsum(expr, *operands, format=…)</code></td><td>Contractions, elementwise products, SDDMM (<code>"ij,ik,kj-&gt;ij"</code>)</td><td><code>torch.einsum</code> under the drop-in import. Needs an explicit output (<code>-&gt;</code>); returns an <code>STensor</code>.</td></tr>
+        <tr><td><code>scorch.bsr(blocksize)</code>, <code>scorch.bsc(blocksize)</code></td><td>PyTorch’s BSR and BSC layouts as Scorch formats</td><td>For <code>to_sparse</code> and <code>format=</code>. <code>from_torch</code> reads a BSR or BSC tensor in these formats, and <code>to_torch</code> returns one.</td></tr>
         <tr><td><code>scorch.sparse_linear(x, weight, bias, activation)</code></td><td><code>F.linear</code> with a sparse weight</td><td>Bias and activation fused into the product.</td></tr>
         <tr><td><code>scorch.sparse_attention(crow, col, Q, K, V, scale)</code></td><td>Multi-head attention masked by a CSR pattern</td><td>Fused; the mask is shared by all heads.</td></tr>
         <tr><td><code>scorch.sparse_softmax_csr(crow, values, scale)</code></td><td>Row-wise softmax over the nonzeros of a CSR matrix</td><td></td></tr>

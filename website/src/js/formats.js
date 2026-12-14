@@ -12,11 +12,22 @@
     [6, 0, 0, 0, 7, 0],
   ];
   const B = [1, 2, 3, 4, 5, 6];
+  const LEVELS = ["rows", "columns"];
+  const BLOCK = 2;  // BSR's blocks are BLOCK x BLOCK
   const FORMATS = {
-    ds: { name: "CSR", types: ["dense", "compressed"] },
-    ss: { name: "DCSR", types: ["compressed", "compressed"] },
-    oo: { name: "COO", types: ["coordinate", "coordinate"] },
-    dd: { name: "Dense", types: ["dense", "dense"] },
+    ds: { name: "CSR", types: ["dense", "compressed"], levels: LEVELS },
+    ss: { name: "DCSR", types: ["compressed", "compressed"], levels: LEVELS },
+    oo: { name: "COO", types: ["coordinate", "coordinate"], levels: LEVELS },
+    dd: { name: "Dense", types: ["dense", "dense"], levels: LEVELS },
+    bsr: { name: "BSR", types: ["dense", "compressed", "dense", "dense"],
+      levels: ["block rows", "block columns", "rows in a block", "columns in a block"],
+      call: `bsr((${BLOCK}, ${BLOCK}))`,
+      printed: `(d0, d1) -> (d0 // ${BLOCK} : d, d1 // ${BLOCK} : s, d0 % ${BLOCK} : d, d1 % ${BLOCK} : d)` },
+  };
+  // whether block (bi, bj) of M holds a nonzero, so that BSR stores it
+  const blockStored = (M, bi, bj) => {
+    for (let r = 0; r < BLOCK; r++) for (let c = 0; c < BLOCK; c++) if (M[bi * BLOCK + r][bj * BLOCK + c] !== 0) return true;
+    return false;
   };
   const state = { M: START.map((r) => r.slice()), fmt: "ds", listeners: [] };
   const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -31,7 +42,27 @@
     const nnz = entries.length;
     const L = [{}, {}];
     let vals;
-    if (fmt === "dd") {
+    if (fmt === "bsr") {
+      // dense block rows, compressed block columns, each stored block dense and row-major,
+      // its zeros included
+      const pos = [0], crd = [];
+      vals = [];
+      for (let bi = 0; bi < ROWS / BLOCK; bi++) {
+        for (let bj = 0; bj < COLS / BLOCK; bj++) {
+          if (!blockStored(M, bi, bj)) continue;
+          crd.push(bj);
+          for (let r = 0; r < BLOCK; r++) for (let c = 0; c < BLOCK; c++) {
+            const i = bi * BLOCK + r, j = bj * BLOCK + c;
+            vals.push({ v: M[i][j], i, j });
+          }
+        }
+        pos.push(crd.length);
+      }
+      L[0] = { type: "dense", size: ROWS / BLOCK };
+      L[1] = { type: "compressed", pos, crd };
+      L[2] = { type: "dense", size: BLOCK };
+      L[3] = { type: "dense", size: BLOCK };
+    } else if (fmt === "dd") {
       L[0] = { type: "dense", size: ROWS };
       L[1] = { type: "dense", size: COLS };
       vals = [];
@@ -92,24 +123,36 @@
 
   function cellsHTML(target, M, opts) {
     target.innerHTML = "";
-    const grid = el("div", "mx");
+    const grid = el("div", "mx" + (opts.blocked ? " is-blocked" : ""));
     grid.style.setProperty("--cols", COLS);
+    // With blocks, an empty track between blocks widens the gap there.
+    const gapAfter = (k, n) => opts.blocked && k % BLOCK === BLOCK - 1 && k < n - 1;
     grid.appendChild(el("span", "mx-corner", ""));
-    for (let j = 0; j < COLS; j++) grid.appendChild(el("span", "mx-idx mx-col", String(j)));
+    for (let j = 0; j < COLS; j++) {
+      grid.appendChild(el("span", "mx-idx mx-col", String(j)));
+      if (gapAfter(j, COLS)) grid.appendChild(el("span", "mx-gap", ""));
+    }
     for (let i = 0; i < ROWS; i++) {
       grid.appendChild(el("span", "mx-idx mx-row", String(i)));
       for (let j = 0; j < COLS; j++) {
         const v = M[i][j];
-        const c = el(opts.interactive ? "button" : "span", "mx-cell" + (v ? " is-nz" : ""), v ? String(v) : "0");
+        const stored = !v && opts.blocked && blockStored(M, Math.floor(i / BLOCK), Math.floor(j / BLOCK));
+        const c = el(opts.interactive ? "button" : "span", "mx-cell" + (v ? " is-nz" : "") + (stored ? " is-stored" : ""), v ? String(v) : "0");
         c.dataset.i = i; c.dataset.j = j;
         if (opts.interactive) {
           c.type = "button";
           c.setAttribute("aria-pressed", v ? "true" : "false");
-          c.setAttribute("aria-label", `Row ${i}, column ${j}: ${v ? "value " + v : "zero"}. Activate to ${v ? "remove" : "add"} a nonzero.`);
+          c.setAttribute("aria-label", `Row ${i}, column ${j}: ${v ? "value " + v : stored ? "zero, stored in its block" : "zero"}. Activate to ${v ? "remove" : "add"} a nonzero.`);
           c.addEventListener("click", () => toggle(i, j));
         }
         grid.appendChild(c);
+        if (gapAfter(j, COLS)) grid.appendChild(el("span", "mx-gap", ""));
       }
+      if (gapAfter(i, ROWS)) grid.appendChild(el("span", "mx-gap mx-gap-row", ""));
+    }
+    if (opts.blocked) {
+      const block = Array(BLOCK).fill("1fr").join(" ");
+      grid.style.gridTemplateColumns = `22px ${Array(COLS / BLOCK).fill(block).join(" 4px ")}`;
     }
     target.appendChild(grid);
     return grid;
@@ -151,12 +194,12 @@
     const { L, vals, nnz } = store(state.M, state.fmt);
     const f = FORMATS[state.fmt];
     // matrix
-    cellsHTML(exMatrix, state.M, { interactive: true });
+    cellsHTML(exMatrix, state.M, { interactive: true, blocked: state.fmt === "bsr" });
     // levels
     const old = new Map();
     exLevels.querySelectorAll(".arr-cell[data-key]").forEach((c) => old.set(c.dataset.key, c.textContent));
     exLevels.innerHTML = "";
-    const lvNames = ["rows", "columns"];
+    const lvNames = f.levels;
     L.forEach((lv, d) => {
       const box = el("section", "lv");
       box.dataset.type = lv.type;
@@ -179,7 +222,8 @@
     const vbox = el("section", "lv lv-values");
     const vh = el("header", "lv-head");
     vh.appendChild(el("span", "lv-title", "Values"));
-    vh.appendChild(el("span", "lv-type", state.fmt === "dd" ? `${vals.length} entries` : `${nnz} nonzeros`));
+    vh.appendChild(el("span", "lv-type", state.fmt === "dd" ? `${vals.length} entries`
+      : state.fmt === "bsr" ? `${vals.length} values, ${nnz} nonzero` : `${nnz} nonzeros`));
     vbox.appendChild(vh);
     vbox.appendChild(arrayRow("A_val", "", vals.map((x, k) => ({ v: x.v, zero: x.v === 0, key: `V${k}`, links: `${x.i},${x.j}` })), null));
     exLevels.appendChild(vbox);
@@ -188,21 +232,32 @@
     const idx = L.reduce((s, lv) => s + (lv.pos ? lv.pos.length : 0) + (lv.crd ? lv.crd.length : 0), 0);
     exSummary.textContent = state.fmt === "dd"
       ? `${vals.length} values, ${nnz} of them nonzero, and no index arrays.`
-      : `${nnz} values and ${idx} index entries for a ${ROWS} × ${COLS} matrix with ${nnz} nonzeros.`;
-    const fs = state.fmt.split("").join(",");
-    // The two trailing comments start in one column, two spaces past the longer line.
-    const line1 = `A = scorch.from_torch(M, "A").to_sparse("${state.fmt}")`;
+      : state.fmt === "bsr"
+        ? `${vals.length} values, ${vals.length - nnz} of them zeros inside stored blocks, and ${idx} index entries for a ${ROWS} × ${COLS} matrix with ${nnz} nonzeros.`
+        : `${nnz} values and ${idx} index entries for a ${ROWS} × ${COLS} matrix with ${nnz} nonzeros.`;
+    const fs = f.printed || state.fmt.split("").join(",");
+    // to_sparse's argument: the letters, or the call that builds a blocked format
+    const arg = f.call ? `scorch.${f.call}` : `"${state.fmt}"`;
+    const argHTML = f.call
+      ? `<span class="n">scorch</span><span class="o">.</span><span class="n">bsr</span><span class="p">((</span><span class="mi">${BLOCK}</span><span class="p">,</span> <span class="mi">${BLOCK}</span><span class="p">))</span>`
+      : `<span class="s1">"${state.fmt}"</span>`;
+    // The trailing comments start in one column, two spaces past the longer line. A
+    // printed format too long to trail its line goes on a line of its own.
+    const line1 = `A = scorch.from_torch(M, "A").to_sparse(${arg})`;
     const line2 = "print(A.format)";
+    const own = !!f.printed;
     const commentAt = Math.max(line1.length, line2.length) + 2;
     const pad = (line) => " ".repeat(commentAt - line.length);
     // Line spans, trailing comments and numbered markers as build.py's code_pre writes them:
     // a narrow screen wraps each line and lists the comments under the block.
     const trail = (line, text, n) =>
       `<span class="trail">${pad(line)}<span class="c1"># ${text}</span></span><span class="callout" aria-hidden="true">${n}</span>`;
+    const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
     exCode.innerHTML =
-      `<span class="ln" style="--hang:4ch"><span class="n">A</span> <span class="o">=</span> <span class="n">scorch</span><wbr><span class="o">.</span><span class="n">from_torch</span><span class="p">(</span><wbr><span class="n">M</span><span class="p">,</span><wbr> <span class="s1">"A"</span><span class="p">)</span><wbr><span class="o">.</span><span class="n">to_sparse</span><span class="p">(</span><wbr><span class="s1">"${state.fmt}"</span><span class="p">)</span>${trail(line1, f.name, 1)}\n</span>` +
-      `<span class="ln" style="--hang:4ch"><span class="nb">print</span><span class="p">(</span><wbr><span class="n">A</span><wbr><span class="o">.</span><span class="n">format</span><span class="p">)</span>${trail(line2, fs, 2)}</span>`;
-    if (exNotes) exNotes.innerHTML = `<li><span class="callout">1</span>${f.name}</li><li><span class="callout">2</span>${fs}</li>`;
+      `<span class="ln" style="--hang:4ch"><span class="n">A</span> <span class="o">=</span> <span class="n">scorch</span><wbr><span class="o">.</span><span class="n">from_torch</span><span class="p">(</span><wbr><span class="n">M</span><span class="p">,</span><wbr> <span class="s1">"A"</span><span class="p">)</span><wbr><span class="o">.</span><span class="n">to_sparse</span><span class="p">(</span><wbr>${argHTML}<span class="p">)</span>${trail(line1, f.name, 1)}\n</span>` +
+      `<span class="ln" style="--hang:4ch"><span class="nb">print</span><span class="p">(</span><wbr><span class="n">A</span><wbr><span class="o">.</span><span class="n">format</span><span class="p">)</span>${own ? "\n" : trail(line2, fs, 2)}</span>` +
+      (own ? `<span class="ln" style="--hang:2ch"><span class="c1"># ${esc(fs)}</span></span>` : "");
+    if (exNotes) exNotes.innerHTML = `<li><span class="callout">1</span>${f.name}</li>` + (own ? "" : `<li><span class="callout">2</span>${fs}</li>`);
 
     wireHover();
 
@@ -230,6 +285,11 @@
   }
   function crdLinks(L, d, k, vals) {
     const lv = L[d];
+    if (state.fmt === "bsr") {
+      // crd[k] is the block column of the k-th stored block: its cells
+      const n = BLOCK * BLOCK;
+      return vals.slice(k * n, (k + 1) * n).map((x) => `${x.i},${x.j}`).join(" ");
+    }
     if (d === 1 || lv.type === "coordinate") {
       if (d === 0 && lv.type === "coordinate") return `${vals[k].i},${vals[k].j}`;
       return `${vals[k].i},${vals[k].j}`;
@@ -257,13 +317,20 @@
     const p = vals.findIndex((x) => x.i === i && x.j === j);
     if (p < 0 || state.fmt === "dd") return;
     if (L[1].pos) {
-      const k = L[1].pos.findIndex((v, kk) => kk < L[1].pos.length - 1 && p >= v && p < L[1].pos[kk + 1]);
+      // level 2's position of the entry: its block's, for BSR
+      const q = state.fmt === "bsr" ? Math.floor(p / (BLOCK * BLOCK)) : p;
+      const k = L[1].pos.findIndex((v, kk) => kk < L[1].pos.length - 1 && q >= v && q < L[1].pos[kk + 1]);
       [k, k + 1].forEach((kk) => { const n = exLevels.querySelector(`.arr-cell[data-key="L1p${kk}"]`); n && n.classList.add("is-hl"); });
     }
   }
   function wireHover() {
     exMatrix.querySelectorAll(".mx-cell").forEach((c) => {
-      const on = () => { clearHL(); if (state.M[+c.dataset.i][+c.dataset.j]) hlCell(+c.dataset.i, +c.dataset.j); else c.classList.add("is-hl"); };
+      const on = () => {
+        clearHL();
+        // a zero inside a stored block is stored too
+        if (state.M[+c.dataset.i][+c.dataset.j] || c.classList.contains("is-stored")) hlCell(+c.dataset.i, +c.dataset.j);
+        else c.classList.add("is-hl");
+      };
       c.addEventListener("pointerenter", on); c.addEventListener("focus", on);
       c.addEventListener("pointerleave", (e) => { if (e.pointerType !== "touch") clearHL(); }); c.addEventListener("blur", clearHL);
     });
@@ -326,6 +393,7 @@
   const btnBack = st.querySelector(".kx-back");
   const btnReset = st.querySelector(".kx-reset");
   const stDense = st.querySelector(".kx-dense");
+  const stBlocked = st.querySelector(".kx-blocked");
   let trace = [], at = -1, timer = 0;
 
   function lineIndex(lines, re, from = 0) {
@@ -395,10 +463,18 @@
   let ctx = null;
   function rebuild() {
     stop();
-    const dense = state.fmt === "dd";
-    st.classList.toggle("is-dense", dense);
-    stFmt.forEach((n) => (n.textContent = FORMATS[state.fmt].name + (dense ? "" : ` ("${state.fmt}")`)));
-    if (dense) { trace = []; at = -1; ctx = null; stCode.innerHTML = ""; stArrays.innerHTML = ""; stStatus.textContent = stDense ? stDense.textContent : ""; return; }
+    // Dense and BSR have no loop nest of their own here: einsum runs a BSR operand through
+    // CSR's (see .kx-blocked).
+    const untraced = !K[state.fmt];
+    const f = FORMATS[state.fmt];
+    st.classList.toggle("is-dense", untraced);
+    stFmt.forEach((n) => (n.textContent = f.name + (untraced ? "" : ` ("${state.fmt}")`)));
+    if (untraced) {
+      trace = []; at = -1; ctx = null; stCode.innerHTML = ""; stArrays.innerHTML = "";
+      const note = state.fmt === "bsr" ? stBlocked : stDense;
+      stStatus.textContent = note ? note.textContent : "";
+      return;
+    }
     ctx = buildTrace();
     trace = ctx.T; at = -1;
     // code with line numbers

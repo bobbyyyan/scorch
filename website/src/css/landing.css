@@ -198,6 +198,14 @@ html[data-theme="dark"] .mx-cell.is-nz { background: linear-gradient(160deg, #ff
 .mx-cell.is-hl { outline: 2px solid var(--fg); outline-offset: 1px; }
 .mx-cell.is-row { background: color-mix(in srgb, var(--lv-dense) 14%, var(--bg-2)); }
 .mx-cell.is-row.is-nz { background: linear-gradient(160deg, #f5482a, #e0361b); }
+/* BSR: a wider gap between blocks (an empty track), and the zeros a stored block holds */
+.mx-gap-row { grid-column: 1 / -1; height: 4px; }
+.mx-cell.is-stored {
+  color: color-mix(in srgb, #e0361b 70%, var(--fg-3));
+  background: color-mix(in srgb, #f5482a 12%, var(--bg-2));
+  border-color: color-mix(in srgb, #e0361b 40%, var(--line));
+}
+html[data-theme="dark"] .mx-cell.is-stored { background: color-mix(in srgb, #ff5a33 16%, var(--bg-2)); border-color: color-mix(in srgb, #ff6a40 40%, var(--line)); }
 .fx-note { margin: 16px 0 0; font-size: var(--t-sm); color: var(--fg-2); max-width: 30em; }
 .fx-foot { display: flex; align-items: center; gap: 16px; margin-top: 18px; }
 .btn-small { height: 32px; padding: 0 12px; font-size: var(--t-xs); }
