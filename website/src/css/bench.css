@@ -90,3 +90,17 @@ html[data-theme="dark"] .bx-tk.is-other { background: #8c8c8c; }
   .bx tbody th { font-weight: 600; color: var(--fg); padding-bottom: 3px; }
   .bx td::before { content: attr(data-label) ": "; color: var(--fg-3); }
 }
+
+/* the machine tabs above a page's figures, styled as the landing page's format tabs */
+.bx-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 22px; }
+.bx-tab {
+  display: inline-grid; grid-template-columns: auto auto; align-items: baseline; gap: 8px;
+  font: inherit; font-size: var(--t-sm); font-weight: 600;
+  padding: 8px 12px; border-radius: 8px; cursor: pointer;
+  border: 1px solid var(--line-2); background: var(--bg-2); color: var(--fg-2);
+}
+.bx-tab small { font-size: 0.82em; font-weight: 500; color: var(--fg-3); }
+.bx-tab:hover { border-color: var(--fg-3); color: var(--fg); }
+.bx-tab[aria-selected="true"] { background: var(--fg); color: var(--bg); border-color: var(--fg); }
+.bx-tab[aria-selected="true"] small { color: color-mix(in srgb, var(--bg) 75%, transparent); }
+.bx-machine[hidden] { display: none; }

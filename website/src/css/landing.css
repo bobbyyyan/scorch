@@ -198,6 +198,14 @@ html[data-theme="dark"] .mx-cell.is-nz { background: linear-gradient(160deg, #ff
 .mx-cell.is-hl { outline: 2px solid var(--fg); outline-offset: 1px; }
 .mx-cell.is-row { background: color-mix(in srgb, var(--lv-dense) 14%, var(--bg-2)); }
 .mx-cell.is-row.is-nz { background: linear-gradient(160deg, #f5482a, #e0361b); }
+/* BSR: a wider gap between blocks (an empty track), and the zeros a stored block holds */
+.mx-gap-row { grid-column: 1 / -1; height: 4px; }
+.mx-cell.is-stored {
+  color: color-mix(in srgb, #e0361b 70%, var(--fg-3));
+  background: color-mix(in srgb, #f5482a 12%, var(--bg-2));
+  border-color: color-mix(in srgb, #e0361b 40%, var(--line));
+}
+html[data-theme="dark"] .mx-cell.is-stored { background: color-mix(in srgb, #ff5a33 16%, var(--bg-2)); border-color: color-mix(in srgb, #ff6a40 40%, var(--line)); }
 .fx-note { margin: 16px 0 0; font-size: var(--t-sm); color: var(--fg-2); max-width: 30em; }
 .fx-foot { display: flex; align-items: center; gap: 16px; margin-top: 18px; }
 .btn-small { height: 32px; padding: 0 12px; font-size: var(--t-xs); }
@@ -420,6 +428,22 @@ tbody .cmp-first:not(:first-child) > * { border-top: 1px solid var(--line); }
 .cov-more { margin-top: 48px; border-top: 1px solid var(--line); padding-top: 20px; }
 .cov-more > summary { cursor: pointer; font-weight: 600; font-size: var(--t-sm); color: var(--fg); }
 .cov-more[open] > summary { margin-bottom: 24px; }
+
+/* ---------- wide screens ----------
+   From 1600 px the page spans the window (site.css raises --maxw). The hero's text keeps
+   to the left edge and its matrix, drawn larger but still above the fold with its
+   caption, to the right edge. The format levels and the kernel panel's vectors keep
+   their widths instead of stretching or drifting to the far edge. */
+@media (min-width: 1600px) {
+  .hero-copy { max-width: 720px; }
+  .hero-title { font-size: clamp(6.4rem, 5vw, 8rem); }
+  .hero-figure { justify-items: end; }
+  .spy-frame, .spy-caption {
+    width: min(100%, calc(100svh - var(--nav-h) - 250px), max(760px, calc(100svh - var(--nav-h) - 370px)), 960px);
+  }
+  .fx > :last-child { max-width: 56rem; }
+  .kx-vectors { grid-template-columns: minmax(0, 300px) auto auto; justify-content: start; gap: 18px 32px; }
+}
 
 /* ---------- responsive ---------- */
 @media (max-width: 1080px) {
