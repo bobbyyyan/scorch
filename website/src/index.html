@@ -271,9 +271,11 @@ loss.backward()                           # X.grad = 2 Aᵀ(A X), computed with 
 <section class="sec" id="benchmarks" aria-labelledby="bench-title">
   <div class="wrap">
     <div class="sec-head">
-      <h2 class="display" id="bench-title">Measured with the current version</h2>
+      <h2 class="display" id="bench-title">Benchmark results</h2>
       <div>
-        <p>Scorch, used through <code>import scorch as torch</code>, against the fastest other implementation of each model and kernel: PyTorch’s own, <code>F.embedding_bag</code>, FlexAttention or PyG, on an Intel Core i9-14900K and an Apple M5 Max. On both, Scorch is faster on every graph and in most pruned-autoencoder cases. On the Intel machine it is faster in SpMM on every matrix but one, where it is within the noise, and slower in the sparse autoencoder’s decode, in sparse attention, in SDDMM, and in SpMV on matrices with fewer than a million nonzeros. On the M5 it is faster in 7 of the 8 decode cases and in 14 of the 16 sparse-attention cases from 8,192 tokens, and slower in every sparse-attention case up to 4,096 tokens. FlexAttention does not run on the M5, and the kernels have not been measured there yet.</p>
+        <p>We compare Scorch, used through <code>import scorch as torch</code>, with the fastest alternative for each case among PyTorch, <code>F.embedding_bag</code>, FlexAttention and PyG.</p>
+        <p>On an Intel Core i9-14900K, <a href="https://github.com/bobbyyyan/scorch/commit/8121e10d28e9ea19356016a7c173f9d954935ecc">Scorch at commit <code>8121e10d</code></a> is faster than PyTorch on 85 of 94 SpMV matrices, with a median speedup of 2.78×. It is slower on 7 and within measurement noise on 2. Scorch is faster in 271 of 272 SpMM cases and 51 of 57 SpGEMM cases. PyTorch is faster in 80 of 92 SDDMM cases.</p>
+        <p>On both the Intel machine and an Apple M5 Max, Scorch is faster on every graph and in most pruned-autoencoder cases. On Intel it is generally slower in the sparse autoencoder’s decode and in sparse attention. On the M5 it is faster in 7 of the 8 decode cases and in 14 of the 16 sparse-attention cases from 8,192 tokens, and slower in every sparse-attention case up to 4,096 tokens. FlexAttention does not run on the M5. The kernel charts cover Intel only.</p>
         <p><a href="docs/performance/benchmarks.html#results-with-the-current-version">Every implementation in every case</a>, and how the benchmarks measure.</p>
       </div>
     </div>

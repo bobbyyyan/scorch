@@ -65,15 +65,21 @@ batches of 8 at 8,192 tokens, one is within the noise and one 1.14× slower.
 up to 4.3×; within the noise in 2; and slower in 21, by up to 2.6×, including every
 case at 1,024 and 2,048 tokens.
 
-On the SuiteSparse matrices on the Intel machine, Scorch's SpMM is faster than
-PyTorch's on every timed matrix with k = 16 and 64, and on all but one with k = 256,
-where it is within the noise; the median speedup is 2.7× to 3.3×. SpMV is slower than
-PyTorch's on all 48 matrices with fewer than a million nonzeros, by up to 5.8×; of the
-46 with more, Scorch is faster on 39, by up to 6.4×, slower on 5 and within the noise
-on 2. SDDMM is slower on 83 of the 92 timed matrices, by up to 21×; the median speedup
-is 0.35×. SpGEMM is faster on 43 of the 57 timed matrices and slower on 13, by up to
-2.6×; the median speedup is 1.6×. The kernel benchmark has not been run on the M5
-yet.
+The Intel kernel results use Scorch
+[commit `8121e10d`](https://github.com/bobbyyyan/scorch/commit/8121e10d28e9ea19356016a7c173f9d954935ecc).
+Across the 94 SuiteSparse matrices, Scorch's SpMV is faster than PyTorch's on 85,
+slower on 7 and within the 6.8% noise band on 2. The median speedup is
+2.78× across all 94 matrices. Scorch is faster on 43 of the 48 matrices with fewer
+than a million nonzeros and on 42 of the 46 with at least a million.
+
+Scorch's SpMM is faster on every timed matrix with k = 16 and 64. With k = 256,
+it is faster on 85 of 86 matrices and within the noise on one. The median speedups
+at these three widths are 3.32×, 2.73× and 2.60×, respectively.
+
+For SDDMM, Scorch is faster on 6 matrices, slower on 80 and within the noise on 6.
+The median speedup is 0.38×. For SpGEMM, Scorch is faster on 51 matrices, slower
+on 4 and within the noise on 2. The median speedup is 2.68×. The kernel charts
+cover Intel only.
 
 ```{bench-results}
 :design: A

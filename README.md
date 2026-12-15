@@ -276,7 +276,8 @@ with Scorch used through `import scorch as torch`. Each case compares Scorch wit
 fastest other implementation of that case: PyTorch's own, `F.embedding_bag`,
 FlexAttention or PyG. A speedup is that implementation's time divided by Scorch's. A
 difference inside the run's A/A noise, measured by timing one Scorch implementation
-twice, counts as neither faster nor slower.
+twice, counts as neither faster nor slower. The SuiteSparse results use
+[commit `8121e10d`](https://github.com/bobbyyyan/scorch/commit/8121e10d28e9ea19356016a7c173f9d954935ecc).
 
 | Benchmark | Cases | Result |
 |---|---|---|
@@ -284,10 +285,10 @@ twice, counts as neither faster nor slower.
 | Sparse autoencoder, 64 to 32,768 tokens | 14 | Decode: slower than `F.embedding_bag` in 6 of 8, by 1.15× to 2.9×, and within the noise in 2. Whole autoencoder: within the noise in all 6 |
 | Pruned autoencoder, MNIST, SVHN and STL-10, 50% to 99% zeros | 54 | Faster in 46, by up to 3.2×; within the noise in 4; slower than the dense `F.linear` in 4, by 1.07× to 2.1× |
 | Sparse attention, Longformer and BigBird, 1,024 to 16,384 tokens | 40 | Slower in all 40 under the drop-in import, by 1.75× to 4.1×. `scorch.sparse_attention` is faster in 12, by up to 1.44×; within the noise in 3; slower in 25, by up to 1.72× |
-| SpMM on SuiteSparse matrices, k = 16, 64 and 256 | 272 | Faster in all but one, which is within the noise; median speedup 2.7× to 3.3× |
-| SpMV on SuiteSparse matrices | 94 | Slower on all 48 matrices with fewer than a million nonzeros, by up to 5.8×; of the 46 with more, faster on 39, by up to 6.4×, slower on 5 and within the noise on 2 |
-| SDDMM on SuiteSparse matrices, k = 64 | 92 | Slower on 83, by up to 21×; faster on 4; median speedup 0.35× |
-| SpGEMM, A @ A, on SuiteSparse matrices | 57 | Faster on 43; slower on 13, by up to 2.6×; median speedup 1.6× |
+| SpMM on SuiteSparse matrices, k = 16, 64 and 256 | 272 | Faster in 271 and within the noise in 1. Median speedups of 3.32×, 2.73× and 2.60×, respectively |
+| SpMV on SuiteSparse matrices | 94 | Faster on 85, slower on 7 and within the noise on 2. Median speedup of 2.78× |
+| SDDMM on SuiteSparse matrices, k = 64 | 92 | Faster on 6, slower on 80 and within the noise on 6. Median speedup of 0.38× |
+| SpGEMM, A @ A, on SuiteSparse matrices | 57 | Faster on 51, slower on 4 and within the noise on 2. Median speedup of 2.68× |
 
 [Benchmarks](https://pyscorch.com/docs/performance/benchmarks) lists every case with every
 implementation's time and describes how to run the benchmarks on your machine; run
